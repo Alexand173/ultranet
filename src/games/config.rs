@@ -146,6 +146,10 @@ pub struct GamesConfig {
     /// The master credential per-game probe keys are derived from. Optional: without it probes are sent
     /// unsigned and an owner's availability reports are refused, because neither side could prove itself.
     pub probe_key_credential: String,
+    /// The shared secret that authorises operator-only actions — approving or revoking a verifier. Absent
+    /// means those routes do not exist at all, which is the default. Never logged, never echoed in an error,
+    /// and never compared with anything but a constant-time comparison.
+    pub operator_token: Option<String>,
     /// Browser origins allowed to read the public catalog directly. Empty is the same-origin deployment:
     /// the reverse proxy serves `/api/games/*` beside the site, and no browser reads it cross-origin.
     pub cors_origins: Vec<String>,
@@ -338,6 +342,17 @@ impl GamesConfig {
             // Parsed, not passed through: a wildcard, a path or a missing scheme is a startup error, so a
             // deployment cannot widen who reads the catalog by accident.
             cors_origins: super::cors::parse_origins(&text("GAMES_CORS_ORIGINS", ""))?,
+            // An unset token is a deployment that has not opted into review; a short one is a refusal at
+            // startup rather than a quiet weakening.
+            operator_token: {
+                let raw = text("GAMES_OPERATOR_TOKEN", "");
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    super::verifier::validate_operator_token(&raw).map_err(|error| error.to_string())?;
+                    Some(raw)
+                }
+            },
         })
     }
 

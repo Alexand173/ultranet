@@ -874,6 +874,62 @@ fn unlink_game(tx: &rusqlite::Transaction<'_>, game_id: &str, now: i64) -> Resul
     Ok(())
 }
 
+// --- the operator token ------------------------------------------------------------------------
+//
+// Approval and revocation are operator actions and are authenticated by a shared secret presented in
+// `X-Games-Operator-Token`, not by `Authorization` (the reverse proxy strips that on the games routes).
+// Three things follow, and each is a rule rather than a habit:
+//
+// * **No token configured means no operator routes at all** — the handlers answer `404`, so a deployment
+//   that has not opted into review cannot be probed for one.
+// * **The comparison is constant-time.** A byte-by-byte compare that stops at the first difference tells an
+//   attacker how much of a guess was right, one character at a time.
+// * **The token is never logged or echoed.** Not in an error, not in a status page, not in a journal line
+//   that records the refusal.
+
+/// The shortest operator token accepted. A shared secret with no rotation story must at least be long
+/// enough that guessing it is not the cheapest attack; 32 characters matches the node's own token floor.
+pub const MIN_OPERATOR_TOKEN_CHARS: usize = 32;
+
+/// Constant-time comparison of the configured token with the one presented.
+///
+/// `None` for either side is a refusal: an unconfigured service has no operator routes, and a request with
+/// no header has proved nothing. Length is compared first because the lengths are not secret — the token's
+/// own length is a property of the deployment, not of the guess — and the loop then touches every byte
+/// without an early exit, so the time taken does not depend on where the first difference is.
+pub fn operator_token_matches(configured: Option<&str>, presented: Option<&str>) -> bool {
+    let (Some(configured), Some(presented)) = (configured, presented) else {
+        return false;
+    };
+    let (configured, presented) = (configured.as_bytes(), presented.as_bytes());
+    // An empty token is not a secret and must never match: without this, two empty strings would compare
+    // equal and an unset header would authenticate against an unset configuration — the fail-open this
+    // whole check exists to prevent.
+    if configured.is_empty() || presented.is_empty() {
+        return false;
+    }
+    if configured.len() != presented.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in configured.iter().zip(presented.iter()) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+/// Refuse a token that is too short to be worth calling a secret. Checked at startup, so a weak one is a
+/// configuration error rather than a quiet weakening.
+pub fn validate_operator_token(token: &str) -> Result<(), VerifierError> {
+    if token.chars().count() < MIN_OPERATOR_TOKEN_CHARS {
+        return Err(VerifierError::Invalid(format!(
+            "GAMES_OPERATOR_TOKEN must be at least {MIN_OPERATOR_TOKEN_CHARS} characters; it is a shared \
+             secret, so a short one is a guess away"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,6 +1129,35 @@ mod tests {
         let mut other = stored.clone();
         other[0].expected_output_hash = sha3(b"a different outcome");
         assert_ne!(submitted.test_vectors_hash, vectors_hash(&other));
+    }
+
+    // --- the operator token ---------------------------------------------------------------------
+
+    #[test]
+    fn the_token_comparison_refuses_everything_that_is_not_the_configured_token() {
+        let configured = "a-token-that-is-long-enough-to-be-a-secret";
+        assert!(operator_token_matches(Some(configured), Some(configured)));
+        // Unconfigured means no operator surface, and no header means nothing was proved.
+        assert!(!operator_token_matches(None, Some(configured)));
+        assert!(!operator_token_matches(Some(configured), None));
+        assert!(!operator_token_matches(None, None));
+        assert!(!operator_token_matches(Some(""), Some("")));
+        // Wrong in the first byte, the middle and the last: all refused, none short-circuited into a pass.
+        assert!(!operator_token_matches(Some(configured), Some("b-token-that-is-long-enough-to-be-a-secret")));
+        assert!(!operator_token_matches(Some(configured), Some("a-token-that-is-long-enough-to-be-a-secreT")));
+        // A prefix is not the token, and the byte-wise loop must not accept a truncated guess.
+        let prefix = &configured[..configured.len() - 1];
+        assert!(!operator_token_matches(Some(configured), Some(prefix)));
+        // One extra byte is refused by the length check.
+        assert!(!operator_token_matches(Some(configured), Some(&format!("{configured}x"))));
+    }
+
+    #[test]
+    fn a_short_token_is_a_configuration_error() {
+        assert!(validate_operator_token("short").is_err());
+        assert!(validate_operator_token(&"x".repeat(MIN_OPERATOR_TOKEN_CHARS - 1)).is_err());
+        assert!(validate_operator_token(&"x".repeat(MIN_OPERATOR_TOKEN_CHARS)).is_ok());
+        assert!(validate_operator_token("a-token-that-is-long-enough-to-be-a-secret").is_ok());
     }
 
     // --- registry and catalog stay consistent ---------------------------------------------------
