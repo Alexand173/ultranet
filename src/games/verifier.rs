@@ -729,10 +729,15 @@ impl GamesStore {
         }
     }
 
-    /// Approve a version, given the module's actual bytes.
+    /// Approve a version, given the module's actual bytes, and promote its game in the same transaction.
     ///
     /// The bytes are required, not optional: this is the only place that can establish that the hash in the
     /// registry names a module the service can run, and an approval without that is a claim.
+    ///
+    /// Promotion is part of the approval, not a second step a caller may forget: a game whose scheme says
+    /// `verified_adapter` while the registry holds no approved version would be exactly the inconsistency
+    /// that makes a publication gate meaningless. Both writes share one transaction, so a failure leaves
+    /// neither.
     pub fn verifier_approve(
         &self,
         verifier_id: &str,
@@ -758,10 +763,11 @@ impl GamesStore {
         }
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stamp = i64::try_from(now).unwrap_or(i64::MAX);
         let changed = tx.execute(
             "UPDATE verifier_registry SET status = 'approved', approved_by = ?2, approved_at = ?3, updated_at = ?3
              WHERE verifier_id = ?1 AND status = 'submitted'",
-            params![verifier_id, approved_by, i64::try_from(now).unwrap_or(i64::MAX)],
+            params![verifier_id, approved_by, stamp],
         )?;
         if changed != 1 {
             return Err(VerifierError::WrongStatus {
@@ -769,6 +775,7 @@ impl GamesStore {
                 wanted: VerifierStatus::Approved,
             });
         }
+        link_game(&tx, &existing.game_id, &existing.verifier_id, existing.version, stamp)?;
         tx.commit()?;
         drop(guard);
         self.verifier(verifier_id)?.ok_or(VerifierError::NotFound)
@@ -793,16 +800,78 @@ impl GamesStore {
         }
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let stamp = i64::try_from(now).unwrap_or(i64::MAX);
+        let changed = tx.execute(
             "UPDATE verifier_registry SET status = 'revoked', revoked_at = ?2, revoked_reason = ?3,
                 updated_at = ?2
              WHERE verifier_id = ?1 AND status = 'approved'",
-            params![verifier_id, i64::try_from(now).unwrap_or(i64::MAX), reason.trim()],
+            params![verifier_id, stamp, reason.trim()],
         )?;
+        if changed != 1 {
+            return Err(VerifierError::WrongStatus {
+                found: VerifierStatus::Approved,
+                wanted: VerifierStatus::Revoked,
+            });
+        }
+        // Re-evaluate the game rather than assuming the worst: revoking an older version must not unpublish a
+        // game that a newer approved version still judges. The highest remaining approved version takes over;
+        // only when none remains does the game go back to `record_only`.
+        let replacement: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT verifier_id, version FROM verifier_registry
+                 WHERE game_id = ?1 AND status = 'approved' ORDER BY version DESC LIMIT 1",
+                params![existing.game_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match replacement {
+            Some((id, version)) => {
+                let version = u32::try_from(version)
+                    .map_err(|_| VerifierError::Invalid("a stored version is out of range".into()))?;
+                link_game(&tx, &existing.game_id, &id, version, stamp)?;
+            }
+            None => unlink_game(&tx, &existing.game_id, stamp)?,
+        }
         tx.commit()?;
         drop(guard);
         self.verifier(verifier_id)?.ok_or(VerifierError::NotFound)
     }
+}
+
+/// Point the catalog at one verifier. A no-op when the catalog holds no such game: a verifier can be
+/// approved before its game's record exists, and that is not an inconsistency, it is an ordering.
+fn link_game(
+    tx: &rusqlite::Transaction<'_>,
+    game_id: &str,
+    verifier_id: &str,
+    version: u32,
+    now: i64,
+) -> Result<(), VerifierError> {
+    tx.execute(
+        "UPDATE platform_games SET validation_scheme = ?2, adapter_ref = ?3, adapter_version = ?4,
+            updated_at = ?5
+         WHERE game_id = ?1",
+        params![
+            game_id,
+            super::catalog::SCHEME_VERIFIED_ADAPTER,
+            verifier_id,
+            i64::from(version),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Take the catalog back to a game nobody has judged. The registry row is untouched: what happened stays
+/// on record, which is what makes a revoked verifier auditable rather than erased.
+fn unlink_game(tx: &rusqlite::Transaction<'_>, game_id: &str, now: i64) -> Result<(), VerifierError> {
+    tx.execute(
+        "UPDATE platform_games SET validation_scheme = ?2, adapter_ref = NULL, adapter_version = 0,
+            updated_at = ?3
+         WHERE game_id = ?1",
+        params![game_id, super::catalog::SCHEME_RECORD_ONLY, now],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1004,6 +1073,71 @@ mod tests {
         let mut other = stored.clone();
         other[0].expected_output_hash = sha3(b"a different outcome");
         assert_ne!(submitted.test_vectors_hash, vectors_hash(&other));
+    }
+
+    // --- registry and catalog stay consistent ---------------------------------------------------
+
+    /// A catalog row as registration leaves it: `record_only`, nothing linked.
+    fn catalog_row(store: &GamesStore) {
+        let guard = store.lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme,
+                    status, created_by, created_at, updated_at)
+                 VALUES (?1, 1, 'A Game', '', 'record_only', 'active', ?2, 1, 1)",
+                params![GAME, OWNER],
+            )
+            .unwrap();
+    }
+
+    fn scheme(store: &GamesStore) -> (String, Option<String>) {
+        let game = store.catalog_game(GAME).unwrap().expect("the game row exists");
+        (game.validation_scheme.clone(), game.adapter_ref.clone())
+    }
+
+    #[test]
+    fn approval_promotes_the_game_and_revocation_puts_it_back() {
+        let store = store();
+        catalog_row(&store);
+        assert_eq!(scheme(&store), ("record_only".to_string(), None));
+
+        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        // Submission alone changes nothing about the game: proposing a judge is not appointing one.
+        assert_eq!(scheme(&store), ("record_only".to_string(), None));
+
+        store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
+        assert_eq!(
+            scheme(&store),
+            ("verified_adapter".to_string(), Some(submitted.verifier_id.clone())),
+            "approval promotes the game and names the exact verifier"
+        );
+
+        store.verifier_revoke(&submitted.verifier_id, "the module mis-scores ties", 1_764_000_200).unwrap();
+        assert_eq!(
+            scheme(&store),
+            ("record_only".to_string(), None),
+            "with nothing approved left, the game goes back to record-only"
+        );
+    }
+
+    #[test]
+    fn revoking_an_older_version_leaves_a_newer_approved_one_in_charge() {
+        let store = store();
+        catalog_row(&store);
+        let one = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let two = store.verifier_submit(&submission(2, MODULE), 1_764_000_001).unwrap();
+        store.verifier_approve(&one.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
+        store.verifier_approve(&two.verifier_id, MODULE, OPERATOR, 1_764_000_110).unwrap();
+        assert_eq!(scheme(&store).1, Some(two.verifier_id.clone()), "the newer approved version is in charge");
+
+        // Revoking the older one must not unpublish a game the newer one still judges.
+        store.verifier_revoke(&one.verifier_id, "superseded", 1_764_000_200).unwrap();
+        assert_eq!(scheme(&store).1, Some(two.verifier_id.clone()));
+        assert_eq!(scheme(&store).0, "verified_adapter");
+
+        // And revoking the last one does return the game to record-only.
+        store.verifier_revoke(&two.verifier_id, "no replacement", 1_764_000_300).unwrap();
+        assert_eq!(scheme(&store).0, "record_only");
     }
 
     // --- the signed submission ------------------------------------------------------------------
