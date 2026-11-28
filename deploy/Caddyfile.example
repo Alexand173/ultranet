@@ -73,6 +73,14 @@ api.example.com {
         }
     }
 
+    # `/internal/*` must reach neither service from the internet. The Games service's signed availability
+    # route is loopback-only, and the Records Service's own internal routes are too. Without this handler
+    # the catch-all below would forward the path to the node, which is not what the comment above says
+    # happens — an explicit 404 is a decision, not an accident.
+    handle /internal/* {
+        respond 404
+    }
+
     handle {
         reverse_proxy 127.0.0.1:8081 {
             import cloudflare-trusted-proxy
