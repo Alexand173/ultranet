@@ -31,6 +31,7 @@ pub mod rules;
 pub mod service;
 pub mod store;
 pub mod usage;
+pub mod verifier;
 
 #[cfg(test)]
 mod tests;

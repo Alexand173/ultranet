@@ -20,7 +20,7 @@ use thiserror::Error;
 /// sign-in; 6 adds the AppChain-bound game catalog; 7 the reward pools; 8 their payouts; 9 adds hosting
 /// model, endpoint, category, ULTRA utility and publication to a catalog game; 10 adds what the platform has
 /// observed about an owner-hosted endpoint (see `hosting.rs`).
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 11;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1147,7 +1147,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 9] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 10] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1157,6 +1157,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (8, upgrade_to_pool_payouts),
         (9, upgrade_to_catalog_config),
         (10, upgrade_to_catalog_hosting),
+        (11, upgrade_to_verifier_registry),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1307,6 +1308,15 @@ fn upgrade_to_catalog_config(connection: &Connection) -> Result<(), StoreError> 
 /// the truth: nothing has asked its endpoint yet.
 fn upgrade_to_catalog_hosting(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step_with(connection, 10, super::catalog::upgrade_catalog_hosting)
+}
+
+/// Schema 10 to 11, likewise: plainly 10 or plainly 11. Adds the verifier registry and its test vectors.
+///
+/// A database from before this build has no approved verifier for any game, which is the honest state: no
+/// module has been reviewed for any of them, so none of them may authorise a reward-bearing result. The
+/// delegation table belongs to the node's own database and is deliberately absent from this sequence.
+fn upgrade_to_verifier_registry(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::verifier::VERIFIER_SCHEMA, 11)
 }
 
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {

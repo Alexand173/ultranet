@@ -906,6 +906,22 @@ impl GamesService {
             if let Some(reason) = game.publish_blocker() {
                 return Err(GamesError::Invalid(reason));
             }
+            // `publish_blocker` can only prove that the game *claims* a verified scheme; whether a module was
+            // actually approved for it is a fact only the store holds. A game that uses ULTRA in any way is
+            // refused until an operator has approved a verifier for this game.
+            if game.token_model != catalog::TOKEN_NONE {
+                let approved = self
+                    .store
+                    .approved_verifier_for(game_id)
+                    .map_err(|error| GamesError::Invalid(error.to_string()))?;
+                if approved.is_none() {
+                    return Err(GamesError::Invalid(
+                        "a game that uses ULTRA needs a verifier an operator has approved for this game, \
+                         and none is approved yet"
+                            .into(),
+                    ));
+                }
+            }
         }
         let detail = serde_json::json!({ "published": published }).to_string();
         Ok(self.store.catalog_set_published(
