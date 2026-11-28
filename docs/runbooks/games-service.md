@@ -42,7 +42,7 @@ share a key with either.
 | Policy | `/etc/ultranet-games/games.env` | `root:ultranet-games`, `0640`; policy and endpoints only, **no secrets** |
 | Secrets | `/etc/ultranet-games/secrets/*.cred` | systemd encrypted credentials |
 | Database | `/var/lib/ultranet-games/games.db` | `0700` directory; WAL mode |
-| Backups | `/var/backups/ultranet-games/` | encrypted, away from the signer credentials |
+| Backups | `/var/backups/ultranet-games/` | GPG-encrypted and kept away from the signer credentials; see `games-service-deployment.md` §12 for the encryption step |
 
 | Credential | What it is | Made with |
 |---|---|---|
