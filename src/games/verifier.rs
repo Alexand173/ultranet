@@ -30,6 +30,7 @@
 use super::store::{GamesStore, StoreError};
 use crate::QuantumKeyPair;
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use serde::Serialize;
 use sha3::{Digest, Sha3_256};
 
 /// Schema 10 to 11: the registry and its published test vectors. Additive; a database from before this
@@ -86,7 +87,8 @@ pub const MAX_TEST_VECTORS: usize = 64;
 
 /// Which *kind* of evidence a verifier consumes. Recorded, not inferred: two verifiers with the same class
 /// and different schemas are still different contracts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerifierClass {
     /// Class A — replay an initial state and ordered actions; derive the result.
     Replay,
@@ -118,7 +120,8 @@ impl VerifierClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerifierStatus {
     Submitted,
     Approved,
@@ -146,7 +149,7 @@ impl VerifierStatus {
 
 /// What one run may consume. The runtime enforces fuel and memory; these values are what an operator
 /// approved, so a verifier cannot be swapped for a hungrier one under the same approval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Limits {
     pub fuel: u64,
     pub memory_pages: u32,
@@ -205,7 +208,7 @@ pub struct Submission {
     pub vectors: Vec<TestVector>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Verifier {
     pub verifier_id: String,
     pub game_id: String,

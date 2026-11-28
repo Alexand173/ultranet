@@ -42,6 +42,7 @@ use super::service::{
     date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
 };
 use super::cors;
+use super::verifier;
 use super::peer::{self, PeerError};
 use crate::ultragrid;
 use actix_web::{
@@ -70,6 +71,225 @@ pub(super) fn json_config() -> web::JsonConfig {
         })
 }
 
+/// The header an operator presents. Not `Authorization`: the reverse proxy strips that on the games routes,
+/// so a token there could never arrive, and a route that cannot receive its credential is not protected.
+pub const OPERATOR_HEADER: &str = "X-Games-Operator-Token";
+
+/// The operator token as the app holds it. `None` — the default, and what every test app has — means the
+/// operator surface does not exist at all.
+#[derive(Clone)]
+pub struct OperatorToken(pub Option<std::sync::Arc<str>>);
+
+impl OperatorToken {
+    /// A stable, non-invertible identifier for the operator surface, used as `approved_by`.
+    ///
+    /// It is not the token and not a wallet address: publishing a hash of the secret tells an attacker
+    /// nothing they can use, and it cannot collide with a submitter's address, so `approved_by <>
+    /// submitted_by` keeps its meaning without the route ever being handed an identity by the caller.
+    fn identity(&self) -> Option<String> {
+        self.0.as_ref().map(|token| {
+            let mut bytes = b"UltraNet/operator-identity/v1".to_vec();
+            bytes.extend_from_slice(token.as_bytes());
+            hex::encode(verifier::sha3(&bytes))
+        })
+    }
+}
+
+/// Who is operating, or why the request is refused.
+///
+/// An unconfigured service answers `404`, because a deployment that has not opted into review should not be
+/// distinguishable from one without the route. A configured service with a missing or wrong token answers
+/// `403`, and the two answers never reveal the token or its length.
+fn operator_identity(request: &HttpRequest) -> Result<String, GamesError> {
+    let Some(data) = request.app_data::<web::Data<OperatorToken>>() else {
+        return Err(GamesError::NotFound("no such route".into()));
+    };
+    let Some(configured) = data.0.as_deref().filter(|token| !token.is_empty()) else {
+        return Err(GamesError::NotFound("no such route".into()));
+    };
+    let presented = request.headers().get(OPERATOR_HEADER).and_then(|value| value.to_str().ok());
+    if !verifier::operator_token_matches(Some(configured), presented) {
+        return Err(GamesError::Forbidden("the operator token is not valid".into()));
+    }
+    data.identity().ok_or_else(|| GamesError::NotFound("no such route".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierVectorBody {
+    name: String,
+    input_hash: String,
+    expected_output_hash: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierSubmitBody {
+    game_id: String,
+    chain_id: u32,
+    version: u32,
+    module_hash: String,
+    abi_version: u32,
+    verifier_class: String,
+    input_schema: String,
+    output_schema: String,
+    fuel: u64,
+    memory_pages: u32,
+    max_input_bytes: u32,
+    max_run_ms: u64,
+    test_vectors: Vec<VerifierVectorBody>,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+fn hash32(value: &str, what: &str) -> Result<[u8; 32], GamesError> {
+    let bytes = hex::decode(value.trim())
+        .map_err(|_| GamesError::Invalid(format!("{what} must be hex")))?;
+    bytes
+        .try_into()
+        .map_err(|_| GamesError::Invalid(format!("{what} must be 32 bytes")))
+}
+
+impl VerifierSubmitBody {
+    /// The submission, and the four fields the signature is checked against. `submitted_by` is deliberately
+    /// absent: the service fills it from the address the signature proves.
+    fn into_parts(
+        self,
+    ) -> Result<(verifier::Submission, String, u64, String, String), GamesError> {
+        let vectors = self
+            .test_vectors
+            .into_iter()
+            .map(|vector| {
+                Ok(verifier::TestVector {
+                    name: vector.name,
+                    input_hash: hash32(&vector.input_hash, "input_hash")?,
+                    expected_output_hash: hash32(&vector.expected_output_hash, "expected_output_hash")?,
+                })
+            })
+            .collect::<Result<Vec<_>, GamesError>>()?;
+        let submission = verifier::Submission {
+            game_id: self.game_id,
+            chain_id: self.chain_id,
+            version: self.version,
+            module_hash: hash32(&self.module_hash, "module_hash")?,
+            abi_version: self.abi_version,
+            class: verifier::VerifierClass::parse(&self.verifier_class)
+                .map_err(|error| GamesError::Invalid(error.to_string()))?,
+            input_schema: self.input_schema,
+            output_schema: self.output_schema,
+            limits: verifier::Limits {
+                fuel: self.fuel,
+                memory_pages: self.memory_pages,
+                max_input_bytes: self.max_input_bytes,
+                max_run_ms: self.max_run_ms,
+            },
+            submitted_by: String::new(),
+            vectors,
+        };
+        Ok((submission, self.nonce, self.timestamp, self.public_key, self.signature))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierApproveBody {
+    /// The module's exact bytes, hex. The store recomputes SHA3-256 over them and refuses a mismatch, so an
+    /// approval always names a module the service can actually run.
+    module: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierRevokeBody {
+    reason: String,
+}
+
+async fn verifier_submit(
+    service: web::Data<GamesService>,
+    body: web::Json<VerifierSubmitBody>,
+) -> HttpResponse {
+    let (submission, nonce, timestamp, public_key, signature) = match body.into_inner().into_parts() {
+        Ok(parts) => parts,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.submit_verifier(submission, nonce, timestamp, public_key, signature).await)
+}
+
+async fn verifier_approve(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+    body: web::Json<VerifierApproveBody>,
+) -> HttpResponse {
+    let operator = match operator_identity(&request) {
+        Ok(operator) => operator,
+        Err(error) => return error_response(&error),
+    };
+    let module = match hex::decode(body.into_inner().module.trim()) {
+        Ok(module) if !module.is_empty() => module,
+        Ok(_) => return error_response(&GamesError::Invalid("the module is empty".into())),
+        Err(_) => return error_response(&GamesError::Invalid("module must be hex".into())),
+    };
+    if module.len() > 4 * 1024 * 1024 {
+        return error_response(&GamesError::Invalid("the module is larger than 4 MiB".into()));
+    }
+    respond(service.approve_verifier(&id.into_inner(), &module, &operator))
+}
+
+async fn verifier_revoke(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+    body: web::Json<VerifierRevokeBody>,
+) -> HttpResponse {
+    let operator = match operator_identity(&request) {
+        Ok(operator) => operator,
+        Err(error) => return error_response(&error),
+    };
+    let _ = operator;
+    let reason = body.into_inner().reason;
+    if reason.trim().is_empty() {
+        return error_response(&GamesError::Invalid("a revocation needs a reason".into()));
+    }
+    respond(service.revoke_verifier(&id.into_inner(), &reason))
+}
+
+/// Every version submitted for one game. Public and deliberately narrow: a hash, a class, a status, the
+/// versions, and who submitted or approved them — never module bytes, never a token, never a private note.
+async fn verifier_listing(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+    let game_id = id.into_inner();
+    match service.verifier_listing(&game_id) {
+        Ok(versions) => {
+            let payload: Vec<serde_json::Value> = versions
+                .into_iter()
+                .map(|verifier| {
+                    serde_json::json!({
+                        "verifier_id": verifier.verifier_id,
+                        "game_id": verifier.game_id,
+                        "chain_id": verifier.chain_id,
+                        "version": verifier.version,
+                        "verifier_class": verifier.class.as_str(),
+                        "status": verifier.status.as_str(),
+                        "module_hash": hex::encode(verifier.module_hash),
+                        "test_vectors_hash": hex::encode(verifier.test_vectors_hash),
+                        "abi_version": verifier.abi_version,
+                        "input_schema": verifier.input_schema,
+                        "output_schema": verifier.output_schema,
+                        "submitted_by": verifier.submitted_by,
+                        "approved_by": verifier.approved_by,
+                        "approved_at": verifier.approved_at,
+                        "revoked_at": verifier.revoked_at,
+                    })
+                })
+                .collect();
+            respond(Ok(serde_json::json!({ "success": true, "game_id": game_id, "verifiers": payload })))
+        }
+        Err(error) => error_response(&error),
+    }
+}
+
 pub fn configure_routes(config: &mut web::ServiceConfig) {
     config
         .app_data(json_config())
@@ -86,6 +306,10 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/catalog/{game_id}/history", web::get().to(catalog_history))
         // The public surface, under its own prefix so it cannot be mistaken for a game id and so the
         // unpublished view above is never reachable from a player's request by a typo.
+        .route("/api/games/verifiers", web::post().to(verifier_submit))
+        .route("/api/games/verifiers/{game_id}", web::get().to(verifier_listing))
+        .route("/api/games/verifiers/{game_id}/approve", web::post().to(verifier_approve))
+        .route("/api/games/verifiers/{game_id}/revoke", web::post().to(verifier_revoke))
         .route("/api/games/explore", web::get().to(explore_list))
         .route("/api/games/explore/{game_id}", web::get().to(explore_game))
         // The three public reads answer a preflight, because a browser on an allowlisted origin asks
@@ -111,15 +335,20 @@ pub async fn run_server(
     service: Arc<GamesService>,
     bind: std::net::SocketAddr,
     cors_origins: Vec<String>,
+    operator_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let data = web::Data::from(service);
+    // Registered even when absent: `OperatorToken(None)` is the fail-closed state, and the handlers answer
+    // 404 rather than treating a missing configuration as permission.
+    let operator = web::Data::new(OperatorToken(operator_token.map(std::sync::Arc::from)));
     // Registered even when the list is empty: "no origin is allowed" is a decision, not a missing value.
     let allow_list = web::Data::new(cors::AllowList::new(cors_origins));
     let server = HttpServer::new(move || {
         App::new()
             .app_data(data.clone())
             .app_data(allow_list.clone())
+            .app_data(operator.clone())
             .configure(configure_routes)
     })
     .bind(bind)?

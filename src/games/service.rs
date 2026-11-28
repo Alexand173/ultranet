@@ -44,6 +44,7 @@ use std::{
 };
 use super::hosting::{self, EndpointStatus, Prober, ProbePolicy};
 use super::peer::PeerVerifier;
+use super::verifier;
 use thiserror::Error;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -253,6 +254,31 @@ impl From<AuthError> for GamesError {
             AuthError::Rejected => GamesError::AuthFailed,
             AuthError::Invalid(message) => GamesError::Invalid(message),
         }
+    }
+}
+
+/// The registry's errors as the API's. A submission that is refused is a `400` with the reason; a duplicate
+/// version is a `409`; a missing row is `404`. Nothing here turns a refusal into a success.
+fn map_verifier_error(error: super::verifier::VerifierError) -> GamesError {
+    use super::verifier::VerifierError;
+    match error {
+        VerifierError::Invalid(message) => GamesError::Invalid(message),
+        VerifierError::NotFound => GamesError::NotFound("no such verifier".into()),
+        VerifierError::AlreadyExists => GamesError::Conflict,
+        VerifierError::ModuleMismatch => GamesError::Forbidden(
+            "the module's bytes do not match the submitted hash".into(),
+        ),
+        VerifierError::NoTestVectors => {
+            GamesError::Invalid("a verifier is not approved before it publishes test vectors".into())
+        }
+        VerifierError::SelfApproval => GamesError::Forbidden("a verifier's submitter cannot approve it".into()),
+        VerifierError::WrongStatus { found, wanted } => GamesError::Invalid(format!(
+            "a verifier that is {} cannot become {}",
+            found.as_str(),
+            wanted.as_str()
+        )),
+        VerifierError::BadProof => GamesError::AdminProofInvalid,
+        VerifierError::Store(message) => GamesError::Invalid(message),
     }
 }
 
@@ -1058,6 +1084,58 @@ impl GamesService {
             probed += 1;
         }
         Ok(probed)
+    }
+
+    // --- the verifier registry -------------------------------------------------------------------
+
+    /// Accept a submission signed by the chain's owner.
+    ///
+    /// The signature is verified against `submit_digest` — the whole canonical payload, not a subset — and
+    /// then the ledger is asked who owns the chain *now*. `submitted_by` becomes the address that signature
+    /// proved; it is never taken from the request body, so a caller cannot claim to be someone else while
+    /// submitting for their own chain.
+    pub async fn submit_verifier(
+        &self,
+        mut submission: verifier::Submission,
+        nonce: String,
+        timestamp: u64,
+        public_key: String,
+        signature: String,
+    ) -> Result<verifier::Verifier, GamesError> {
+        let commitment = verifier::vectors_hash(&submission.vectors);
+        let digest = {
+            let fields = verifier::signed_fields(&submission, &commitment, &nonce, timestamp);
+            verifier::submit_digest(&fields)
+        };
+        let proof = AdminProof { nonce, timestamp, public_key, signature };
+        let (actor, _owner) = self.authorize_digest(submission.chain_id, &digest, &proof).await?;
+        submission.submitted_by = actor;
+        self.store.verifier_submit(&submission, self.now()).map_err(map_verifier_error)
+    }
+
+    /// Approve one version. Operator authorisation happens at the route boundary; this is the store's
+    /// half, which still refuses a module whose bytes do not match and an approver who is the submitter.
+    pub fn approve_verifier(
+        &self,
+        verifier_id: &str,
+        module: &[u8],
+        operator: &str,
+    ) -> Result<verifier::Verifier, GamesError> {
+        self.store
+            .verifier_approve(verifier_id, module, operator, self.now())
+            .map_err(map_verifier_error)
+    }
+
+    pub fn revoke_verifier(&self, verifier_id: &str, reason: &str) -> Result<verifier::Verifier, GamesError> {
+        self.store
+            .verifier_revoke(verifier_id, reason, self.now())
+            .map_err(map_verifier_error)
+    }
+
+    /// Every version submitted for one game, safe to publish: a hash, a class, a status and the people who
+    /// submitted and approved it. No module bytes and no operator information.
+    pub fn verifier_listing(&self, game_id: &str) -> Result<Vec<verifier::Verifier>, GamesError> {
+        self.store.verifier_versions(game_id).map_err(map_verifier_error)
     }
 
     pub(super) fn chain(&self) -> &Arc<dyn GamesChain> {
