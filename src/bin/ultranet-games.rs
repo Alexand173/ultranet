@@ -13,6 +13,11 @@
 //! ultranet-games payout-resolve --id <id> (--confirmed | --failed) --note "..."
 //! ultranet-games close-day --game grid|chess --date YYYY-MM-DD    (asks the Records Service to anchor)
 //! ultranet-games backup --to /var/backups/ultranet-games/games-YYYYMMDD.db
+//!
+//! ultranet-games checkpoint-policy --game <id> --chain <id> --threshold <n> --interval <seconds> [--disable]
+//! ultranet-games checkpoint-list [--game <id>]
+//! ultranet-games checkpoint-build                 one pass: build, submit, settle
+//! ultranet-games checkpoint-resolve --game <id> --number <n> --not-submitted --note "..."
 //! ```
 //!
 //! Only `serve`, `check-config` and `close-day` read credentials or touch the network. The rest open
@@ -60,8 +65,13 @@ async fn main() {
         "verifier-list" => verifier_list(),
         "verifier-approve" => verifier_approve(&args[1..]),
         "verifier-revoke" => verifier_revoke(&args[1..]),
+        "checkpoint-policy" => checkpoint_policy(&args[1..]),
+        "checkpoint-list" => checkpoint_list(&args[1..]),
+        "checkpoint-build" => checkpoint_build().await,
+        "checkpoint-resolve" => checkpoint_resolve(&args[1..]),
         _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, \
-                  close-day, backup, verifier-list, verifier-approve or verifier-revoke"
+                  close-day, backup, verifier-list, verifier-approve, verifier-revoke, checkpoint-policy, \
+                  checkpoint-list, checkpoint-build or checkpoint-resolve"
             .into()),
     };
     if let Err(error) = result {
@@ -144,6 +154,178 @@ fn verifier_revoke(args: &[String]) -> Result<(), String> {
     let store = open_store()?;
     let revoked = store.verifier_revoke(&id, &reason, now_unix()).map_err(|error| error.to_string())?;
     println!("revoked {} for game {}", revoked.verifier_id, revoked.game_id);
+    Ok(())
+}
+
+/// Write a game's checkpoint policy.
+///
+/// Threshold and interval are required arguments: this service holds no default for either, so a policy — and
+/// therefore what gets anchored — is only ever something an operator said out loud.
+fn checkpoint_policy(args: &[String]) -> Result<(), String> {
+    let game = flag(args, "--game").ok_or("checkpoint-policy needs --game <name or catalog id>")?;
+    let chain: u32 = flag(args, "--chain")
+        .ok_or("checkpoint-policy needs --chain <appchain id>")?
+        .parse()
+        .map_err(|_| "--chain must be an AppChain id".to_string())?;
+    let threshold: u64 = flag(args, "--threshold")
+        .ok_or("checkpoint-policy needs --threshold <evidence count>")?
+        .parse()
+        .map_err(|_| "--threshold must be an unsigned integer".to_string())?;
+    let interval: u64 = flag(args, "--interval")
+        .ok_or("checkpoint-policy needs --interval <seconds>")?
+        .parse()
+        .map_err(|_| "--interval must be an unsigned integer".to_string())?;
+    let enabled = !has(args, "--disable");
+    let store = open_store()?;
+    if !store.checkpoint_game_known(&game).map_err(|error| error.to_string())? {
+        return Err(format!(
+            "no results and no catalog entry for {game:?}: a policy for a name nobody has played would \
+             checkpoint nothing, silently"
+        ));
+    }
+    let policy = store
+        .set_checkpoint_policy(&game, chain, enabled, threshold, interval, now_unix())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "{}: checkpoints {} on AppChain #{} · threshold {} evidence · interval {}s · policy v{}",
+        policy.game_id,
+        if policy.enabled { "ENABLED" } else { "disabled" },
+        policy.chain_id,
+        policy.evidence_threshold,
+        policy.max_interval_seconds,
+        policy.policy_version
+    );
+    Ok(())
+}
+
+/// The checkpoints, and what the ledger has confirmed. No evidence contents: this is a scheduling view.
+fn checkpoint_list(args: &[String]) -> Result<(), String> {
+    let store = open_store()?;
+    let games: Vec<String> = match flag(args, "--game") {
+        Some(game) => vec![game],
+        None => store
+            .checkpoint_policies(false)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|policy| policy.game_id)
+            .collect(),
+    };
+    if games.is_empty() {
+        println!("no checkpoint policy has been written on this service");
+        return Ok(());
+    }
+    for game in games {
+        match store.checkpoint_policy(&game).map_err(|error| error.to_string())? {
+            Some(policy) => println!(
+                "{}  {}  chain #{}  threshold {}  interval {}s  policy v{}  last #{}",
+                policy.game_id,
+                if policy.enabled { "enabled" } else { "DISABLED" },
+                policy.chain_id,
+                policy.evidence_threshold,
+                policy.max_interval_seconds,
+                policy.policy_version,
+                policy.last_checkpoint_number
+            ),
+            None => println!("{game}  no policy"),
+        }
+        for checkpoint in store.checkpoints_for_game(&game).map_err(|error| error.to_string())? {
+            println!(
+                "  #{:<3} {:>10}  {} records  ids {}-{}  root {}{}{}",
+                checkpoint.checkpoint_number,
+                checkpoint.status.as_str(),
+                checkpoint.evidence_count,
+                checkpoint.first_evidence_id,
+                checkpoint.last_evidence_id,
+                hex::encode(checkpoint.checkpoint_root),
+                checkpoint
+                    .anchor_tx
+                    .as_deref()
+                    .map(|hash| format!("  tx {hash}"))
+                    .unwrap_or_default(),
+                checkpoint
+                    .last_error
+                    .as_deref()
+                    .map(|error| format!("  ({error})"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One checkpoint pass, run by hand. The same code the worker calls on its tick.
+async fn checkpoint_build() -> Result<(), String> {
+    let config = GamesConfig::from_env()?;
+    let service = build_service(&config)?;
+    let report = service.run_checkpoint_pass().await.map_err(|error| error.to_string())?;
+    for (game, number) in &report.built {
+        println!("built      {game} #{number}");
+    }
+    for (game, number) in &report.submitted {
+        println!("submitted  {game} #{number}");
+    }
+    for (game, number) in &report.confirmed {
+        println!("confirmed  {game} #{number}");
+    }
+    for (game, error) in &report.errors {
+        println!("PROBLEM    {game}: {error}");
+    }
+    if report.built.is_empty()
+        && report.submitted.is_empty()
+        && report.confirmed.is_empty()
+        && report.errors.is_empty()
+    {
+        println!("nothing was due");
+    }
+    Ok(())
+}
+
+/// Release a checkpoint the service could not settle.
+///
+/// Only `--not-submitted` exists. There is deliberately no "mark it confirmed": confirmation is a fact about
+/// the ledger, and an operator's word is not one. This command says "nothing was sent", which returns the
+/// checkpoint to `built` so the worker may try again — the same distinction `registry_anchor.rs` draws.
+fn checkpoint_resolve(args: &[String]) -> Result<(), String> {
+    let game = flag(args, "--game").ok_or("checkpoint-resolve needs --game")?;
+    let number: u64 = flag(args, "--number")
+        .ok_or("checkpoint-resolve needs --number")?
+        .parse()
+        .map_err(|_| "--number must be an integer".to_string())?;
+    let note = flag(args, "--note").ok_or("checkpoint-resolve needs --note: say what you checked")?;
+    if !has(args, "--not-submitted") {
+        return Err(
+            "choose --not-submitted: it is the only resolution an operator may make, because only the ledger \
+             may confirm a checkpoint"
+                .into(),
+        );
+    }
+    let store = open_store()?;
+    let checkpoint = store
+        .checkpoint_by_number(&game, number)
+        .map_err(|error| error.to_string())?
+        .ok_or("no such checkpoint")?;
+    println!(
+        "{} #{} · {} · {} records · ids {}-{} · root {}",
+        checkpoint.game_id,
+        checkpoint.checkpoint_number,
+        checkpoint.status.as_str(),
+        checkpoint.evidence_count,
+        checkpoint.first_evidence_id,
+        checkpoint.last_evidence_id,
+        hex::encode(checkpoint.checkpoint_root)
+    );
+    let released = store
+        .mark_checkpoint_resubmittable(
+            &checkpoint.checkpoint_id,
+            &format!("operator: {note}"),
+            now_unix(),
+        )
+        .map_err(|error| error.to_string())?;
+    if released {
+        println!("released: the next pass may submit it again");
+    } else {
+        println!("nothing to release: it is {}", checkpoint.status.as_str());
+    }
     Ok(())
 }
 

@@ -20,7 +20,7 @@ use thiserror::Error;
 /// sign-in; 6 adds the AppChain-bound game catalog; 7 the reward pools; 8 their payouts; 9 adds hosting
 /// model, endpoint, category, ULTRA utility and publication to a catalog game; 10 adds what the platform has
 /// observed about an owner-hosted endpoint (see `hosting.rs`).
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1147,7 +1147,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 10] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 11] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1158,6 +1158,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (9, upgrade_to_catalog_config),
         (10, upgrade_to_catalog_hosting),
         (11, upgrade_to_verifier_registry),
+        (12, upgrade_to_checkpoints),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1317,6 +1318,13 @@ fn upgrade_to_catalog_hosting(connection: &Connection) -> Result<(), StoreError>
 /// delegation table belongs to the node's own database and is deliberately absent from this sequence.
 fn upgrade_to_verifier_registry(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, super::verifier::VERIFIER_SCHEMA, 11)
+}
+
+/// Step 12: checkpoint policy, checkpoints and — the part Stage 6 depends on — exact evidence membership.
+/// A checkpoint's evidence is a set of rows, not a date and not a range, so a deletion guard can ask which
+/// checkpoint covers one record and whether that checkpoint is confirmed.
+fn upgrade_to_checkpoints(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::checkpoint::CHECKPOINT_SCHEMA, 12)
 }
 
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {

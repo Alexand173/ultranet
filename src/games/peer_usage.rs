@@ -887,7 +887,7 @@ mod tests {
         raw(&path)
             .execute_batch(
                 "DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; DROP TABLE peer_anchor_roots; DROP TABLE peer_anchor_days;
-                 DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+                 DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '2' WHERE key = 'schema_version';",
             )
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
@@ -975,7 +975,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '7' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '7' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -998,7 +998,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '5' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '5' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -1064,7 +1064,7 @@ mod tests {
                  ALTER TABLE platform_games DROP COLUMN endpoint_checked_at;
                  ALTER TABLE platform_games DROP COLUMN endpoint_source;
                  ALTER TABLE platform_games DROP COLUMN endpoint_detail;
-                 DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '9' WHERE key = 'schema_version';",
+                 DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '9' WHERE key = 'schema_version';",
             )
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
@@ -1099,7 +1099,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '4' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '4' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -1125,7 +1125,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '3' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '3' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");

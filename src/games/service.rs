@@ -605,6 +605,10 @@ pub struct GamesService {
     days: Mutex<HashMap<String, GridDay>>,
     payout_lock: tokio::sync::Mutex<()>,
     anchor_lock: tokio::sync::Mutex<()>,
+    /// Serialises checkpoint passes within this process. Separate from `anchor_lock` because a day anchor and a
+    /// checkpoint are different work streams and neither should starve the other; the database's one-in-flight
+    /// index is the real guarantee across processes.
+    checkpoint_lock: tokio::sync::Mutex<()>,
     /// `None` means this deployment does not probe: owner-hosted games keep whatever status they have, and
     /// no announcement route exists. A deliberate state, not a silent one.
     prober: Option<Arc<Prober>>,
@@ -655,6 +659,38 @@ fn valid_game_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// What one checkpoint pass did, for the worker's log and for `checkpoint-build`.
+#[derive(Clone, Debug, Default)]
+pub struct CheckpointReport {
+    pub built: Vec<(String, u64)>,
+    pub submitted: Vec<(String, u64)>,
+    pub confirmed: Vec<(String, u64)>,
+    /// `(game, why)`. A checkpoint that could not be built or settled is reported, never swallowed.
+    pub errors: Vec<(String, String)>,
+}
+
+/// What one checkpoint's settlement attempt established.
+enum Settlement {
+    Confirmed(String, u64),
+    Submitted(String, u64),
+    Nothing,
+}
+
+fn map_checkpoint_error(error: super::checkpoint::CheckpointError) -> GamesError {
+    use super::checkpoint::CheckpointError;
+    match error {
+        CheckpointError::Invalid(message) => GamesError::Invalid(message),
+        CheckpointError::NotFound => GamesError::NotFound("no such checkpoint".into()),
+        CheckpointError::WrongStatus { found, wanted } => GamesError::Invalid(format!(
+            "a checkpoint that is {} cannot become {}",
+            found.as_str(),
+            wanted.as_str()
+        )),
+        // A store failure is ours, not the caller's: it says the database could not do what was asked.
+        CheckpointError::Store(message) => GamesError::Internal(message),
+    }
+}
+
 impl GamesService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -681,6 +717,7 @@ impl GamesService {
             days: Mutex::new(HashMap::new()),
             payout_lock: tokio::sync::Mutex::new(()),
             anchor_lock: tokio::sync::Mutex::new(()),
+            checkpoint_lock: tokio::sync::Mutex::new(()),
             prober: None,
             probe_key: None,
             announce_verifiers: Mutex::new(HashMap::new()),
@@ -2021,6 +2058,17 @@ impl GamesService {
                     Err(error) => tracing::warn!(error = %error, "daily run failed"),
                 }
             }
+            // Checkpoints run on the tick rather than on the daily pass: a threshold can be crossed at any
+            // moment, and an interval that has elapsed should not wait for midnight. With no policy row this
+            // is one cheap query and nothing else happens.
+            match self.run_checkpoint_pass().await {
+                Ok(report) => {
+                    for (game, error) in &report.errors {
+                        tracing::warn!(game, error, "checkpoint step failed");
+                    }
+                }
+                Err(error) => tracing::warn!(error = %error, "checkpoint pass failed"),
+            }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(15)) => {}
                 _ = shutdown.changed() => {}
@@ -2193,6 +2241,17 @@ impl GamesService {
             return Ok(report);
         }
         for game in self.config.anchor_games.clone() {
+            // A game with an enabled checkpoint policy is anchored by its checkpoints. Anchoring its day root
+            // as well would commit to the same evidence twice and pay for it twice, so the day anchor stands
+            // down — for that game only. With no policy, nothing about this pass changes.
+            if self
+                .store
+                .checkpoint_policy(&game)
+                .map_err(map_checkpoint_error)?
+                .is_some_and(|policy| policy.enabled)
+            {
+                continue;
+            }
             for ago in (1..=self.config.catch_up_days as i64).rev() {
                 let Some(date) = shift_date(&today, -ago) else {
                     continue;
@@ -2233,5 +2292,189 @@ impl GamesService {
             }
         }
         Ok(report)
+    }
+
+    // --- checkpoints ------------------------------------------------------------------------
+
+    /// One checkpoint pass: settle what is outstanding, then build and submit what is due.
+    ///
+    /// The discipline is `close_and_anchor_locked`'s, applied per checkpoint: the ledger is read before
+    /// anything is submitted, an attempt is recorded before the signer is called, and every anchorer error is
+    /// treated as in doubt. Nothing here holds a key and nothing bypasses the owner's authorization.
+    pub async fn run_checkpoint_pass(&self) -> Result<CheckpointReport, GamesError> {
+        let _guard = self.checkpoint_lock.lock().await;
+        let now = self.now();
+        let mut report = CheckpointReport::default();
+
+        // Outstanding work first — rows a previous tick or a previous process left behind. Settling them
+        // before building means a new checkpoint can never be built behind an unsettled one.
+        for checkpoint in self
+            .store
+            .checkpoints_awaiting_confirmation()
+            .map_err(map_checkpoint_error)?
+        {
+            match self.settle_checkpoint(&checkpoint, now).await {
+                Ok(Settlement::Confirmed(game, number)) => report.confirmed.push((game, number)),
+                Ok(Settlement::Submitted(game, number)) => report.submitted.push((game, number)),
+                Ok(Settlement::Nothing) => {}
+                Err(error) => report.errors.push((checkpoint.game_id.clone(), error.to_string())),
+            }
+        }
+
+        for policy in self.store.checkpoint_policies(true).map_err(map_checkpoint_error)? {
+            let built = match self.store.build_checkpoint(&policy.game_id, now) {
+                Ok(super::checkpoint::BuildOutcome::Built { checkpoint, fresh }) => {
+                    if fresh {
+                        report
+                            .built
+                            .push((checkpoint.game_id.clone(), checkpoint.checkpoint_number));
+                    }
+                    checkpoint
+                }
+                // No evidence: no empty checkpoint, whichever trigger fired.
+                Ok(_) => continue,
+                Err(error) => {
+                    report.errors.push((policy.game_id.clone(), error.to_string()));
+                    continue;
+                }
+            };
+            match self.settle_checkpoint(&built, now).await {
+                Ok(Settlement::Confirmed(game, number)) => report.confirmed.push((game, number)),
+                Ok(Settlement::Submitted(game, number)) => report.submitted.push((game, number)),
+                Ok(Settlement::Nothing) => {}
+                Err(error) => report.errors.push((built.game_id.clone(), error.to_string())),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Move one checkpoint as far as the ledger and the anchorer allow.
+    async fn settle_checkpoint(
+        &self,
+        checkpoint: &super::checkpoint::Checkpoint,
+        now: u64,
+    ) -> Result<Settlement, GamesError> {
+        use super::checkpoint::{CheckpointStatus, SubmissionDecision};
+
+        // 1. The ledger is the authority on whether this checkpoint is anchored. Found: confirmed, whoever
+        //    submitted it, and nothing more is sent.
+        match self
+            .chain
+            .find_anchor(checkpoint.chain_id, &checkpoint.checkpoint_root)
+            .await
+        {
+            Ok(Some(point)) => {
+                self.store
+                    .confirm_checkpoint(&checkpoint.checkpoint_id, &point.tx_hash, point.sequence, now)
+                    .map_err(map_checkpoint_error)?;
+                return Ok(Settlement::Confirmed(
+                    checkpoint.game_id.clone(),
+                    checkpoint.checkpoint_number,
+                ));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // An unreadable ledger is neither confirmation nor failure. Change nothing, say so.
+                self.store
+                    .record_checkpoint_error(
+                        &checkpoint.checkpoint_id,
+                        "the ledger could not be read to check this checkpoint",
+                        now,
+                    )
+                    .map_err(map_checkpoint_error)?;
+                return Ok(Settlement::Nothing);
+            }
+        }
+
+        // 2. Not on the ledger. A checkpoint that was already submitted may be tried again only after the
+        //    wait, and only because a ledger read just showed the root absent.
+        let mut current = checkpoint.clone();
+        if current.status != CheckpointStatus::Built {
+            if now.saturating_sub(current.updated_at) < self.config.anchor_resubmit_after_seconds {
+                return Ok(Settlement::Nothing);
+            }
+            if !self
+                .store
+                .mark_checkpoint_resubmittable(
+                    &current.checkpoint_id,
+                    "the ledger does not show this checkpoint; submitting it again",
+                    now,
+                )
+                .map_err(map_checkpoint_error)?
+            {
+                return Ok(Settlement::Nothing);
+            }
+            current = self
+                .store
+                .checkpoint(&current.checkpoint_id)
+                .map_err(map_checkpoint_error)?
+                .unwrap_or(current);
+        }
+
+        // 3. Submit. Without an anchorer a checkpoint stays `built` and is visible as such: this service can
+        //    close a checkpoint on its own, but only the Records Service can anchor one.
+        let Some(anchorer) = &self.anchorer else {
+            return Ok(Settlement::Nothing);
+        };
+        match self
+            .store
+            .begin_checkpoint_submission(&current.checkpoint_id, now)
+            .map_err(map_checkpoint_error)?
+        {
+            SubmissionDecision::Proceed => {}
+            SubmissionDecision::InDoubt
+            | SubmissionDecision::Wait { .. }
+            | SubmissionDecision::Settled => return Ok(Settlement::Nothing),
+        }
+        match anchorer.anchor(current.chain_id, &current.checkpoint_root).await {
+            Ok(transaction) => {
+                self.store
+                    .finish_checkpoint_submission(&current.checkpoint_id, &transaction, now)
+                    .map_err(map_checkpoint_error)?;
+                Ok(Settlement::Submitted(
+                    current.game_id.clone(),
+                    current.checkpoint_number,
+                ))
+            }
+            Err(error) => {
+                // Ambiguous by contract (`anchor.rs`): the Records Service may have submitted before the
+                // connection broke. The checkpoint stays in doubt, and the next attempt reads the ledger.
+                self.store
+                    .record_checkpoint_error(&current.checkpoint_id, &error.to_string(), now)
+                    .map_err(map_checkpoint_error)?;
+                Ok(Settlement::Nothing)
+            }
+        }
+    }
+
+    /// Every checkpoint for one game, oldest first. Read-only; no ledger, no writes.
+    pub fn checkpoints_for_game(
+        &self,
+        game_id: &str,
+    ) -> Result<Vec<super::checkpoint::Checkpoint>, GamesError> {
+        self.store
+            .checkpoints_for_game(game_id)
+            .map_err(map_checkpoint_error)
+    }
+
+    /// Which checkpoint covers one evidence record, at any state. **The query Stage 6 starts from.**
+    pub fn checkpoint_covering_evidence(
+        &self,
+        evidence_id: u64,
+    ) -> Result<Option<super::checkpoint::Checkpoint>, GamesError> {
+        self.store
+            .checkpoint_covering_evidence(evidence_id)
+            .map_err(map_checkpoint_error)
+    }
+
+    /// Which confirmed checkpoint covers one evidence record. Necessary for deletion, never sufficient: Stage 6
+    /// still owns disputes, payout dependencies and anti-replay.
+    pub fn confirmed_checkpoint_covering_evidence(
+        &self,
+        evidence_id: u64,
+    ) -> Result<Option<super::checkpoint::Checkpoint>, GamesError> {
+        self.store
+            .confirmed_checkpoint_covering_evidence(evidence_id)
+            .map_err(map_checkpoint_error)
     }
 }

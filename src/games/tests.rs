@@ -9759,3 +9759,637 @@ mod publication_gate {
         assert!(refused.to_string().contains("verified result scheme"), "{refused}");
     }
 }
+
+/// Checkpoints, and the membership table that makes them auditable.
+///
+/// A checkpoint that "covers yesterday" cannot guard a deletion: it does not say which records it covers. These
+/// tests are about the membership rows — that they are exact, exclusive, durable and atomic with the checkpoint
+/// — and about the one thing a deletion guard may rely on: `confirmed` comes from a ledger read.
+mod checkpoints {
+    use super::*;
+    use crate::games::{
+        catalog::{self, CatalogGame},
+        checkpoint::{self, BuildOutcome, Checkpoint, CheckpointStatus, EligibleEvidence},
+        service::AdminProof,
+        verifier::{self, Submission, TestVector},
+    };
+
+    const THRESHOLD: u64 = 2;
+    const INTERVAL: u64 = 600;
+    /// A chain the catalog games in these tests are registered on, away from the grid's day anchors.
+    const CATALOG_CHAIN: u32 = 7;
+    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 checkpoint-test-module";
+
+    fn policy_with(h: &Harness, game: &str, chain: u32, threshold: u64, interval: u64) {
+        h.service
+            .store()
+            .set_checkpoint_policy(game, chain, true, threshold, interval, h.service.now())
+            .unwrap();
+    }
+
+    /// The only evidence this service can currently seal: a grid answer it replayed itself.
+    async fn wins(h: &Harness, count: u8) {
+        for level in 0..count {
+            h.solve(A, level).await;
+        }
+    }
+
+    fn checkpoints(h: &Harness, game: &str) -> Vec<Checkpoint> {
+        h.service.store().checkpoints_for_game(game).unwrap()
+    }
+
+    fn only(h: &Harness, game: &str) -> Checkpoint {
+        let all = checkpoints(h, game);
+        assert_eq!(all.len(), 1, "expected exactly one checkpoint");
+        all.into_iter().next().unwrap()
+    }
+
+    fn member_ids(h: &Harness, checkpoint_id: &str) -> Vec<u64> {
+        h.service
+            .store()
+            .checkpoint_members(checkpoint_id)
+            .unwrap()
+            .into_iter()
+            .map(|member| member.evidence_id)
+            .collect()
+    }
+
+    fn win_ids(h: &Harness, game: &str) -> Vec<u64> {
+        h.service
+            .store()
+            .wins_for_day(game, &h.service.today())
+            .unwrap()
+            .into_iter()
+            .map(|win| win.id as u64)
+            .collect()
+    }
+
+    /// Insert an evidence row directly. Used where the ingestion path cannot produce the shape we need — a
+    /// catalog game (Stage 3 will ingest those) or a deliberately malformed address.
+    fn insert_win(store: &GamesStore, game: &str, address: &str, item: &str, now: u64) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome,
+                    reason, client, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 10, ?5, 1, 0, 'recorded', NULL, NULL, ?6)",
+                rusqlite::params![
+                    game,
+                    address,
+                    DAY,
+                    item,
+                    format!("{{\"puzzle_id\":\"{}\"}}", "11".repeat(32)),
+                    now as i64
+                ],
+            )
+            .unwrap();
+    }
+
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(
+            chain,
+            QuantumKeyPair::address_from_public_key(&keys.public_key),
+        );
+        keys
+    }
+
+    async fn register_game(h: &Harness, keys: &QuantumKeyPair, chain: u32) -> CatalogGame {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        let nonce = hex::encode(fresh);
+        let now = h.service.now();
+        let digest = catalog::admin_digest("register", chain, "", "Sealed Game", "", "", &nonce, now);
+        let proof = AdminProof {
+            nonce,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+        h.service
+            .catalog_register(chain, "Sealed Game", "", proof)
+            .await
+            .unwrap()
+    }
+
+    /// A verifier submitted and approved through the store's own paths, which also promotes the catalog game.
+    fn approve_verifier(store: &GamesStore, game: &str, module: &[u8]) -> verifier::Verifier {
+        let submission = Submission {
+            game_id: game.to_string(),
+            chain_id: CATALOG_CHAIN,
+            version: 1,
+            module_hash: verifier::sha3(module),
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            limits: verifier::Limits {
+                fuel: 1_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: A.to_string(),
+            vectors: vec![TestVector {
+                name: "grid.level-1.win".into(),
+                input_hash: [1u8; 32],
+                expected_output_hash: [2u8; 32],
+            }],
+        };
+        let submitted = store.verifier_submit(&submission, 1_000).unwrap();
+        store.verifier_approve(&submitted.verifier_id, module, B, 1_001).unwrap()
+    }
+
+    // --- membership: exact, exclusive, durable -------------------------------------------------
+
+    #[tokio::test]
+    async fn a_checkpoint_covers_exactly_the_evidence_it_sealed() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+
+        let report = h.service.run_checkpoint_pass().await.unwrap();
+        assert_eq!(report.built, vec![(GAME_GRID.to_string(), 1)]);
+
+        let checkpoint = only(&h, GAME_GRID);
+        let ids = win_ids(&h, GAME_GRID);
+        assert_eq!(checkpoint.evidence_count, ids.len() as u64);
+        assert_eq!(checkpoint.first_evidence_id, ids[0]);
+        assert_eq!(checkpoint.last_evidence_id, *ids.last().unwrap());
+        // The membership rows are the same records, in tree order, and each says which checkpoint covers it.
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id), ids);
+        for id in &ids {
+            let covering = h.service.checkpoint_covering_evidence(*id).unwrap().unwrap();
+            assert_eq!(covering.checkpoint_id, checkpoint.checkpoint_id);
+            assert_eq!(covering.game_id, GAME_GRID);
+            assert_eq!(covering.chain_id, GRID_CHAIN);
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_never_belongs_to_two_checkpoints() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        // Settle the first one so a second may be built at all.
+        let first = only(&h, GAME_GRID);
+        h.chain.add_anchor(GRID_CHAIN, 1, first.checkpoint_root, h.service.now());
+        h.service.run_checkpoint_pass().await.unwrap();
+        let first = only(&h, GAME_GRID);
+        assert!(first.is_confirmed());
+        let first_ids = member_ids(&h, &first.checkpoint_id);
+
+        wins(&h, 4).await; // levels 2 and 3 are new: two more, so the threshold is reached again
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        let all = checkpoints(&h, GAME_GRID);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].checkpoint_number, 2);
+        assert_eq!(
+            all[1].previous_checkpoint_hash, first.checkpoint_root,
+            "the second checkpoint names the first one's root, so continuity is structural"
+        );
+        // The first checkpoint's membership did not move, and the new rows are not in it.
+        assert_eq!(member_ids(&h, &first.checkpoint_id), first_ids);
+        let second_ids = member_ids(&h, &all[1].checkpoint_id);
+        for id in &first_ids {
+            assert!(!second_ids.contains(id), "evidence {id} was sealed twice");
+            assert_eq!(
+                h.service.checkpoint_covering_evidence(*id).unwrap().unwrap().checkpoint_id,
+                first.checkpoint_id
+            );
+        }
+        for id in &second_ids {
+            assert!(!first_ids.contains(id));
+            assert_eq!(
+                h.service.checkpoint_covering_evidence(*id).unwrap().unwrap().checkpoint_id,
+                all[1].checkpoint_id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn membership_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("games-checkpoint-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let checkpoint_id = {
+            let store = GamesStore::open(&path).unwrap();
+            insert_win(&store, GAME_GRID, A, "level-0", 1_000);
+            insert_win(&store, GAME_GRID, B, "level-1", 1_001);
+            store
+                .set_checkpoint_policy(GAME_GRID, GRID_CHAIN, true, THRESHOLD, INTERVAL, 1_000)
+                .unwrap();
+            match store.build_checkpoint(GAME_GRID, 1_002).unwrap() {
+                BuildOutcome::Built { checkpoint, fresh } => {
+                    assert!(fresh);
+                    checkpoint.checkpoint_id
+                }
+                other => panic!("expected a checkpoint, got {other:?}"),
+            }
+        };
+        // A new process: nothing in memory, and the same answer.
+        let reopened = GamesStore::open(&path).unwrap();
+        let covering = reopened.checkpoint_covering_evidence(1).unwrap().unwrap();
+        assert_eq!(covering.checkpoint_id, checkpoint_id);
+        assert_eq!(reopened.checkpoint_members(&checkpoint_id).unwrap().len(), 2);
+        assert_eq!(reopened.checkpoint(&checkpoint_id).unwrap().unwrap().evidence_count, 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_build_that_cannot_read_its_evidence_writes_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 1, INTERVAL);
+        h.solve(A, 0).await;
+        // An address that is not an address: the build must refuse rather than seal a set it cannot describe.
+        insert_win(&h.service.store(), GAME_GRID, "not-an-address", "level-9", h.service.now());
+
+        let refused = h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap_err();
+        assert!(refused.to_string().contains("address"), "{refused}");
+
+        // One transaction: no checkpoint, no membership, and the scheduling state untouched.
+        assert!(checkpoints(&h, GAME_GRID).is_empty());
+        let policy = h.service.store().checkpoint_policy(GAME_GRID).unwrap().unwrap();
+        assert_eq!(policy.last_checkpoint_number, 0);
+        assert!(policy.last_checkpoint_at.is_none());
+    }
+
+    // --- the confirmation contract --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_built_checkpoint_is_not_confirmation_and_authorises_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        // Built by the store alone: nothing was submitted, because nothing asked to.
+        let built = match h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap() {
+            BuildOutcome::Built { checkpoint, .. } => *checkpoint,
+            other => panic!("expected a checkpoint, got {other:?}"),
+        };
+        assert_eq!(built.status, CheckpointStatus::Built);
+        assert!(built.anchor_tx.is_none());
+        assert!(!built.is_confirmed());
+        assert!(h.service.confirmed_checkpoint_covering_evidence(built.first_evidence_id).unwrap().is_none());
+        // It is still discoverable as the covering checkpoint, with its state visible.
+        let covering = h.service.checkpoint_covering_evidence(built.first_evidence_id).unwrap().unwrap();
+        assert_eq!(covering.status, CheckpointStatus::Built);
+    }
+
+    #[tokio::test]
+    async fn a_submitted_transaction_is_not_confirmation() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.status, CheckpointStatus::Submitted);
+        assert_eq!(checkpoint.anchor_tx.as_deref().map(str::len), Some(64));
+        assert!(!checkpoint.is_confirmed(), "a hash from the anchorer is not a block");
+        assert!(
+            h.service
+                .confirmed_checkpoint_covering_evidence(checkpoint.first_evidence_id)
+                .unwrap()
+                .is_none(),
+            "submitted evidence is not anchored evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_anchor_preserves_the_evidence_and_confirms_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.anchorer.fail.store(true, Ordering::SeqCst);
+
+        h.service.run_checkpoint_pass().await.unwrap();
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.status, CheckpointStatus::Pending, "an error leaves it in doubt, not failed");
+        assert!(checkpoint.last_error.is_some());
+        assert!(h.service.confirmed_checkpoint_covering_evidence(checkpoint.first_evidence_id).unwrap().is_none());
+        // The evidence itself is untouched: a checkpoint is derived, never destructive.
+        assert_eq!(win_ids(&h, GAME_GRID).len(), 2);
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_ledger_anchor_confirms_a_checkpoint() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        let submitted = only(&h, GAME_GRID);
+        assert_eq!(submitted.status, CheckpointStatus::Submitted);
+
+        // The block the anchor landed in.
+        h.chain.add_anchor(GRID_CHAIN, 1, submitted.checkpoint_root, h.service.now());
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        let confirmed = only(&h, GAME_GRID);
+        assert!(confirmed.is_confirmed());
+        assert_eq!(confirmed.checkpoint_number, submitted.checkpoint_number);
+        assert_eq!(confirmed.anchor_sequence, Some(1));
+        assert!(confirmed.confirmed_at.is_some());
+        let covering = h
+            .service
+            .confirmed_checkpoint_covering_evidence(confirmed.first_evidence_id)
+            .unwrap()
+            .expect("confirmed evidence is covered by a confirmed checkpoint");
+        assert_eq!(covering.checkpoint_id, confirmed.checkpoint_id);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_ledger_confirms_nothing_and_loses_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.chain.down.store(true, Ordering::SeqCst);
+
+        h.service.run_checkpoint_pass().await.unwrap();
+        // The build happened; the settlement could not read the ledger, so nothing was submitted and nothing
+        // was confirmed — an unreadable node is neither.
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.status, CheckpointStatus::Built);
+        assert!(checkpoint.last_error.is_some());
+        assert!(h.anchorer.calls.lock().unwrap().is_empty(), "nothing is submitted to a ledger we cannot read");
+        assert_eq!(win_ids(&h, GAME_GRID).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn evidence_outside_a_checkpoint_cannot_borrow_a_confirmation() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        let first = only(&h, GAME_GRID);
+        h.chain.add_anchor(GRID_CHAIN, 1, first.checkpoint_root, h.service.now());
+        h.service.run_checkpoint_pass().await.unwrap();
+        assert!(only(&h, GAME_GRID).is_confirmed());
+
+        // A later result, sealed by nobody yet. The confirmed checkpoint above must not be stretched over it.
+        h.solve(A, 2).await;
+        let stray = *win_ids(&h, GAME_GRID).last().unwrap();
+        assert!(!member_ids(&h, &first.checkpoint_id).contains(&stray));
+        assert!(h.service.checkpoint_covering_evidence(stray).unwrap().is_none());
+        assert!(
+            h.service.confirmed_checkpoint_covering_evidence(stray).unwrap().is_none(),
+            "one confirmed checkpoint does not authorise deletion of unrelated evidence"
+        );
+    }
+
+    // --- idempotency, forks and continuity ------------------------------------------------------
+
+    #[tokio::test]
+    async fn repeated_passes_do_not_duplicate_membership_checkpoints_or_anchors() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        for _ in 0..4 {
+            h.service.run_checkpoint_pass().await.unwrap();
+        }
+        assert_eq!(checkpoints(&h, GAME_GRID).len(), 1, "one checkpoint, however many passes");
+        assert_eq!(
+            h.anchorer.calls.lock().unwrap().len(),
+            1,
+            "one anchor transaction: a submitted checkpoint is never resubmitted on a hunch"
+        );
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id).len(), 2);
+        assert_eq!(checkpoint.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_checkpoint_waits_for_the_first_to_settle() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        // Two more results: the threshold is reached again, but the first checkpoint is still unconfirmed.
+        wins(&h, 4).await;
+
+        let outcome = h
+            .service
+            .store()
+            .build_checkpoint(GAME_GRID, h.service.now())
+            .unwrap();
+        assert!(
+            matches!(outcome, BuildOutcome::Blocked { checkpoint_number: 1 }),
+            "expected the first checkpoint to block the second, got {outcome:?}"
+        );
+        assert_eq!(checkpoints(&h, GAME_GRID).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_checkpoint_built_twice_is_one_row_with_one_key() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        let first = h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap();
+        let second = h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap();
+        // The second is refused as a fork, not recomputed — which is the stronger guarantee: the same range
+        // can never be sealed into two different roots.
+        assert!(matches!(first, BuildOutcome::Built { fresh: true, .. }));
+        assert!(matches!(second, BuildOutcome::Blocked { .. }));
+        let all = checkpoints(&h, GAME_GRID);
+        assert_eq!(all.len(), 1);
+        assert_ne!(all[0].idempotency_key, [0u8; 32]);
+    }
+
+    // --- what may be sealed ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn unverified_evidence_is_never_sealed() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_CHESS, CHESS_CHAIN, 1, INTERVAL);
+        // A chess result is recorded but cannot be verified, and the record says so.
+        h.service
+            .submit_chess_result(h.chess(A, "chess-game-000001"), None)
+            .await
+            .unwrap();
+
+        match h.service.store().build_checkpoint(GAME_CHESS, h.service.now()).unwrap() {
+            BuildOutcome::NoEvidence => {}
+            other => panic!("a reported chess result must not be sealable, got {other:?}"),
+        }
+        assert!(checkpoints(&h, GAME_CHESS).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_catalog_claim_of_verification_with_no_approved_verifier_builds_nothing() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CATALOG_CHAIN);
+        let game = register_game(&h, &keys, CATALOG_CHAIN).await;
+        assert_eq!(game.validation_scheme, catalog::SCHEME_RECORD_ONLY);
+        insert_win(&h.service.store(), &game.game_id, A, "level-0", h.service.now());
+
+        // Stale metadata: the catalog claims a verified scheme while the registry holds nothing.
+        h.service
+            .store()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE platform_games SET validation_scheme = 'verified_adapter', adapter_version = 1
+                 WHERE game_id = ?1",
+                rusqlite::params![game.game_id],
+            )
+            .unwrap();
+        policy_with(&h, &game.game_id, CATALOG_CHAIN, 1, INTERVAL);
+
+        let refused = h.service.store().build_checkpoint(&game.game_id, h.service.now()).unwrap_err();
+        assert!(refused.to_string().contains("no approved verifier"), "{refused}");
+        assert!(checkpoints(&h, &game.game_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_checkpoint_records_the_verifier_in_force_and_drops_it_when_revoked() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CATALOG_CHAIN);
+        let game = register_game(&h, &keys, CATALOG_CHAIN).await;
+        let approved = approve_verifier(h.service.store(), &game.game_id, MODULE);
+        let promoted = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+
+        insert_win(&h.service.store(), &game.game_id, A, "level-0", h.service.now());
+        policy_with(&h, &game.game_id, CATALOG_CHAIN, 1, INTERVAL);
+        let first = match h.service.store().build_checkpoint(&game.game_id, h.service.now()).unwrap() {
+            BuildOutcome::Built { checkpoint, .. } => *checkpoint,
+            other => panic!("expected a checkpoint, got {other:?}"),
+        };
+        // Bound at checkpoint level, and only at checkpoint level: the rows themselves carry no verifier.
+        assert_eq!(first.verifier_id.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(first.verifier_version, Some(approved.version));
+        assert_eq!(first.verifier_module_hash, Some(verifier::sha3(MODULE)));
+        let binding = first.verifier_binding().expect("a binding");
+        assert_eq!(binding.module_hash, verifier::sha3(MODULE));
+
+        // Revoking unlinks the catalog, and the next checkpoint stops claiming a verifier at all.
+        h.service.store().verifier_revoke(&approved.verifier_id, "withdrawn", h.service.now()).unwrap();
+        h.service
+            .store()
+            .confirm_checkpoint(&first.checkpoint_id, &"cd".repeat(32), 1, h.service.now())
+            .unwrap();
+        insert_win(&h.service.store(), &game.game_id, B, "level-1", h.service.now());
+        let second = match h.service.store().build_checkpoint(&game.game_id, h.service.now()).unwrap() {
+            BuildOutcome::Built { checkpoint, .. } => *checkpoint,
+            other => panic!("expected a second checkpoint, got {other:?}"),
+        };
+        assert!(second.verifier_id.is_none(), "a revoked verifier is not carried forward");
+        assert!(second.verifier_binding().is_none());
+        assert_ne!(second.checkpoint_root, first.checkpoint_root);
+    }
+
+    // --- proofs and isolation -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_proof_matches_the_exact_evidence_commitment() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        let checkpoint = only(&h, GAME_GRID);
+
+        let members = h.service.store().checkpoint_members(&checkpoint.checkpoint_id).unwrap();
+        let leaves: Vec<[u8; 32]> = members.iter().map(|member| member.leaf).collect();
+        assert_eq!(
+            checkpoint::merkle_root(&leaves).unwrap(),
+            checkpoint.merkle_root,
+            "the stored membership is exactly the tree the checkpoint committed to"
+        );
+
+        // Each membership leaf is the commitment to that evidence record, rebuilt here from `wins`.
+        let rows = h.service.store().wins_for_day(GAME_GRID, &h.service.today()).unwrap();
+        for member in &members {
+            let row = rows.iter().find(|row| row.id as u64 == member.evidence_id).unwrap();
+            let rebuilt = checkpoint::evidence_leaf(&EligibleEvidence {
+                evidence_id: member.evidence_id,
+                address: roots::address_bytes(&row.address).unwrap(),
+                item: row.item.clone(),
+                moves: row.moves as u64,
+                detail: row.detail.clone(),
+                created_at: row.created_at,
+            });
+            assert_eq!(rebuilt, member.leaf, "evidence {} does not match its leaf", member.evidence_id);
+
+            let proof = checkpoint::merkle_proof(&leaves, member.leaf_index as usize).unwrap();
+            assert_eq!(proof.leaf, member.leaf);
+            assert!(checkpoint::verify_inclusion(&proof.leaf, &proof.sides, &checkpoint.merkle_root));
+        }
+
+        // A leaf that is not in this checkpoint does not verify against its root.
+        let stranger = checkpoint::evidence_leaf(&EligibleEvidence {
+            evidence_id: 9_999,
+            address: [3u8; 32],
+            item: "level-9".into(),
+            moves: 1,
+            detail: "{}".into(),
+            created_at: 1,
+        });
+        let proof = checkpoint::merkle_proof(&leaves, 0).unwrap();
+        assert!(!checkpoint::verify_inclusion(&stranger, &proof.sides, &checkpoint.merkle_root));
+    }
+
+    #[tokio::test]
+    async fn games_and_chains_stay_isolated() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 1, INTERVAL);
+        policy_with(&h, GAME_CHESS, CHESS_CHAIN, 1, INTERVAL);
+        h.solve(A, 0).await;
+
+        let report = h.service.run_checkpoint_pass().await.unwrap();
+        assert_eq!(report.built, vec![(GAME_GRID.to_string(), 1)]);
+        // Chess has nothing it can verify, so nothing is sealed for it — not even a policy of its own.
+        assert!(checkpoints(&h, GAME_CHESS).is_empty());
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.chain_id, GRID_CHAIN, "the checkpoint names its own chain");
+        assert_eq!(
+            h.anchorer.calls.lock().unwrap().first().map(|(chain, _)| *chain),
+            Some(GRID_CHAIN),
+            "the anchor went to the grid's chain and no other"
+        );
+        // And the evidence that exists belongs to the grid's stream only.
+        assert!(h.service.checkpoint_covering_evidence(win_ids(&h, GAME_GRID)[0]).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_day_anchor_stands_down_for_a_game_that_checkpoints() {
+        // Without a policy the day anchor runs, exactly as before Stage 4.
+        let h = harness(Options::default());
+        h.solve(A, 0).await;
+        h.service.run_daily().await.unwrap();
+        let yesterday = shift_date(&h.service.today(), -1).unwrap();
+        assert!(
+            h.service.store().day_row(&yesterday, GAME_GRID).unwrap().is_some(),
+            "with no checkpoint policy the day anchor is unchanged"
+        );
+
+        // With one, the same evidence is not anchored twice.
+        let h = harness(Options::default());
+        h.solve(A, 0).await;
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 100, INTERVAL); // enabled, and deliberately not due
+        let report = h.service.run_daily().await.unwrap();
+        assert!(report.anchored.is_empty());
+        assert!(report.confirmed.is_empty());
+        let yesterday = shift_date(&h.service.today(), -1).unwrap();
+        assert!(
+            h.service.store().day_row(&yesterday, GAME_GRID).unwrap().is_none(),
+            "a checkpointed game is not also day-anchored: that would commit to the same evidence twice"
+        );
+        assert!(h.anchorer.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_interval_alone_builds_nothing_without_evidence() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 1, INTERVAL);
+        h.advance(INTERVAL + 1);
+        match h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap() {
+            BuildOutcome::NoEvidence => {}
+            other => panic!("an elapsed interval with no evidence must build nothing, got {other:?}"),
+        }
+        assert!(checkpoints(&h, GAME_GRID).is_empty());
+        assert!(h.anchorer.calls.lock().unwrap().is_empty());
+    }
+}
