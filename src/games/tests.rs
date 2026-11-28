@@ -8807,3 +8807,955 @@ mod owner_hosted_availability {
         assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
     }
 }
+
+/// The verifier registry over HTTP.
+///
+/// Every case here goes through `configure_routes` — the same router `run_server` builds — so what is
+/// asserted is the status, the headers and the serialised body a client would actually receive, not a
+/// helper's return value. The operator surface is registered exactly as `run_server` registers it: absent
+/// (`OperatorToken(None)`) or configured, never defaulted to permissive.
+mod verifier_http {
+    use super::*;
+    use crate::games::{
+        api,
+        catalog::{self, CatalogGame},
+        service::AdminProof,
+        verifier::{self, Submission, TestVector},
+    };
+    use actix_web::{
+        body::to_bytes,
+        test::{call_service, init_service, TestRequest},
+        web, App,
+    };
+    use serde_json::{json, Value};
+
+    /// The chain every case here registers its game on.
+    const CHAIN: u32 = 7;
+    /// Longer than `MIN_OPERATOR_TOKEN_CHARS`, and distinctive enough that a leak can be looked for verbatim.
+    const OPERATOR: &str = "route-test-operator-token-0123456789abcdef";
+    /// The bytes an operator approves. The trailing text is a canary: it must never reach a client.
+    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 module-bytes-canary-never-public";
+    const SECOND_MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 second-version-canary-never-public";
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    fn address(keys: &QuantumKeyPair) -> String {
+        QuantumKeyPair::address_from_public_key(&keys.public_key)
+    }
+
+    /// Make `keys` the ledger's owner of `chain`, which is the only authority a submission has.
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(chain, address(&keys));
+        keys
+    }
+
+    async fn send(h: &Harness, operator: Option<&str>, request: TestRequest) -> (u16, String) {
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::from(h.service.clone()))
+                .app_data(web::Data::new(api::OperatorToken(
+                    operator.map(std::sync::Arc::from),
+                )))
+                .configure(api::configure_routes),
+        )
+        .await;
+        let response = call_service(&app, request.to_request()).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn parsed(body: &str) -> Value {
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    fn vectors() -> Vec<TestVector> {
+        vec![TestVector {
+            name: "grid.level-1.win".into(),
+            input_hash: [1u8; 32],
+            expected_output_hash: [2u8; 32],
+        }]
+    }
+
+    /// The submission a wallet would sign, in one place, so the signed fields and the JSON cannot drift.
+    /// `submitted_by` is the one field the request body does not carry: the service derives it.
+    fn submission(game: &str, version: u32, module: &[u8]) -> Submission {
+        Submission {
+            game_id: game.to_string(),
+            chain_id: CHAIN,
+            version,
+            module_hash: verifier::sha3(module),
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            limits: verifier::Limits {
+                fuel: 10_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: String::new(),
+            vectors: vectors(),
+        }
+    }
+
+    /// The body for that submission, signed over exactly the fields it carries.
+    fn signed_body(submission: &Submission, keys: &QuantumKeyPair, nonce: &str, now: u64) -> Value {
+        let commitment = verifier::vectors_hash(&submission.vectors);
+        let fields = verifier::signed_fields(submission, &commitment, nonce, now);
+        let digest = verifier::submit_digest(&fields);
+        json!({
+            "game_id": submission.game_id,
+            "chain_id": submission.chain_id,
+            "version": submission.version,
+            "module_hash": hex::encode(submission.module_hash),
+            "abi_version": submission.abi_version,
+            "verifier_class": submission.class.as_str(),
+            "input_schema": submission.input_schema,
+            "output_schema": submission.output_schema,
+            "fuel": submission.limits.fuel,
+            "memory_pages": submission.limits.memory_pages,
+            "max_input_bytes": submission.limits.max_input_bytes,
+            "max_run_ms": submission.limits.max_run_ms,
+            "test_vectors": submission.vectors.iter().map(|vector| json!({
+                "name": vector.name,
+                "input_hash": hex::encode(vector.input_hash),
+                "expected_output_hash": hex::encode(vector.expected_output_hash),
+            })).collect::<Vec<_>>(),
+            "nonce": nonce,
+            "timestamp": now,
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode(keys.sign(&digest)),
+        })
+    }
+
+    async fn submit(
+        h: &Harness,
+        keys: &QuantumKeyPair,
+        submission: &Submission,
+    ) -> (u16, String) {
+        let body = signed_body(submission, keys, &nonce(), h.service.now());
+        send(
+            h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await
+    }
+
+    /// Submit and insist it was accepted, returning the id the service assigned.
+    async fn submit_ok(h: &Harness, keys: &QuantumKeyPair, submission: &Submission) -> String {
+        let (status, body) = submit(h, keys, submission).await;
+        assert_eq!(status, 200, "{body}");
+        parsed(&body)["verifier_id"].as_str().unwrap().to_string()
+    }
+
+    /// The service is configured with `OPERATOR`; `presented` is the header this request carries. The two are
+    /// separate because every interesting case is one where they differ.
+    async fn send_configured(
+        h: &Harness,
+        presented: Option<&str>,
+        request: TestRequest,
+    ) -> (u16, String) {
+        let request = match presented {
+            Some(token) => request.insert_header(("X-Games-Operator-Token", token.to_string())),
+            None => request,
+        };
+        send(h, Some(OPERATOR), request).await
+    }
+
+    async fn approve(h: &Harness, presented: Option<&str>, id: &str, module: &[u8]) -> (u16, String) {
+        send_configured(
+            h,
+            presented,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/approve"))
+                .set_json(json!({ "module": hex::encode(module) })),
+        )
+        .await
+    }
+
+    async fn revoke(h: &Harness, presented: Option<&str>, id: &str, reason: &str) -> (u16, String) {
+        send_configured(
+            h,
+            presented,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/revoke"))
+                .set_json(json!({ "reason": reason })),
+        )
+        .await
+    }
+
+    /// No operator surface configured at all, and a token presented anyway: the route must not exist.
+    async fn approve_unconfigured(h: &Harness, id: &str, module: &[u8]) -> (u16, String) {
+        send(
+            h,
+            None,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/approve"))
+                .insert_header(("X-Games-Operator-Token", OPERATOR.to_string()))
+                .set_json(json!({ "module": hex::encode(module) })),
+        )
+        .await
+    }
+
+    async fn revoke_unconfigured(h: &Harness, id: &str, reason: &str) -> (u16, String) {
+        send(
+            h,
+            None,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/revoke"))
+                .insert_header(("X-Games-Operator-Token", OPERATOR.to_string()))
+                .set_json(json!({ "reason": reason })),
+        )
+        .await
+    }
+
+    async fn listing(h: &Harness, game: &str) -> (u16, String) {
+        send(
+            h,
+            None,
+            TestRequest::get().uri(&format!("/api/games/verifiers/{game}")),
+        )
+        .await
+    }
+
+    async fn register(h: &Harness, keys: &QuantumKeyPair) -> CatalogGame {
+        let fresh = nonce();
+        let now = h.service.now();
+        let digest =
+            catalog::admin_digest("register", CHAIN, "", "Verifier Game", "", "", &fresh, now);
+        let proof = AdminProof {
+            nonce: fresh,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+        h.service
+            .catalog_register(CHAIN, "Verifier Game", "", proof)
+            .await
+            .unwrap()
+    }
+
+    /// The identity the route derives from the token: a stable, non-invertible label for the operator
+    /// surface, which is what `approved_by` records.
+    fn operator_identity(token: &str) -> String {
+        hex::encode(verifier::sha3(
+            &[b"UltraNet/operator-identity/v1".as_slice(), token.as_bytes()].concat(),
+        ))
+    }
+
+    #[actix_web::test]
+    async fn a_verifier_submitted_by_the_chain_owner_is_recorded_and_listed() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, MODULE);
+
+        let (status, body) = submit(&h, &keys, &draft).await;
+        let created = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(created["status"].as_str(), Some("submitted"), "a submission is never an approval");
+        assert_eq!(created["submitted_by"].as_str(), Some(address(&keys).as_str()));
+        assert_eq!(created["game_id"].as_str(), Some(game.game_id.as_str()));
+        assert_eq!(created["module_hash"].as_str(), Some(hex::encode(verifier::sha3(MODULE)).as_str()));
+        assert_eq!(created["version"].as_u64(), Some(1));
+        assert_eq!(created["approved_by"], Value::Null);
+
+        let (status, body) = listing(&h, &game.game_id).await;
+        let listed = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(listed["game_id"].as_str(), Some(game.game_id.as_str()));
+        assert_eq!(listed["verifiers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            listed["verifiers"][0]["verifier_id"].as_str(),
+            created["verifier_id"].as_str()
+        );
+        // The same field has the same shape and the same value on both routes: a hash is hex here, hex there.
+        assert_eq!(
+            listed["verifiers"][0]["module_hash"],
+            created["module_hash"],
+            "the submission response and the listing must describe the module identically"
+        );
+        assert_eq!(
+            listed["verifiers"][0]["module_hash"].as_str(),
+            Some(hex::encode(verifier::sha3(MODULE)).as_str())
+        );
+
+        // A game with nothing submitted is an empty list, not an error: the portal asks before it submits.
+        let (status, body) = listing(&h, &"ab".repeat(16)).await;
+        assert_eq!((status, parsed(&body)["verifiers"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    #[actix_web::test]
+    async fn a_proof_that_does_not_cover_the_submission_it_arrives_with_is_refused() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, MODULE);
+        let now = h.service.now();
+
+        // Every field the digest covers. Changing any one of them after signing must break the proof: a
+        // signature over "the important ones" would let a captured proof be re-used with a wider budget, a
+        // different class or a different vector set.
+        let mutations: [(&str, Value); 13] = [
+            ("game_id", json!("cd".repeat(16))),
+            ("chain_id", json!(8)),
+            ("fuel", json!(11_000_000)),
+            ("memory_pages", json!(32)),
+            ("max_input_bytes", json!(2_048)),
+            ("max_run_ms", json!(600)),
+            ("abi_version", json!(2)),
+            ("input_schema", json!("grid.answer.v2")),
+            ("output_schema", json!("grid.verdict.v2")),
+            ("verifier_class", json!("event_state")),
+            ("version", json!(2)),
+            ("module_hash", json!(hex::encode(verifier::sha3(SECOND_MODULE)))),
+            (
+                "test_vectors",
+                json!([{ "name": "grid.level-1.win", "input_hash": hex::encode([1u8; 32]),
+                        "expected_output_hash": hex::encode([9u8; 32]) }]),
+            ),
+        ];
+        for (field, value) in mutations {
+            let mut body = signed_body(&draft, &keys, &nonce(), now);
+            body[field] = value;
+            let (status, refused) = send(
+                &h,
+                None,
+                TestRequest::post().uri("/api/games/verifiers").set_json(body),
+            )
+            .await;
+            assert_eq!(
+                (status, parsed(&refused)["code"].as_str()),
+                (401, Some("proof_invalid")),
+                "a changed {field} must invalidate the signature: {refused}"
+            );
+        }
+
+        // A stranger's signature verifies, but the stranger does not own the chain.
+        let stranger = QuantumKeyPair::generate();
+        let (status, refused) = submit(&h, &stranger, &draft).await;
+        assert_eq!(
+            (status, parsed(&refused)["code"].as_str()),
+            (403, Some("forbidden")),
+            "{refused}"
+        );
+
+        // A proof outside the window is refused even when it is genuine.
+        let body = signed_body(&draft, &keys, &nonce(), now - 3_600);
+        let (status, refused) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await;
+        assert_eq!((status, parsed(&refused)["code"].as_str()), (401, Some("proof_invalid")));
+
+        // Nothing above created a row.
+        let (status, body) = listing(&h, &game.game_id).await;
+        assert_eq!((status, parsed(&body)["verifiers"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    #[actix_web::test]
+    async fn the_submitter_is_whoever_signed_and_a_caller_cannot_name_itself() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, MODULE);
+
+        // The body has no `submitted_by`. Sending one is refused rather than ignored, so there is no
+        // accepted request in which the field could have come from the caller.
+        let mut smuggled = signed_body(&draft, &keys, &nonce(), h.service.now());
+        smuggled["submitted_by"] = json!(address(&QuantumKeyPair::generate()));
+        let (status, refused) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(smuggled),
+        )
+        .await;
+        assert_eq!(status, 400, "an unexpected field must not be accepted: {refused}");
+
+        // The accepted submission records the address the signature proved.
+        let id = submit_ok(&h, &keys, &draft).await;
+        let stored = h.service.store().verifier(&id).unwrap().unwrap();
+        assert_eq!(stored.submitted_by, address(&keys));
+
+        // Replaying the identical request is refused by the registry's uniqueness, and does not make a
+        // second row: the same id, the same version, one record. A version nothing has used yet, so the
+        // refusal is about the replay and not about a version already taken.
+        let fresh_draft = submission(&game.game_id, 3, MODULE);
+        let body = signed_body(&fresh_draft, &keys, &nonce(), h.service.now());
+        let (first, _) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body.clone()),
+        )
+        .await;
+        let (second, refused) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await;
+        assert_eq!(first, 200);
+        assert_eq!((second, parsed(&refused)["code"].as_str()), (409, Some("game_id_conflict")));
+        assert_eq!(h.service.store().verifier_versions(&game.game_id).unwrap().len(), 2);
+    }
+
+    #[actix_web::test]
+    async fn the_operator_surface_is_absent_unless_configured_and_closed_otherwise() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+
+        // No operator surface configured: the routes do not exist, which is not the same as refusing.
+        let (status, body) = approve_unconfigured(&h, &id, MODULE).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (404, Some("not_found")), "{body}");
+        let (status, body) = revoke_unconfigured(&h, &id, "no").await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (404, Some("not_found")));
+
+        // Configured but not presented, and presented wrongly: both refused, and neither says why.
+        let (status, body) = send(
+            &h,
+            Some(OPERATOR),
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/approve"))
+                .set_json(json!({ "module": hex::encode(MODULE) })),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")), "{body}");
+        let (status, body) = approve(&h, Some("not-the-token-not-the-token-12345"), &id, MODULE).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")));
+        // A prefix of the real token is not a match: the comparison covers every byte.
+        let (status, _) = approve(&h, Some(&OPERATOR[..OPERATOR.len() - 1]), &id, MODULE).await;
+        assert_eq!(status, 403);
+
+        // Nothing was approved by any of that.
+        assert_eq!(
+            h.service.store().verifier(&id).unwrap().unwrap().status,
+            verifier::VerifierStatus::Submitted
+        );
+
+        // The right token works, and the approver is an identity derived from the token — never the
+        // submitter, and never something the request supplied.
+        let (status, body) = approve(&h, Some(OPERATOR), &id, MODULE).await;
+        let approved = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(approved["status"].as_str(), Some("approved"));
+        assert_eq!(approved["approved_by"].as_str(), Some(operator_identity(OPERATOR).as_str()));
+        assert_ne!(approved["approved_by"].as_str(), approved["submitted_by"].as_str());
+
+        // And the token appears in no response at all.
+        for body in [&body, &approve(&h, Some(OPERATOR), &id, MODULE).await.1] {
+            assert!(!body.contains(OPERATOR), "the operator token leaked: {body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn an_approval_needs_the_exact_bytes_and_promotes_the_game_in_the_same_step() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+
+        // Bytes that do not hash to the submitted hash would name a module the service cannot run.
+        let (status, body) = approve(&h, Some(OPERATOR), &id, SECOND_MODULE).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")), "{body}");
+        assert!(body.contains("do not match the submitted hash"), "{body}");
+        let unlinked = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(unlinked.validation_scheme, catalog::SCHEME_RECORD_ONLY);
+        assert_eq!(unlinked.adapter_ref, None);
+
+        let (status, body) = approve(&h, Some(OPERATOR), &id, MODULE).await;
+        let approved = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(approved["approved_by"].as_str(), Some(operator_identity(OPERATOR).as_str()));
+
+        // Registry and catalog, read back separately: the approval wrote both, and they name the same
+        // module and version.
+        let stored = h.service.store().verifier(&id).unwrap().unwrap();
+        assert_eq!(stored.status, verifier::VerifierStatus::Approved);
+        assert_eq!(stored.module_hash, verifier::sha3(MODULE));
+        let promoted = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(promoted.adapter_ref.as_deref(), Some(stored.verifier_id.as_str()));
+        assert_eq!(promoted.adapter_version, stored.version);
+        assert_eq!(promoted.game_id, game.game_id);
+    }
+
+    #[actix_web::test]
+    async fn vectors_that_could_not_be_evidence_are_refused_before_a_row_exists() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+
+        // No vectors: an approval with nothing to check is an opinion.
+        let mut empty = submission(&game.game_id, 1, MODULE);
+        empty.vectors.clear();
+        let (status, body) = submit(&h, &keys, &empty).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (400, Some("invalid_request")), "{body}");
+
+        // Two vectors with the same name: one would silently shadow the other.
+        let mut duplicate = submission(&game.game_id, 1, MODULE);
+        let mut second = duplicate.vectors[0].clone();
+        second.expected_output_hash = [3u8; 32];
+        duplicate.vectors.push(second);
+        let (status, _) = submit(&h, &keys, &duplicate).await;
+        assert_eq!(status, 400);
+
+        // A name that is not a stable identifier.
+        let mut shouting = submission(&game.game_id, 1, MODULE);
+        shouting.vectors[0].name = "Level ONE".into();
+        let (status, _) = submit(&h, &keys, &shouting).await;
+        assert_eq!(status, 400);
+
+        let (status, body) = listing(&h, &game.game_id).await;
+        assert_eq!((status, parsed(&body)["verifiers"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    #[actix_web::test]
+    async fn a_revocation_needs_a_reason_and_hands_the_game_back_to_record_only() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &id, MODULE).await.0, 200);
+
+        for reason in ["", "   "] {
+            let (status, body) = revoke(&h, Some(OPERATOR), &id, reason).await;
+            assert_eq!(status, 400, "{reason:?} must be refused: {body}");
+        }
+        // A body with no reason field at all is refused by the extractor, not accepted as empty.
+        let (status, _) = send(
+            &h,
+            Some(OPERATOR),
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/revoke"))
+                .insert_header(("X-Games-Operator-Token", OPERATOR.to_string()))
+                .set_json(json!({ "why": "wrong field" })),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            h.service.store().verifier(&id).unwrap().unwrap().status,
+            verifier::VerifierStatus::Approved,
+            "a refused revocation changed nothing"
+        );
+
+        let (status, body) = revoke(&h, Some(OPERATOR), &id, "the module was withdrawn").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body)["status"].as_str(), Some("revoked"));
+
+        // The reason is kept for the audit and is not part of the public listing.
+        let stored = h.service.store().verifier(&id).unwrap().unwrap();
+        assert_eq!(stored.revoked_reason.as_deref(), Some("the module was withdrawn"));
+        let back = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(back.validation_scheme, catalog::SCHEME_RECORD_ONLY, "no approved verifier remains");
+        assert_eq!(back.adapter_ref, None, "the adapter reference is cleared");
+        assert_eq!(back.adapter_version, 0);
+    }
+
+    #[actix_web::test]
+    async fn revoking_the_older_approval_hands_the_game_to_the_newer_one() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let first = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &first, MODULE).await.0, 200);
+        let second = submit_ok(&h, &keys, &submission(&game.game_id, 2, SECOND_MODULE)).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &second, SECOND_MODULE).await.0, 200);
+
+        // v2 is the highest approved version, so the catalog points at it.
+        let linked = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(linked.adapter_ref.as_deref(), Some(second.as_str()));
+        assert_eq!(linked.adapter_version, 2);
+
+        // Revoking the older version must not unpublish the game: v2 still judges it.
+        let (status, body) = revoke(&h, Some(OPERATOR), &first, "superseded").await;
+        assert_eq!(status, 200, "{body}");
+        let after = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(after.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(after.adapter_ref.as_deref(), Some(second.as_str()));
+        assert_eq!(after.adapter_version, 2);
+
+        // Revoking the last one does unpublish it, and leaves the row as history.
+        assert_eq!(revoke(&h, Some(OPERATOR), &second, "compromised").await.0, 200);
+        let none = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(none.validation_scheme, catalog::SCHEME_RECORD_ONLY);
+        assert_eq!(none.adapter_ref, None);
+        assert_eq!(
+            h.service.store().verifier(&second).unwrap().unwrap().status,
+            verifier::VerifierStatus::Revoked
+        );
+    }
+
+    #[actix_web::test]
+    async fn the_public_listing_carries_status_and_nothing_that_must_stay_private() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &id, MODULE).await.0, 200);
+        assert_eq!(
+            revoke(&h, Some(OPERATOR), &id, "operator note: the signing key is suspect").await.0,
+            200
+        );
+
+        let (status, body) = listing(&h, &game.game_id).await;
+        assert_eq!(status, 200);
+        let listed = parsed(&body);
+        let row = &listed["verifiers"][0];
+
+        // The exact field set is asserted, because a leak is usually a field nobody meant to add.
+        let mut fields: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "abi_version", "approved_at", "chain_id", "game_id", "input_schema", "module_hash",
+                "output_schema", "revoked_at", "status", "submitted_by", "test_vectors_hash",
+                "verifier_class", "verifier_id", "version",
+            ]
+        );
+        assert_eq!(row["status"].as_str(), Some("revoked"));
+        assert_eq!(row["revoked_at"].as_u64(), Some(h.service.now()));
+        assert!(row["approved_at"].as_u64().is_some(), "when it was approved is public");
+        // Who approved it is not: the route records a hash of the operator token, and a published hash of a
+        // secret is an offline oracle for anyone who wants to guess the secret.
+        let identity = operator_identity(OPERATOR);
+        assert_eq!(row.get("approved_by"), None);
+
+        // Nothing private, in the serialised body itself rather than in the struct behind it.
+        for secret in [
+            OPERATOR,
+            identity.as_str(),
+            "module-bytes-canary-never-public",
+            "operator note",
+            "revoked_reason",
+            "private_key",
+            "public_key",
+            "signature",
+        ] {
+            assert!(!body.contains(secret), "{secret:?} leaked: {body}");
+        }
+    }
+}
+
+/// Publication against the verifier registry.
+///
+/// The catalog keeps a *copy* of the registry's answer — `validation_scheme`, `adapter_ref`,
+/// `adapter_version`. Every honest path writes both in one transaction, so the only state in which a
+/// publication gate can be shown to do anything is a stale copy. These tests manufacture that state with
+/// direct SQL, exactly as a revocation from an older build or an out-of-band edit would, and then ask the
+/// real publication path to publish. Both runs use the service, never the store's own shortcut, so what is
+/// proved is that `catalog_set_published` — the path every client reaches — asks the registry.
+mod publication_gate {
+    use super::*;
+    use crate::games::{
+        catalog::{self, CatalogGame},
+        service::AdminProof,
+        verifier::{self, Submission, TestVector},
+    };
+
+    const CHAIN: u32 = 7;
+    const OPERATOR: &str = "publication-gate-operator-0123456789abcdef";
+    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 publication-gate-module-v1";
+    const LATER: &[u8] = b"\x00asm\x01\x00\x00\x00 publication-gate-module-v2";
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(chain, QuantumKeyPair::address_from_public_key(&keys.public_key));
+        keys
+    }
+
+    /// A v2 (deployment) proof: the digest covers the nonce it is signed with, so both are built together.
+    fn v2_proof(keys: &QuantumKeyPair, action: &str, game_id: &str, token: &str, published: &str, now: u64) -> AdminProof {
+        let fresh = nonce();
+        let digest = catalog::config_digest(
+            action,
+            CHAIN,
+            game_id,
+            if action == "configure" { "ultranet_hosted" } else { "" },
+            "",
+            if action == "configure" { "puzzle" } else { "" },
+            token,
+            published,
+            &fresh,
+            now,
+        );
+        AdminProof {
+            nonce: fresh,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        }
+    }
+
+    async fn register(h: &Harness, keys: &QuantumKeyPair) -> CatalogGame {
+        let fresh = nonce();
+        let now = h.service.now();
+        let digest = catalog::admin_digest("register", CHAIN, "", "Gate Game", "", "", &fresh, now);
+        let proof = AdminProof {
+            nonce: fresh,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+        h.service.catalog_register(CHAIN, "Gate Game", "", proof).await.unwrap()
+    }
+
+    /// A game that declares ULTRA utility, registered and configured but not yet offered.
+    async fn reward_game(h: &Harness, keys: &QuantumKeyPair) -> CatalogGame {
+        let registered = register(h, keys).await;
+        let proof = v2_proof(keys, "configure", &registered.game_id, catalog::TOKEN_REWARD, "", h.service.now());
+        h.service
+            .catalog_configure(
+                &registered.game_id,
+                "ultranet_hosted",
+                None,
+                "puzzle",
+                catalog::TOKEN_REWARD,
+                proof,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn set_published(
+        h: &Harness,
+        keys: &QuantumKeyPair,
+        game: &CatalogGame,
+        published: bool,
+    ) -> Result<CatalogGame, GamesError> {
+        let flag = if published { "true" } else { "false" };
+        let proof = v2_proof(keys, "publish", &game.game_id, "", flag, h.service.now());
+        h.service.catalog_set_published(&game.game_id, published, proof).await
+    }
+
+    fn submission(game: &str, version: u32, module: &[u8]) -> Submission {
+        Submission {
+            game_id: game.to_string(),
+            chain_id: CHAIN,
+            version,
+            module_hash: verifier::sha3(module),
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            limits: verifier::Limits {
+                fuel: 10_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: String::new(),
+            vectors: vec![TestVector {
+                name: "grid.level-1.win".into(),
+                input_hash: [1u8; 32],
+                expected_output_hash: [2u8; 32],
+            }],
+        }
+    }
+
+    /// Submit through the service, signed the way a wallet would, and require it to be accepted.
+    async fn submit(h: &Harness, keys: &QuantumKeyPair, draft: Submission) -> verifier::Verifier {
+        let fresh = nonce();
+        let now = h.service.now();
+        let commitment = verifier::vectors_hash(&draft.vectors);
+        let signature = {
+            let fields = verifier::signed_fields(&draft, &commitment, &fresh, now);
+            let digest = verifier::submit_digest(&fields);
+            hex::encode(keys.sign(&digest))
+        };
+        h.service
+            .submit_verifier(draft, fresh, now, hex::encode(&keys.public_key), signature)
+            .await
+            .unwrap()
+    }
+
+    /// The operator's half: the exact bytes, so the store recomputes the hash.
+    fn approve(h: &Harness, id: &str, module: &[u8]) -> verifier::Verifier {
+        h.service.approve_verifier(id, module, OPERATOR).unwrap()
+    }
+
+    /// Change the registry behind the catalog's back. This is the state a stale copy is in: the catalog
+    /// still says `verified_adapter` and names an adapter, and the registry no longer agrees.
+    fn change_registry_out_of_band(h: &Harness, verifier_id: &str, reason: &str) {
+        let store = h.service.store();
+        let guard = store.lock().unwrap();
+        let changed = guard
+            .execute(
+                "UPDATE verifier_registry SET status = 'revoked', revoked_at = 1, revoked_reason = ?2
+                 WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id, reason],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture must actually change a row");
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_registry_row_blocks_publication_despite_a_stale_verified_catalog() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+
+        // A reward game submits a verifier, and an operator approves those exact bytes.
+        let submitted = submit(&h, &keys, submission(&game.game_id, 1, MODULE)).await;
+        let approved = approve(&h, &submitted.verifier_id, MODULE);
+        let promoted = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(
+            promoted.validation_scheme,
+            catalog::SCHEME_VERIFIED_ADAPTER,
+            "approval promotes the game to the verified scheme"
+        );
+        assert_eq!(promoted.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(promoted.adapter_version, approved.version);
+
+        // While the approval stands, the gate lets it through. This is the control: the refusal below is
+        // caused by the registry change and nothing else.
+        assert!(set_published(&h, &keys, &game, true).await.is_ok());
+        assert!(set_published(&h, &keys, &game, false).await.is_ok());
+
+        // Now the registry row is revoked, and the catalog is deliberately left claiming verification.
+        change_registry_out_of_band(&h, &approved.verifier_id, "the module was withdrawn");
+        let stale = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(
+            stale.validation_scheme,
+            catalog::SCHEME_VERIFIED_ADAPTER,
+            "the catalog is still stale by design: this is what the gate must not trust"
+        );
+        assert_eq!(stale.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+
+        let refused = set_published(&h, &keys, &stale, true).await.unwrap_err();
+
+        // Attributable to the registry, not to a bad proof, a disabled game or a missing endpoint.
+        assert!(
+            matches!(refused, GamesError::VerifierNotApproved(_)),
+            "expected the registry gate, got {refused:?}"
+        );
+        assert_eq!(refused.code(), "verifier_not_approved");
+        assert_eq!(refused.status(), 409);
+        assert!(
+            refused.to_string().contains("registry"),
+            "the refusal must name the registry, not speak vaguely: {refused}"
+        );
+        assert!(stale.publish_blocker().is_none(), "the catalog's own rules are all satisfied; only the registry refuses");
+
+        // Nothing was published, and nothing was recorded as published.
+        assert!(h.service.catalog_game(&game.game_id).unwrap().published_at.is_none());
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_approved_registry_row_permits_publication_and_the_link_is_the_approved_one() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+        let submitted = submit(&h, &keys, submission(&game.game_id, 1, MODULE)).await;
+        let approved = approve(&h, &submitted.verifier_id, MODULE);
+
+        let published = set_published(&h, &keys, &game, true).await.unwrap();
+        assert_eq!(published.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(published.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(published.adapter_version, approved.version);
+        assert_eq!(published.adapter_version, 1);
+        assert_eq!(published.token_model, catalog::TOKEN_REWARD);
+        assert!(published.published_at.is_some(), "publication is what puts it in the catalog");
+
+        // The registry still holds the approval that justified it, for the same game and module.
+        let backing = h.service.store().approved_verifier_for(&game.game_id).unwrap().unwrap();
+        assert_eq!(backing.verifier_id, approved.verifier_id);
+        assert_eq!(backing.module_hash, verifier::sha3(MODULE));
+        assert_eq!(backing.version, published.adapter_version);
+
+        // And a player now sees it, described as verified.
+        let public = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(public.len(), 1);
+        assert!(public[0].results_verified);
+        assert_eq!(public[0].game_id, game.game_id);
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_version_the_registry_no_longer_approves_is_refused() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+        let first = submit(&h, &keys, submission(&game.game_id, 1, MODULE)).await;
+        approve(&h, &first.verifier_id, MODULE);
+        let second = submit(&h, &keys, submission(&game.game_id, 2, LATER)).await;
+        approve(&h, &second.verifier_id, LATER);
+
+        // The catalog follows the highest approval, v2.
+        let linked = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(linked.adapter_ref.as_deref(), Some(second.verifier_id.as_str()));
+
+        // v2 is revoked out of band, so the registry's approved version is v1 while the catalog still names
+        // v2. An approval exists — the wrong one — which is exactly what a "some verifier is approved"
+        // check would wave through.
+        change_registry_out_of_band(&h, &second.verifier_id, "regression in the newer module");
+
+        let refused = set_published(&h, &keys, &linked, true).await.unwrap_err();
+        assert!(matches!(refused, GamesError::VerifierNotApproved(_)), "{refused:?}");
+        let message = refused.to_string();
+        assert!(message.contains(&second.verifier_id), "names the linked version: {message}");
+        assert!(message.contains(&first.verifier_id), "names the approved version: {message}");
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_free_game_needs_no_verifier_to_be_published() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let registered = register(&h, &keys).await;
+        let proof = v2_proof(&keys, "configure", &registered.game_id, catalog::TOKEN_NONE, "", h.service.now());
+        let game = h
+            .service
+            .catalog_configure(&registered.game_id, "ultranet_hosted", None, "puzzle", catalog::TOKEN_NONE, proof)
+            .await
+            .unwrap();
+
+        // The gate must not over-reach: a game that uses no ULTRA and claims no verification is publishable
+        // with an empty registry, and is not described to players as verified.
+        assert!(set_published(&h, &keys, &game, true).await.is_ok());
+        let public = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(public.len(), 1);
+        assert!(!public[0].results_verified);
+    }
+
+    #[tokio::test]
+    async fn a_reward_game_with_no_verifier_is_refused_before_the_registry_is_consulted() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+
+        // The catalog's own rule refuses first, and it says so differently: this is a configuration
+        // failure, not a registry one. The layering matters, because the registry gate cannot describe a
+        // scheme the owner never configured.
+        let refused = set_published(&h, &keys, &game, true).await.unwrap_err();
+        assert!(
+            matches!(refused, GamesError::Invalid(_)),
+            "expected the catalog's scheme rule, got {refused:?}"
+        );
+        assert_eq!(refused.code(), "invalid_request");
+        assert!(refused.to_string().contains("verified result scheme"), "{refused}");
+    }
+}

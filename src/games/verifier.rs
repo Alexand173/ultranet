@@ -208,12 +208,20 @@ pub struct Submission {
     pub vectors: Vec<TestVector>,
 }
 
+/// A 32-byte digest as hex. Without this, `serde` writes a `[u8; 32]` as an array of numbers, and the same
+/// field would have one shape in a POST response and another in the listing — a difference a client would
+/// have to know about and no client should.
+fn hex_digest<S: serde::Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&hex::encode(bytes))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Verifier {
     pub verifier_id: String,
     pub game_id: String,
     pub chain_id: u32,
     pub version: u32,
+    #[serde(serialize_with = "hex_digest")]
     pub module_hash: [u8; 32],
     pub abi_version: u32,
     pub class: VerifierClass,
@@ -226,6 +234,7 @@ pub struct Verifier {
     pub approved_at: Option<u64>,
     pub revoked_at: Option<u64>,
     pub revoked_reason: Option<String>,
+    #[serde(serialize_with = "hex_digest")]
     pub test_vectors_hash: [u8; 32],
 }
 

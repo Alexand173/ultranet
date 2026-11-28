@@ -81,11 +81,12 @@ pub const OPERATOR_HEADER: &str = "X-Games-Operator-Token";
 pub struct OperatorToken(pub Option<std::sync::Arc<str>>);
 
 impl OperatorToken {
-    /// A stable, non-invertible identifier for the operator surface, used as `approved_by`.
+    /// A stable identifier for the operator surface, recorded as `approved_by`.
     ///
-    /// It is not the token and not a wallet address: publishing a hash of the secret tells an attacker
-    /// nothing they can use, and it cannot collide with a submitter's address, so `approved_by <>
-    /// submitted_by` keeps its meaning without the route ever being handed an identity by the caller.
+    /// Not the token, and not a wallet address: it cannot collide with a submitter's address, so the store's
+    /// `approved_by <> submitted_by` rule keeps its meaning without the route ever being handed an identity
+    /// by the caller. It is derived from the secret, so it stays on the operator's side of the fence — the
+    /// public listing does not carry it, because a published hash of a secret is an oracle for guessing it.
     fn identity(&self) -> Option<String> {
         self.0.as_ref().map(|token| {
             let mut bytes = b"UltraNet/operator-identity/v1".to_vec();
@@ -244,11 +245,11 @@ async fn verifier_revoke(
     id: web::Path<String>,
     body: web::Json<VerifierRevokeBody>,
 ) -> HttpResponse {
-    let operator = match operator_identity(&request) {
-        Ok(operator) => operator,
-        Err(error) => return error_response(&error),
-    };
-    let _ = operator;
+    // The token is required to revoke, and the reason is required to record why; who revoked is deliberately
+    // not stored, because a revocation is a statement about the module rather than about the operator.
+    if let Err(error) = operator_identity(&request) {
+        return error_response(&error);
+    }
     let reason = body.into_inner().reason;
     if reason.trim().is_empty() {
         return error_response(&GamesError::Invalid("a revocation needs a reason".into()));
@@ -257,7 +258,8 @@ async fn verifier_revoke(
 }
 
 /// Every version submitted for one game. Public and deliberately narrow: a hash, a class, a status, the
-/// versions, and who submitted or approved them — never module bytes, never a token, never a private note.
+/// versions, when it was decided and who submitted it — never module bytes, never a token, never the
+/// operator's derived identity (a hash of the token is still a hash of a secret), never a private note.
 async fn verifier_listing(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
     let game_id = id.into_inner();
     match service.verifier_listing(&game_id) {
@@ -278,7 +280,6 @@ async fn verifier_listing(service: web::Data<GamesService>, id: web::Path<String
                         "input_schema": verifier.input_schema,
                         "output_schema": verifier.output_schema,
                         "submitted_by": verifier.submitted_by,
-                        "approved_by": verifier.approved_by,
                         "approved_at": verifier.approved_at,
                         "revoked_at": verifier.revoked_at,
                     })
@@ -991,6 +992,7 @@ mod tests {
             (GamesError::RegistrationLimit, 429, "registration_limit"),
             (GamesError::PlayerLimit, 429, "player_daily_limit"),
             (GamesError::NotFound("x".into()), 404, "not_found"),
+            (GamesError::VerifierNotApproved("x".into()), 409, "verifier_not_approved"),
         ];
         for (error, status, code) in cases {
             assert_eq!(error.status(), status);

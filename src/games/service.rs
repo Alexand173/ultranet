@@ -153,6 +153,9 @@ pub enum GamesError {
     AdminProofInvalid,
     #[error("this AppChain already has the most games it may hold")]
     CatalogFull,
+    /// The catalog's claim about how this game's results are judged is not backed by the registry right now.
+    #[error("{0}")]
+    VerifierNotApproved(String),
     #[error("sign in with your wallet first")]
     AuthRequired,
     #[error("the sign-in could not be verified")]
@@ -194,6 +197,7 @@ impl GamesError {
             GamesError::NotFound(_) => "not_found",
             GamesError::AdminProofInvalid => "proof_invalid",
             GamesError::CatalogFull => "chain_full",
+            GamesError::VerifierNotApproved(_) => "verifier_not_approved",
             GamesError::AuthRequired => "auth_required",
             GamesError::AuthFailed => "auth_failed",
             GamesError::SessionMismatch => "session_mismatch",
@@ -207,7 +211,9 @@ impl GamesError {
             GamesError::Invalid(_)
             | GamesError::DateMismatch { .. }
             | GamesError::AnswerRefused(_) => 400,
-            GamesError::Conflict | GamesError::ResultConflict => 409,
+            GamesError::Conflict
+            | GamesError::ResultConflict
+            | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
             | GamesError::AuthRequired
@@ -932,22 +938,10 @@ impl GamesService {
             if let Some(reason) = game.publish_blocker() {
                 return Err(GamesError::Invalid(reason));
             }
-            // `publish_blocker` can only prove that the game *claims* a verified scheme; whether a module was
-            // actually approved for it is a fact only the store holds. A game that uses ULTRA in any way is
-            // refused until an operator has approved a verifier for this game.
-            if game.token_model != catalog::TOKEN_NONE {
-                let approved = self
-                    .store
-                    .approved_verifier_for(game_id)
-                    .map_err(|error| GamesError::Invalid(error.to_string()))?;
-                if approved.is_none() {
-                    return Err(GamesError::Invalid(
-                        "a game that uses ULTRA needs a verifier an operator has approved for this game, \
-                         and none is approved yet"
-                            .into(),
-                    ));
-                }
-            }
+            // `publish_blocker` can only prove that the game *claims* a verified scheme; whether a module is
+            // approved for it is a fact only the registry holds, and the claim is re-derived before it is
+            // offered to players.
+            self.registry_permits_publication(&game)?;
         }
         let detail = serde_json::json!({ "published": published }).to_string();
         Ok(self.store.catalog_set_published(
@@ -956,6 +950,61 @@ impl GamesService {
             self.now(),
             &AuditRecord { actor: &actor, action: catalog::ACTION_PUBLISH, chain_owner: &owner, detail: &detail, digest },
         )?)
+    }
+
+    /// Whether the verifier registry allows this game to be offered *now*.
+    ///
+    /// `validation_scheme = verified_adapter` is a copy of a fact that lives in `verifier_registry`, and any
+    /// copy can go stale — a revocation that took effect, an approval written by an older build, a row
+    /// changed out of band. Publication is the moment the copy becomes a promise to players, so it is
+    /// re-derived here rather than trusted: an approved verifier must exist for this game, and it must be
+    /// the one the catalog links, at the version the catalog names.
+    ///
+    /// This is deliberately not "the scheme says verified": a game whose scheme says so and whose registry
+    /// row no longer does is exactly the inconsistency a publication gate exists to catch.
+    pub(super) fn registry_permits_publication(
+        &self,
+        game: &catalog::CatalogGame,
+    ) -> Result<(), GamesError> {
+        let approved = self
+            .store
+            .approved_verifier_for(&game.game_id)
+            .map_err(|error| GamesError::Invalid(error.to_string()))?;
+        let claims_verified = game.validation_scheme == catalog::SCHEME_VERIFIED_ADAPTER;
+        match approved {
+            Some(verifier) => {
+                let linked = game.adapter_ref.as_deref() == Some(verifier.verifier_id.as_str())
+                    && game.adapter_version == verifier.version;
+                if claims_verified && !linked {
+                    return Err(GamesError::VerifierNotApproved(format!(
+                        "the catalog says this game's results are verified by {}, version {}, but the \
+                         verifier registry's approved version is {}, version {}; publication is refused \
+                         until the catalog and the registry agree",
+                        game.adapter_ref.as_deref().unwrap_or("no verifier"),
+                        game.adapter_version,
+                        verifier.verifier_id,
+                        verifier.version
+                    )));
+                }
+                Ok(())
+            }
+            None if claims_verified => Err(GamesError::VerifierNotApproved(
+                "the catalog says this game's results are verified, but the verifier registry holds no \
+                 approved verifier for it right now; publication is refused rather than offering a claim \
+                 nothing currently backs"
+                    .into(),
+            )),
+            None => {
+                if game.token_model != catalog::TOKEN_NONE {
+                    return Err(GamesError::VerifierNotApproved(
+                        "a game that uses ULTRA needs a verifier an operator has approved for this game, \
+                         and none is approved yet"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The public catalog. Only published, active games, and only the fields a player needs.
@@ -1132,8 +1181,8 @@ impl GamesService {
             .map_err(map_verifier_error)
     }
 
-    /// Every version submitted for one game, safe to publish: a hash, a class, a status and the people who
-    /// submitted and approved it. No module bytes and no operator information.
+    /// Every version submitted for one game, safe to publish: a hash, a class, a status, when it was decided,
+    /// and the address that submitted it. No module bytes, and nothing derived from the operator token.
     pub fn verifier_listing(&self, game_id: &str) -> Result<Vec<verifier::Verifier>, GamesError> {
         self.store.verifier_versions(game_id).map_err(map_verifier_error)
     }
