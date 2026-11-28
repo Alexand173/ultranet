@@ -13,19 +13,41 @@
 //! GET  /api/games/wallet/{address}        the balance, today's counts and recent wins
 //! POST /api/games/withdraw                {address}   queue the whole balance for withdrawal
 //! GET  /api/games/payouts/{id}            where a withdrawal stands
+//! GET  /api/games/catalog                 every game on every chain, including unpublished (owner view)
+//! POST /api/games/catalog                {chain_id, name, description, ...proof}   register a game
+//! GET  /api/games/catalog/{id}            one game, including unpublished (owner view)
+//! POST /api/games/catalog/{id}/update     {name, description, ...proof}
+//! POST /api/games/catalog/{id}/status     {status, ...proof}        active | disabled
+//! GET  /api/games/catalog/{id}/history    the audit trail of owner actions
+//! POST /api/games/catalog/{id}/deployment  {hosting_model, endpoint?, category, token_model, ...proof}
+//! POST /api/games/catalog/{id}/publish     {published, ...proof}
+//! GET  /api/games/explore                 the public catalog: published and active, searchable
+//! GET  /api/games/explore/{game_id}       one published game, for its page
+//! POST /internal/v1/game/{id}/availability  {state}  signed by the game: "available" | "unavailable"
 //! ```
 //!
-//! There is no login. Money only ever flows **to the address that was credited**, so submitting
-//! someone else's answer credits *them*, and a withdrawal pays the address it names and no other. That
-//! removes the one piece of state (a session) that could be stolen. What it cannot do is stop abuse,
-//! which is the job of the caps, the chain-presence rule and the reverse proxy's rate limits.
+//! The `/internal` route is the one route here that is not for players. It is signed with the HMAC peer
+//! scheme (`peer.rs`) using the per-game key described in `hosting.rs`, it changes exactly one fact — what
+//! the platform last heard about that game's endpoint — and it can never publish, configure or move money.
+//!
+//! There is a wallet session (`/api/games/auth/*`), and it exists for one reason: an address in a request
+//! is not proof that the player controls that wallet, so answers, results and withdrawals need a signed-in
+//! session. It grants no authority over money beyond that wallet — funds only ever move **to the address
+//! that was credited**, so submitting someone else's answer credits *them*, and a withdrawal pays the
+//! address it names and no other. A stolen session therefore cannot drain anyone else. What none of this
+//! does is stop abuse, which is the job of the caps, the chain-presence rule and the proxy's rate limits.
 
 use super::service::{
     AdminProof,
     date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
 };
+use super::cors;
+use super::peer::{self, PeerError};
 use crate::ultragrid;
-use actix_web::{http::StatusCode, web, App, HttpRequest, HttpResponse, HttpServer};
+use actix_web::{
+    http::{Method, StatusCode},
+    web, App, HttpRequest, HttpResponse, HttpServer,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -59,7 +81,22 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/catalog/{game_id}", web::get().to(catalog_game))
         .route("/api/games/catalog/{game_id}/update", web::post().to(catalog_update))
         .route("/api/games/catalog/{game_id}/status", web::post().to(catalog_status))
+        .route("/api/games/catalog/{game_id}/deployment", web::post().to(catalog_configure))
+        .route("/api/games/catalog/{game_id}/publish", web::post().to(catalog_publish))
         .route("/api/games/catalog/{game_id}/history", web::get().to(catalog_history))
+        // The public surface, under its own prefix so it cannot be mistaken for a game id and so the
+        // unpublished view above is never reachable from a player's request by a typo.
+        .route("/api/games/explore", web::get().to(explore_list))
+        .route("/api/games/explore/{game_id}", web::get().to(explore_game))
+        // The three public reads answer a preflight, because a browser on an allowlisted origin asks
+        // before it fetches. Nothing else here does: the owner view, the wallet, result submission and
+        // `/internal/*` are same-origin/loopback, and a preflight for them is refused by having no route.
+        .route("/api/games/status", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/explore", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/explore/{game_id}", web::method(Method::OPTIONS).to(cors::preflight))
+        // Internal, not public: reached on loopback only, and authenticated before a byte of the body is
+        // parsed. The reverse proxy does not route `/internal/*` to this service.
+        .route("/internal/v1/game/{game_id}/availability", web::post().to(internal_availability))
         .route("/api/games/auth/challenge", web::post().to(auth_challenge))
         .route("/api/games/auth/verify", web::post().to(auth_verify))
         .route("/api/games/auth/logout", web::post().to(auth_logout))
@@ -73,12 +110,16 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
 pub async fn run_server(
     service: Arc<GamesService>,
     bind: std::net::SocketAddr,
+    cors_origins: Vec<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let data = web::Data::from(service);
+    // Registered even when the list is empty: "no origin is allowed" is a decision, not a missing value.
+    let allow_list = web::Data::new(cors::AllowList::new(cors_origins));
     let server = HttpServer::new(move || {
         App::new()
             .app_data(data.clone())
+            .app_data(allow_list.clone())
             .configure(configure_routes)
     })
     .bind(bind)?
@@ -165,8 +206,8 @@ fn trusted_client_identity(request: &HttpRequest) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn status(service: web::Data<GamesService>) -> HttpResponse {
-    respond(service.status())
+async fn status(service: web::Data<GamesService>, request: HttpRequest) -> HttpResponse {
+    cors::apply(&request, respond(service.status()))
 }
 
 #[derive(Deserialize)]
@@ -304,8 +345,50 @@ struct StatusBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentBody {
+    nonce: String,
+    hosting_model: String,
+    /// Required for `owner_hosted`, refused for `ultranet_hosted`.
+    #[serde(default)]
+    endpoint: Option<String>,
+    /// Explicit, both of them: a signer must know exactly which bytes it is signing, so nothing here is
+    /// defaulted on the server's side and silently differs from what the wallet believed.
+    category: String,
+    token_model: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishBody {
+    nonce: String,
+    published: bool,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
 struct CatalogQuery {
     chain_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ExploreQuery {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// What this deployment actually does with ULTRA for catalog games. Both are false: entry payments and
+/// catalog rewards exist as architecture and are not enabled. A catalog page that implied otherwise would
+/// be misrepresenting the platform, so the flag travels with the data rather than being assumed by a UI.
+fn catalog_economics() -> Value {
+    json!({ "entry_payments_enabled": false, "rewards_enabled": false })
 }
 
 fn proof(nonce: String, timestamp: u64, public_key: String, signature: String) -> AdminProof {
@@ -378,6 +461,151 @@ async fn catalog_status(
             .catalog_set_status(&id, &body.status, proof(body.nonce, body.timestamp, body.public_key, body.signature))
             .await,
     )
+}
+
+async fn catalog_configure(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    body: web::Json<DeploymentBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let id = match game_id_or_404(id.into_inner()) {
+        Ok(id) => id,
+        Err(error) => return error_response(&error),
+    };
+    respond(
+        service
+            .catalog_configure(
+                &id,
+                &body.hosting_model,
+                body.endpoint.as_deref(),
+                &body.category,
+                &body.token_model,
+                proof(body.nonce, body.timestamp, body.public_key, body.signature),
+            )
+            .await,
+    )
+}
+
+async fn catalog_publish(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    body: web::Json<PublishBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let id = match game_id_or_404(id.into_inner()) {
+        Ok(id) => id,
+        Err(error) => return error_response(&error),
+    };
+    respond(
+        service
+            .catalog_set_published(&id, body.published, proof(body.nonce, body.timestamp, body.public_key, body.signature))
+            .await,
+    )
+}
+
+async fn explore_list(
+    service: web::Data<GamesService>,
+    query: web::Query<ExploreQuery>,
+    request: HttpRequest,
+) -> HttpResponse {
+    let query = query.into_inner();
+    // Filtering is the whole query surface: `category` and `q`. There is no paging, because the contract
+    // has none and a page that invented `limit`/`offset` here would silently truncate a catalog.
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_published(query.category.as_deref(), query.q.as_deref())
+                .map(|games| json!({ "games": games, "economics": catalog_economics() })),
+        ),
+    )
+}
+
+async fn explore_game(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    request: HttpRequest,
+) -> HttpResponse {
+    // Wrapped, not bare: a game page must be able to answer "is this deployment's ULTRA usage real?"
+    // with the same flags the catalog shows, instead of assuming them.
+    // A refusal is decorated too: a page that cannot read its own 404 cannot tell "withdrawn" from
+    // "unreachable".
+    cors::apply(
+        &request,
+        respond(
+            game_id_or_404(id.into_inner())
+                .and_then(|id| service.catalog_published_game(&id))
+                .map(|game| json!({ "game": game, "economics": catalog_economics() })),
+        ),
+    )
+}
+
+// --- owner-hosted availability -------------------------------------------------------------------
+//
+// The one signed route on this service. Everything about it is ordered so that nothing is learned by an
+// unauthenticated caller: no route, no such game and no such key all answer the same way, the signature is
+// checked before the body is parsed, and the reply carries a status rather than the game.
+
+/// A report is one small object. The limit is enforced on the bytes received, because the size limit on
+/// JSON extraction does not apply to a handler that reads the raw body (and must, since it is signed).
+const MAX_ANNOUNCEMENT_BODY_BYTES: usize = 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AvailabilityBody {
+    /// `available` or `unavailable`. Two values only: a game may say it is up or down, and may not assert
+    /// a verdict only the platform can make.
+    state: String,
+}
+
+async fn internal_availability(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+    body: web::Bytes,
+) -> HttpResponse {
+    let id = match game_id_or_404(id.into_inner()) {
+        Ok(id) => id,
+        Err(error) => return error_response(&error),
+    };
+    // No master key, no such game, or a game that is not owner-hosted: the route does not exist. Answering
+    // differently would let a caller enumerate the catalog through an internal surface.
+    let Some(verifier) = service.announcement_verifier(&id) else {
+        return error_response(&GamesError::NotFound("no such route".into()));
+    };
+    if body.len() > MAX_ANNOUNCEMENT_BODY_BYTES {
+        return error_response(&GamesError::Invalid("the request body is too large".into()));
+    }
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let authenticated = verifier.verify(
+        &header(peer::HEADER_PEER),
+        &header(peer::HEADER_TIMESTAMP),
+        &header(peer::HEADER_NONCE),
+        &header(peer::HEADER_SIGNATURE),
+        request.method().as_str(),
+        request.path(),
+        &body,
+        service.now(),
+    );
+    if authenticated == Err(PeerError::Unauthenticated) {
+        // One answer for a bad signature, a stale clock, a replayed nonce and a wrong game alike.
+        return error_response(&GamesError::PeerUnauthenticated);
+    }
+    let report: AvailabilityBody = match serde_json::from_slice(&body) {
+        Ok(report) => report,
+        Err(error) => {
+            return error_response(&GamesError::Invalid(format!("the request body is not valid: {error}")))
+        }
+    };
+    respond(service.record_announced_availability(&id, &report.state))
 }
 
 /// The wallet session a request carries, if any. It travels in its own header because the reverse proxy

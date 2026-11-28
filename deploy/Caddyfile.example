@@ -44,6 +44,15 @@ api.example.com {
     # The games service (UltraGrid, Ultra Chess) answers everything else under /api/games. Enable only
     # after it has been installed from deploy/ultranet-games.service and docs/runbooks/games-service.md.
     # Add the Cloudflare rate limits from that runbook before opening it: the service has caps, not a login.
+    #
+    # `/api/games/*` matches every subpath including `/api/games/explore` and `/api/games/status`, so the
+    # public catalog (`/api/games/explore`, `/api/games/explore/{id}`) is routed here as well.
+    #
+    # CORS: if the site is served from this same host, none is needed and none is sent. If the site lives on
+    # another origin, set GAMES_CORS_ORIGINS in the service's environment to that one origin — do NOT add a
+    # blanket `header Access-Control-Allow-Origin` here, and never `*`. This service answers the preflight
+    # itself (`OPTIONS` → 204 with `GET, OPTIONS`), so OPTIONS must be proxied, which it is by default; do
+    # not add `@get method GET` to this handler or the preflight will 405.
     handle /api/games/* {
         request_body {
             max_size 16KB
@@ -62,6 +71,14 @@ api.example.com {
                 response_header_timeout 20s
             }
         }
+    }
+
+    # `/internal/*` must reach neither service from the internet. The Games service's signed availability
+    # route is loopback-only, and the Records Service's own internal routes are too. Without this handler
+    # the catch-all below would forward the path to the node, which is not what the comment above says
+    # happens — an explicit 404 is a decision, not an accident.
+    handle /internal/* {
+        respond 404
     }
 
     handle {

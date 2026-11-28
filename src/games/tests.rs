@@ -423,7 +423,19 @@ struct Options {
     clock: Option<Arc<AtomicU64>>,
     /// Require a wallet session on the routes that act for a player.
     require_player_auth: bool,
+    /// Give the service a probe master key, which also opens the availability route, and optionally a
+    /// resolver it uses instead of DNS so a test can point a probe at a local stub.
+    hosting: Option<HostingOption>,
 }
+
+/// What a test needs to turn owner-hosted availability on.
+struct HostingOption {
+    master: Vec<u8>,
+    /// `None` means the real resolver, which no test should depend on. A test that expects `healthy` must
+    /// supply one, because a probe with the production guard on may not reach a local stub.
+    resolve: Option<crate::games::hosting::Resolver>,
+}
+
 
 impl Default for Options {
     fn default() -> Options {
@@ -442,6 +454,7 @@ impl Default for Options {
             peer_secret: None,
             clock: None,
             require_player_auth: false,
+            hosting: None,
         }
     }
 }
@@ -492,7 +505,7 @@ fn harness(options: Options) -> Harness {
             .map(|secret| PeerVerifier::new(secret, "games").unwrap()),
         Arc::new(move || records_tick.load(Ordering::SeqCst)),
     ));
-    let service = Arc::new(GamesService::new(
+    let service = GamesService::new(
         GamesStore::open(Path::new(":memory:")).unwrap(),
         options.policy,
         config,
@@ -502,7 +515,27 @@ fn harness(options: Options) -> Harness {
         Some(options.games_anchorer.unwrap_or_else(|| anchorer.clone())),
         b"test-abuse-key".to_vec(),
         Arc::new(move || tick.load(Ordering::SeqCst)),
-    ));
+    );
+    let service = match options.hosting {
+        None => service,
+        Some(hosting) => {
+            // A local stub is only reachable with the production guard off, so any test that hands the
+            // prober a resolver gets the test policy; otherwise the shipped policy is used as configured.
+            let policy = match hosting.resolve.is_some() {
+                true => crate::games::hosting::ProbePolicy::for_local_tests(25),
+                false => crate::games::hosting::ProbePolicy::default(),
+            };
+            let mut prober = crate::games::hosting::Prober::new(policy, {
+                let tick = clock.clone();
+                Arc::new(move || tick.load(Ordering::SeqCst))
+            });
+            if let Some(resolve) = hosting.resolve {
+                prober = prober.with_resolver(resolve);
+            }
+            service.with_hosting(Arc::new(prober), Some(Arc::new(zeroize::Zeroizing::new(hosting.master))))
+        }
+    };
+    let service = Arc::new(service);
     Harness {
         service,
         records,
@@ -6607,6 +6640,320 @@ mod platform_catalog {
     }
 }
 
+/// The marketplace half of the catalog: where a game runs, what it may do with ULTRA, and whether it is
+/// offered. Every rule here is fail-closed, and each test names the condition that must refuse.
+mod catalog_marketplace {
+    use super::*;
+    use crate::games::catalog::{self, AuditRecord, CatalogGame};
+    use crate::games::service::AdminProof;
+
+    type Keys = QuantumKeyPair;
+
+    fn wallet() -> Keys {
+        QuantumKeyPair::generate()
+    }
+
+    /// Make `keys` the on-ledger owner of `chain`, which is the only authority the catalog recognises.
+    fn owner_of(h: &Harness, chain: u32) -> Keys {
+        let keys = wallet();
+        let address = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        h.chain.owners.lock().unwrap().insert(chain, address);
+        keys
+    }
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    /// A signer chooses one nonce and signs a digest that covers it, so the proof and the digest cannot
+    /// disagree. Building them in one place is what keeps these tests honest.
+    fn deployment_proof(
+        keys: &Keys,
+        chain: u32,
+        game_id: &str,
+        hosting: &str,
+        endpoint: Option<&str>,
+        category: &str,
+        token: &str,
+        timestamp: u64,
+    ) -> AdminProof {
+        let fresh = nonce();
+        let digest = catalog::config_digest(
+            "configure",
+            chain,
+            game_id,
+            hosting,
+            endpoint.unwrap_or(""),
+            category,
+            token,
+            "",
+            &fresh,
+            timestamp,
+        );
+        AdminProof { nonce: fresh, timestamp, public_key: hex::encode(&keys.public_key), signature: hex::encode(keys.sign(&digest)) }
+    }
+
+    fn publish_proof(keys: &Keys, chain: u32, game_id: &str, published: bool, timestamp: u64) -> AdminProof {
+        let fresh = nonce();
+        let digest = catalog::config_digest(
+            "publish",
+            chain,
+            game_id,
+            "",
+            "",
+            "",
+            "",
+            if published { "true" } else { "false" },
+            &fresh,
+            timestamp,
+        );
+        AdminProof { nonce: fresh, timestamp, public_key: hex::encode(&keys.public_key), signature: hex::encode(keys.sign(&digest)) }
+    }
+
+    fn status_proof(keys: &Keys, chain: u32, game_id: &str, status: &str, timestamp: u64) -> AdminProof {
+        let fresh = nonce();
+        let digest = catalog::admin_digest("status", chain, game_id, "", "", status, &fresh, timestamp);
+        AdminProof { nonce: fresh, timestamp, public_key: hex::encode(&keys.public_key), signature: hex::encode(keys.sign(&digest)) }
+    }
+
+    fn register_proof(keys: &Keys, chain: u32, name: &str, description: &str, timestamp: u64) -> AdminProof {
+        let fresh = nonce();
+        let digest = catalog::admin_digest("register", chain, "", name, description, "", &fresh, timestamp);
+        AdminProof { nonce: fresh, timestamp, public_key: hex::encode(&keys.public_key), signature: hex::encode(keys.sign(&digest)) }
+    }
+
+    async fn register(h: &Harness, keys: &Keys, chain: u32, name: &str, description: &str) -> CatalogGame {
+        let proof = register_proof(keys, chain, name, description, h.service.now());
+        h.service.catalog_register(chain, name, description, proof).await.unwrap()
+    }
+
+    async fn configure(
+        h: &Harness,
+        keys: &Keys,
+        game: &CatalogGame,
+        hosting: &str,
+        endpoint: Option<&str>,
+        category: &str,
+        token: &str,
+    ) -> Result<CatalogGame, GamesError> {
+        let proof = deployment_proof(keys, game.chain_id, &game.game_id, hosting, endpoint, category, token, h.service.now());
+        h.service.catalog_configure(&game.game_id, hosting, endpoint, category, token, proof).await
+    }
+
+    async fn publish(h: &Harness, keys: &Keys, game: &CatalogGame, published: bool) -> Result<CatalogGame, GamesError> {
+        let proof = publish_proof(keys, game.chain_id, &game.game_id, published, h.service.now());
+        h.service.catalog_set_published(&game.game_id, published, proof).await
+    }
+
+    /// Register, configure as a free UltraNet-hosted game, publish. The happy path, spelled out.
+    async fn offered_game(h: &Harness, keys: &Keys, chain: u32, name: &str, category: &str) -> CatalogGame {
+        let game = register(h, keys, chain, name, "").await;
+        configure(h, keys, &game, "ultranet_hosted", None, category, "none").await.unwrap();
+        publish(h, keys, &game, true).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_owner_offers_a_free_game_and_it_becomes_visible_to_players() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        let game = register(&h, &keys, 7, "Sky Racers", "Race a paper plane.").await;
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty(), "registering offers nothing");
+
+        let configured = configure(&h, &keys, &game, "ultranet_hosted", None, "racing", "none").await.unwrap();
+        assert_eq!((configured.category.as_str(), configured.hosting_model.as_str(), configured.token_model.as_str()), ("racing", "ultranet_hosted", "none"));
+        assert_eq!(configured.endpoint, None, "our own hosting takes no endpoint");
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty(), "configured is still not offered");
+
+        let published = publish(&h, &keys, &game, true).await.unwrap();
+        assert!(published.published_at.is_some(), "publication is what puts it in the catalog");
+        let listed = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].game_id.as_str(), listed[0].name.as_str(), listed[0].category.as_str()), (game.game_id.as_str(), "Sky Racers", "racing"));
+        assert!(!listed[0].results_verified, "record_only is not a verified scheme");
+        assert_eq!(h.service.catalog_published_game(&game.game_id).unwrap().game_id, game.game_id);
+
+        // Withdrawing is always allowed, and takes it out of the catalog immediately.
+        publish(&h, &keys, &game, false).await.unwrap();
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty());
+        assert!(matches!(h.service.catalog_published_game(&game.game_id), Err(GamesError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_offered_after_it_is_disabled_and_a_stranger_can_do_none_of_it() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        let game = offered_game(&h, &keys, 7, "Sky Racers", "racing").await;
+        let stranger = wallet();
+
+        assert!(matches!(configure(&h, &stranger, &game, "ultranet_hosted", None, "casual", "none").await, Err(GamesError::Forbidden(_))));
+        assert!(matches!(publish(&h, &stranger, &game, false).await, Err(GamesError::Forbidden(_))));
+        assert_eq!(h.service.catalog_game(&game.game_id).unwrap().category, "racing", "the stranger changed nothing");
+
+        let proof = status_proof(&keys, 7, &game.game_id, "disabled", h.service.now());
+        h.service.catalog_set_status(&game.game_id, "disabled", proof).await.unwrap();
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty(), "a disabled game stops being offered");
+        assert!(matches!(h.service.catalog_published_game(&game.game_id), Err(GamesError::NotFound(_))), "and its page is gone");
+    }
+
+    #[tokio::test]
+    async fn a_game_that_uses_ultra_is_withheld_until_its_results_are_verified() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        for (token, name) in [("entry", "Paid Entry"), ("reward", "Paid Wins"), ("entry_and_reward", "Tournament")] {
+            let game = register(&h, &keys, 7, name, "").await;
+            // Declaring the intent is allowed: it is a configuration, and configuration moves no money.
+            configure(&h, &keys, &game, "ultranet_hosted", None, "action", token).await.unwrap();
+            let refused = publish(&h, &keys, &game, true).await.expect_err("an unverified game must not be offered");
+            assert!(
+                refused.to_string().contains("verified result scheme"),
+                "{token} was refused for the wrong reason: {refused}"
+            );
+            assert_eq!(h.service.catalog_game(&game.game_id).unwrap().published_at, None, "nothing was published");
+        }
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty(), "no ULTRA game reached players");
+
+        // The same game without ULTRA utility is offered without issue, so the refusal is about the money.
+        let free = register(&h, &keys, 7, "Free Play", "").await;
+        configure(&h, &keys, &free, "ultranet_hosted", None, "casual", "none").await.unwrap();
+        publish(&h, &keys, &free, true).await.unwrap();
+        assert_eq!(h.service.catalog_published(None, None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_owner_hosted_game_needs_its_own_public_endpoint_and_nobody_else_can_repoint_it() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        let game = register(&h, &keys, 7, "Remote Arena", "").await;
+
+        assert!(matches!(configure(&h, &keys, &game, "owner_hosted", None, "action", "none").await, Err(GamesError::Invalid(_))), "no endpoint");
+        assert!(
+            matches!(configure(&h, &keys, &game, "owner_hosted", Some("https://localhost:3000"), "action", "none").await, Err(GamesError::Invalid(_))),
+            "an endpoint on our own network"
+        );
+        assert!(
+            matches!(configure(&h, &keys, &game, "owner_hosted", Some("http://games.example.com"), "action", "none").await, Err(GamesError::Invalid(_))),
+            "plain http"
+        );
+        let configured = configure(&h, &keys, &game, "owner_hosted", Some("https://games.example.com/play"), "action", "none").await.unwrap();
+        assert_eq!(configured.endpoint.as_deref(), Some("https://games.example.com/play"));
+        assert_eq!(publish(&h, &keys, &game, true).await.unwrap().published_at.is_some(), true);
+        assert_eq!(
+            h.service.catalog_published(None, None).unwrap()[0].endpoint.as_deref(),
+            Some("https://games.example.com/play"),
+            "players are sent to the registered endpoint and no other"
+        );
+
+        // Another owner cannot repoint a game that is not theirs.
+        let stranger = wallet();
+        assert!(matches!(
+            configure(&h, &stranger, &game, "owner_hosted", Some("https://evil.example.com"), "action", "none").await,
+            Err(GamesError::Forbidden(_))
+        ));
+        assert_eq!(h.service.catalog_game(&game.game_id).unwrap().endpoint.as_deref(), Some("https://games.example.com/play"));
+
+        // Moving to our hosting drops the endpoint rather than leaving a URL behind to be trusted later.
+        let hosted = configure(&h, &keys, &game, "ultranet_hosted", None, "action", "none").await.unwrap();
+        assert_eq!(hosted.endpoint, None);
+        assert!(matches!(
+            configure(&h, &keys, &game, "ultranet_hosted", Some("https://games.example.com"), "action", "none").await,
+            Err(GamesError::Invalid(_))
+        ), "our own hosting takes no endpoint");
+    }
+
+    #[tokio::test]
+    async fn a_published_game_cannot_be_configured_out_of_what_it_was_published_as() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        let game = offered_game(&h, &keys, 7, "Sky Racers", "racing").await;
+
+        // Taking on ULTRA utility would leave a live listing that could not have been published.
+        let refused = configure(&h, &keys, &game, "ultranet_hosted", None, "racing", "reward").await.expect_err("must be refused");
+        assert!(refused.to_string().contains("unpublish it first"), "{refused}");
+        let unchanged = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(unchanged.token_model, "none", "the refused change wrote nothing");
+        assert!(unchanged.published_at.is_some(), "and it is still published");
+        assert_eq!(h.service.catalog_published(None, None).unwrap().len(), 1);
+
+        // A change that keeps it publishable is fine.
+        let renamed_category = configure(&h, &keys, &game, "ultranet_hosted", None, "casual", "none").await.unwrap();
+        assert_eq!(renamed_category.category, "casual");
+        assert!(renamed_category.published_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn switching_hosting_model_does_not_change_how_results_are_judged() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        let game = offered_game(&h, &keys, 7, "Sky Racers", "racing").await;
+        let before = h.service.catalog_published_game(&game.game_id).unwrap();
+        assert!(!before.results_verified);
+        let offered_since = h.service.catalog_game(&game.game_id).unwrap().published_at;
+
+        // The same game moves to its owner's infrastructure. What judges its results must not change,
+        // because hosting is a location and verification is a promise.
+        let moved = configure(&h, &keys, &game, "owner_hosted", Some("https://games.example.com"), "racing", "none").await.unwrap();
+        assert_eq!(moved.validation_scheme, "record_only", "hosting is not verification");
+        assert_eq!(moved.published_at, offered_since, "and publication was not quietly renewed");
+        let after = h.service.catalog_published_game(&game.game_id).unwrap();
+        assert_eq!((after.results_verified, after.hosting_model.as_str()), (false, "owner_hosted"));
+    }
+
+    #[tokio::test]
+    async fn the_public_catalog_searches_and_filters_without_inventing_matches() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 7);
+        offered_game(&h, &keys, 7, "Sky Racers", "racing").await;
+        offered_game(&h, &keys, 7, "Grid Master", "puzzle").await;
+        offered_game(&h, &keys, 7, "Chess Prime", "board").await;
+        let all = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(all.len(), 3);
+
+        let search = |q: &str| h.service.catalog_published(None, Some(q)).unwrap();
+        assert_eq!(search("grid").len(), 1);
+        assert_eq!(search("GRID").len(), 1, "search is case-insensitive");
+        assert_eq!(search("racers").len(), 1, "and matches part of a name");
+        assert!(search("nothing here").is_empty(), "an unmatched search invents nothing");
+
+        let puzzle = h.service.catalog_published(Some("puzzle"), None).unwrap();
+        assert_eq!(puzzle.len(), 1);
+        assert_eq!(puzzle[0].name, "Grid Master");
+        assert_eq!(h.service.catalog_published(Some("puzzle"), Some("chess")).unwrap().len(), 0, "filters combine");
+        assert!(matches!(h.service.catalog_published(Some("nonsense"), None), Err(GamesError::Invalid(_))), "a category outside the set is refused");
+    }
+
+    #[test]
+    fn publication_hosting_and_utility_survive_a_restart() {
+        let path = std::env::temp_dir().join(format!("games-marketplace-restart-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let owner = "cd".repeat(32);
+        let id = "ab".repeat(16);
+        let audit = |digest: [u8; 32]| AuditRecord { actor: &owner, action: "configure", chain_owner: &owner, detail: "{}", digest };
+        {
+            let store = GamesStore::open(&path).unwrap();
+            store.catalog_register(&id, 7, "Persistent", "", 1_000, 20, &AuditRecord { actor: &owner, action: "register", chain_owner: &owner, detail: "{}", digest: [9; 32] }).unwrap();
+            store
+                .catalog_configure(&id, "owner_hosted", Some("https://games.example.com"), "action", "none", 1_001, &audit([1; 32]))
+                .unwrap();
+            store
+                .catalog_set_published(&id, true, 1_002, &AuditRecord { actor: &owner, action: "publish", chain_owner: &owner, detail: "{}", digest: [2; 32] })
+                .unwrap();
+        }
+        let reopened = GamesStore::open(&path).unwrap();
+        let game = reopened.catalog_game(&id).unwrap().expect("still there");
+        assert_eq!(
+            (game.hosting_model.as_str(), game.endpoint.as_deref(), game.category.as_str(), game.published_at),
+            ("owner_hosted", Some("https://games.example.com"), "action", Some(1_002))
+        );
+        // And it is offered after the restart, because the catalog query reads the same columns.
+        assert_eq!(reopened.catalog_published(None, None).unwrap().len(), 1);
+        assert_eq!(reopened.catalog_published(Some("action"), None).unwrap().len(), 1);
+        assert!(reopened.catalog_published(Some("puzzle"), None).unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 mod platform_catalog_http {
     use super::*;
     use crate::games::{api, catalog};
@@ -6706,6 +7053,311 @@ mod platform_catalog_http {
             assert_eq!(status, 404, "{uri}");
         }
         assert!(h.service.catalog_games(None).unwrap().is_empty());
+    }
+
+    /// A proof for the v2 (deployment/publish) digest, built the way a wallet would.
+    fn v2_proof(
+        keys: &QuantumKeyPair,
+        action: &str,
+        chain: u32,
+        game_id: &str,
+        hosting: &str,
+        endpoint: &str,
+        category: &str,
+        token: &str,
+        published: &str,
+        now: u64,
+    ) -> (String, String) {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        let nonce = hex::encode(fresh);
+        let digest = catalog::config_digest(action, chain, game_id, hosting, endpoint, category, token, published, &nonce, now);
+        (nonce, hex::encode(keys.sign(&digest)))
+    }
+
+    fn deployment_json(keys: &QuantumKeyPair, chain: u32, id: &str, hosting: &str, endpoint: Option<&str>, category: &str, token: &str, now: u64) -> Value {
+        let (nonce, signature) = v2_proof(keys, "configure", chain, id, hosting, endpoint.unwrap_or(""), category, token, "", now);
+        json!({
+            "nonce": nonce, "hosting_model": hosting, "endpoint": endpoint,
+            "category": category, "token_model": token,
+            "timestamp": now, "public_key": hex::encode(&keys.public_key), "signature": signature,
+        })
+    }
+
+    fn publish_json(keys: &QuantumKeyPair, chain: u32, id: &str, published: bool, now: u64) -> Value {
+        let flag = if published { "true" } else { "false" };
+        let (nonce, signature) = v2_proof(keys, "publish", chain, id, "", "", "", "", flag, now);
+        json!({ "nonce": nonce, "published": published, "timestamp": now, "public_key": hex::encode(&keys.public_key), "signature": signature })
+    }
+
+    #[actix_web::test]
+    async fn the_public_catalog_has_its_own_routes_and_shows_only_what_is_offered() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        let owner = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        h.chain.owners.lock().unwrap().insert(4, owner);
+        let now = h.service.now();
+
+        let mut register = body(&keys, "register", 4, "", "Skyline", "", now);
+        register["chain_id"] = json!(4);
+        register["name"] = json!("Skyline");
+        let (_, created) = call(&h, TestRequest::post().uri("/api/games/catalog").set_json(register)).await;
+        let id = created["game_id"].as_str().unwrap().to_string();
+
+        // Registered only: the public catalog is empty and the detail route does not know it.
+        let (status, empty) = call(&h, TestRequest::get().uri("/api/games/explore")).await;
+        assert_eq!((status, empty["games"].as_array().map(Vec::len)), (200, Some(0)));
+        assert_eq!(empty["economics"]["entry_payments_enabled"], json!(false), "the deployment says what it does");
+        assert_eq!(empty["economics"]["rewards_enabled"], json!(false));
+        let (status, _) = call(&h, TestRequest::get().uri(&format!("/api/games/explore/{id}"))).await;
+        assert_eq!(status, 404);
+
+        // Configure and publish over the new routes.
+        let deployment = deployment_json(&keys, 4, &id, "owner_hosted", Some("https://games.example.com"), "racing", "none", now);
+        let (status, configured) = call(&h, TestRequest::post().uri(&format!("/api/games/catalog/{id}/deployment")).set_json(deployment)).await;
+        assert_eq!((status, configured["endpoint"].as_str(), configured["category"].as_str()), (200, Some("https://games.example.com"), Some("racing")));
+        let published = publish_json(&keys, 4, &id, true, now);
+        let (status, offered) = call(&h, TestRequest::post().uri(&format!("/api/games/catalog/{id}/publish")).set_json(published)).await;
+        assert_eq!(status, 200, "{offered}");
+        assert!(offered["published_at"].as_u64().is_some());
+
+        let (status, listed) = call(&h, TestRequest::get().uri("/api/games/explore?category=racing")).await;
+        assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(1)));
+        let game = &listed["games"][0];
+        assert_eq!((game["name"].as_str(), game["hosting_model"].as_str()), (Some("Skyline"), Some("owner_hosted")));
+        assert_eq!(game["results_verified"], json!(false));
+        assert!(game.get("created_by").is_none(), "the public view carries no registrant address");
+        let (status, one) = call(&h, TestRequest::get().uri(&format!("/api/games/explore/{id}"))).await;
+        assert_eq!((status, one["game"]["game_id"].as_str()), (200, Some(id.as_str())));
+        assert_eq!(one["economics"]["rewards_enabled"], json!(false), "the detail view carries the same flags");
+
+        // A second registered game stays invisible until it is published on purpose.
+        let mut second = body(&keys, "register", 4, "", "Backstage", "", now);
+        second["chain_id"] = json!(4);
+        second["name"] = json!("Backstage");
+        call(&h, TestRequest::post().uri("/api/games/catalog").set_json(second)).await;
+        let (_, listed) = call(&h, TestRequest::get().uri("/api/games/explore")).await;
+        assert_eq!(listed["games"].as_array().map(Vec::len), Some(1), "registering does not publish");
+    }
+
+    /// The browser boundary, against the real routes: what an allowlisted origin may read, what it may not,
+    /// and that every field the storefront renders is on the wire.
+    #[actix_web::test]
+    async fn the_public_catalog_is_readable_from_the_allowlist_and_carries_every_field_the_page_uses() {
+        const ACAO: &str = "access-control-allow-origin";
+        const SITE: &str = "https://site.example";
+
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(4, QuantumKeyPair::address_from_public_key(&keys.public_key));
+        let now = h.service.now();
+        let mut register = body(&keys, "register", 4, "", "Skyline", "", now);
+        register["chain_id"] = json!(4);
+        register["name"] = json!("Skyline");
+        let (_, created) = call(&h, TestRequest::post().uri("/api/games/catalog").set_json(register)).await;
+        let id = created["game_id"].as_str().unwrap().to_string();
+        let deployment = deployment_json(&keys, 4, &id, "owner_hosted", Some("https://games.example.com"), "racing", "none", now);
+        call(&h, TestRequest::post().uri(&format!("/api/games/catalog/{id}/deployment")).set_json(deployment)).await;
+        let (status, _) = call(
+            &h,
+            TestRequest::post().uri(&format!("/api/games/catalog/{id}/publish")).set_json(publish_json(&keys, 4, &id, true, now)),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::from(h.service.clone()))
+                .app_data(web::Data::new(crate::games::cors::AllowList::new(vec![SITE.to_string()])))
+                .configure(api::configure_routes),
+        )
+        .await;
+
+        // 1. The listing, read by the allowlisted origin.
+        let response = call_service(
+            &app,
+            TestRequest::get().uri("/api/games/explore").insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        assert!(response.headers().get("Access-Control-Allow-Credentials").is_none(), "never credentialed");
+        assert!(response.headers().get("Vary").is_some(), "a cached response must vary by origin");
+        let listed: Value = read_body_json(response).await;
+        assert_eq!(listed["success"], json!(true));
+        assert_eq!(listed["economics"]["entry_payments_enabled"], json!(false));
+        assert_eq!(listed["economics"]["rewards_enabled"], json!(false));
+        let game = &listed["games"][0];
+        // Every field `normalizeGame` reads. A missing key here is a silently dropped game on the page.
+        for field in [
+            "game_id",
+            "chain_id",
+            "name",
+            "description",
+            "category",
+            "hosting_model",
+            "endpoint",
+            "token_model",
+            "results_verified",
+            "published_at",
+            "endpoint_status",
+            "endpoint_checked_at",
+            "endpoint_source",
+        ] {
+            assert!(game.get(field).is_some(), "the public game must carry {field}");
+        }
+        assert_eq!((game["game_id"].as_str(), game["name"].as_str()), (Some(id.as_str()), Some("Skyline")));
+        assert_eq!(game["hosting_model"], json!("owner_hosted"));
+        assert_eq!(game["endpoint"], json!("https://games.example.com"));
+        assert_eq!(game["endpoint_status"], json!("unknown"), "registered is not proven answering");
+        assert_eq!(game["published_at"].as_u64(), Some(now));
+        // Nothing that identifies or authorizes the owner travels to a browser.
+        for secret in ["created_by", "validation_scheme", "policy", "policy_reference", "reason"] {
+            assert!(game.get(secret).is_none(), "the public view must not carry {secret}");
+        }
+
+        // 2. The detail route, and the same flags beside it.
+        let response = call_service(
+            &app,
+            TestRequest::get().uri(&format!("/api/games/explore/{id}")).insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        let one: Value = read_body_json(response).await;
+        assert_eq!(one["game"]["game_id"].as_str(), Some(id.as_str()));
+        assert_eq!(one["economics"]["rewards_enabled"], json!(false));
+
+        // 3. An origin that is not on the list reads nothing from a browser: no header, so the page cannot
+        //    see the body even though the server answered it.
+        for origin in ["https://evil.example", "null"] {
+            let response = call_service(
+                &app,
+                TestRequest::get().uri("/api/games/explore").insert_header(("Origin", origin)).to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            assert!(response.headers().get(ACAO).is_none(), "{origin} must not be readable");
+        }
+
+        // 4. Preflight: allowed origin, read method → the narrow policy; anything else → 403 with no header.
+        let preflight = |origin: &str, method: &str| {
+            TestRequest::default()
+                .method(actix_web::http::Method::OPTIONS)
+                .uri("/api/games/explore")
+                .insert_header(("Origin", origin.to_string()))
+                .insert_header(("Access-Control-Request-Method", method.to_string()))
+                .to_request()
+        };
+        let response = call_service(&app, preflight(SITE, "GET")).await;
+        assert_eq!(response.status(), 204);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        assert_eq!(
+            response.headers().get("access-control-allow-methods").unwrap().to_str().unwrap(),
+            "GET, OPTIONS"
+        );
+        assert_eq!(
+            response.headers().get("access-control-allow-headers").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        assert!(response.headers().get("Access-Control-Allow-Credentials").is_none());
+        for (origin, method) in [(SITE, "POST"), ("https://evil.example", "GET")] {
+            let response = call_service(&app, preflight(origin, method)).await;
+            assert_eq!(response.status(), 403, "{origin} asking for {method}");
+            assert!(response.headers().get(ACAO).is_none());
+        }
+        // The wallet and result routes answer no preflight at all: posting is not a cross-origin capability.
+        let response = call_service(
+            &app,
+            TestRequest::default()
+                .method(actix_web::http::Method::OPTIONS)
+                .uri("/api/games/withdraw")
+                .insert_header(("Origin", SITE))
+                .insert_header(("Access-Control-Request-Method", "POST"))
+                .to_request(),
+        )
+        .await;
+        assert!(response.headers().get(ACAO).is_none());
+
+        // 5. A withdrawal is visible as a withdrawal, not as an unreachable service: the 404 is decorated.
+        let (status, _) = call(
+            &h,
+            TestRequest::post().uri(&format!("/api/games/catalog/{id}/publish")).set_json(publish_json(&keys, 4, &id, false, now + 1)),
+        )
+        .await;
+        assert_eq!(status, 200, "unpublishing is allowed");
+        let response = call_service(
+            &app,
+            TestRequest::get().uri("/api/games/explore").insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        let listed: Value = read_body_json(response).await;
+        assert_eq!(listed["games"].as_array().map(Vec::len), Some(0), "a withdrawn game disappears");
+        let response = call_service(
+            &app,
+            TestRequest::get().uri(&format!("/api/games/explore/{id}")).insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE, "the page can tell 404 from unreachable");
+        let gone: Value = read_body_json(response).await;
+        assert_eq!((gone["success"].as_bool(), gone["code"].as_str()), (Some(false), Some("not_found")));
+
+        // 6. An id that never existed answers the same way, and says nothing about what might.
+        let response = call_service(
+            &app,
+            TestRequest::get()
+                .uri("/api/games/explore/00000000000000000000000000000000")
+                .insert_header(("Origin", SITE))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+    }
+
+    #[actix_web::test]
+    async fn the_new_routes_refuse_a_borrowed_proof_a_wrong_body_and_an_unverified_ultra_game() {
+        let h = harness(Options::default());
+        let owner_keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(4, QuantumKeyPair::address_from_public_key(&owner_keys.public_key));
+        let now = h.service.now();
+        let mut register = body(&owner_keys, "register", 4, "", "Skyline", "", now);
+        register["chain_id"] = json!(4);
+        register["name"] = json!("Skyline");
+        let (_, created) = call(&h, TestRequest::post().uri("/api/games/catalog").set_json(register)).await;
+        let id = created["game_id"].as_str().unwrap().to_string();
+        let uri = format!("/api/games/catalog/{id}/deployment");
+
+        // No proof at all is a malformed request, not an accepted one.
+        let (status, _) = call(&h, TestRequest::post().uri(&uri).set_json(json!({"hosting_model": "ultranet_hosted", "category": "casual", "token_model": "none"}))).await;
+        assert_eq!(status, 400);
+        // An unknown field is refused rather than ignored, so a client cannot believe it set something.
+        let mut with_extra = deployment_json(&owner_keys, 4, &id, "ultranet_hosted", None, "casual", "none", now);
+        with_extra["surprise"] = json!(1);
+        let (status, refused) = call(&h, TestRequest::post().uri(&uri).set_json(with_extra)).await;
+        assert_eq!((status, refused["code"].as_str()), (400, Some("invalid_request")));
+        // A signature by a wallet that does not own the chain.
+        let stranger = QuantumKeyPair::generate();
+        let borrowed = deployment_json(&stranger, 4, &id, "ultranet_hosted", None, "casual", "none", now);
+        let (status, refused) = call(&h, TestRequest::post().uri(&uri).set_json(borrowed)).await;
+        assert_eq!((status, refused["code"].as_str()), (403, Some("forbidden")));
+
+        // A well-formed request is accepted, but an ULTRA game still cannot be published.
+        let declared = deployment_json(&owner_keys, 4, &id, "ultranet_hosted", None, "casual", "reward", now);
+        let (status, _) = call(&h, TestRequest::post().uri(&uri).set_json(declared)).await;
+        assert_eq!(status, 200);
+        let publish_uri = format!("/api/games/catalog/{id}/publish");
+        let (status, refused) = call(&h, TestRequest::post().uri(&publish_uri).set_json(publish_json(&owner_keys, 4, &id, true, now))).await;
+        assert_eq!(status, 400, "{refused}");
+        assert!(refused["message"].as_str().unwrap().contains("verified result scheme"), "{refused}");
+        let (status, not_offered) = call(&h, TestRequest::get().uri(&format!("/api/games/explore/{id}"))).await;
+        assert_eq!((status, not_offered["code"].as_str()), (404, Some("not_found")), "and it is not offered");
     }
 }
 
@@ -7741,5 +8393,417 @@ mod shipped_grid_verifier {
             <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(crate::games::adapters::GRID_VERIFIER)),
             "the pin is the SHA3-256 of the bytes in the repository, recomputed, not copied from a note"
         );
+    }
+}
+
+/// Owner-hosted availability: the signed report route, the probe pass, and what the catalog says afterwards.
+///
+/// Two things are deliberately exercised end to end here rather than mocked: the HMAC report over a real
+/// router (so the header names, the canonical string and the replay window are the shipped ones), and a
+/// probe against real local sockets (so a timeout is a timeout, not a stub's opinion).
+mod owner_hosted_availability {
+    use super::*;
+    use crate::games::{
+        api,
+        catalog::AuditRecord,
+        hosting::{self, EndpointStatus, Resolver},
+        peer,
+        service::GamesError,
+        store::GamesStore,
+    };
+    use actix_web::{
+        test::{call_service, init_service, read_body_json, TestRequest},
+        web, App,
+    };
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    const MASTER: &[u8] = b"a-master-probe-key-longer-than-32-bytes";
+    const OTHER_MASTER: &[u8] = b"a-different-master-key-over-32-bytes-long";
+
+    /// Insert a game with its deployment (and optionally its publication) directly, so a test about
+    /// availability is not also a test of owner signatures — that is covered by the catalog tests.
+    fn game_in(store: &GamesStore, hosting_model: &str, endpoint: Option<&str>, published: bool) -> String {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let game_id = format!("{:032x}", 0x5eed_0000u64 + u64::from(seq));
+        let actor = "ab".repeat(32);
+        // Disjoint digest bytes per game, so the UNIQUE constraint on the audit table is not what fails.
+        let digest = |seed: u8| {
+            let mut digest = [seed; 32];
+            digest[0] = seq as u8;
+            digest[1] = (seq >> 8) as u8;
+            digest[2] = seed;
+            digest
+        };
+        let record = |action: &'static str, seed: u8| AuditRecord {
+            actor: &actor,
+            action,
+            chain_owner: &actor,
+            detail: "{}",
+            digest: digest(seed),
+        };
+        store
+            .catalog_register(&game_id, 7, "Probe Me", "", 1_000, 20, &record("register", 1))
+            .unwrap();
+        store
+            .catalog_configure(&game_id, hosting_model, endpoint, "action", "none", 1_001, &record("configure", 2))
+            .unwrap();
+        if published {
+            store.catalog_set_published(&game_id, true, 1_002, &record("publish", 3)).unwrap();
+        }
+        game_id
+    }
+
+    fn hosting_harness(resolve: Option<Resolver>) -> Harness {
+        harness(Options {
+            hosting: Some(HostingOption { master: MASTER.to_vec(), resolve }),
+            ..Options::default()
+        })
+    }
+
+    /// A resolver that answers every name with one address, so no test depends on DNS.
+    fn resolve_to(address: std::net::SocketAddr) -> Resolver {
+        Arc::new(move |_host: String, _port: u16| Box::pin(async move { Ok(vec![address]) }))
+    }
+
+    /// Two names, two addresses.
+    fn resolve_names(
+        first: (&'static str, std::net::SocketAddr),
+        second: (&'static str, std::net::SocketAddr),
+    ) -> Resolver {
+        Arc::new(move |host: String, _port: u16| {
+            let target = if host == first.0 { first.1 } else if host == second.0 { second.1 } else { second.1 };
+            Box::pin(async move { Ok(vec![target]) })
+        })
+    }
+
+    // --- a local stub server ---------------------------------------------------------------------
+
+    /// What the stub does when a connection arrives.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Ack,
+        /// Accept the connection and never answer, so the probe's own timeout is what ends it.
+        Stall,
+    }
+
+    /// A hand-written HTTP/1.1 responder. Written out so the stall case is exact and no framework decides
+    /// when a connection "counts" as accepted.
+    async fn stub(answer: Answer) -> (std::net::SocketAddr, Arc<AtomicU32>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let mut reader = BufReader::new(stream.split().0);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) => return,
+                            Ok(_) if line == "\r\n" => break,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    match answer {
+                        Answer::Ack => {
+                            let body = br#"{"available":true}"#;
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.flush().await;
+                        }
+                        Answer::Stall => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    }
+                });
+            }
+        });
+        (address, hits)
+    }
+
+    // --- what the catalog says -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_registered_endpoint_reads_unknown_until_something_actually_asks() {
+        let h = harness(Options::default());
+        let id = game_in(h.service.store(), "owner_hosted", Some("https://games.example.com/health"), true);
+
+        let game = h.service.catalog_game(&id).unwrap();
+        assert_eq!(game.endpoint_status, EndpointStatus::Unknown, "a registered url is not a healthy one");
+        assert_eq!((game.endpoint_checked_at, game.endpoint_source, game.endpoint_detail), (None, None, None));
+
+        // And the public view says the same, because a page must not offer a link as if it worked.
+        let public = h.service.catalog_published_game(&id).unwrap();
+        assert_eq!(public.endpoint_status, EndpointStatus::Unknown);
+        assert_eq!((public.endpoint_checked_at, public.endpoint_source), (None, None));
+        // The status is part of the public payload, not only of the owner's view.
+        let listed = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(listed[0].endpoint_status, EndpointStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_probe_pass_asks_every_owner_hosted_endpoint_and_publishes_nothing() {
+        let (healthy_at, healthy_hits) = stub(Answer::Ack).await;
+        let (stalled_at, _) = stub(Answer::Stall).await;
+        let h = hosting_harness(Some(resolve_names(
+            ("healthy.example", healthy_at),
+            ("stalled.example", stalled_at),
+        )));
+        // The endpoint names the stub's port, because reqwest matches a DNS override on host *and* port:
+        // an endpoint on the wrong port would fall through to real DNS, which no test may depend on.
+        let healthy = game_in(
+            h.service.store(),
+            "owner_hosted",
+            Some(&format!("http://healthy.example:{}/health", healthy_at.port())),
+            false,
+        );
+        let stalled = game_in(
+            h.service.store(),
+            "owner_hosted",
+            Some(&format!("http://stalled.example:{}/health", stalled_at.port())),
+            false,
+        );
+
+        let (_stop, cancelled) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let probed = h.service.probe_owner_hosted_once(&cancelled).await.unwrap();
+        assert_eq!(probed, 2, "both owner-hosted games were asked");
+        assert!(started.elapsed() < Duration::from_secs(10), "a pass is bounded: {:?}", started.elapsed());
+
+        let healthy_game = h.service.catalog_game(&healthy).unwrap();
+        assert_eq!(healthy_game.endpoint_status, EndpointStatus::Healthy);
+        assert_eq!(healthy_game.endpoint_source.as_deref(), Some("probe"));
+        assert_eq!(healthy_game.endpoint_checked_at, Some(h.service.now()));
+        assert_eq!(healthy_hits.load(AtomicOrdering::SeqCst), 1, "one probe, one request");
+
+        // The one that never answered is a timeout, and the pass still finished: a dead endpoint cannot
+        // hold up the catalog or the other games in the pass.
+        let stalled_game = h.service.catalog_game(&stalled).unwrap();
+        assert_eq!(stalled_game.endpoint_status, EndpointStatus::Timeout);
+        assert_eq!(stalled_game.endpoint_source.as_deref(), Some("probe"));
+
+        // Probing is not publishing: neither game is in the catalog because of it.
+        assert!((healthy_game.published_at.is_none() && stalled_game.published_at.is_none()));
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_probe_pass_does_nothing_at_all_when_hosting_is_off() {
+        let h = harness(Options::default());
+        let id = game_in(h.service.store(), "owner_hosted", Some("https://games.example.com/health"), false);
+        let (_stop, cancelled) = watch::channel(false);
+        assert_eq!(h.service.probe_owner_hosted_once(&cancelled).await.unwrap(), 0);
+        assert_eq!(h.service.catalog_game(&id).unwrap().endpoint_status, EndpointStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_report_from_the_owner_is_recorded_as_theirs_and_the_next_probe_overwrites_it() {
+        let (stalled_at, _) = stub(Answer::Stall).await;
+        let h = hosting_harness(Some(resolve_to(stalled_at)));
+        let endpoint = format!("http://stalled.example:{}/health", stalled_at.port());
+        let id = game_in(h.service.store(), "owner_hosted", Some(&endpoint), true);
+
+        let view = h.service.record_announced_availability(&id, "available").unwrap();
+        assert_eq!(view.endpoint_status, EndpointStatus::Healthy);
+        assert_eq!(view.endpoint_source.as_deref(), Some("announcement"), "the owner's word is labelled as theirs");
+        assert_eq!(view.endpoint_checked_at, Some(h.service.now()));
+        // A player sees it too, and sees where it came from.
+        let public = h.service.catalog_published_game(&id).unwrap();
+        assert_eq!((public.endpoint_status, public.endpoint_source.as_deref()), (EndpointStatus::Healthy, Some("announcement")));
+
+        // Only two states exist for a report: an owner may not assert a verdict only the platform can make.
+        assert!(matches!(h.service.record_announced_availability(&id, "timeout"), Err(GamesError::Invalid(_))));
+        assert!(matches!(h.service.record_announced_availability(&id, "healthy"), Err(GamesError::Invalid(_))));
+        assert_eq!(h.service.catalog_game(&id).unwrap().endpoint_status, EndpointStatus::Healthy);
+
+        // The platform's own observation wins on the next pass, because it is the one nobody can assert.
+        let (_stop, cancelled) = watch::channel(false);
+        h.service.probe_owner_hosted_once(&cancelled).await.unwrap();
+        let after = h.service.catalog_game(&id).unwrap();
+        assert_eq!((after.endpoint_status, after.endpoint_source.as_deref()), (EndpointStatus::Timeout, Some("probe")));
+    }
+
+    #[tokio::test]
+    async fn only_an_owner_hosted_game_can_be_reported_on() {
+        let h = hosting_harness(None);
+        let ours = game_in(h.service.store(), "ultranet_hosted", None, true);
+        assert!(matches!(h.service.record_announced_availability(&ours, "available"), Err(GamesError::NotFound(_))));
+        assert!(h.service.announcement_verifier(&ours).is_none(), "no endpoint, no route, no verifier");
+        assert!(h.service.announcement_verifier(&"ff".repeat(16)).is_none(), "an unknown game has no route");
+
+        // Without a master key there is no route at all: the platform cannot prove it is the caller, so it
+        // does not accept the reverse either.
+        let plain = harness(Options::default());
+        let hosted = game_in(plain.service.store(), "owner_hosted", Some("https://games.example.com/health"), false);
+        assert!(plain.service.announcement_verifier(&hosted).is_none());
+    }
+
+    // --- the signed route, over a real router -----------------------------------------------------
+
+    const PATH: &str = "/internal/v1/game";
+
+    fn report_path(game_id: &str) -> String {
+        format!("{PATH}/{game_id}/availability")
+    }
+
+    /// A fully signed report. The nonce and timestamp are explicit so a test can replay one exactly.
+    fn signed_report(key: &[u8], game_id: &str, peer_id: &str, body: &str, nonce: &str, timestamp: u64) -> TestRequest {
+        let path = report_path(game_id);
+        let signature = peer::sign(
+            key,
+            peer_id,
+            "POST",
+            &path,
+            timestamp,
+            nonce,
+            body.as_bytes(),
+        );
+        TestRequest::post()
+            .uri(&path)
+            .insert_header((peer::HEADER_PEER, peer_id.to_string()))
+            .insert_header((peer::HEADER_TIMESTAMP, timestamp.to_string()))
+            .insert_header((peer::HEADER_NONCE, nonce.to_string()))
+            .insert_header((peer::HEADER_SIGNATURE, signature))
+            .set_payload(body.to_string())
+    }
+
+    fn key_for(game_id: &str) -> Vec<u8> {
+        hosting::probe_key(MASTER, game_id).to_vec()
+    }
+
+    async fn send(h: &Harness, request: TestRequest) -> (u16, Value) {
+        let app = init_service(
+            App::new().app_data(web::Data::from(h.service.clone())).configure(api::configure_routes),
+        )
+        .await;
+        let response = call_service(&app, request.to_request()).await;
+        let status = response.status().as_u16();
+        (status, read_body_json(response).await)
+    }
+
+    /// A fresh nonce per request. Reusing one is a replay, and the route is right to refuse it — a test
+    /// that reused a nonce would be testing the replay window by accident instead of on purpose.
+    fn nonce() -> String {
+        static SEQ: AtomicU32 = AtomicU32::new(1);
+        format!("{:032x}", SEQ.fetch_add(1, AtomicOrdering::SeqCst))
+    }
+
+    #[actix_web::test]
+    async fn the_route_accepts_only_a_fresh_report_signed_with_that_games_own_key() {
+        let h = hosting_harness(None);
+        let id = game_in(h.service.store(), "owner_hosted", Some("https://games.example.com/health"), true);
+        let key = key_for(&id);
+        let now = h.service.now();
+        let good = r#"{"state":"available"}"#;
+
+        // No headers at all.
+        let (status, body) = send(&h, TestRequest::post().uri(&report_path(&id)).set_payload(good)).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("peer_unauthenticated")));
+        assert_eq!(h.service.catalog_game(&id).unwrap().endpoint_status, EndpointStatus::Unknown, "nothing was written");
+
+        // A wrong key is not a different answer from a missing one.
+        let (status, _) = send(&h, signed_report(OTHER_MASTER, &id, &id, good, &nonce(), now)).await;
+        assert_eq!(status, 401);
+
+        // A report from outside the window is refused, in both directions.
+        let (status, _) = send(&h, signed_report(&key, &id, &id, good, &nonce(), now - 120)).await;
+        assert_eq!(status, 401, "a stale report is not a report");
+        let (status, _) = send(&h, signed_report(&key, &id, &id, good, &nonce(), now + 120)).await;
+        assert_eq!(status, 401);
+
+        // A signature over one body does not authenticate another.
+        let signed_nonce = hex::encode([9u8; 16]);
+        let mut tampered = signed_report(&key, &id, &id, good, &signed_nonce, now);
+        tampered = tampered.set_payload(r#"{"state":"unavailable"}"#.to_string());
+        let (status, _) = send(&h, tampered).await;
+        assert_eq!(status, 401, "the body is covered by the signature");
+
+        // The genuine article.
+        let nonce = hex::encode([11u8; 16]);
+        let (status, body) = send(&h, signed_report(&key, &id, &id, good, &nonce, now)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!((body["endpoint_status"].as_str(), body["endpoint_source"].as_str()), (Some("healthy"), Some("announcement")));
+
+        // And exactly once: the identical request again is a replay.
+        let (status, _) = send(&h, signed_report(&key, &id, &id, good, &nonce, now)).await;
+        assert_eq!(status, 401, "a captured report cannot be replayed");
+
+        // The catalog now says what the owner said, and says it was them.
+        let public = h.service.catalog_published_game(&id).unwrap();
+        assert_eq!((public.endpoint_status, public.endpoint_source.as_deref()), (EndpointStatus::Healthy, Some("announcement")));
+    }
+
+    #[actix_web::test]
+    async fn one_owner_cannot_report_on_another_owners_game() {
+        let h = hosting_harness(None);
+        let mine = game_in(h.service.store(), "owner_hosted", Some("https://mine.example/health"), true);
+        let theirs = game_in(h.service.store(), "owner_hosted", Some("https://theirs.example/health"), true);
+        let now = h.service.now();
+
+        // A's key, B's path: the path is part of the canonical string and the key is A's, so this cannot
+        // verify as B. The peer id is the game id, so claiming to be B does not help either.
+        for claimed_peer in [mine.as_str(), theirs.as_str()] {
+            let (status, _) = send(
+                &h,
+                signed_report(&key_for(&mine), &theirs, claimed_peer, r#"{"state":"available"}"#, &nonce(), now),
+            )
+            .await;
+            assert_eq!(status, 401, "one game's key must not speak for another ({claimed_peer})");
+        }
+        // Nothing was written to the other owner's game.
+        assert_eq!(h.service.catalog_game(&theirs).unwrap().endpoint_status, EndpointStatus::Unknown);
+        assert_eq!(h.service.catalog_game(&theirs).unwrap().endpoint_source, None);
+        // And the key really does work for its own game, so the refusal above was about identity.
+        let (status, _) = send(&h, signed_report(&key_for(&mine), &mine, &mine, r#"{"state":"available"}"#, &nonce(), now)).await;
+        assert_eq!(status, 200);
+    }
+
+    #[actix_web::test]
+    async fn the_route_refuses_a_malformed_report_a_body_that_is_too_large_and_an_unknown_game() {
+        let h = hosting_harness(None);
+        let id = game_in(h.service.store(), "owner_hosted", Some("https://games.example.com/health"), true);
+        let key = key_for(&id);
+        let now = h.service.now();
+
+        // Signed, so the signature verifies, and the body is still not a report: that is the caller's bug
+        // and it is told so plainly, after authentication.
+        let (status, body) = send(&h, signed_report(&key, &id, &id, r#"{"state":"up"}"#, &nonce(), now)).await;
+        assert_eq!((status, body["code"].as_str()), (400, Some("invalid_request")));
+        let (status, _) = send(&h, signed_report(&key, &id, &id, "not json at all", &nonce(), now)).await;
+        assert_eq!(status, 400);
+        // An unexpected field is refused rather than ignored, so a caller cannot smuggle one past the parser.
+        let (status, _) = send(&h, signed_report(&key, &id, &id, r#"{"state":"available","publish":true}"#, &nonce(), now)).await;
+        assert_eq!(status, 400);
+
+        // Oversized bodies are refused before the body is read into anything.
+        let huge = format!(r#"{{"state":"{}"}}"#, "a".repeat(2_000));
+        let (status, _) = send(&h, signed_report(&key, &id, &id, &huge, &nonce(), now)).await;
+        assert_eq!(status, 400);
+
+        // A game that does not exist, and a game that has no endpoint to report on: the same answer, so the
+        // route cannot be used to enumerate the catalog.
+        let unknown = "ee".repeat(16);
+        assert_eq!(send(&h, signed_report(&key_for(&unknown), &unknown, &unknown, r#"{"state":"available"}"#, &nonce(), now)).await.0, 404);
+        let ours = game_in(h.service.store(), "ultranet_hosted", None, false);
+        assert_eq!(send(&h, signed_report(&key_for(&ours), &ours, &ours, r#"{"state":"available"}"#, &nonce(), now)).await.0, 404);
+        // And with no master key the route does not exist at all, anywhere.
+        let plain = harness(Options::default());
+        let id = game_in(plain.service.store(), "owner_hosted", Some("https://games.example.com/health"), false);
+        let (status, body) = send(&plain, signed_report(&key_for(&id), &id, &id, r#"{"state":"available"}"#, &nonce(), plain.service.now())).await;
+        assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
     }
 }

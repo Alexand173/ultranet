@@ -16,8 +16,11 @@ use thiserror::Error;
 
 /// The schema this build writes. 1 was the games and payouts tables; 2 adds the game registry; 3 adds the
 /// durable accounting of peer anchors (`peer_usage.rs`); 4 adds the registry's anchor attempts
-/// (`registry_anchor.rs`), so the registry day is anchored under the same fail-closed rules.
-const SCHEMA_VERSION: i64 = 8;
+/// (`registry_anchor.rs`), so the registry day is anchored under the same fail-closed rules; 5 adds wallet
+/// sign-in; 6 adds the AppChain-bound game catalog; 7 the reward pools; 8 their payouts; 9 adds hosting
+/// model, endpoint, category, ULTRA utility and publication to a catalog game; 10 adds what the platform has
+/// observed about an owner-hosted endpoint (see `hosting.rs`).
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1144,7 +1147,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 7] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 9] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1152,6 +1155,8 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (6, upgrade_to_catalog),
         (7, upgrade_to_pools),
         (8, upgrade_to_pool_payouts),
+        (9, upgrade_to_catalog_config),
+        (10, upgrade_to_catalog_hosting),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1288,10 +1293,36 @@ fn upgrade_to_pool_payouts(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, super::pool_payouts::POOL_PAYOUTS_SCHEMA, 8)
 }
 
+/// Schema 8 to 9, likewise: plainly 8 or plainly 9, never in between. Adds columns to the catalog only.
+///
+/// A closure rather than a batch, because adding a column cannot be written idempotently in SQLite's own
+/// dialect — `ALTER TABLE … ADD COLUMN` has no `IF NOT EXISTS` — and every step here is expected to be safe
+/// to replay against a database whose marker is older than its contents.
+fn upgrade_to_catalog_config(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 9, super::catalog::upgrade_catalog_config)
+}
+
+/// Schema 9 to 10, likewise: plainly 9 or plainly 10. Adds the endpoint-observation columns and the index a
+/// probe pass orders by. A database from before this build reads every existing game as `unknown`, which is
+/// the truth: nothing has asked its endpoint yet.
+fn upgrade_to_catalog_hosting(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 10, super::catalog::upgrade_catalog_hosting)
+}
+
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {
+    upgrade_step_with(connection, to_version, |connection| {
+        connection.execute_batch(schema).map_err(StoreError::from)
+    })
+}
+
+fn upgrade_step_with(
+    connection: &Connection,
+    to_version: i64,
+    apply: impl Fn(&Connection) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     connection.execute_batch("BEGIN IMMEDIATE;")?;
     let result = (|| -> Result<(), StoreError> {
-        connection.execute_batch(schema)?;
+        apply(connection)?;
         connection.execute(
             "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
             params![to_version.to_string()],

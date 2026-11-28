@@ -34,6 +34,7 @@ use UltraNet::{
         api,
         chain::HttpChain,
         config::GamesConfig,
+        hosting::Prober,
         rules::format_units,
         service::{system_clock, GamesService},
         store::GamesStore,
@@ -163,7 +164,7 @@ fn build_service(config: &GamesConfig) -> Result<Arc<GamesService>, String> {
             )?) as Arc<dyn Anchorer>)
         }
     };
-    Ok(Arc::new(GamesService::new(
+    let service = GamesService::new(
         store,
         config.policy.clone(),
         config.service.clone(),
@@ -173,7 +174,31 @@ fn build_service(config: &GamesConfig) -> Result<Arc<GamesService>, String> {
         anchorer,
         abuse_key.to_vec(),
         system_clock(),
-    )))
+    );
+    // Owner-hosted availability. The prober is optional by configuration, and the master key is optional
+    // even when the prober runs: without it the platform still asks, but cannot prove that it did, and an
+    // owner's own report is refused rather than trusted on a header anyone could send.
+    if !config.hosting_enabled {
+        tracing::warn!(
+            "GAMES_PROBE_ENABLED is off: owner-hosted endpoints keep the last status they were given, and \
+             /internal/v1/game/{{id}}/availability does not exist"
+        );
+        return Ok(Arc::new(service));
+    }
+    let probe_key = {
+        let path = config.credential_path(&config.probe_key_credential);
+        if path.exists() {
+            Some(Arc::new(read_secret(&path, UltraNet::games::peer::MIN_SECRET_BYTES)?))
+        } else {
+            tracing::warn!(
+                credential = %config.probe_key_credential,
+                "no probe master key: owner-hosted probes are unsigned, and /internal/v1/game/{{id}}/availability does not exist"
+            );
+            None
+        }
+    };
+    let prober = Arc::new(Prober::new(config.service.hosting.clone(), system_clock()));
+    Ok(Arc::new(service.with_hosting(prober, probe_key)))
 }
 
 /// Refuse to start on a chain the ledger does not know. A definite "not registered" stops at once; a node
@@ -212,10 +237,21 @@ async fn serve() -> Result<(), String> {
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = tokio::spawn(service.clone().run_worker(shutdown_rx.clone()));
-    tracing::info!(bind = %config.bind, "ultranet-games listening");
+    if config.cors_origins.is_empty() {
+        tracing::info!(
+            bind = %config.bind,
+            "ultranet-games listening; no cross-origin reader is allowed (same-origin deployment)"
+        );
+    } else {
+        tracing::info!(
+            bind = %config.bind,
+            origins = %config.cors_origins.join(", "),
+            "ultranet-games listening; the public catalog is readable from these origins, and only these"
+        );
+    }
 
     let result = tokio::select! {
-        result = api::run_server(service, config.bind, shutdown_rx) => result.map_err(|e| e.to_string()),
+        result = api::run_server(service, config.bind, config.cors_origins.clone(), shutdown_rx) => result.map_err(|e| e.to_string()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = UltraNet::platform::terminate() => Ok(()),
     };
@@ -261,6 +297,14 @@ fn check_config() -> Result<(), String> {
     println!(
         "Anchored games:    {}",
         config.service.anchor_games.join(", ")
+    );
+    println!(
+        "Cross-origin read: {}",
+        if config.cors_origins.is_empty() {
+            "nobody (same-origin deployment)".to_string()
+        } else {
+            config.cors_origins.join(", ")
+        }
     );
 
     // Credentials are checked for presence and shape, never printed.

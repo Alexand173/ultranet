@@ -42,13 +42,14 @@ share a key with either.
 | Policy | `/etc/ultranet-games/games.env` | `root:ultranet-games`, `0640`; policy and endpoints only, **no secrets** |
 | Secrets | `/etc/ultranet-games/secrets/*.cred` | systemd encrypted credentials |
 | Database | `/var/lib/ultranet-games/games.db` | `0700` directory; WAL mode |
-| Backups | `/var/backups/ultranet-games/` | encrypted, away from the signer credentials |
+| Backups | `/var/backups/ultranet-games/` | GPG-encrypted and kept away from the signer credentials; see `games-service-deployment.md` §12 for the encryption step |
 
 | Credential | What it is | Made with |
 |---|---|---|
 | `games-payout-signer.json` | the **payout wallet's** key: pays players. Its own key | `ultranet-faucet keygen --output …` |
 | `games-abuse.key` | 32+ random bytes keying the privacy digests of client addresses | `openssl rand -base64 48` |
 | `games-records-peer.key` | the secret shared with the Records Service (the same bytes as its `records-peer-games.key`) | `head -c 48 /dev/urandom \| base64 \| tr -d '\n'` |
+| `games-probe-master.key` | the master every owner-hosted game's availability key is derived from (HMAC only; no per-game secret is stored) | `head -c 48 /dev/urandom \| base64 \| tr -d '\n'` |
 
 **Three keys, three jobs, never mixed:** the payout wallet pays players (this service); the owner key anchors
 chains (the Records Service); the faucet key funds newcomers. A compromise of one must not be a compromise of the others, so each is its
@@ -158,8 +159,52 @@ login**, so put these limits at the edge (the Records Service's own limits are i
 | `/api/games/withdraw` | POST | 6 / minute |
 | `/api/games/wallet/*`, `/api/games/payouts/*`, `/api/games/status`, `/api/games/grid/day`, `/api/games/days/*` | GET | 120 / minute |
 
-The Caddyfile edit in this repository was **not machine-validated** (Caddy is not installed where it was
-written): run `caddy validate` on the host before reloading.
+Both files were validated with `caddy validate --adapter caddyfile` (Caddy 2.8.4) on 2026-11-28, and the
+compiled route order was read out of `caddy adapt`. Run the same validation on the host before reloading:
+the installed Caddy version is what decides how the site block is read.
+
+### 3.1 The website and cross-origin reads
+
+The catalog page (`/games`) is a browser client, so how it reaches `/api/games/explore` decides whether it
+works at all. **Prefer the same-origin arrangement**, which needs no CORS and no second origin:
+
+* the site is served at `https://ultranetwork.cc` (or `dashboard.…`);
+* the proxy also publishes `/api/games/*` there, beside the site;
+* `website/.env.example`'s `NEXT_PUBLIC_API_BASE_URL` points at that origin;
+* `GAMES_CORS_ORIGINS` stays **unset**.
+
+If the API stays on its own host (`https://api.ultranetwork.cc`) while the site is on another, the browser
+is making a cross-origin request and the service must be told which origin may read it:
+
+```sh
+# /etc/ultranet-games/games.env — the site's origin exactly, no path, no trailing slash
+GAMES_CORS_ORIGINS=https://ultranetwork.cc
+```
+
+What that grants, and what it does not:
+
+| | Cross-origin readable |
+|---|---|
+| `GET /api/games/status`, `GET /api/games/explore`, `GET /api/games/explore/{id}` | yes, from a listed origin |
+| preflight (`OPTIONS`) for those three, `GET` only | yes — `204` with `GET, OPTIONS` and `Accept` |
+| `/api/games/catalog*` (owner view), wallet, withdraw, results, `/internal/*` | **no** — those handlers never add the header |
+
+Deliberate limits: a wildcard is refused at startup, credentials are never allowed (there is no cookie
+session to carry — money only ever moves to the address credited), and `null` (a sandboxed frame) never
+matches. An origin that is not listed still gets a `200`/`404` body from the server, but the browser will
+not hand it to the page, which is the same thing as far as a site is concerned.
+
+Check it from the host once the route is live; a same-origin deployment must show nothing for the first
+request and the allowlisted origin for the second:
+
+```sh
+curl -si https://api.example.com/api/games/explore | grep -i access-control   # expect no output
+curl -si -H 'Origin: https://ultranetwork.cc' https://api.example.com/api/games/explore | grep -i access-control
+# access-control-allow-origin: https://ultranetwork.cc
+curl -si -X OPTIONS -H 'Origin: https://ultranetwork.cc' \
+  -H 'Access-Control-Request-Method: GET' https://api.example.com/api/games/explore | head -1
+# HTTP/2 204
+```
 
 ---
 
@@ -308,7 +353,8 @@ refused until the handover in [`games-go-live-checklist.md`](./games-go-live-che
 refusal here is the authorisation working, not a fault to work around.
 `close-day --game grid --date <yesterday>` does it by hand, but it
 loads the full configuration and the credentials the unit holds, so it is not a plain-shell command —
-`status`, `audit`, `payouts` and `backup` are the four that only open the database. `close-day` is safe to
+`status`, `audit`, `payouts`, `backup`, `disable`, `enable` and `payout-resolve` are the seven that only
+open the database. `close-day` is safe to
 repeat: a day closes once, and the ledger is checked before anything is submitted, by this service and again by
 the Records Service, so an anchor is never paid for twice. If the Records Service is down the command says so
 in `last error` and nothing is lost: run it again when it is back.

@@ -1,0 +1,151 @@
+# Public LIVE release gates — open gaming platform
+
+Status as of 2026-11-28, on branch `feat/games-marketplace` (built on `main` at `f9ff4ba`), after the
+owner-hosted availability protocol (`docs/GAMES_MARKETPLACE_CONTRACT.md`).
+
+**Public LIVE is not ready. 12 of the 27 gates are met, 7 are partial and 8 are blocked.** The owner-hosted
+model is now real — the platform probes those endpoints and accepts a signed report — but nothing can be
+earned on either hosting model yet, Android reads none of it, and the Chess referee does not exist.
+No production system was touched, no token flow was enabled, nothing was pushed or deployed.
+
+Legend: **MET** = implemented and covered by a test named below. **PARTIAL** = some of it exists, with the
+missing part named. **BLOCKED** = not built.
+
+## Platform gates
+
+| # | Gate | Status | Evidence / what is missing |
+|---|---|---|---|
+| 1 | UltraNet-hosted game model implemented and verified | **BLOCKED** | The catalog can *describe* an `ultranet_hosted` game (schema, validation, publication rules). There is no deployment runtime: no build publication, version pinning, isolation, resource limits or rollback. |
+| 2 | Owner-hosted game model implemented and verified | **MET** | Registration, endpoint validation, owner-only repointing, plus the full protocol: a signed probe (`hosting.rs`), a signed availability report at `POST /internal/v1/game/{id}/availability`, the 60-second window and nonce cache from `peer.rs`, bounded timeouts and retries, SSRF refusal, and `endpoint_status` on the public payload. Tests: `a_probe_pass_asks_every_owner_hosted_endpoint_and_publishes_nothing`, `the_route_accepts_only_a_fresh_report_signed_with_that_games_own_key`, `one_owner_cannot_report_on_another_owners_game`, `a_private_or_loopback_destination_is_refused_before_any_connection`, `an_error_status_is_unavailable_and_a_redirect_is_invalid`, plus 12 more in `games::hosting`. **Caveat, stated rather than hidden:** no live third-party https endpoint was contacted from this workstation (the probe is exercised against real local sockets), and the report route is loopback-only because the reverse proxy routes only `/api/games/*` to this service — exposing it publicly is a production-configuration decision. |
+| 3 | External developer registration documented and tested | **MET** | The contract is documented (`docs/GAMES_MARKETPLACE.md`) and served at `/games/developers`; the owner-side client is `ultranet-game-dev catalog-register / deploy / publish`, which signs the v1 registration digest and the v2 configure/publish digests locally and sends only a public key and signature. Five tests in the binary pin those digests to the service's own verifier, and the whole flow was rehearsed over HTTP against a locally running service (register → deploy → publish → catalog → withdraw). Procedure: `docs/runbooks/first-game-registration.md`. Missing: a management UI; Android does not expose the commands. |
+| 4 | Unified Games API works with both hosting models | **MET** | Both models share `catalog.rs`, the same routes and the same public view: `the_public_catalog_has_its_own_routes_and_shows_only_what_is_offered`, `an_owner_hosted_game_needs_its_own_public_endpoint_and_nobody_else_can_repoint_it`. |
+| 5 | Android supports both hosting models | **BLOCKED** | `android-app` is unchanged; its Games screen reads neither `/api/games/explore` nor the catalog. |
+| 6 | Web supports both hosting models | **MET** | `/games` and `/games/[gameId]` render hosting, endpoint, launch and ULTRA state from the API: `normalizeGame` tests, `npm run build`, `npm run a11y` (0 violations on `/games`, `/games/developers` and the detail route). The detail route's a11y coverage is real: the scanner reads the catalog for a published id, and when it cannot it scans the route's not-found state and says so. |
+| 7 | ULTRA entry-payment architecture implemented and tested (non-production) | **BLOCKED** | No charge, escrow, refund or duplicate-charge path exists. Only the declaration (`token_model = entry`) and its publication block. |
+| 8 | ULTRA reward architecture implemented and tested | **PARTIAL** | Pool funding, reserve, payout and settlement exist and are tested at service level (`reward_pools`), but have **no HTTP route and no production caller**; a catalog game cannot be paid. |
+| 9 | Combined entry + reward model tested | **BLOCKED** | Depends on 7. The combined model can be declared and is refused at publication. |
+| 10 | Payment and reward security independently verified | **BLOCKED** | No external review. |
+| 11 | UltraGrid migration and deterministic verification complete | **PARTIAL** | The verifier module is shipped and pinned (`shipped_grid_verifier`); the play path still verifies in native Rust, and the public-reference-solution weakness is unchanged. |
+| 12 | Ultra Chess migration and deterministic referee complete | **BLOCKED** | No referee: legality, turn order, full history and terminal results are not validated deterministically. |
+| 13 | Existing AppChain, wallet, Records and other functionality preserved | **MET** | Full library suite green (see below); no Records file touched; AppChain fees, ownership and IDs untouched; the schema step is additive, and an older binary refuses a newer database rather than misreading it — so a rollback needs the matching database. |
+| 14 | Required CI checks and regression tests pass | **MET (locally)** | `cargo test --lib -- --test-threads=1` green, **682 passed, 0 failed, 1 ignored (770.24 s)** — 37 more than the 645 baseline, none removed; the `games::` subset alone is **500 passed, 0 failed (32.24 s)**; `ultranet-game-dev` **5 passed**; website `tsc` 0, `eslint` 0, `vitest` **175/175**, `next build` exit 0, `a11y` 0 violations on `/games`, `/games/developers` and the detail route. Not yet exercised by CI on a branch. |
+| 15 | No unresolved critical security or correctness issue remains | **BLOCKED** | The missing liveness check of the previous revision now exists, and the probe's attack surface is covered by tests. Still open: no Android client (gate 5), no Chess referee (gate 12), no playback or results ingestion for a third-party codebase, and no independent security review (gate 10). |
+
+## Website gates
+
+| # | Gate | Status | Evidence |
+|---|---|---|---|
+| 1 | Dedicated Games page reachable from main navigation | **MET** | `/games`, `GAMES` in `Navbar.tsx`; nav measured at 1280/1366/1536/1920 px with zero row overflow and nothing clipped. |
+| 2 | Catalog connected to the real universal Games API | **PARTIAL** | The client is real and reads `GET /api/games/explore` and `/{game_id}` over HTTPS through `NEXT_PUBLIC_API_BASE_URL`, with no mock data anywhere in the page. **The deployed origin does not answer those routes**: on 2026-11-28 `GET https://api.ultranetwork.cc/api/games/explore` and `/api/games/explore/{id}` both returned **HTTP 404**; the host has no `ultranet-games` unit, `/opt/ultranet-games` is empty, nothing listens on 8095, and the reverse proxy has no `/api/games/*` handler, so `/api/*` falls through to the node. Blocked on that deployment, not on the storefront. `src/lib/games.ts` reads `GET /api/games/explore` and `/{game_id}`; no mock data anywhere in the page. The storefront (hero, featured rail, four shelves, catalog grid) renders only fields from that response — there is no play count, rating, price or review anywhere in the system, so none is shown. **"Popular" is deliberately absent**: ranking games by popularity would need a public activity metric the API does not expose, and inventing one is excluded by the brief. It is replaced by four field-derived shelves (Recently added, Verified results, Owner-hosted, Free to play) and a stated featured rule ("one newest per genre, then newest remaining"). |
+| 3 | Search, categories and game details work | **MET** | `filterGames` / `normalizeGame` unit tests; category chips and search are live controls. |
+| 4 | Both hosting models supported | **MET** | Per-model copy, endpoint and launch handling in `GameDetail`; the storefront shelves filter on `hosting_model` and every card states where the game runs. |
+| 5 | Game launch works for approved games | **PARTIAL** | Owner-hosted: opens the registered https endpoint with `rel="noopener noreferrer nofollow"`, **and the button is withheld** when the last observation is `unavailable`, `timeout` or `invalid_response`, with the reason and the check time shown instead (verified in the browser against a mocked timeout: zero launch links, note rendered). UltraNet-hosted: no launch, because no runtime exists — the page says so instead of offering a button that fails. |
+| 6 | ULTRA entry and reward information displayed correctly | **MET** | Wording is derived from the API's `economics` flags; `tokenLabel` tests prove a declared model is never shown as enabled. |
+| 7 | Developer Portal entry and game-management flows work | **PARTIAL** | `/games/developers` documents the contract, digest and refusals. No management UI: the signing client is a CLI (`ultranet-game-dev catalog-register / deploy / publish`, gate 3) and the portal does not call it, nor does Android. |
+| 8 | Owner authorization and publication controls tested | **MET** | `nothing_is_offered_after_it_is_disabled_and_a_stranger_can_do_none_of_it`, `a_published_game_cannot_be_configured_out_of_what_it_was_published_as`, `the_new_routes_refuse_a_borrowed_proof_a_wrong_body_and_an_unverified_ultra_game`. |
+| 9 | Website and Android use the same game identities and catalog | **BLOCKED** | True by construction (one catalog, one API), but Android reads none of it, so the claim cannot be tested. |
+| 10 | Responsive mobile and desktop behaviour tested | **PARTIAL** | Measured at 1440 and 390 px: no horizontal overflow (`documentElement.scrollWidth` 1440/1440 and 375/390), card grids fluid via `auto-fill`, toolbar stacks, genre row wraps, filter panel bounded to 75vh. A real device pass is still outstanding. |
+| 11 | Security and error handling verified | **PARTIAL** | Endpoint validation (13 refusal cases), owner authorization, probe SSRF refusal (every private/loopback/link-local/metadata/mapped form), no redirect, no proxy, DNS pinning, replay rejection, stale-timestamp rejection, cross-game key rejection and fail-closed error states are all tested; `endpointStatusLabel` tests prove an unrecognised status is never shown as healthy. Not independently reviewed. |
+| 12 | No static mock data presented as real published games | **MET** | Empty catalog renders an explicit empty state; a failed read renders "Catalog unavailable", lists nothing and offers a retry. Verified in the browser against the **live** origin on 2026-11-28: the page issued `GET https://api.ultranetwork.cc/api/games/explore`, received 404, and rendered the unavailable state; Retry re-issued the same request. The populated states were verified by intercepting the API in the browser only, never by shipping fixture rows. The a11y scanner resolves a detail route from the real catalog and, when there is none, reports the fallback to the not-found state explicitly instead of passing silently. |
+
+## What this branch actually adds
+
+- `src/games/hosting.rs`: the per-game derived key, the signed probe, the destination guard and the
+  `EndpointStatus` vocabulary.
+- `src/games/catalog.rs`: hosting model, endpoint validation, category, token model, publication, public
+  view, v2 digest, idempotent schema steps 9 and 10, `catalog_probe_targets` and
+  `catalog_record_endpoint_status`.
+- `src/games/service.rs`: `authorize_digest`, `catalog_configure`, `catalog_set_published`,
+  `catalog_published`, `catalog_published_game`.
+- `src/games/api.rs`: `POST …/deployment`, `POST …/publish`, `GET /api/games/explore`,
+  `GET /api/games/explore/{id}`, the `economics` flags, and `POST /internal/v1/game/{id}/availability`.
+- `src/games/service.rs`: the probe pass in the worker, the per-game verifier cache, the announcement
+  recording, and `AvailabilityView`.
+- `src/bin/ultranet-game-dev.rs`: `probe-key`, which prints a game's derived key for its owner. The value it
+  prints matches an independent Python `hmac.new(master, b"UltraNet/game-probe/v1\n" + id, "sha3_256")`.
+- `docs/GAMES_MARKETPLACE_CONTRACT.md`: the wire contract — headers, canonical string, states, reason
+  codes, timeouts and what is still not built.
+- `website`: `lib/games*.ts` (discovery model: collections, filters, featured rule, cover seed),
+  `components/games/*` (storefront with hero, featured rail, shelves, filter panel; `GameCover` — a
+  deterministic SVG cover per game id and genre, because the catalog carries no artwork file),
+  `app/games/{page,[gameId],developers}`, nav entry, a11y route list.
+- `website/src/lib/links.ts`: `GAMES_API_BASE_URL`, the catalog's origin — `NEXT_PUBLIC_API_BASE_URL`
+  unless `NEXT_PUBLIC_GAMES_API_BASE_URL` overrides it, so no deployment can point the catalog at a second
+  value by accident.
+- `website/scripts/a11y-scan.mjs`: `/games/:gameId` is resolved against the real catalog before the run
+  (`--game-id`, `--api-base-url`), and an unreadable or empty catalog is reported as a fallback scan of the
+  not-found state rather than a silent pass.
+- Tests: 3 catalog unit, 8 marketplace service, 2 catalog HTTP, 8 owner-hosted availability (service and
+  HTTP), 17 probe unit, 1 schema-10 migration, 24 website unit. Rust 645 → 671; website 156 → 169.
+
+### The proxy, machine-checked — 2026-11-28
+
+`deploy/caddy/api.ultranetwork.cc.games.example` is the exact production-shaped site block and
+`deploy/Caddyfile.example` was corrected in one respect: `/internal/*` had no handler, so the catch-all
+would have forwarded it to the node — it now answers `404` at the edge. Both files pass
+`caddy validate --adapter caddyfile` (Caddy 2.8.4), and `caddy adapt` shows the compiled order
+`@records → /api/games/* → /internal/* 404 → node catch-all`.
+
+A live Caddy instance on 127.0.0.1:8443, in front of the real games service on 8095 and stub stand-ins for
+the node (18081) and Records (18096), was then exercised with real requests:
+
+| Request | Result |
+|---|---|
+| `GET /api/games/status`, `/explore`, `/explore/{id}` | `200`, `200`, `404` — from the games service |
+| `OPTIONS /api/games/explore` with the allowlisted origin | `204` with `Access-Control-Allow-Origin` — OPTIONS is proxied |
+| `GET /api/records`, `/api/games/g/abc123`, `/api/apps` | the Records stand-in — `/api/games/g/*` still wins over `/api/games/*` |
+| `GET /api/stats`, `/api/appchain/ledger/1`, `/api/gamesfoo` | the node stand-in — no broad rule captures unrelated paths |
+| `GET`/`POST /internal/v1/game/{id}/availability` | `404` at the edge; neither stand-in logged a single `/internal` request |
+
+### The owner flow, rehearsed over HTTP — 2026-11-28
+
+With a throwaway key and a **fake ledger** reporting that key as owner of chains #1 and #3 (local database,
+discarded afterwards), `ultranet-game-dev` drove the whole catalog lifecycle through a running service:
+`catalog-register` → `deploy` (owner-hosted, https endpoint, racing, `token none`) → `publish` → one game in
+the public catalog with `endpoint_status: unknown` → `publish --withdraw` → catalog empty and detail `404`,
+with the record retained. A different key was refused `403 only the current owner of AppChain #1 may do
+that`, and a tampered body `401 proof_invalid`. The storefront then rendered that one game (hero, shelves,
+detail with "Not checked yet" and a launch link) with 0 axe violations.
+
+This is rehearsal, not production: no production ledger, key, database or service was touched.
+
+## What must happen before LIVE
+
+1. The Android catalog client — gates 5 and 9.
+2. An adapter-approval route plus a results route that calls `reserve_reward`, so gate 8 becomes reachable
+   and publication of an ULTRA game becomes possible at all — gates 7, 8, 9.
+3. A results path for a third-party codebase, so an owner-hosted game can do more than prove it is up.
+4. A production decision on exposing `POST /internal/v1/game/{id}/availability` through the reverse proxy
+   (today it is loopback-only), or an operator-run relay.
+5. The Chess referee — gate 12.
+6. Independent security review — gate 10.
+
+Until then the catalog is honest by construction: only free games can be published, and no page claims a
+payment or a reward is live.
+
+## Local service verification — 2026-11-28
+
+The service itself has now been run for real, on this workstation, against a throwaway database and
+throwaway credentials, reading the production node's **public ledger read-only** to confirm its chains
+(#1 and #3 both answered `200`). Nothing was installed or started on a production host, no transaction was
+signed or sent, and both games were configured record-only (`GAMES_GRID_PAYS=false`, `GAMES_CHESS_PAYS=false`).
+
+| Evidence | Result |
+|---|---|
+| `ultranet-games check-config` | valid; bind `127.0.0.1:8095`, both games RECORD ONLY, owner key not held, wildcard allowlist refused with exit 1 |
+| startup | `listening … origins=http://localhost:3000`, 24 workers, on 8095 |
+| `GET /api/games/status` | `200`, `accepting`/`paying`, both game rules, `withdraw_min_units: 100` |
+| `GET /api/games/explore` | `200`, `{"games":[],"economics":{…false}}` — the catalog is honest, nothing invented |
+| `GET /api/games/explore/{unknown}` and `{malformed}` | `404 {"code":"not_found","message":"no such game"}` — identical, so an id cannot be probed |
+| `OPTIONS /api/games/explore` (allowlisted origin) | `204`, `GET, OPTIONS`, `Accept`, `max-age 600`, no credentials |
+| `OPTIONS` asking for `POST`, or from an unlisted origin | `403`, no `Access-Control-Allow-Origin` |
+| graceful shutdown | `SIGINT → accept thread stopped → workers shut down`, in order |
+| storefront against it (no interception) | `200` + empty state, `404` + "no such game", malformed id handled with **no request**, service stopped → unavailable with retry, service back → recovered without a reload |
+
+What this does **not** prove: a populated catalog over a socket. Registering a game requires an AppChain
+owner's signature, and no owner key was used. Populated responses are covered by the in-process HTTP tests
+above, which run the real handlers against a fake chain rather than against production data.
+
+The one remaining deployment dependency is unchanged and is *not* code: the service is not installed on
+the host, so `/api/games/*` still reaches the node and answers `404`. See `docs/GAMES_MARKETPLACE.md` §4
+for the three things a deployment must do, and `deploy/Caddyfile.example` for the route.

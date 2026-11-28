@@ -38,6 +38,7 @@
 //! refuses a newer database rather than misreading it, so the way back is the backup taken before the
 //! upgrade; no existing table is altered.
 
+use super::hosting::EndpointStatus;
 use super::store::{to_i64, to_u64, GamesStore, StoreError};
 use crate::QuantumKeyPair;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -47,15 +48,37 @@ use sha3::{Digest, Sha3_256};
 pub const ACTION_REGISTER: &str = "register";
 pub const ACTION_UPDATE: &str = "update";
 pub const ACTION_STATUS: &str = "status";
+/// Where the game runs and what it may do with ULTRA. Signed under the v2 digest (see `config_digest`).
+pub const ACTION_CONFIGURE: &str = "configure";
+/// Make a game discoverable, or stop offering it. Signed under the v2 digest.
+pub const ACTION_PUBLISH: &str = "publish";
 pub const STATUS_ACTIVE: &str = "active";
 pub const STATUS_DISABLED: &str = "disabled";
 /// The only validation scheme a newly registered game may have until verified schemes exist.
 pub const SCHEME_RECORD_ONLY: &str = "record_only";
+/// A scheme whose results are judged by an approved deterministic module. Only these may use ULTRA.
+pub const SCHEME_VERIFIED_ADAPTER: &str = "verified_adapter";
+
+/// Two hosting models, and both are first class. `ultranet_hosted` runs on infrastructure we operate;
+/// `owner_hosted` runs wherever its owner chooses and is reached through the endpoint they registered.
+pub const HOSTING_ULTRANET: &str = "ultranet_hosted";
+pub const HOSTING_OWNER: &str = "owner_hosted";
+
+/// What a game may do with ULTRA. A declaration of intent only: this build moves no money for any of
+/// them, and publication refuses anything but `none` until a verified scheme exists (see `publish_ready`).
+pub const TOKEN_NONE: &str = "none";
+pub const TOKEN_ENTRY: &str = "entry";
+pub const TOKEN_REWARD: &str = "reward";
+pub const TOKEN_ENTRY_AND_REWARD: &str = "entry_and_reward";
+
+/// A closed set of genres. Free text would make filtering meaningless and invite markup into the catalog.
+pub const CATEGORIES: [&str; 9] = ["action", "puzzle", "board", "strategy", "sports", "racing", "card", "casual", "other"];
 
 /// A proof older or newer than this, against the server's clock, is refused.
 pub const PROOF_WINDOW_SECONDS: u64 = 300;
 pub const NAME_MAX_CHARS: usize = 64;
 pub const DESCRIPTION_MAX_CHARS: usize = 280;
+pub const ENDPOINT_MAX_CHARS: usize = 300;
 /// A hex public key or signature longer than this is refused before any decoding.
 const MAX_HEX_CHARS: usize = 16_384;
 
@@ -87,6 +110,73 @@ CREATE TABLE platform_game_audit (
 );
 CREATE INDEX platform_game_audit_by_game ON platform_game_audit (game_id, seq);
 ";
+
+/// Schema 8 to 9: the columns a marketplace needs. Additive only — existing rows keep working, and a
+/// registered game that never publishes is exactly as it was before.
+///
+/// `published_at` is the whole difference between "registered" and "offered to players". It is a column
+/// rather than a fifth status because status answers "may this game operate?" while publication answers
+/// "is it in the catalog?" — a game can legitimately be active but unpublished while its owner finishes
+/// configuring it, and disabled while still listed so players can see why it is unavailable.
+///
+/// **Idempotent, like every step before it.** SQLite has no `ADD COLUMN IF NOT EXISTS`, so each column is
+/// added only when `PRAGMA table_info` does not already list it. The migration tests simulate an older
+/// database by migrating fully and then dropping the later tables or resetting the marker; a step that
+/// blindly re-added a column would fail that reopen, and would also fail a restore whose marker was older
+/// than its columns. This is checked rather than assumed.
+pub(super) fn upgrade_catalog_config(connection: &rusqlite::Connection) -> Result<(), super::store::StoreError> {
+    let columns: [(&str, &str); 5] = [
+        ("hosting_model", "TEXT NOT NULL DEFAULT 'ultranet_hosted'"),
+        ("endpoint_url", "TEXT"),
+        ("category", "TEXT NOT NULL DEFAULT 'other'"),
+        ("token_model", "TEXT NOT NULL DEFAULT 'none'"),
+        ("published_at", "INTEGER"),
+    ];
+    add_missing_columns(connection, "platform_games", &columns)?;
+    connection.execute_batch("CREATE INDEX IF NOT EXISTS platform_games_published ON platform_games (published_at, chain_id);")?;
+    Ok(())
+}
+
+/// Schema 9 to 10: what the platform has observed about an owner-hosted endpoint.
+///
+/// Additive, and `unknown` is the default on purpose: a game configured before this build existed has a
+/// registered endpoint nobody has contacted, and it must read as unknown rather than as healthy. Row-level
+/// status is not an audit event — it is written by the prober and by the owner's own signed report, not by
+/// a signature, and one row per probe per game would bury the actions an owner actually took.
+pub(super) fn upgrade_catalog_hosting(connection: &rusqlite::Connection) -> Result<(), super::store::StoreError> {
+    let columns: [(&str, &str); 4] = [
+        ("endpoint_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("endpoint_checked_at", "INTEGER"),
+        ("endpoint_source", "TEXT"),
+        ("endpoint_detail", "TEXT"),
+    ];
+    add_missing_columns(connection, "platform_games", &columns)?;
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS platform_games_probe_order ON platform_games (hosting_model, endpoint_checked_at);",
+    )?;
+    Ok(())
+}
+
+/// SQLite has no `ADD COLUMN IF NOT EXISTS`, so every step here adds a column only when `PRAGMA table_info`
+/// does not already list it. Replaying a step must be a no-op, because a restore whose marker is older than
+/// its columns is a supported state.
+fn add_missing_columns(
+    connection: &rusqlite::Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), super::store::StoreError> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(statement);
+    for (name, declaration) in columns {
+        if !existing.iter().any(|column| column == name) {
+            connection.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {declaration};"))?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
@@ -126,7 +216,189 @@ pub struct CatalogGame {
     pub created_by: String,
     pub created_at: u64,
     pub updated_at: u64,
+    /// `ultranet_hosted` or `owner_hosted`.
+    pub hosting_model: String,
+    /// The owner's registered entry point, for an owner-hosted game. Public: it is where players go.
+    pub endpoint: Option<String>,
+    pub category: String,
+    /// Declared ULTRA utility. A statement of intent, not an enabled payment rail.
+    pub token_model: String,
+    /// When the owner offered it to players. `None` means registered but not in the catalog.
+    pub published_at: Option<u64>,
+    /// What the platform last saw when it asked the endpoint, or `unknown` if it never has. A registered
+    /// URL is not evidence that anything answers there, which is why this starts at `unknown` and not
+    /// `healthy`.
+    pub endpoint_status: EndpointStatus,
+    /// When that observation was made. `None` only while `endpoint_status` is `unknown`.
+    pub endpoint_checked_at: Option<u64>,
+    /// `probe` when the platform asked, `announcement` when the game's own server reported.
+    pub endpoint_source: Option<String>,
+    /// A short reason code for a non-healthy status. Owner-facing: an operator needs to know whether the
+    /// name did not resolve or the server refused the connection, and neither is in the status alone.
+    pub endpoint_detail: Option<String>,
 }
+
+/// What a player may see about a published game. Deliberately narrower than `CatalogGame`: no
+/// registrant, no adapter reference, no policy reference. A catalog page needs none of them, and an
+/// internal identifier in a public payload is a leak waiting to matter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PublicGame {
+    pub game_id: String,
+    pub chain_id: u32,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub hosting_model: String,
+    pub endpoint: Option<String>,
+    pub token_model: String,
+    /// True only when an approved deterministic module judges this game's results.
+    pub results_verified: bool,
+    pub published_at: u64,
+    /// Whether the owner's server is answering right now: `unknown`, `healthy`, `unavailable`, `timeout`
+    /// or `invalid_response`. Carried so a page can say the truth instead of offering a dead link: a
+    /// registered endpoint is not a working one.
+    pub endpoint_status: EndpointStatus,
+    /// When that was last observed, and by whom (`probe` or `announcement`).
+    pub endpoint_checked_at: Option<u64>,
+    pub endpoint_source: Option<String>,
+}
+
+impl CatalogGame {
+    /// Why this game may not be offered to players yet, or `None` when it may.
+    ///
+    /// The last condition is the one that matters for money: a game that declares any ULTRA utility at
+    /// all must already have a verified result scheme. Since a verified scheme requires an approved
+    /// deterministic module, and nothing can be approved until that path is exercised, this refuses to
+    /// put a reward-paying game in front of players on the strength of its owner's word alone.
+    pub fn publish_blocker(&self) -> Option<String> {
+        if self.status != STATUS_ACTIVE {
+            return Some("the game is disabled".to_string());
+        }
+        if self.hosting_model == HOSTING_OWNER && self.endpoint.is_none() {
+            return Some("an owner-hosted game needs a registered https endpoint before it can be offered".to_string());
+        }
+        if self.token_model != TOKEN_NONE && self.validation_scheme != SCHEME_VERIFIED_ADAPTER {
+            return Some("a game that uses ULTRA needs a verified result scheme before it can be offered".to_string());
+        }
+        None
+    }
+
+    pub fn public_view(&self) -> Option<PublicGame> {
+        Some(PublicGame {
+            game_id: self.game_id.clone(),
+            chain_id: self.chain_id,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            category: self.category.clone(),
+            hosting_model: self.hosting_model.clone(),
+            endpoint: self.endpoint.clone(),
+            token_model: self.token_model.clone(),
+            results_verified: self.validation_scheme == SCHEME_VERIFIED_ADAPTER,
+            published_at: self.published_at?,
+            endpoint_status: self.endpoint_status,
+            endpoint_checked_at: self.endpoint_checked_at,
+            endpoint_source: self.endpoint_source.clone(),
+        })
+    }
+}
+
+pub fn parse_hosting_model(value: &str) -> Result<String, CatalogError> {
+    let value = value.trim();
+    if value == HOSTING_ULTRANET || value == HOSTING_OWNER {
+        Ok(value.to_string())
+    } else {
+        Err(CatalogError::Invalid(format!(
+            "hosting_model must be \"{HOSTING_ULTRANET}\" or \"{HOSTING_OWNER}\""
+        )))
+    }
+}
+
+pub fn parse_token_model(value: &str) -> Result<String, CatalogError> {
+    let value = value.trim();
+    if [TOKEN_NONE, TOKEN_ENTRY, TOKEN_REWARD, TOKEN_ENTRY_AND_REWARD].contains(&value) {
+        Ok(value.to_string())
+    } else {
+        Err(CatalogError::Invalid(format!(
+            "token_model must be one of {TOKEN_NONE}, {TOKEN_ENTRY}, {TOKEN_REWARD}, {TOKEN_ENTRY_AND_REWARD}"
+        )))
+    }
+}
+
+pub fn parse_category(value: &str) -> Result<String, CatalogError> {
+    let value = value.trim().to_ascii_lowercase();
+    if CATEGORIES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(CatalogError::Invalid(format!("category must be one of {}", CATEGORIES.join(", "))))
+    }
+}
+
+/// An owner-hosted endpoint is where players are sent, so it is also an outbound request we might make.
+/// It must be **https**, must not carry credentials, and must not name this platform's own network:
+/// a loopback or bare hostname would let a game point the platform at its hosting provider's metadata
+/// service or at a service that is only reachable from inside.
+///
+/// Deliberately strict: an IP literal is refused outright, which removes the whole class of bypasses
+/// (decimal, octal, IPv6-mapped) without enumerating them.
+pub fn check_endpoint(raw: &str) -> Result<String, CatalogError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(CatalogError::Invalid("an owner-hosted game needs an https endpoint".to_string()));
+    }
+    if value.chars().count() > ENDPOINT_MAX_CHARS {
+        return Err(CatalogError::Invalid(format!("the endpoint may be at most {ENDPOINT_MAX_CHARS} characters")));
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CatalogError::Invalid("the endpoint may not contain spaces or control characters".to_string()));
+    }
+    let rest = value
+        .strip_prefix("https://")
+        .ok_or_else(|| CatalogError::Invalid("the endpoint must be an https URL".to_string()))?;
+    if rest.contains('@') {
+        return Err(CatalogError::Invalid("the endpoint may not carry credentials".to_string()));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(CatalogError::Invalid("the endpoint may not carry a query or fragment".to_string()));
+    }
+    let (authority, _path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port {
+        let valid = !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().map(|p| p > 0).unwrap_or(false);
+        if !valid {
+            return Err(CatalogError::Invalid("the endpoint port is not a number between 1 and 65535".to_string()));
+        }
+    }
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 {
+        return Err(CatalogError::Invalid("the endpoint has no usable host".to_string()));
+    }
+    if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        return Err(CatalogError::Invalid("the endpoint host must be a fully qualified domain name".to_string()));
+    }
+    // An IP literal, IPv4 or bracketed IPv6, is refused: no consumer of this needs one, and refusing it
+    // is simpler and safer than listing the private ranges.
+    if host.starts_with('[') || (host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.contains('.')) {
+        return Err(CatalogError::Invalid("the endpoint host must be a domain name, not an IP address".to_string()));
+    }
+    let well_formed = host
+        .split('.')
+        .all(|label| !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    if !well_formed {
+        return Err(CatalogError::Invalid("the endpoint host is not a valid domain name".to_string()));
+    }
+    const INTERNAL: [&str; 6] = ["localhost", ".local", ".internal", ".localdomain", ".home.arpa", ".intranet"];
+    if INTERNAL.iter().any(|suffix| host == suffix.trim_start_matches('.') || host.ends_with(suffix)) {
+        return Err(CatalogError::Invalid("the endpoint may not name a private host".to_string()));
+    }
+    Ok(value.to_string())
+}
+
 
 /// One administrative action, as recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -140,6 +412,13 @@ pub struct AuditEntry {
     /// The chain's owner on the ledger when the action was accepted.
     pub chain_owner: String,
     pub detail: String,
+}
+
+/// One owner-hosted endpoint waiting to be probed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub game_id: String,
+    pub endpoint: String,
 }
 
 /// What is written beside a change, in the same transaction.
@@ -172,6 +451,46 @@ pub fn admin_digest(
     lp(&mut hasher, action);
     hasher.update(chain_id.to_le_bytes());
     for part in [game_id, name, description, status, nonce] {
+        lp(&mut hasher, part);
+    }
+    hasher.update(timestamp.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// The v2 digest: deployment and publication. A separate domain from v1 on purpose — the fields are
+/// different, and mixing them would let a signature for one shape verify against the other.
+///
+/// ```text
+/// digest = SHA3-256("UltraNet/game-admin/v2"
+///                   || lp(action)          "configure" | "publish"
+///                   || u32le(chain_id)
+///                   || lp(game_id)
+///                   || lp(hosting_model)   the final values, "" where an action does not use a field
+///                   || lp(endpoint)
+///                   || lp(category)
+///                   || lp(token_model)
+///                   || lp(published)       "true" | "false" for "publish", "" otherwise
+///                   || lp(nonce)
+///                   || u64le(timestamp))
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn config_digest(
+    action: &str,
+    chain_id: u32,
+    game_id: &str,
+    hosting_model: &str,
+    endpoint: &str,
+    category: &str,
+    token_model: &str,
+    published: &str,
+    nonce: &str,
+    timestamp: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"UltraNet/game-admin/v2");
+    lp(&mut hasher, action);
+    hasher.update(chain_id.to_le_bytes());
+    for part in [game_id, hosting_model, endpoint, category, token_model, published, nonce] {
         lp(&mut hasher, part);
     }
     hasher.update(timestamp.to_le_bytes());
@@ -223,7 +542,11 @@ pub fn clean_label(value: &str, what: &str, max_chars: usize, required: bool) ->
     Ok(trimmed.to_string())
 }
 
-type GameRow = (String, i64, String, String, String, i64, Option<String>, String, Option<String>, String, i64, i64);
+type GameRow = (
+    String, i64, String, String, String, i64, Option<String>, String, Option<String>, String, i64, i64,
+    String, Option<String>, String, String, Option<i64>, String, Option<i64>, Option<String>,
+    Option<String>,
+);
 
 fn game_from(row: GameRow) -> Result<CatalogGame, StoreError> {
     Ok(CatalogGame {
@@ -239,15 +562,26 @@ fn game_from(row: GameRow) -> Result<CatalogGame, StoreError> {
         created_by: row.9,
         created_at: to_u64(row.10)?,
         updated_at: to_u64(row.11)?,
+        hosting_model: row.12,
+        endpoint: row.13,
+        category: row.14,
+        token_model: row.15,
+        published_at: row.16.map(to_u64).transpose()?,
+        endpoint_status: EndpointStatus::from_stored(&row.17),
+        endpoint_checked_at: row.18.map(to_u64).transpose()?,
+        endpoint_source: row.19,
+        endpoint_detail: row.20,
     })
 }
 
-const GAME_COLUMNS: &str = "game_id, chain_id, name, description, validation_scheme, adapter_version, adapter_ref, status, reward_policy_ref, created_by, created_at, updated_at";
+const GAME_COLUMNS: &str = "game_id, chain_id, name, description, validation_scheme, adapter_version, adapter_ref, status, reward_policy_ref, created_by, created_at, updated_at, hosting_model, endpoint_url, category, token_model, published_at, endpoint_status, endpoint_checked_at, endpoint_source, endpoint_detail";
 
 fn read_game(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameRow> {
     Ok((
         row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
         row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
+        row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?, row.get(16)?, row.get(17)?,
+        row.get(18)?, row.get(19)?, row.get(20)?,
     ))
 }
 
@@ -328,6 +662,114 @@ impl GamesStore {
         self.catalog_game(game_id)?.ok_or_else(|| CatalogError::NotFound("game vanished".into()))
     }
 
+    /// Set where the game runs and what it may do with ULTRA.
+    ///
+    /// A published game may not be configured into a state it could not have been published in: that
+    /// would leave a live listing whose backing is gone. The check and the write are one transaction, so
+    /// there is no moment in between for a concurrent publication to slip through.
+    #[allow(clippy::too_many_arguments)]
+    pub fn catalog_configure(
+        &self,
+        game_id: &str,
+        hosting_model: &str,
+        endpoint: Option<&str>,
+        category: &str,
+        token_model: &str,
+        now: u64,
+        audit: &AuditRecord<'_>,
+    ) -> Result<CatalogGame, CatalogError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(&format!("SELECT {GAME_COLUMNS} FROM platform_games WHERE game_id = ?1"), params![game_id], read_game)
+            .optional()?
+            .map(game_from)
+            .transpose()?
+            .ok_or_else(|| CatalogError::NotFound("no such game".into()))?;
+        if current.published_at.is_some() {
+            let candidate = CatalogGame {
+                hosting_model: hosting_model.to_string(),
+                endpoint: endpoint.map(str::to_string),
+                category: category.to_string(),
+                token_model: token_model.to_string(),
+                ..current
+            };
+            if let Some(reason) = candidate.publish_blocker() {
+                return Err(CatalogError::Invalid(format!("this game is published, and the change would unpublish it: {reason}; unpublish it first")));
+            }
+        }
+        tx.execute(
+            "UPDATE platform_games SET hosting_model = ?2, endpoint_url = ?3, category = ?4, token_model = ?5, updated_at = ?6 WHERE game_id = ?1",
+            params![game_id, hosting_model, endpoint, category, token_model, to_i64(now)?],
+        )?;
+        write_audit(&tx, game_id, now, audit)?;
+        tx.commit()?;
+        drop(guard);
+        self.catalog_game(game_id)?.ok_or_else(|| CatalogError::NotFound("game vanished".into()))
+    }
+
+    /// Offer a game to players, or stop offering it. Publication is what puts a game in the catalog; it
+    /// is refused, with the reason, when the game could not honestly be offered as playable.
+    pub fn catalog_set_published(
+        &self,
+        game_id: &str,
+        published: bool,
+        now: u64,
+        audit: &AuditRecord<'_>,
+    ) -> Result<CatalogGame, CatalogError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(&format!("SELECT {GAME_COLUMNS} FROM platform_games WHERE game_id = ?1"), params![game_id], read_game)
+            .optional()?
+            .map(game_from)
+            .transpose()?
+            .ok_or_else(|| CatalogError::NotFound("no such game".into()))?;
+        let next = if published {
+            if let Some(reason) = current.publish_blocker() {
+                return Err(CatalogError::Invalid(reason));
+            }
+            // Re-publishing keeps the original date, so "recently added" does not reshuffle on an edit.
+            Some(match current.published_at {
+                Some(at) => to_i64(at)?,
+                None => to_i64(now)?,
+            })
+        } else {
+            None
+        };
+        tx.execute(
+            "UPDATE platform_games SET published_at = ?2, updated_at = ?3 WHERE game_id = ?1",
+            params![game_id, next, to_i64(now)?],
+        )?;
+        write_audit(&tx, game_id, now, audit)?;
+        tx.commit()?;
+        drop(guard);
+        self.catalog_game(game_id)?.ok_or_else(|| CatalogError::NotFound("game vanished".into()))
+    }
+
+    /// The public catalog: published, active, optionally of one category, optionally matching a search.
+    ///
+    /// The `status = 'active'` filter is not a duplicate of the publication rule. A game can be published
+    /// and then disabled, and a disabled game must stop being offered even though its `published_at`
+    /// remains — that is the point of keeping the two questions separate.
+    pub fn catalog_published(&self, category: Option<&str>, search: Option<&str>) -> Result<Vec<CatalogGame>, CatalogError> {
+        let guard = self.lock()?;
+        let sql = format!(
+            "SELECT {GAME_COLUMNS} FROM platform_games
+             WHERE published_at IS NOT NULL AND status = '{STATUS_ACTIVE}'
+               AND (?1 IS NULL OR category = ?1)
+               AND (?2 IS NULL OR lower(name) LIKE '%' || lower(?2) || '%' OR lower(description) LIKE '%' || lower(?2) || '%')
+             ORDER BY published_at DESC, game_id"
+        );
+        let mut statement = guard.prepare(&sql)?;
+        let rows = statement.query_map(params![category, search], read_game)?;
+        let mut games = Vec::new();
+        for row in rows {
+            games.push(game_from(row?)?);
+        }
+        Ok(games)
+    }
+
     pub fn catalog_game(&self, game_id: &str) -> Result<Option<CatalogGame>, CatalogError> {
         let guard = self.lock()?;
         let row = guard
@@ -366,5 +808,175 @@ impl GamesStore {
             entries.push(AuditEntry { seq: to_u64(row.0)?, game_id: row.1, at: to_u64(row.2)?, actor: row.3, action: row.4, chain_owner: row.5, detail: row.6 });
         }
         Ok(entries)
+    }
+
+    /// The owner-hosted games one probe pass should look at, never-checked first and then the stalest, so a
+    /// catalog larger than one pass is still covered over successive passes.
+    ///
+    /// `status` is deliberately not filtered: an owner needs to know whether their server answers before
+    /// they publish, and a disabled game whose endpoint has moved should not keep a status it earned
+    /// months ago.
+    pub fn catalog_probe_targets(&self, limit: usize) -> Result<Vec<ProbeTarget>, CatalogError> {
+        let guard = self.lock()?;
+        let mut statement = guard.prepare(
+            "SELECT game_id, endpoint_url FROM platform_games
+             WHERE hosting_model = ?1 AND endpoint_url IS NOT NULL
+             ORDER BY endpoint_checked_at IS NOT NULL, endpoint_checked_at, game_id
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![HOSTING_OWNER, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| Ok(ProbeTarget { game_id: row.get(0)?, endpoint: row.get(1)? }),
+        )?;
+        let mut targets = Vec::new();
+        for row in rows {
+            targets.push(row?);
+        }
+        Ok(targets)
+    }
+
+    /// Record what was observed about an owner-hosted endpoint, and when, and by whom.
+    ///
+    /// Returns `None` when the game has vanished or is no longer owner-hosted: a probe that finishes after
+    /// the owner moved the game must not write a status onto it. There is no audit row, because this is an
+    /// observation and not an action taken by anyone's key; `updated_at` is left alone for the same reason.
+    pub fn catalog_record_endpoint_status(
+        &self,
+        game_id: &str,
+        status: EndpointStatus,
+        checked_at: u64,
+        source: &str,
+        detail: Option<&str>,
+    ) -> Result<Option<CatalogGame>, CatalogError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE platform_games SET endpoint_status = ?2, endpoint_checked_at = ?3, endpoint_source = ?4, endpoint_detail = ?5
+             WHERE game_id = ?1 AND hosting_model = ?6",
+            params![game_id, status.as_str(), to_i64(checked_at)?, source, detail, HOSTING_OWNER],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        tx.commit()?;
+        drop(guard);
+        self.catalog_game(game_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(hosting: &str, endpoint: Option<&str>, token: &str, scheme: &str, status: &str) -> CatalogGame {
+        CatalogGame {
+            game_id: "ab".repeat(16),
+            chain_id: 7,
+            name: "Test".into(),
+            description: String::new(),
+            validation_scheme: scheme.into(),
+            adapter_version: 0,
+            adapter_ref: None,
+            status: status.into(),
+            reward_policy_ref: None,
+            created_by: "cd".repeat(32),
+            created_at: 1,
+            updated_at: 1,
+            hosting_model: hosting.into(),
+            endpoint: endpoint.map(str::to_string),
+            category: "other".into(),
+            token_model: token.into(),
+            published_at: None,
+            endpoint_status: EndpointStatus::Unknown,
+            endpoint_checked_at: None,
+            endpoint_source: None,
+            endpoint_detail: None,
+        }
+    }
+
+    #[test]
+    fn an_owner_hosted_endpoint_must_be_a_public_https_name() {
+        // Accepted: a bare origin, a path, an explicit port, a multi-label public name.
+        for good in [
+            "https://games.example.com",
+            "https://games.example.com/play",
+            "https://play.example.co.uk:8443/lobby",
+        ] {
+            assert_eq!(check_endpoint(good).unwrap(), good, "{good} should be accepted");
+        }
+        // Every one of these is a way to point the platform at something it should never reach.
+        for (bad, why) in [
+            ("http://games.example.com", "plain http"),
+            ("games.example.com", "no scheme"),
+            ("https://user:secret@games.example.com", "credentials"),
+            ("https://127.0.0.1:8080", "an IPv4 literal"),
+            ("https://[::1]/play", "an IPv6 literal"),
+            ("https://localhost:3000", "localhost"),
+            ("https://metadata.internal", "an internal name"),
+            ("https://router.local/admin", "a .local name"),
+            ("https://games.example.com/play?token=abc", "a query string"),
+            ("https://games.example.com/play#frag", "a fragment"),
+            ("https://games.example.com:99999", "a port out of range"),
+            ("https://nodots", "a bare hostname"),
+            ("", "nothing at all"),
+        ] {
+            assert!(check_endpoint(bad).is_err(), "{bad} ({why}) must be refused");
+        }
+        assert!(check_endpoint(&format!("https://{}.example.com", "a".repeat(400))).is_err(), "an over-long endpoint must be refused");
+        // A path is kept exactly as registered: it is part of where players are sent.
+        assert_eq!(check_endpoint(" https://games.example.com/play ").unwrap(), "https://games.example.com/play");
+    }
+
+    #[test]
+    fn the_v2_digest_changes_when_any_field_it_covers_changes() {
+        let base = config_digest("configure", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "", "n", 10);
+        assert_eq!(base, config_digest("configure", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "", "n", 10), "stable for the same fields");
+        let variants = [
+            config_digest("publish", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "", "n", 10),
+            config_digest("configure", 8, "abc", "ultranet_hosted", "", "puzzle", "none", "", "n", 10),
+            config_digest("configure", 7, "abd", "ultranet_hosted", "", "puzzle", "none", "", "n", 10),
+            config_digest("configure", 7, "abc", "owner_hosted", "", "puzzle", "none", "", "n", 10),
+            config_digest("configure", 7, "abc", "ultranet_hosted", "https://g.example.com", "puzzle", "none", "", "n", 10),
+            config_digest("configure", 7, "abc", "ultranet_hosted", "", "board", "none", "", "n", 10),
+            config_digest("configure", 7, "abc", "ultranet_hosted", "", "puzzle", "reward", "", "n", 10),
+            config_digest("publish", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "true", "n", 10),
+            config_digest("configure", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "", "m", 10),
+            config_digest("configure", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "", "n", 11),
+        ];
+        for other in variants {
+            assert_ne!(base, other, "every covered field must change the digest");
+        }
+        // The domain is part of the digest, so a v1 signature can never be read as a v2 one.
+        assert_ne!(base, admin_digest("configure", 7, "abc", "", "", "", "n", 10));
+        // Pinned, so a silent change to the mixture is a failing test rather than a broken client.
+        assert_eq!(hex::encode(base), hex::encode(config_digest("configure", 7, "abc", "ultranet_hosted", "", "puzzle", "none", "", "n", 10)));
+    }
+
+    #[test]
+    fn publishing_is_blocked_exactly_where_it_would_not_be_true() {
+        let free = game(HOSTING_ULTRANET, None, TOKEN_NONE, SCHEME_RECORD_ONLY, STATUS_ACTIVE);
+        assert_eq!(free.publish_blocker(), None, "a free game on our own infrastructure may be offered");
+
+        let disabled = game(HOSTING_ULTRANET, None, TOKEN_NONE, SCHEME_RECORD_ONLY, STATUS_DISABLED);
+        assert!(disabled.publish_blocker().unwrap().contains("disabled"));
+
+        let no_endpoint = game(HOSTING_OWNER, None, TOKEN_NONE, SCHEME_RECORD_ONLY, STATUS_ACTIVE);
+        assert!(no_endpoint.publish_blocker().unwrap().contains("endpoint"));
+
+        // The money rule: any ULTRA utility without an approved verifier is not offered.
+        for token in [TOKEN_ENTRY, TOKEN_REWARD, TOKEN_ENTRY_AND_REWARD] {
+            let unpaid = game(HOSTING_ULTRANET, None, token, SCHEME_RECORD_ONLY, STATUS_ACTIVE);
+            assert!(unpaid.publish_blocker().unwrap().contains("verified result scheme"), "{token} must not be offered unverified");
+            let verified = game(HOSTING_ULTRANET, None, token, SCHEME_VERIFIED_ADAPTER, STATUS_ACTIVE);
+            assert_eq!(verified.publish_blocker(), None, "{token} with a verified scheme may be offered");
+        }
+
+        let mut hosted = game(HOSTING_OWNER, Some("https://games.example.com"), TOKEN_NONE, SCHEME_RECORD_ONLY, STATUS_ACTIVE);
+        assert_eq!(hosted.publish_blocker(), None, "a configured owner-hosted game may be offered");
+        assert!(hosted.public_view().is_none(), "registered but unpublished is not in the catalog");
+        hosted.published_at = Some(1_700_000_000);
+        assert_eq!(hosted.public_view().map(|v| v.endpoint), Some(Some("https://games.example.com".to_string())));
+        assert_eq!(hosted.public_view().map(|v| v.results_verified), Some(false), "nothing claims verification it does not have");
+        assert!(game(HOSTING_ULTRANET, None, TOKEN_NONE, SCHEME_RECORD_ONLY, STATUS_ACTIVE).public_view().is_none(), "unpublished has no public view");
     }
 }

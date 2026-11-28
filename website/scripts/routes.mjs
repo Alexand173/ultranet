@@ -24,4 +24,9 @@ export const ROUTES = [
   "/ultraverse",
   "/learn",
   "/send-ultra",
+  "/games",
+  "/games/developers",
 ];
+// The Games detail route is not listed here: its path depends on a game id, and this list is walked by
+// scripts that cannot resolve one. The accessibility scan adds it itself, from the real catalog — see
+// `/games/:gameId` in a11y-scan.mjs.
