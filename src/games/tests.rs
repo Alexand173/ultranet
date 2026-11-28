@@ -7140,6 +7140,187 @@ mod platform_catalog_http {
         assert_eq!(listed["games"].as_array().map(Vec::len), Some(1), "registering does not publish");
     }
 
+    /// The browser boundary, against the real routes: what an allowlisted origin may read, what it may not,
+    /// and that every field the storefront renders is on the wire.
+    #[actix_web::test]
+    async fn the_public_catalog_is_readable_from_the_allowlist_and_carries_every_field_the_page_uses() {
+        const ACAO: &str = "access-control-allow-origin";
+        const SITE: &str = "https://site.example";
+
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(4, QuantumKeyPair::address_from_public_key(&keys.public_key));
+        let now = h.service.now();
+        let mut register = body(&keys, "register", 4, "", "Skyline", "", now);
+        register["chain_id"] = json!(4);
+        register["name"] = json!("Skyline");
+        let (_, created) = call(&h, TestRequest::post().uri("/api/games/catalog").set_json(register)).await;
+        let id = created["game_id"].as_str().unwrap().to_string();
+        let deployment = deployment_json(&keys, 4, &id, "owner_hosted", Some("https://games.example.com"), "racing", "none", now);
+        call(&h, TestRequest::post().uri(&format!("/api/games/catalog/{id}/deployment")).set_json(deployment)).await;
+        let (status, _) = call(
+            &h,
+            TestRequest::post().uri(&format!("/api/games/catalog/{id}/publish")).set_json(publish_json(&keys, 4, &id, true, now)),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::from(h.service.clone()))
+                .app_data(web::Data::new(crate::games::cors::AllowList::new(vec![SITE.to_string()])))
+                .configure(api::configure_routes),
+        )
+        .await;
+
+        // 1. The listing, read by the allowlisted origin.
+        let response = call_service(
+            &app,
+            TestRequest::get().uri("/api/games/explore").insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        assert!(response.headers().get("Access-Control-Allow-Credentials").is_none(), "never credentialed");
+        assert!(response.headers().get("Vary").is_some(), "a cached response must vary by origin");
+        let listed: Value = read_body_json(response).await;
+        assert_eq!(listed["success"], json!(true));
+        assert_eq!(listed["economics"]["entry_payments_enabled"], json!(false));
+        assert_eq!(listed["economics"]["rewards_enabled"], json!(false));
+        let game = &listed["games"][0];
+        // Every field `normalizeGame` reads. A missing key here is a silently dropped game on the page.
+        for field in [
+            "game_id",
+            "chain_id",
+            "name",
+            "description",
+            "category",
+            "hosting_model",
+            "endpoint",
+            "token_model",
+            "results_verified",
+            "published_at",
+            "endpoint_status",
+            "endpoint_checked_at",
+            "endpoint_source",
+        ] {
+            assert!(game.get(field).is_some(), "the public game must carry {field}");
+        }
+        assert_eq!((game["game_id"].as_str(), game["name"].as_str()), (Some(id.as_str()), Some("Skyline")));
+        assert_eq!(game["hosting_model"], json!("owner_hosted"));
+        assert_eq!(game["endpoint"], json!("https://games.example.com"));
+        assert_eq!(game["endpoint_status"], json!("unknown"), "registered is not proven answering");
+        assert_eq!(game["published_at"].as_u64(), Some(now));
+        // Nothing that identifies or authorizes the owner travels to a browser.
+        for secret in ["created_by", "validation_scheme", "policy", "policy_reference", "reason"] {
+            assert!(game.get(secret).is_none(), "the public view must not carry {secret}");
+        }
+
+        // 2. The detail route, and the same flags beside it.
+        let response = call_service(
+            &app,
+            TestRequest::get().uri(&format!("/api/games/explore/{id}")).insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        let one: Value = read_body_json(response).await;
+        assert_eq!(one["game"]["game_id"].as_str(), Some(id.as_str()));
+        assert_eq!(one["economics"]["rewards_enabled"], json!(false));
+
+        // 3. An origin that is not on the list reads nothing from a browser: no header, so the page cannot
+        //    see the body even though the server answered it.
+        for origin in ["https://evil.example", "null"] {
+            let response = call_service(
+                &app,
+                TestRequest::get().uri("/api/games/explore").insert_header(("Origin", origin)).to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            assert!(response.headers().get(ACAO).is_none(), "{origin} must not be readable");
+        }
+
+        // 4. Preflight: allowed origin, read method → the narrow policy; anything else → 403 with no header.
+        let preflight = |origin: &str, method: &str| {
+            TestRequest::default()
+                .method(actix_web::http::Method::OPTIONS)
+                .uri("/api/games/explore")
+                .insert_header(("Origin", origin.to_string()))
+                .insert_header(("Access-Control-Request-Method", method.to_string()))
+                .to_request()
+        };
+        let response = call_service(&app, preflight(SITE, "GET")).await;
+        assert_eq!(response.status(), 204);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        assert_eq!(
+            response.headers().get("access-control-allow-methods").unwrap().to_str().unwrap(),
+            "GET, OPTIONS"
+        );
+        assert_eq!(
+            response.headers().get("access-control-allow-headers").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        assert!(response.headers().get("Access-Control-Allow-Credentials").is_none());
+        for (origin, method) in [(SITE, "POST"), ("https://evil.example", "GET")] {
+            let response = call_service(&app, preflight(origin, method)).await;
+            assert_eq!(response.status(), 403, "{origin} asking for {method}");
+            assert!(response.headers().get(ACAO).is_none());
+        }
+        // The wallet and result routes answer no preflight at all: posting is not a cross-origin capability.
+        let response = call_service(
+            &app,
+            TestRequest::default()
+                .method(actix_web::http::Method::OPTIONS)
+                .uri("/api/games/withdraw")
+                .insert_header(("Origin", SITE))
+                .insert_header(("Access-Control-Request-Method", "POST"))
+                .to_request(),
+        )
+        .await;
+        assert!(response.headers().get(ACAO).is_none());
+
+        // 5. A withdrawal is visible as a withdrawal, not as an unreachable service: the 404 is decorated.
+        let (status, _) = call(
+            &h,
+            TestRequest::post().uri(&format!("/api/games/catalog/{id}/publish")).set_json(publish_json(&keys, 4, &id, false, now + 1)),
+        )
+        .await;
+        assert_eq!(status, 200, "unpublishing is allowed");
+        let response = call_service(
+            &app,
+            TestRequest::get().uri("/api/games/explore").insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+        let listed: Value = read_body_json(response).await;
+        assert_eq!(listed["games"].as_array().map(Vec::len), Some(0), "a withdrawn game disappears");
+        let response = call_service(
+            &app,
+            TestRequest::get().uri(&format!("/api/games/explore/{id}")).insert_header(("Origin", SITE)).to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE, "the page can tell 404 from unreachable");
+        let gone: Value = read_body_json(response).await;
+        assert_eq!((gone["success"].as_bool(), gone["code"].as_str()), (Some(false), Some("not_found")));
+
+        // 6. An id that never existed answers the same way, and says nothing about what might.
+        let response = call_service(
+            &app,
+            TestRequest::get()
+                .uri("/api/games/explore/00000000000000000000000000000000")
+                .insert_header(("Origin", SITE))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.headers().get(ACAO).unwrap(), SITE);
+    }
+
     #[actix_web::test]
     async fn the_new_routes_refuse_a_borrowed_proof_a_wrong_body_and_an_unverified_ultra_game() {
         let h = harness(Options::default());

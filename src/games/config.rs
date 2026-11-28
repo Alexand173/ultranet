@@ -145,6 +145,9 @@ pub struct GamesConfig {
     /// The master credential per-game probe keys are derived from. Optional: without it probes are sent
     /// unsigned and an owner's availability reports are refused, because neither side could prove itself.
     pub probe_key_credential: String,
+    /// Browser origins allowed to read the public catalog directly. Empty is the same-origin deployment:
+    /// the reverse proxy serves `/api/games/*` beside the site, and no browser reads it cross-origin.
+    pub cors_origins: Vec<String>,
 }
 
 pub const DEFAULT_NODE_API_BASE_URL: &str = "http://127.0.0.1:8081";
@@ -331,6 +334,9 @@ impl GamesConfig {
             anchor,
             hosting_enabled,
             probe_key_credential: text("GAMES_PROBE_KEY_CREDENTIAL", "games-probe-master.key"),
+            // Parsed, not passed through: a wildcard, a path or a missing scheme is a startup error, so a
+            // deployment cannot widen who reads the catalog by accident.
+            cors_origins: super::cors::parse_origins(&text("GAMES_CORS_ORIGINS", ""))?,
         })
     }
 

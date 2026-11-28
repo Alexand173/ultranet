@@ -34,9 +34,13 @@ use super::service::{
     AdminProof,
     date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
 };
+use super::cors;
 use super::peer::{self, PeerError};
 use crate::ultragrid;
-use actix_web::{http::StatusCode, web, App, HttpRequest, HttpResponse, HttpServer};
+use actix_web::{
+    http::{Method, StatusCode},
+    web, App, HttpRequest, HttpResponse, HttpServer,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -77,6 +81,12 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         // unpublished view above is never reachable from a player's request by a typo.
         .route("/api/games/explore", web::get().to(explore_list))
         .route("/api/games/explore/{game_id}", web::get().to(explore_game))
+        // The three public reads answer a preflight, because a browser on an allowlisted origin asks
+        // before it fetches. Nothing else here does: the owner view, the wallet, result submission and
+        // `/internal/*` are same-origin/loopback, and a preflight for them is refused by having no route.
+        .route("/api/games/status", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/explore", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/explore/{game_id}", web::method(Method::OPTIONS).to(cors::preflight))
         // Internal, not public: reached on loopback only, and authenticated before a byte of the body is
         // parsed. The reverse proxy does not route `/internal/*` to this service.
         .route("/internal/v1/game/{game_id}/availability", web::post().to(internal_availability))
@@ -93,12 +103,16 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
 pub async fn run_server(
     service: Arc<GamesService>,
     bind: std::net::SocketAddr,
+    cors_origins: Vec<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let data = web::Data::from(service);
+    // Registered even when the list is empty: "no origin is allowed" is a decision, not a missing value.
+    let allow_list = web::Data::new(cors::AllowList::new(cors_origins));
     let server = HttpServer::new(move || {
         App::new()
             .app_data(data.clone())
+            .app_data(allow_list.clone())
             .configure(configure_routes)
     })
     .bind(bind)?
@@ -185,8 +199,8 @@ fn trusted_client_identity(request: &HttpRequest) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn status(service: web::Data<GamesService>) -> HttpResponse {
-    respond(service.status())
+async fn status(service: web::Data<GamesService>, request: HttpRequest) -> HttpResponse {
+    cors::apply(&request, respond(service.status()))
 }
 
 #[derive(Deserialize)]
@@ -483,22 +497,40 @@ async fn catalog_publish(
     )
 }
 
-async fn explore_list(service: web::Data<GamesService>, query: web::Query<ExploreQuery>) -> HttpResponse {
+async fn explore_list(
+    service: web::Data<GamesService>,
+    query: web::Query<ExploreQuery>,
+    request: HttpRequest,
+) -> HttpResponse {
     let query = query.into_inner();
-    respond(
-        service
-            .catalog_published(query.category.as_deref(), query.q.as_deref())
-            .map(|games| json!({ "games": games, "economics": catalog_economics() })),
+    // Filtering is the whole query surface: `category` and `q`. There is no paging, because the contract
+    // has none and a page that invented `limit`/`offset` here would silently truncate a catalog.
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_published(query.category.as_deref(), query.q.as_deref())
+                .map(|games| json!({ "games": games, "economics": catalog_economics() })),
+        ),
     )
 }
 
-async fn explore_game(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+async fn explore_game(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    request: HttpRequest,
+) -> HttpResponse {
     // Wrapped, not bare: a game page must be able to answer "is this deployment's ULTRA usage real?"
     // with the same flags the catalog shows, instead of assuming them.
-    respond(
-        game_id_or_404(id.into_inner())
-            .and_then(|id| service.catalog_published_game(&id))
-            .map(|game| json!({ "game": game, "economics": catalog_economics() })),
+    // A refusal is decorated too: a page that cannot read its own 404 cannot tell "withdrawn" from
+    // "unreachable".
+    cors::apply(
+        &request,
+        respond(
+            game_id_or_404(id.into_inner())
+                .and_then(|id| service.catalog_published_game(&id))
+                .map(|game| json!({ "game": game, "economics": catalog_economics() })),
+        ),
     )
 }
 
