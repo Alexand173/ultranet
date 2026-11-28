@@ -179,7 +179,10 @@ fn build_service(config: &GamesConfig) -> Result<Arc<GamesService>, String> {
     // even when the prober runs: without it the platform still asks, but cannot prove that it did, and an
     // owner's own report is refused rather than trusted on a header anyone could send.
     if !config.hosting_enabled {
-        tracing::warn!("GAMES_PROBE_ENABLED is off: owner-hosted endpoints will read as unknown");
+        tracing::warn!(
+            "GAMES_PROBE_ENABLED is off: owner-hosted endpoints keep the last status they were given, and \
+             /internal/v1/game/{{id}}/availability does not exist"
+        );
         return Ok(Arc::new(service));
     }
     let probe_key = {

@@ -49,6 +49,7 @@ share a key with either.
 | `games-payout-signer.json` | the **payout wallet's** key: pays players. Its own key | `ultranet-faucet keygen --output …` |
 | `games-abuse.key` | 32+ random bytes keying the privacy digests of client addresses | `openssl rand -base64 48` |
 | `games-records-peer.key` | the secret shared with the Records Service (the same bytes as its `records-peer-games.key`) | `head -c 48 /dev/urandom \| base64 \| tr -d '\n'` |
+| `games-probe-master.key` | the master every owner-hosted game's availability key is derived from (HMAC only; no per-game secret is stored) | `head -c 48 /dev/urandom \| base64 \| tr -d '\n'` |
 
 **Three keys, three jobs, never mixed:** the payout wallet pays players (this service); the owner key anchors
 chains (the Records Service); the faucet key funds newcomers. A compromise of one must not be a compromise of the others, so each is its
@@ -158,8 +159,9 @@ login**, so put these limits at the edge (the Records Service's own limits are i
 | `/api/games/withdraw` | POST | 6 / minute |
 | `/api/games/wallet/*`, `/api/games/payouts/*`, `/api/games/status`, `/api/games/grid/day`, `/api/games/days/*` | GET | 120 / minute |
 
-The Caddyfile edit in this repository was **not machine-validated** (Caddy is not installed where it was
-written): run `caddy validate` on the host before reloading.
+Both files were validated with `caddy validate --adapter caddyfile` (Caddy 2.8.4) on 2026-11-28, and the
+compiled route order was read out of `caddy adapt`. Run the same validation on the host before reloading:
+the installed Caddy version is what decides how the site block is read.
 
 ### 3.1 The website and cross-origin reads
 
@@ -351,7 +353,8 @@ refused until the handover in [`games-go-live-checklist.md`](./games-go-live-che
 refusal here is the authorisation working, not a fault to work around.
 `close-day --game grid --date <yesterday>` does it by hand, but it
 loads the full configuration and the credentials the unit holds, so it is not a plain-shell command —
-`status`, `audit`, `payouts` and `backup` are the four that only open the database. `close-day` is safe to
+`status`, `audit`, `payouts`, `backup`, `disable`, `enable` and `payout-resolve` are the seven that only
+open the database. `close-day` is safe to
 repeat: a day closes once, and the ledger is checked before anything is submitted, by this service and again by
 the Records Service, so an anchor is never paid for twice. If the Records Service is down the command says so
 in `last error` and nothing is lost: run it again when it is back.

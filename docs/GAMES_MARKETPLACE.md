@@ -189,9 +189,12 @@ Stated plainly, because each is a release gate rather than a detail:
 
 Schema step 9 adds five columns and one index, additively; step 10 adds four more columns and one index for
 what has been observed about an endpoint. Both are **idempotent**: SQLite has no `ADD COLUMN IF NOT EXISTS`,
-so each column is added only when `PRAGMA table_info` does not list it. Every earlier step used
-`CREATE TABLE IF NOT EXISTS` for the same reason — the migration tests simulate an older database by
-migrating fully and then dropping later tables or columns, and a non-idempotent step fails that reopen.
+so each column is added only when `PRAGMA table_info` does not list it. Table creation is guarded a
+different way: the database carries a schema version, a step runs only when the stored version is below
+it, and only the meta table itself uses `CREATE TABLE IF NOT EXISTS`. The migration tests simulate an
+older database by migrating fully and then dropping later tables or columns, and a non-idempotent step
+fails that reopen. One direction is not supported: an **older binary refuses a newer database** rather
+than misreading it, so a rollback needs the database that matches the binary it rolls back to.
 
 Existing rows keep `ultranet_hosted`, `other`, `none` and `published_at IS NULL`, which is exactly the
 state of a game that was registered and never published — and step 10 gives every existing game

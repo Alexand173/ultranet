@@ -3,6 +3,7 @@
 //! ```text
 //! ultranet-game-dev address     --key owner.json
 //! ultranet-game-dev register    --key owner.json --id my-game --name "My Game" [--api <base url>]
+//! ultranet-game-dev catalog-register --key owner.json --chain <id> --name "..." [--description "..."]
 //! ultranet-game-dev rotate-key  --key owner.json --id my-game                    [--api <base url>]
 //! ultranet-game-dev probe-key   --master <credential file> --id <game id>
 //! ultranet-game-dev deploy      --key owner.json --chain <id> --id <32 hex> --category <genre>
@@ -11,8 +12,9 @@
 //! ultranet-game-dev publish     --key owner.json --chain <id> --id <32 hex> [--withdraw] [--api <base url>]
 //! ```
 //!
-//! `deploy` and `publish` are the two halves of "make it appear in the catalog": `deploy` says where the
-//! game runs and what it costs, `publish` says whether players may see it. Both are signed with the v2
+//! `catalog-register`, `deploy` and `publish` are the three steps that put a game in the catalog:
+//! `catalog-register` creates the record and prints the id the service assigns, `deploy` says where the
+//! game runs and what it costs, `publish` says whether players may see it. All three are signed with the v2
 //! admin digest (`catalog::config_digest`) by the AppChain owner's own key, on this machine. The service
 //! checks the signer against the ledger's current owner of that chain, so this tool cannot publish a game
 //! on a chain whose owner key it does not hold — and it never sends a secret to do it.

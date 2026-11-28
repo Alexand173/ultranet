@@ -83,7 +83,7 @@ GAMES_CORS_ORIGINS=https://ultranetwork.cc
   its own verifier decision.
 * `GAMES_CORS_ORIGINS` is only needed because the site and the API are different origins. It grants the
   three public GET routes and nothing else; a wildcard is refused at startup.
-* No secret goes in this file. The three credentials are systemd credentials (step 4).
+* No secret goes in this file. The four credentials are systemd credentials (step 4).
 
 ## 4. Service user, permissions and credentials `[PRODUCTION CHANGE: creates a user and encrypted files]`
 
@@ -99,7 +99,6 @@ Create each credential once, encrypt it with the host key, and shred the plainte
 ```sh
 sudo systemd-creds setup                                   # once per host
 cd /root/games-deploy-$(date -u +%Y%m%d)
-sudo /opt/ultranet-games/ultranet-games --help >/dev/null 2>&1   # sanity: the binary runs (not required)
 # a) the payout signer: its OWN key, never the faucet's
 sudo -E <build-tree>/target/release/ultranet-faucet keygen --output games-payout-signer.json
 #    put the printed address in GAMES_PAYOUT_ADDRESS (step 3) before continuing
@@ -107,7 +106,7 @@ sudo -E <build-tree>/target/release/ultranet-faucet keygen --output games-payout
 sudo head -c 48 /dev/urandom | base64 | tr -d '\n' | sudo tee games-abuse.key >/dev/null
 # c) the probe master key (owner-hosted availability)
 sudo head -c 48 /dev/urandom | base64 | tr -d '\n' | sudo tee games-probe-master.key >/dev/null
-for name in games-payout-signer.json games-abuse.key games-probe-master.key; do
+for name in games-payout-signer.json games-abuse.key games-probe-master.key games-records-peer.key; do
   sudo systemd-creds encrypt --with-key=host --name="$name" "$name" "/etc/ultranet-games/secrets/$name.cred"
   sudo shred --remove "$name"
 done
@@ -115,8 +114,12 @@ sudo chown root:ultranet-games /etc/ultranet-games/secrets/*.cred
 sudo chmod 0640 /etc/ultranet-games/secrets/*.cred
 ```
 
-The unit loads exactly those three names. `check-config` refuses to start if a chain owner's key is present
-in that directory — that key belongs to `ultranet-records`, not here.
+The unit loads exactly those four names: `games-payout-signer.json`, `games-abuse.key`,
+`games-probe-master.key` (the key every per-game availability key is derived from) and
+`games-records-peer.key` (created in `games-service.md` §2.3, the same bytes as the Records Service's
+`records-peer-games.key`). `check-config` refuses to start if a chain owner's key is present in that
+directory — that key belongs to `ultranet-records`, not here. To run without automatic anchoring, drop the
+`games-records-peer.key` line from the unit as well as leaving `GAMES_RECORDS_URL` unset.
 
 ## 5. Database path and persistence
 
@@ -128,7 +131,16 @@ owner at `0700`. Nothing to do by hand; if the directory exists with the wrong o
 
 ```sh
 sudo systemctl daemon-reload
-sudo /opt/ultranet-games/ultranet-games check-config          # run as root; prints the rules, no secrets
+# check-config reads the process environment and $CREDENTIALS_DIRECTORY, so run it the way the unit does.
+# (Starting the unit runs the same check as ExecStartPre; a failure stops the start and lands in the journal.)
+sudo systemd-run --wait --pipe --collect --uid=ultranet-games \
+  --property=EnvironmentFile=/etc/ultranet-games/games.env \
+  --property=LoadCredentialEncrypted=games-payout-signer.json:/etc/ultranet-games/secrets/games-payout-signer.json.cred \
+  --property=LoadCredentialEncrypted=games-abuse.key:/etc/ultranet-games/secrets/games-abuse.key.cred \
+  --property=LoadCredentialEncrypted=games-probe-master.key:/etc/ultranet-games/secrets/games-probe-master.key.cred \
+  --property=LoadCredentialEncrypted=games-records-peer.key:/etc/ultranet-games/secrets/games-records-peer.key.cred \
+  /opt/ultranet-games/ultranet-games check-config
+# a bare `sudo …/ultranet-games check-config` fails: it would see no environment and no credentials
 # expect: "UltraNet games configuration is valid." ... "Owner key: not held here (correct)"
 #         "Cross-origin read: https://ultranetwork.cc"
 #         "UltraGrid/Ultra Chess: ... RECORD ONLY"
@@ -230,7 +242,7 @@ a lost `/var/lib/ultranet-games/games.db` costs every recorded win.
 |---|---|---|
 | `systemctl is-active ultranet-games` | host | the unit stopped; `Restart=on-failure` already tried 3 times in 5 minutes |
 | `curl -fsS 127.0.0.1:8095/api/games/status` | host | the process answers but the service is unhealthy |
-| journal `SyslogIdentifier=ultranet-games` | `journalctl -u ultranet-games` | replayed proofs, refused payouts, probe failures |
+| journal `SyslogIdentifier=ultranet-games` | `journalctl -u ultranet-games` | refused payouts and anchoring errors, at the default `info` level; per-probe outcomes are logged at `debug`, so add `RUST_LOG=ultranet_games=debug` (or `debug`) to the unit to see them |
 | 502 on `/api/games/*` | edge | the service is down while the proxy route is live |
 | 404 on `/api/games/*` | edge | the proxy route disappeared (a reload from an older Caddyfile) |
 

@@ -138,12 +138,25 @@ export function tokenLabel(token: GameTokenModel, economics: GameEconomics): str
   }
 }
 
-/** An endpoint is only ever an https origin with a host; anything else is not a place a player can go. */
+/**
+ * An endpoint is only ever an https origin with a host and no credentials; anything else is not a place a
+ * player can be sent. The service refuses these too, at registration and again at publication — this is the
+ * second check, because a link is built from this value and a link is what a player follows.
+ */
 function readEndpoint(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  if (!trimmed.startsWith("https://") || trimmed.length > 300) return null;
-  return trimmed;
+  if (trimmed.length > 300) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:") return null;
+    if (!url.hostname) return null;
+    // `https://user:pass@host` would put someone's credentials in the address bar of a link we render.
+    if (url.username || url.password) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeEconomics(value: unknown): GameEconomics {
@@ -208,23 +221,76 @@ async function readJson(response: Response): Promise<unknown> {
   return payload;
 }
 
+/**
+ * How long one catalog read may take before it counts as no answer.
+ *
+ * Without this a stalled connection leaves the page on its loading state indefinitely, which reads as "the
+ * site is broken" rather than "the service did not answer".
+ */
+export const GAMES_REQUEST_TIMEOUT_MS = 8000;
+
+/** The caller's signal and the timeout, combined, plus a way to release the timer. */
+function requestSignal(signal?: AbortSignal): { signal: AbortSignal; release: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GAMES_REQUEST_TIMEOUT_MS);
+  const forward = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", forward, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    release: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", forward);
+    },
+  };
+}
+
 async function get(path: string, signal?: AbortSignal): Promise<unknown> {
-  const response = await fetch(`${GAMES_API_BASE_URL}${path}`, {
-    signal,
-    credentials: "omit",
-    cache: "no-store",
-    headers: { Accept: "application/json" },
-  });
-  return readJson(response);
+  const guard = requestSignal(signal);
+  try {
+    const response = await fetch(`${GAMES_API_BASE_URL}${path}`, {
+      signal: guard.signal,
+      credentials: "omit",
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+    });
+    return await readJson(response);
+  } catch (error) {
+    // Our own timer fired while the caller was still waiting: that is a read that did not answer, and it must
+    // not be reported as a missing game or a missing catalog.
+    if (
+      error instanceof Error &&
+      error.name === "AbortError" &&
+      guard.signal.aborted &&
+      !(signal?.aborted ?? false)
+    ) {
+      throw new GamesRequestError("The games service did not answer in time", 504);
+    }
+    throw error;
+  } finally {
+    guard.release();
+  }
 }
 
 /** The whole public catalog in one read: the page filters and searches locally, since it is small. */
 export async function fetchGameCatalog(signal?: AbortSignal): Promise<{ games: GameSummary[]; economics: GameEconomics }> {
   const payload = await get("/api/games/explore", signal);
   if (!isRecord(payload)) throw new GamesRequestError("The games service returned an unexpected body", 502);
+  // A body without a `games` array is not an empty catalog, it is an answer this client cannot read.
+  if (!Array.isArray(payload.games)) {
+    throw new GamesRequestError("The games service returned no catalog array", 502);
+  }
   const economics = normalizeEconomics(payload.economics);
-  const rows = Array.isArray(payload.games) ? payload.games : [];
-  const games = rows.map((row) => normalizeGame(row, economics)).filter((game): game is GameSummary => game !== null);
+  const games = payload.games
+    .map((row) => normalizeGame(row, economics))
+    .filter((game): game is GameSummary => game !== null);
+  // Rows arrived and none of them could be read. Claiming "no games are published yet" from that would be a
+  // statement about the marketplace made out of a response we could not parse.
+  if (games.length === 0 && payload.games.length > 0) {
+    throw new GamesRequestError("The games service returned a catalog this client cannot read", 502);
+  }
   return { games: sortByNewest(games), economics };
 }
 

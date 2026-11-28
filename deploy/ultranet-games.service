@@ -17,12 +17,15 @@ EnvironmentFile=-/etc/ultranet-games/games.env
 # Secrets are supplied as systemd credentials, never through the general env file.
 #   games-payout-signer.json  the payout wallet's Dilithium key (its OWN key: not the faucet's, not a chain owner's)
 #   games-abuse.key           32+ random bytes that key the privacy digests of client addresses
+#   games-probe-master.key    the one master every per-game availability key is derived from; no
+#                             per-game secret is stored anywhere, so there is nothing to leak per game
 #   games-records-peer.key    the secret shared with the Records Service, used to ask it to anchor a day
 # This service holds NO chain owner's key: the owner key and its passphrase belong to ultranet-records, and
 # `check-config` refuses to start if either is in this unit's credentials. Drop the peer line, and leave
 # GAMES_RECORDS_URL unset, to run without automatic anchoring.
 LoadCredentialEncrypted=games-payout-signer.json:/etc/ultranet-games/secrets/games-payout-signer.json.cred
 LoadCredentialEncrypted=games-abuse.key:/etc/ultranet-games/secrets/games-abuse.key.cred
+LoadCredentialEncrypted=games-probe-master.key:/etc/ultranet-games/secrets/games-probe-master.key.cred
 LoadCredentialEncrypted=games-records-peer.key:/etc/ultranet-games/secrets/games-records-peer.key.cred
 
 # `check-config` validates the environment, the credential shapes and the payout address, and refuses to
@@ -50,7 +53,10 @@ TimeoutStartSec=30s
 # A payout step that is mid-way between signing and saving is allowed to finish.
 TimeoutStopSec=30s
 
-# The service talks to the local node API and to the Records Service on loopback. It runs no other program.
+# The service talks to the local node API and to the Records Service on loopback, and — for the availability
+# check only — makes outbound https requests to the owner-hosted endpoints in its catalog. Those are guarded
+# (public unicast destinations only, no redirects, no proxy, bounded timeouts and a pinned address) and are
+# the only outbound traffic it originates. It runs no other program.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 NoNewPrivileges=true
 PrivateTmp=true

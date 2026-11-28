@@ -253,8 +253,9 @@ pub fn prohibited(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => prohibited_v4(v4),
         IpAddr::V6(v6) => {
-            // An IPv4-mapped address (::ffff:127.0.0.1) reaches the IPv4 network, so it is judged as one.
-            if let Some(mapped) = v6.to_ipv4_mapped() {
+            // An address that *is* an IPv4 address in IPv6 clothing — `::ffff:127.0.0.1` (mapped) and
+            // `::7f00:1` (the deprecated compatible form) — reaches the IPv4 network, so it is judged as one.
+            if let Some(mapped) = v6.to_ipv4() {
                 return prohibited_v4(mapped);
             }
             let segments = v6.segments();
@@ -271,6 +272,12 @@ pub fn prohibited(ip: IpAddr) -> bool {
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
                 // 64:ff9b::/96 NAT64, which forwards to an IPv4 address we cannot see
                 || (segments[0] == 0x0064 && segments[1] == 0xff9b)
+                // 2002::/16 6to4: the second and third groups are an IPv4 address a relay would route to
+                || segments[0] == 0x2002
+                // 2001::/32 Teredo: the tunnel endpoint embeds an IPv4 address
+                || (segments[0] == 0x2001 && segments[1] == 0x0000)
+                // 100::/64 discard-only
+                || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
         }
     }
 }
@@ -290,6 +297,10 @@ fn prohibited_v4(ip: Ipv4Addr) -> bool {
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         // 198.18.0.0/15 benchmarking
         || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        // 192.0.0.0/24 IETF protocol assignments, which is where the metadata-style services live
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 192.88.99.0/24 the deprecated 6to4 relay anycast, which forwards to an IPv4 address
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
         // 240.0.0.0/4 reserved, and 255.255.255.255 is inside it
         || octets[0] >= 240
 }
@@ -419,15 +430,29 @@ impl Prober {
     /// Resolve, then refuse anything that is not a public unicast address. Fail closed: if any answer is
     /// prohibited, nothing is contacted at all, because which answer the client would have used is the
     /// attacker's choice, not ours.
+    ///
+    /// Resolution itself is bounded by `connect_timeout`. A resolver is a remote service too, and one that
+    /// never answers would otherwise stall the worker pass — the probe's "no unbounded wait" promise would
+    /// hold for every step except the first one.
     async fn resolve_endpoint(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Observation> {
         let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => match (self.resolve)(host.to_string(), port).await {
-                Ok(addresses) => addresses,
-                // A host that does not resolve is unavailable, not invalid: the owner's DNS is the problem,
-                // and it says nothing about whether their game is well formed.
-                Err(_) => return Err(Observation::unavailable("dns")),
-            },
+            Err(_) => {
+                let resolved = tokio::time::timeout(
+                    self.policy.connect_timeout,
+                    (self.resolve)(host.to_string(), port),
+                )
+                .await;
+                match resolved {
+                    Ok(Ok(addresses)) => addresses,
+                    // A host that does not resolve is unavailable, not invalid: the owner's DNS is the
+                    // problem, and it says nothing about whether their game is well formed.
+                    Ok(Err(_)) => return Err(Observation::unavailable("dns")),
+                    // The resolver did not answer in time. That is a timeout like any other, and it is
+                    // named separately so an operator can tell a slow resolver from a slow game.
+                    Err(_) => return Err(Observation::timeout("dns_timeout")),
+                }
+            }
         };
         if addresses.is_empty() {
             return Err(Observation::unavailable("dns"));
@@ -604,6 +629,11 @@ mod tests {
             // IPv6, including the forms that tunnel to IPv4.
             "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "fec0::1", "2001:db8::1", "64:ff9b::7f00:1",
             "::ffff:127.0.0.1", "::ffff:10.0.0.5", "::ffff:169.254.169.254", "ff02::1",
+            // The remaining ranges that are not public unicast and were not refused before: IETF protocol
+            // assignments, the 6to4 relay anycast, 6to4 and Teredo (both embed an IPv4 destination),
+            // discard-only, and the deprecated IPv4-compatible form of loopback.
+            "192.0.0.1", "192.0.0.9", "192.88.99.1", "2002:7f00:1::", "2002:0a00:1::", "2001:0:1::1",
+            "100::1", "::7f00:1", "::a00:5",
         ];
         for value in refused {
             let ip: IpAddr = value.parse().unwrap();
@@ -883,6 +913,28 @@ mod tests {
         let observation = prober.probe(GAME, "https://nowhere.invalid/health", None).await;
         assert_eq!(observation.status, EndpointStatus::Unavailable);
         assert_eq!(observation.detail.as_deref(), Some("dns"));
+    }
+
+    #[tokio::test]
+    async fn a_resolver_that_never_answers_is_bounded_and_reads_as_a_timeout() {
+        // Name resolution is a network call too. Without a bound on it, the first step of a probe could hang
+        // for as long as the resolver felt like, which would stall the pass that payouts share.
+        let resolver: Resolver = Arc::new(|_host: String, _port: u16| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(vec!["93.184.216.34:443".parse().unwrap()])
+            })
+        });
+        let prober = Prober::new(ProbePolicy::for_local_tests(10), clock_at(1_764_000_000)).with_resolver(resolver);
+        let started = std::time::Instant::now();
+        let observation = prober.probe(GAME, "https://game.example/health", None).await;
+        assert_eq!(observation.status, EndpointStatus::Timeout);
+        assert_eq!(observation.detail.as_deref(), Some("dns_timeout"));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "resolution must be bounded by connect_timeout, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -139,8 +139,9 @@ pub struct GamesConfig {
     pub abuse_key_credential: String,
     /// None means days are closed by an operator command but never anchored automatically.
     pub anchor: Option<PeerAnchorConfig>,
-    /// Whether owner-hosted endpoints are probed at all. Turning this off leaves every such game reading
-    /// `unknown` rather than pretending: a status nobody refreshed is not a status.
+    /// Whether owner-hosted endpoints are probed at all. Turning this off stops the passes and removes the
+    /// report route; each game keeps the last status it was actually given, with the time it was observed,
+    /// so a stale observation stays visible as stale instead of being reset to `unknown`.
     pub hosting_enabled: bool,
     /// The master credential per-game probe keys are derived from. Optional: without it probes are sent
     /// unsigned and an owner's availability reports are refused, because neither side could prove itself.

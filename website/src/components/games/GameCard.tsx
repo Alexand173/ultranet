@@ -48,7 +48,7 @@ export default function GameCard({ game, variant = "grid" }: GameCardProps) {
             {/* The card's whole surface is the link target, so it is one tab stop with one label. */}
             <Link
               href={`/games/${game.gameId}`}
-              className="after:absolute after:inset-0 after:content-[''] focus:outline-none"
+              className="after:absolute after:inset-0 after:content-[''] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-glow"
             >
               <span className="line-clamp-2">{game.name}</span>
             </Link>

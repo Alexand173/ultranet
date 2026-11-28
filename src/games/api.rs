@@ -14,6 +14,11 @@
 //! POST /api/games/withdraw                {address}   queue the whole balance for withdrawal
 //! GET  /api/games/payouts/{id}            where a withdrawal stands
 //! GET  /api/games/catalog                 every game on every chain, including unpublished (owner view)
+//! POST /api/games/catalog                {chain_id, name, description, ...proof}   register a game
+//! GET  /api/games/catalog/{id}            one game, including unpublished (owner view)
+//! POST /api/games/catalog/{id}/update     {name, description, ...proof}
+//! POST /api/games/catalog/{id}/status     {status, ...proof}        active | disabled
+//! GET  /api/games/catalog/{id}/history    the audit trail of owner actions
 //! POST /api/games/catalog/{id}/deployment  {hosting_model, endpoint?, category, token_model, ...proof}
 //! POST /api/games/catalog/{id}/publish     {published, ...proof}
 //! GET  /api/games/explore                 the public catalog: published and active, searchable
@@ -25,10 +30,12 @@
 //! scheme (`peer.rs`) using the per-game key described in `hosting.rs`, it changes exactly one fact — what
 //! the platform last heard about that game's endpoint — and it can never publish, configure or move money.
 //!
-//! There is no login. Money only ever flows **to the address that was credited**, so submitting
-//! someone else's answer credits *them*, and a withdrawal pays the address it names and no other. That
-//! removes the one piece of state (a session) that could be stolen. What it cannot do is stop abuse,
-//! which is the job of the caps, the chain-presence rule and the reverse proxy's rate limits.
+//! There is a wallet session (`/api/games/auth/*`), and it exists for one reason: an address in a request
+//! is not proof that the player controls that wallet, so answers, results and withdrawals need a signed-in
+//! session. It grants no authority over money beyond that wallet — funds only ever move **to the address
+//! that was credited**, so submitting someone else's answer credits *them*, and a withdrawal pays the
+//! address it names and no other. A stolen session therefore cannot drain anyone else. What none of this
+//! does is stop abuse, which is the job of the caps, the chain-presence rule and the proxy's rate limits.
 
 use super::service::{
     AdminProof,

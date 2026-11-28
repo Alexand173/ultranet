@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   COLLECTIONS,
   FEATURED_LIMIT,
+  GAMES_REQUEST_TIMEOUT_MS,
   RECENT_DAYS,
   activeFilterCount,
   applyFilters,
@@ -11,6 +12,7 @@ import {
   endpointLaunchable,
   endpointStatusLabel,
   featuredGames,
+  fetchGameCatalog,
   filterGames,
   formatPublishedDate,
   inCollection,
@@ -325,5 +327,101 @@ describe("cover art and dates", () => {
   it("prints a publication date a reader can check", () => {
     expect(formatPublishedDate(null)).toBe("Unpublished");
     expect(formatPublishedDate(1_700_000_000)).toMatch(/2023/);
+  });
+});
+
+describe("an endpoint is a link a player follows", () => {
+  it("keeps only an https address with a host and no credentials", () => {
+    const owner = { hosting_model: "owner_hosted" };
+    const kept = normalizeGame(raw({ ...owner, endpoint: "https://play.example.com/game" }), OFF);
+    expect(kept?.endpoint).toBe("https://play.example.com/game");
+    for (const endpoint of [
+      "https://user:pass@play.example.com",
+      "https://",
+      "http://play.example.com",
+      "javascript:alert(1)",
+      "//play.example.com",
+      "play.example.com",
+      `https://play.example.com/${"a".repeat(300)}`,
+    ]) {
+      expect(normalizeGame(raw({ ...owner, endpoint }), OFF)?.endpoint, endpoint).toBeNull();
+    }
+  });
+});
+
+describe("a catalog read that cannot be trusted", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  function respond(body: unknown, status = 200) {
+    vi.stubGlobal("fetch", async () =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }),
+    );
+  }
+
+  it("accepts a genuinely empty catalog as empty", async () => {
+    respond({ success: true, games: [], economics: {} });
+    await expect(fetchGameCatalog()).resolves.toMatchObject({ games: [] });
+  });
+
+  it("refuses a body with no games array rather than calling it an empty catalog", async () => {
+    // "No games are published yet" is a statement about the marketplace. It may not be made from a body
+    // this client could not read.
+    for (const body of [{ success: true }, { success: true, games: "x" }, { success: true, games: null }]) {
+      respond(body);
+      await expect(fetchGameCatalog()).rejects.toMatchObject({ status: 502 });
+    }
+  });
+
+  it("refuses a catalog whose rows arrived but none could be read", async () => {
+    respond({ success: true, games: [{ game_id: "not-an-id" }, { name: "" }], economics: {} });
+    await expect(fetchGameCatalog()).rejects.toMatchObject({ status: 502 });
+  });
+
+  it("reports a read that does not answer instead of loading forever", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          const abort = () => {
+            const error = new Error("The operation was aborted");
+            error.name = "AbortError";
+            reject(error);
+          };
+          if (init?.signal?.aborted) abort();
+          else init?.signal?.addEventListener("abort", abort, { once: true });
+        }),
+    );
+    const pending = fetchGameCatalog();
+    const settled = expect(pending).rejects.toMatchObject({ status: 504 });
+    await vi.advanceTimersByTimeAsync(GAMES_REQUEST_TIMEOUT_MS + 10);
+    await settled;
+  });
+
+  it("does not turn the caller's own cancellation into a timeout", async () => {
+    // Unmounting the page aborts the request; that is not evidence about the service, so it must not be
+    // reported with the timeout's status.
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          const abort = () => {
+            const error = new Error("The operation was aborted");
+            error.name = "AbortError";
+            reject(error);
+          };
+          if (init?.signal?.aborted) abort();
+          else init?.signal?.addEventListener("abort", abort, { once: true });
+        }),
+    );
+    const controller = new AbortController();
+    const pending = fetchGameCatalog(controller.signal);
+    controller.abort();
+    const settled = await pending.catch((caught: unknown) => caught);
+    expect(settled).toBeInstanceOf(Error);
+    expect((settled as { status?: number }).status).not.toBe(504);
   });
 });

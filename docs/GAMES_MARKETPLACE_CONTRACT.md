@@ -16,7 +16,8 @@ key(game) = HMAC-SHA3-256(master, "UltraNet/game-probe/v1\n" || game_id)
 ```
 
 - `master` is one operator credential, `GAMES_PROBE_KEY_CREDENTIAL` (default `games-probe-master.key`, read
-  through systemd's `$CREDENTIALS_DIRECTORY`), at least 32 bytes, raw bytes not hex.
+  through systemd's `$CREDENTIALS_DIRECTORY`), at least 32 bytes, raw bytes not hex. The shipped unit loads
+  it as one of its four credentials, so a standard install signs its probes.
 - The key is **derived, never stored**. There is no column holding it, so a backup of the games database
   contains no shared secret, and there is nothing to rotate per game.
 - The key is **per game**: one game's key cannot sign for another, and the peer id in the request is the
@@ -62,14 +63,15 @@ deploy verification after registration without a flag day.
 
 | Answer | Recorded as | Detail |
 |---|---|---|
-| `200` with `{"available": true}` | `healthy` | — |
-| `200` with `{"available": false}` | `unavailable` | `reported_unavailable` |
-| `200` with anything else (HTML, `{"ok":true}`, extra fields) | `invalid_response` | `unacknowledged` |
+| any `2xx` with `{"available": true}` | `healthy` | — |
+| any `2xx` with `{"available": false}` | `unavailable` | `reported_unavailable` |
+| any `2xx` with any other body (HTML, `{"ok":true}`, extra fields) | `invalid_response` | `unacknowledged` |
 | `3xx` | `invalid_response` | `redirect_<code>` |
-| other `2xx`/`4xx`/`5xx` | `unavailable` | `status_<code>` |
+| `4xx` / `5xx` | `unavailable` | `status_<code>` |
 | body larger than 8 KiB | `invalid_response` | `body_too_large` |
 | no answer within the request timeout | `timeout` | `timeout` |
 | name does not resolve | `unavailable` | `dns` |
+| the resolver does not answer within `connect_timeout` | `timeout` | `dns_timeout` |
 | TLS handshake fails | `unavailable` | `tls` |
 | connection refused / other connect failure | `unavailable` | `connection_refused` / `connect_failed` |
 | resolves to a prohibited address | `unavailable` | `private_address` |
@@ -84,12 +86,16 @@ deploy verification after registration without a flag day.
   this workstation's environment went through the configured proxy and timed out.
 - **No private destinations.** The host is resolved first (never left to the client), and if **any** answer
   is loopback, private, link-local (which includes `169.254.169.254`), carrier-grade NAT, benchmarking,
-  documentation, multicast, reserved, unspecified, IPv6 unique-local, IPv6 link-local, NAT64 or an
-  IPv4-mapped form of any of those, nothing is contacted at all.
+  documentation, multicast, reserved, unspecified, IETF protocol assignments (`192.0.0.0/24`), the
+  6to4 relay anycast (`192.88.99.0/24`), IPv6 unique-local, IPv6 link-local, NAT64, 6to4 (`2002::/16`),
+  Teredo (`2001::/32`), discard-only (`100::/64`), or an IPv4-mapped or IPv4-compatible form (`::/96`) of
+  any of those, nothing is contacted at all. The list is written out rather than reduced to "not a public
+  address", because the ranges that carry an IPv4 destination inside them are the ones that matter.
 - **No second DNS answer.** The client is pinned to the vetted address with `ClientBuilder::resolve`, so a
   resolver that changes its mind between the check and the connection cannot move it.
-- **No unbounded wait.** `connect_timeout`, a whole-request `timeout` that includes the body, at most
-  `max_attempts` attempts, and a bounded body read.
+- **No unbounded wait.** `connect_timeout` also bounds name resolution, so a resolver that never answers
+  is a `timeout` and not a stall; a whole-request `timeout` covers the body; at most `max_attempts`
+  attempts; and the body read is bounded.
 
 ## 3. The report (game → platform)
 
@@ -131,9 +137,10 @@ Four columns on `platform_games` (schema step 10, additive):
 | `endpoint_source` | `probe` or `announcement` |
 | `endpoint_detail` | the reason code above, for a non-healthy status (owner view only) |
 
-**The last observation wins, and it says who made it.** A nightly probe does not overwrite an owner's fresh
-report any more than a report overrides a probe: both write, both are labelled, and a reader can see
-whether the last word was the platform's or the owner's. That is deliberate — an owner who fixes an outage
+**The last observation wins, and it says who made it.** A probe (every `GAMES_PROBE_INTERVAL_SECONDS`,
+five minutes by default) does not overwrite an owner's fresh report any more than a report overrides a
+probe: both write, both are labelled with `endpoint_source` and `endpoint_checked_at`, and a reader can
+see whose word was last and when it was said. That is deliberate — an owner who fixes an outage
 should not have to wait for the next pass to say so, and a game that lies about itself is corrected by the
 next pass.
 
@@ -149,7 +156,8 @@ anything in this document.
 
 | Setting | Default | Bound enforced at startup |
 |---|---|---|
-| `GAMES_PROBE_ENABLED` | `true` | `false` leaves every game reading `unknown` |
+| `GAMES_PROBE_ENABLED` | `true` | `false` stops the passes and removes the report route; each game keeps
+the last status it was given, with the time it was observed |
 | `GAMES_PROBE_CONNECT_TIMEOUT_SECONDS` | `5` | must be ≤ the request timeout |
 | `GAMES_PROBE_TIMEOUT_SECONDS` | `10` | must be > 0; covers the whole exchange |
 | `GAMES_PROBE_ATTEMPTS` | `2` | 1–5 |
@@ -157,11 +165,16 @@ anything in this document.
 | `GAMES_PROBE_PER_PASS` | `25` | 1–500 |
 
 A pass probes at most `GAMES_PROBE_PER_PASS` games, stalest first (never-checked before anything else), and
-stops between probes when the service is shutting down. **Worst case for one pass is `per_pass × attempts ×
-request_timeout`** — 25 × 2 × 10 s = 500 s with the defaults, inside the 300 s interval only because passes
-are not queued: a pass that overruns simply starts later. Probes run on the worker, never on a request's
-path, so a dead endpoint cannot slow a catalog read; and one dead endpoint cannot stop the others in the
-pass, which is asserted by a test with a healthy stub and a stalled stub in the same pass.
+stops between probes when the service is shutting down.
+
+**The bound for one probe is `attempts × (request_timeout + retry_delay)`, plus one `connect_timeout` for
+name resolution.** At the defaults that is 2 × (10 s + 0.25 s) ≈ 20.5 s per probe, so a full pass of 25 can
+run to about 510 s — **longer than the 300 s interval.** Passes are not queued, so an overrun means the next
+one starts late rather than two running at once; there is no pile-up, but no promise that a pass fits inside
+one interval either. The pass shares the worker loop with payouts and daily anchoring, so a long pass delays
+those by up to that bound — it never delays a catalog read, which is served on its own path, and one dead
+endpoint cannot stop the others in the pass (asserted by a test with a healthy stub and a stalled stub in
+the same pass).
 
 ## 6. What this still does not do
 

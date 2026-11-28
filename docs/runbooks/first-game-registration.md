@@ -37,7 +37,10 @@ Prints the new **game id** (32 lowercase hex characters) and the record with `ca
 Registration alone changes nothing for players: the public catalog lists only published games.
 
 Signed digest: the **v1** admin digest (`UltraNet/game-admin/v1`, action `register`, chain id, name,
-description, nonce, timestamp). The id is derived by the service, not chosen by the caller.
+description, nonce, timestamp). Fields the action does not carry are hashed as empty strings, so the byte
+string has a fixed shape; the tool prints it, and it is the only thing the service verifies. The id is
+derived by the service, not chosen by the caller, and **the name is not unique**: registering a second game
+with an existing name succeeds and gets a new id.
 
 ### 2. Say where it runs and what it costs
 
@@ -115,8 +118,8 @@ claiming the server is healthy. A failed probe never withdraws the game: it chan
 | `403 forbidden` — "only the current owner of AppChain #N may do that" | the key is not the ledger's owner of that chain (sold, transferred, or the wrong chain id) | check `GET /api/appchain/overview`; use the owner key that matches |
 | `401 proof_invalid` — "the owner proof did not verify" | the digest and the signature disagree: a field was changed after signing, or the wrong digest version | build the body with the tool, do not hand-edit it |
 | `400` with a publication blocker | the game cannot honestly be offered: disabled, owner-hosted with no endpoint, or declares ULTRA without a verified scheme | fix the deployment, or use `--token none` |
-| `404 not_found` | no such game id on this service, or not published | confirm the id from `catalog-register` |
-| `409`/`403` on `catalog-register` | the same name is already registered on that chain by that owner | reuse the existing id; a game is identified by its id, not its name |
+| `404 not_found` | no such game id on this service — or, on a **public** route, a game that is not published | on the owner routes an unpublished game is found; confirm the id and that you are calling the owner route |
+| `429 chain_full` on `catalog-register` | the chain already holds the maximum number of games | register on another chain, or remove one you own |
 
 ## Rehearsal evidence (local, not production)
 

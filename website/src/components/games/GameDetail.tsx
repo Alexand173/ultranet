@@ -178,19 +178,27 @@ export default function GameDetail({ gameId }: GameDetailProps) {
             <HostingIcon className="h-4 w-4 text-cyan-glow/60" aria-hidden="true" />
             {game.hostingLabel}
           </span>
-          {ownerHosted && game.endpoint ? (
-            <span className="flex flex-wrap items-center gap-2">
-              <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 ${statusDot}`} />
-              <span className="text-platinum-muted">Server</span>
-              <span className={statusTone}>{endpointStatusLabel(game.endpointStatus)}</span>
-              {observed !== null ? (
-                <span className="text-platinum-muted">
-                  {observedBy(game.endpointSource)}, {formatObserved(observed)}
-                </span>
-              ) : null}
-            </span>
-          ) : (
+          {ownerHosted ? (
+            game.endpoint ? (
+              <span className="flex flex-wrap items-center gap-2">
+                <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 ${statusDot}`} />
+                <span className="text-platinum-muted">Server</span>
+                <span className={statusTone}>{endpointStatusLabel(game.endpointStatus)}</span>
+                {observed !== null ? (
+                  <span className="text-platinum-muted">
+                    {observedBy(game.endpointSource)}, {formatObserved(observed)}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              // Owner-hosted, but the endpoint this client was given is not one a player can be sent to.
+              // Reporting the other hosting model here would be a statement about where the game runs.
+              <span className="text-platinum-muted">endpoint not usable</span>
+            )
+          ) : game.hosting === "ultranet_hosted" ? (
             <span className="text-platinum-muted">runtime not open in this build</span>
+          ) : (
+            <span className="text-platinum-muted">hosting not reported</span>
           )}
           <span className="flex items-center gap-1.5 text-platinum/75">
             {game.resultsVerified ? (
@@ -202,24 +210,30 @@ export default function GameDetail({ gameId }: GameDetailProps) {
           </span>
         </div>
 
-        {ownerHosted && game.endpoint ? (
-          launchable ? (
-            <a
-              href={game.endpoint}
-              target="_blank"
-              rel="noopener noreferrer nofollow"
-              className="inline-flex shrink-0 items-center justify-center gap-2 border border-cyan-glow bg-cyan-glow px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.16em] text-ink-black transition-opacity hover:opacity-90"
-            >
-              Launch on {hostOf(game.endpoint)}
-              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-            </a>
+        {ownerHosted ? (
+          game.endpoint ? (
+            launchable ? (
+              <a
+                href={game.endpoint}
+                target="_blank"
+                rel="noopener noreferrer nofollow"
+                className="inline-flex shrink-0 items-center justify-center gap-2 border border-cyan-glow bg-cyan-glow px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.16em] text-ink-black transition-opacity hover:opacity-90"
+              >
+                Launch on {hostOf(game.endpoint)}
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              </a>
+            ) : (
+              <p role="status" className="max-w-sm text-sm leading-6 text-amber-300/85 lg:text-right">
+                {game.endpointStatus === "timeout"
+                  ? "No answer within the check's timeout."
+                  : game.endpointStatus === "invalid_response"
+                    ? "The server answered, but not in the form this catalog reads."
+                    : "The owner's server is not answering, so there is nowhere to send a player."}
+              </p>
+            )
           ) : (
             <p role="status" className="max-w-sm text-sm leading-6 text-amber-300/85 lg:text-right">
-              {game.endpointStatus === "timeout"
-                ? "No answer within the check's timeout."
-                : game.endpointStatus === "invalid_response"
-                  ? "The server answered, but not in the form this catalog reads."
-                  : "The owner's server is not answering, so there is nowhere to send a player."}
+              The registered endpoint is not one a player can be sent to, so there is nothing to open.
             </p>
           )
         ) : null}
@@ -249,7 +263,7 @@ export default function GameDetail({ gameId }: GameDetailProps) {
                 <>
                   <div className="flex flex-wrap justify-between gap-2">
                     <dt className="text-platinum-muted">Endpoint</dt>
-                    <dd className="break-all text-right text-platinum/85">{game.endpoint ?? "not registered"}</dd>
+                    <dd className="break-all text-right text-platinum/85">{game.endpoint ?? "not usable by a player"}</dd>
                   </div>
                   <div className="flex flex-wrap justify-between gap-2">
                     <dt className="text-platinum-muted">Last check</dt>
