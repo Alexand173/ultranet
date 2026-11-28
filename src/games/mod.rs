@@ -12,6 +12,7 @@ pub mod auth;
 pub mod catalog;
 pub mod chain;
 pub mod fence;
+pub mod hosting;
 pub mod config;
 pub mod ownership;
 pub mod peer;

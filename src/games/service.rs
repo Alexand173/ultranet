@@ -42,8 +42,11 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use super::hosting::{self, EndpointStatus, Prober, ProbePolicy};
+use super::peer::PeerVerifier;
 use thiserror::Error;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -75,6 +78,9 @@ pub struct ServiceConfig {
     pub require_player_auth: bool,
     /// The most games one AppChain may hold in the catalog (a platform limit against spam, not a price).
     pub catalog_max_games_per_chain: u32,
+    /// How owner-hosted endpoints are probed. Bound by construction: every timeout is finite, one pass is
+    /// limited to `per_tick` games, and a probe never blocks a request.
+    pub hosting: ProbePolicy,
 }
 
 impl ServiceConfig {
@@ -93,6 +99,7 @@ impl ServiceConfig {
             // configuration (`GamesConfig`) turns this on unless an operator says otherwise.
             require_player_auth: false,
             catalog_max_games_per_chain: 20,
+            hosting: ProbePolicy::default(),
         }
     }
 }
@@ -543,6 +550,16 @@ pub struct SessionView {
     pub expires_at: u64,
 }
 
+/// What an availability report is answered with: the status now on record and who put it there. Deliberately
+/// not the whole game — a report changes one fact, and the reply should not read like a catalog update.
+#[derive(Clone, Debug, Serialize)]
+pub struct AvailabilityView {
+    pub game_id: String,
+    pub endpoint_status: EndpointStatus,
+    pub endpoint_checked_at: Option<u64>,
+    pub endpoint_source: Option<String>,
+}
+
 pub struct GamesService {
     store: GamesStore,
     policy: Policy,
@@ -556,6 +573,15 @@ pub struct GamesService {
     days: Mutex<HashMap<String, GridDay>>,
     payout_lock: tokio::sync::Mutex<()>,
     anchor_lock: tokio::sync::Mutex<()>,
+    /// `None` means this deployment does not probe: owner-hosted games keep whatever status they have, and
+    /// no announcement route exists. A deliberate state, not a silent one.
+    prober: Option<Arc<Prober>>,
+    /// The master key per-game probe keys are derived from. `None` means probes are sent unsigned and an
+    /// owner's server cannot prove they came from UltraNet, so announcements are refused too.
+    probe_key: Option<Arc<Zeroizing<Vec<u8>>>>,
+    /// One verifier per game, kept so its replay window survives between requests. Bounded by the catalog:
+    /// an entry is created only for a game that actually signs in.
+    announce_verifiers: Mutex<HashMap<String, Arc<PeerVerifier>>>,
 }
 
 pub fn date_of(timestamp: u64) -> String {
@@ -623,7 +649,21 @@ impl GamesService {
             days: Mutex::new(HashMap::new()),
             payout_lock: tokio::sync::Mutex::new(()),
             anchor_lock: tokio::sync::Mutex::new(()),
+            prober: None,
+            probe_key: None,
+            announce_verifiers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Turn on owner-hosted availability: a prober, and the master key the per-game probe keys come from.
+    ///
+    /// Separate from `new` so a caller that has no hosting credential — every test that predates the
+    /// marketplace, and any deployment that has not provisioned one — keeps working unchanged, and so the
+    /// absence is visible at the one place that decides it.
+    pub fn with_hosting(mut self, prober: Arc<Prober>, probe_key: Option<Arc<Zeroizing<Vec<u8>>>>) -> GamesService {
+        self.prober = Some(prober);
+        self.probe_key = probe_key;
+        self
     }
 
     pub fn store(&self) -> &GamesStore {
@@ -664,21 +704,17 @@ impl GamesService {
     /// Check a signed administrative request and return who signed it, the chain's current owner and the
     /// request's digest. The signature is checked first (cheap, no I/O), then the ledger is asked who owns
     /// the chain *now*; the two must be the same address.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn authorize_admin(
+    /// Verify a signature over `digest` and confirm the signer owns `chain_id` on the ledger *now*.
+    /// The one place owner authority is decided, so every catalog action asks the same question.
+    pub(super) async fn authorize_digest(
         &self,
-        action: &str,
         chain_id: u32,
-        game_id: &str,
-        name: &str,
-        description: &str,
-        status: &str,
+        digest: &[u8; 32],
         proof: &AdminProof,
-    ) -> Result<(String, String, [u8; 32]), GamesError> {
+    ) -> Result<(String, String), GamesError> {
         catalog::check_timestamp(proof.timestamp, self.now())?;
         catalog::check_nonce(&proof.nonce)?;
-        let digest = catalog::admin_digest(action, chain_id, game_id, name, description, status, &proof.nonce, proof.timestamp);
-        let actor = catalog::verify_admin_signature(&digest, &proof.public_key, &proof.signature)?;
+        let actor = catalog::verify_admin_signature(digest, &proof.public_key, &proof.signature)?;
         let owner = self
             .chain
             .chain_owner(chain_id)
@@ -690,6 +726,22 @@ impl GamesService {
                 "only the current owner of AppChain #{chain_id} may do that"
             )));
         }
+        Ok((actor, owner))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn authorize_admin(
+        &self,
+        action: &str,
+        chain_id: u32,
+        game_id: &str,
+        name: &str,
+        description: &str,
+        status: &str,
+        proof: &AdminProof,
+    ) -> Result<(String, String, [u8; 32]), GamesError> {
+        let digest = catalog::admin_digest(action, chain_id, game_id, name, description, status, &proof.nonce, proof.timestamp);
+        let (actor, owner) = self.authorize_digest(chain_id, &digest, proof).await?;
         Ok((actor, owner, digest))
     }
 
@@ -777,6 +829,123 @@ impl GamesService {
         )?)
     }
 
+    /// Declare where the game runs and what it may do with ULTRA. Owner-signed, and refused when the change
+    /// would leave an already-published game in a state it could not have been published in.
+    pub async fn catalog_configure(
+        &self,
+        game_id: &str,
+        hosting_model: &str,
+        endpoint: Option<&str>,
+        category: &str,
+        token_model: &str,
+        proof: AdminProof,
+    ) -> Result<CatalogGame, GamesError> {
+        let game = self.known_game(game_id)?;
+        let hosting_model = catalog::parse_hosting_model(hosting_model)?;
+        let category = catalog::parse_category(category)?;
+        let token_model = catalog::parse_token_model(token_model)?;
+        // A game runs on our infrastructure or on its owner's, never both: an endpoint is required for the
+        // second and refused for the first, so a stray URL cannot linger and be trusted later.
+        let endpoint = if hosting_model == catalog::HOSTING_OWNER {
+            Some(catalog::check_endpoint(endpoint.unwrap_or(""))?)
+        } else {
+            if endpoint.map(|value| !value.trim().is_empty()).unwrap_or(false) {
+                return Err(GamesError::Invalid("an UltraNet-hosted game does not take an endpoint".into()));
+            }
+            None
+        };
+        let digest = catalog::config_digest(
+            catalog::ACTION_CONFIGURE,
+            game.chain_id,
+            game_id,
+            &hosting_model,
+            endpoint.as_deref().unwrap_or(""),
+            &category,
+            &token_model,
+            "",
+            &proof.nonce,
+            proof.timestamp,
+        );
+        let (actor, owner) = self.authorize_digest(game.chain_id, &digest, &proof).await?;
+        let detail = serde_json::json!({
+            "hosting_model": hosting_model,
+            "endpoint": endpoint,
+            "category": category,
+            "token_model": token_model,
+        })
+        .to_string();
+        Ok(self.store.catalog_configure(
+            game_id,
+            &hosting_model,
+            endpoint.as_deref(),
+            &category,
+            &token_model,
+            self.now(),
+            &AuditRecord { actor: &actor, action: catalog::ACTION_CONFIGURE, chain_owner: &owner, detail: &detail, digest },
+        )?)
+    }
+
+    /// Offer a game to players, or withdraw it. Withdrawal is always allowed; publication is refused with
+    /// the reason when the game could not honestly be described as playable.
+    pub async fn catalog_set_published(&self, game_id: &str, published: bool, proof: AdminProof) -> Result<CatalogGame, GamesError> {
+        let game = self.known_game(game_id)?;
+        let digest = catalog::config_digest(
+            catalog::ACTION_PUBLISH,
+            game.chain_id,
+            game_id,
+            "",
+            "",
+            "",
+            "",
+            if published { "true" } else { "false" },
+            &proof.nonce,
+            proof.timestamp,
+        );
+        let (actor, owner) = self.authorize_digest(game.chain_id, &digest, &proof).await?;
+        if published {
+            if let Some(reason) = game.publish_blocker() {
+                return Err(GamesError::Invalid(reason));
+            }
+        }
+        let detail = serde_json::json!({ "published": published }).to_string();
+        Ok(self.store.catalog_set_published(
+            game_id,
+            published,
+            self.now(),
+            &AuditRecord { actor: &actor, action: catalog::ACTION_PUBLISH, chain_owner: &owner, detail: &detail, digest },
+        )?)
+    }
+
+    /// The public catalog. Only published, active games, and only the fields a player needs.
+    pub fn catalog_published(&self, category: Option<&str>, search: Option<&str>) -> Result<Vec<catalog::PublicGame>, GamesError> {
+        let category = match category.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => Some(catalog::parse_category(value)?),
+            None => None,
+        };
+        let search = search.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(text) = search {
+            if text.chars().count() > catalog::NAME_MAX_CHARS {
+                return Err(GamesError::Invalid("the search term is too long".into()));
+            }
+        }
+        Ok(self
+            .store
+            .catalog_published(category.as_deref(), search)?
+            .iter()
+            .filter_map(CatalogGame::public_view)
+            .collect())
+    }
+
+    /// One published game, for its detail page. Unpublished and disabled are both "no such game": a page
+    /// that exists but cannot be played is worse than one that does not exist.
+    pub fn catalog_published_game(&self, game_id: &str) -> Result<catalog::PublicGame, GamesError> {
+        let game = self.known_game(game_id)?;
+        if game.status != catalog::STATUS_ACTIVE {
+            return Err(GamesError::NotFound("no such game".into()));
+        }
+        game.public_view().ok_or_else(|| GamesError::NotFound("no such game".into()))
+    }
+
     pub fn catalog_games(&self, chain_id: Option<u32>) -> Result<Vec<CatalogGame>, GamesError> {
         Ok(self.store.catalog_games(chain_id)?)
     }
@@ -788,6 +957,91 @@ impl GamesService {
     pub fn catalog_history(&self, game_id: &str) -> Result<Vec<AuditEntry>, GamesError> {
         self.known_game(game_id)?;
         Ok(self.store.catalog_history(game_id)?)
+    }
+
+    // --- owner-hosted availability ----------------------------------------------------------
+
+    /// The verifier for one game's availability reports, or `None` when there is no such route: no master
+    /// key provisioned, no such game, or a game that is not owner-hosted and therefore has no endpoint to
+    /// report on.
+    ///
+    /// The verifier is built from that game's own key and its own id, so a report signed by one owner can
+    /// never authenticate as another, and it is kept so the replay window it carries spans requests — a
+    /// fresh verifier per request would forget every nonce it had seen.
+    pub fn announcement_verifier(&self, game_id: &str) -> Option<Arc<PeerVerifier>> {
+        let master = self.probe_key.as_ref()?;
+        let game = self.store.catalog_game(game_id).ok()??;
+        if game.hosting_model != catalog::HOSTING_OWNER {
+            return None;
+        }
+        let mut verifiers = self.announce_verifiers.lock().ok()?;
+        if let Some(existing) = verifiers.get(game_id) {
+            return Some(existing.clone());
+        }
+        let key = hosting::probe_key(master, game_id);
+        let verifier = Arc::new(PeerVerifier::new(key.to_vec(), game_id).ok()?);
+        verifiers.insert(game_id.to_string(), verifier.clone());
+        Some(verifier)
+    }
+
+    /// Record what a game's own server says about itself. Advisory, and labelled as such: the next probe
+    /// overwrites it, and the source travels with the status so a reader can tell the two apart.
+    pub fn record_announced_availability(&self, game_id: &str, state: &str) -> Result<AvailabilityView, GamesError> {
+        let game = self.known_game(game_id)?;
+        if game.hosting_model != catalog::HOSTING_OWNER {
+            return Err(GamesError::NotFound("no such route".into()));
+        }
+        let status = EndpointStatus::from_report(state).ok_or_else(|| {
+            GamesError::Invalid("state must be \"available\" or \"unavailable\"".into())
+        })?;
+        let updated = self
+            .store
+            .catalog_record_endpoint_status(game_id, status, self.now(), hosting::SOURCE_ANNOUNCEMENT, None)?
+            .ok_or_else(|| GamesError::NotFound("no such route".into()))?;
+        Ok(AvailabilityView {
+            game_id: updated.game_id,
+            endpoint_status: updated.endpoint_status,
+            endpoint_checked_at: updated.endpoint_checked_at,
+            endpoint_source: updated.endpoint_source,
+        })
+    }
+
+    /// Probe at most one pass worth of owner-hosted endpoints, stopping early when the service is shutting
+    /// down. Returns how many were probed.
+    ///
+    /// Each probe is bounded by the policy, and a probe that fails is an outcome, not an error: one dead
+    /// endpoint cannot stop the others in the pass, and nothing here runs on a request's path, so a game
+    /// that has gone dark cannot slow the catalog down.
+    pub async fn probe_owner_hosted_once(&self, cancelled: &watch::Receiver<bool>) -> Result<usize, GamesError> {
+        let Some(prober) = self.prober.clone() else {
+            return Ok(0);
+        };
+        let targets = self.store.catalog_probe_targets(prober.policy().per_tick)?;
+        let mut probed = 0usize;
+        for target in targets {
+            if *cancelled.borrow() {
+                break;
+            }
+            let key = self.probe_key.as_ref().map(|master| hosting::probe_key(master, &target.game_id));
+            let observation = prober
+                .probe(&target.game_id, &target.endpoint, key.as_deref().map(|key| &key[..]))
+                .await;
+            tracing::debug!(
+                game = %target.game_id,
+                status = observation.status.as_str(),
+                detail = observation.detail.as_deref().unwrap_or("-"),
+                "owner-hosted endpoint probed"
+            );
+            self.store.catalog_record_endpoint_status(
+                &target.game_id,
+                observation.status,
+                self.now(),
+                hosting::SOURCE_PROBE,
+                observation.detail.as_deref(),
+            )?;
+            probed += 1;
+        }
+        Ok(probed)
     }
 
     pub(super) fn chain(&self) -> &Arc<dyn GamesChain> {
@@ -1586,9 +1840,21 @@ impl GamesService {
 
     pub async fn run_worker(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let mut last_daily = 0u64;
+        // Zero, so the first pass runs on the first tick: a game registered before this build was deployed
+        // should stop reading `unknown` within a tick rather than within an interval.
+        let mut last_probe = 0u64;
         loop {
             if *shutdown.borrow() {
                 return;
+            }
+            let probed_at = self.now();
+            if self.prober.is_some() && probed_at.saturating_sub(last_probe) >= self.config.hosting.interval_seconds {
+                last_probe = probed_at;
+                match self.probe_owner_hosted_once(&shutdown).await {
+                    Ok(0) => {}
+                    Ok(count) => tracing::debug!(count, "owner-hosted endpoints probed"),
+                    Err(error) => tracing::warn!(error = %error, "owner-hosted probe pass failed"),
+                }
             }
             match self.process_payout_once().await {
                 Ok(true) => {}

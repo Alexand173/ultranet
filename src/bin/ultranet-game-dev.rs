@@ -4,6 +4,7 @@
 //! ultranet-game-dev address     --key owner.json
 //! ultranet-game-dev register    --key owner.json --id my-game --name "My Game" [--api <base url>]
 //! ultranet-game-dev rotate-key  --key owner.json --id my-game                    [--api <base url>]
+//! ultranet-game-dev probe-key   --master <credential file> --id <game id>
 //! ```
 //!
 //! `owner.json` is the wallet key file (`{"public_key":"<hex>","secret_key":"<hex>"}`, as written by
@@ -11,10 +12,20 @@
 //! short message locally, and only the public key and the signature are sent. The address that owns the
 //! game is the hash of the public key, so the game can only ever be owned by the key that signed.
 //! The API key the server returns is printed once; save it, because only its hash is kept.
+//!
+//! `probe-key` prints the shared secret for one game's owner-hosted endpoint. It is derived from the games
+//! service's master credential, not stored per game, so the platform never keeps a copy at rest. The owner
+//! stores it as a server credential and uses it to verify the platform's health probes and to sign
+//! availability reports; see `docs/GAMES_MARKETPLACE_CONTRACT.md`. It is a secret: it goes to stdout, never
+//! to a log, and never into a repository.
 
 use std::{env, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
-use UltraNet::games::ownership::{proof_digest, ACTION_REGISTER, ACTION_ROTATE_KEY};
+use UltraNet::games::{
+    hosting,
+    ownership::{proof_digest, ACTION_REGISTER, ACTION_ROTATE_KEY},
+    peer,
+};
 use UltraNet::QuantumKeyPair;
 
 const DEFAULT_API: &str = "https://api.ultranetwork.cc";
@@ -26,7 +37,8 @@ async fn main() {
         Some("address") => address(&args[1..]),
         Some("register") => register(&args[1..]).await,
         Some("rotate-key") => rotate(&args[1..]).await,
-        _ => Err("use address, register or rotate-key (see the header of this file)".into()),
+        Some("probe-key") => probe_key(&args[1..]),
+        _ => Err("use address, register, rotate-key or probe-key (see the header of this file)".into()),
     };
     if let Err(error) = result {
         eprintln!("ultranet-game-dev: {error}");
@@ -67,6 +79,35 @@ fn load_key(args: &[String]) -> Result<QuantumKeyPair, String> {
         return Err(format!("the public and secret keys in {path} do not match"));
     }
     Ok(pair)
+}
+
+/// Print the per-game secret an owner-hosted game uses to verify UltraNet's probes and to sign its own
+/// availability reports. Derived, so this prints the same value the service computes — and the same value
+/// for nobody else's game.
+fn probe_key(args: &[String]) -> Result<(), String> {
+    let path = flag(args, "--master").ok_or("--master <master credential file> is required")?;
+    let id = flag(args, "--id").ok_or("--id <game id> is required")?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("--id must be the 32 lowercase hex characters of a game id".into());
+    }
+    let raw = Zeroizing::new(
+        fs::read(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?,
+    );
+    // The service strips a trailing newline from a credential file; do the same or the key would differ.
+    let end = raw.iter().rposition(|byte| *byte != b'\n' && *byte != b'\r').map(|at| at + 1).unwrap_or(0);
+    let secret = &raw[..end];
+    if secret.len() < peer::MIN_SECRET_BYTES {
+        return Err(format!(
+            "{path} holds {} bytes; a probe master key must be at least {}",
+            secret.len(),
+            peer::MIN_SECRET_BYTES
+        ));
+    }
+    println!("{}", hosting::probe_key_hex(secret, &id));
+    eprintln!(
+        "ultranet-game-dev: probe key for game {id}. This is a shared secret: store it as a credential on the game's own server, never in a repository or a log."
+    );
+    Ok(())
 }
 
 fn now() -> u64 {

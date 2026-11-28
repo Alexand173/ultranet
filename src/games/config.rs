@@ -13,7 +13,7 @@ use super::{
     rules::{GamePolicy, Policy},
     service::ServiceConfig,
 };
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 // --- ceilings ---------------------------------------------------------------------------------
 
@@ -139,6 +139,12 @@ pub struct GamesConfig {
     pub abuse_key_credential: String,
     /// None means days are closed by an operator command but never anchored automatically.
     pub anchor: Option<PeerAnchorConfig>,
+    /// Whether owner-hosted endpoints are probed at all. Turning this off leaves every such game reading
+    /// `unknown` rather than pretending: a status nobody refreshed is not a status.
+    pub hosting_enabled: bool,
+    /// The master credential per-game probe keys are derived from. Optional: without it probes are sent
+    /// unsigned and an owner's availability reports are refused, because neither side could prove itself.
+    pub probe_key_credential: String,
 }
 
 pub const DEFAULT_NODE_API_BASE_URL: &str = "http://127.0.0.1:8081";
@@ -295,6 +301,20 @@ impl GamesConfig {
             }
         };
 
+        // Owner-hosted endpoints are probed on a schedule. Every value is bounded here rather than at the
+        // call site, so an operator cannot configure a probe that never ends or a pass that never finishes.
+        let hosting_enabled = boolean("GAMES_PROBE_ENABLED", true)?;
+        if hosting_enabled {
+            service.hosting = super::hosting::ProbePolicy::checked(
+                Duration::from_secs(number("GAMES_PROBE_CONNECT_TIMEOUT_SECONDS", 5)?),
+                Duration::from_secs(number("GAMES_PROBE_TIMEOUT_SECONDS", 10)?),
+                small("GAMES_PROBE_ATTEMPTS", 2)?,
+                number("GAMES_PROBE_INTERVAL_SECONDS", 300)?,
+                usize::try_from(small("GAMES_PROBE_PER_PASS", 25)?)
+                    .map_err(|_| "GAMES_PROBE_PER_PASS is too large".to_string())?,
+            )?;
+        }
+
         Ok(GamesConfig {
             bind: text("GAMES_BIND", "127.0.0.1:8095")
                 .parse()
@@ -309,6 +329,8 @@ impl GamesConfig {
             ),
             abuse_key_credential: text("GAMES_ABUSE_KEY_CREDENTIAL", "games-abuse.key"),
             anchor,
+            hosting_enabled,
+            probe_key_credential: text("GAMES_PROBE_KEY_CREDENTIAL", "games-probe-master.key"),
         })
     }
 
