@@ -28,6 +28,7 @@
 //! bad one can be revoked without touching the good ones.
 
 use super::store::{GamesStore, StoreError};
+use crate::QuantumKeyPair;
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 use sha3::{Digest, Sha3_256};
 
@@ -251,6 +252,9 @@ pub enum VerifierError {
     SelfApproval,
     /// The row is not in a state where the requested transition is meaningful.
     WrongStatus { found: VerifierStatus, wanted: VerifierStatus },
+    /// The submission's signature did not verify over the fields it names, or its timestamp is outside the
+    /// window. One answer for every cause: the caller learns that the proof did not hold, nothing more.
+    BadProof,
     Store(String),
 }
 
@@ -277,6 +281,11 @@ impl std::fmt::Display for VerifierError {
                 "a verifier that is {} cannot become {}",
                 found.as_str(),
                 wanted.as_str()
+            ),
+            VerifierError::BadProof => write!(
+                formatter,
+                "the submission's proof did not verify: it is not signed by the address it names, or it is \
+                 stale, or a field changed after it was signed"
             ),
             VerifierError::Store(message) => write!(formatter, "{message}"),
         }
@@ -327,6 +336,153 @@ pub fn vectors_hash(vectors: &[TestVector]) -> [u8; 32] {
         hasher.update(vector.expected_output_hash);
     }
     hasher.finalize().into()
+}
+
+// --- the signed submission ---------------------------------------------------------------------
+//
+// A separate domain from `UltraNet/game-admin/v1` and `v2`: a verifier submission is a different act with a
+// different shape, and folding it into the catalog's action set would mean one canonical string serving two
+// meanings. It covers **every** field that decides what an approval would mean — not only the game, chain,
+// version and hash — because a signature that covered only those would let a captured proof be re-used with a
+// wider fuel budget, a different class or a different test-vector set.
+//
+// Encoding, exactly, with no alternatives:
+//
+// ```text
+// "UltraNet/verifier-admin/v1"
+//   || u32le(len) || action            (ASCII: "submit")
+//   || u32le(len) || game_id           (32 hex characters)
+//   || u32le(chain_id)
+//   || u32le(version)
+//   || module_hash                     (32 raw bytes)
+//   || u32le(abi_version)
+//   || u32le(len) || verifier_class    (ASCII: "replay" | "event_state" | "independent_execution")
+//   || u32le(len) || input_schema
+//   || u32le(len) || output_schema
+//   || u64le(fuel)
+//   || u32le(memory_pages)
+//   || u32le(max_input_bytes)
+//   || u64le(max_run_ms)
+//   || test_vectors_hash               (32 raw bytes)
+//   || u32le(len) || nonce             (hex characters)
+//   || u64le(timestamp)
+// ```
+//
+// Every variable-length field carries its own length, every integer has one fixed width, and the order is
+// the literal order above — so two different field assignments cannot produce the same byte string. There is
+// no JSON, no map and no optional field: a canonical form that admits "absent" or "present but empty" would
+// let two different submissions share a digest.
+//
+// Approval and revocation are deliberately **not** in this domain. They are operator actions authenticated by
+// the node's admin token, never by an owner's wallet key, so there is no digest for them to sign.
+
+/// The domain separator. Changing it invalidates every proof a client has been taught to build.
+pub const PROOF_DOMAIN: &str = "UltraNet/verifier-admin/v1";
+
+/// The only action this domain covers. Approval and revocation are operator-only and are not owner-signed.
+pub const ACTION_SUBMIT: &str = "submit";
+
+/// A proof older or newer than this, against the server's clock, is refused.
+pub const PROOF_WINDOW_SECONDS: u64 = 300;
+
+/// The fields a submission signature covers, in the canonical order documented above.
+#[derive(Clone, Debug)]
+pub struct SignedSubmission<'a> {
+    pub action: &'a str,
+    pub game_id: &'a str,
+    pub chain_id: u32,
+    pub version: u32,
+    pub module_hash: &'a [u8; 32],
+    pub abi_version: u32,
+    pub class: VerifierClass,
+    pub input_schema: &'a str,
+    pub output_schema: &'a str,
+    pub limits: Limits,
+    pub test_vectors_hash: &'a [u8; 32],
+    pub nonce: &'a str,
+    pub timestamp: u64,
+}
+
+/// The digest a wallet signs. Deterministic: the same fields always produce the same 32 bytes.
+pub fn submit_digest(fields: &SignedSubmission<'_>) -> [u8; 32] {
+    // The single place the order lives: the documented sequence, literally, so a caller cannot reorder it
+    // and a reader can check the code against the comment above line by line.
+    let mut hasher = Sha3_256::new();
+    hasher.update(PROOF_DOMAIN.as_bytes());
+    let text = |hasher: &mut Sha3_256, value: &str| {
+        hasher.update((value.len() as u32).to_le_bytes());
+        hasher.update(value.as_bytes());
+    };
+    text(&mut hasher, fields.action);
+    text(&mut hasher, fields.game_id);
+    hasher.update(fields.chain_id.to_le_bytes());
+    hasher.update(fields.version.to_le_bytes());
+    hasher.update(fields.module_hash);
+    hasher.update(fields.abi_version.to_le_bytes());
+    text(&mut hasher, fields.class.as_str());
+    text(&mut hasher, fields.input_schema);
+    text(&mut hasher, fields.output_schema);
+    hasher.update(fields.limits.fuel.to_le_bytes());
+    hasher.update(fields.limits.memory_pages.to_le_bytes());
+    hasher.update(fields.limits.max_input_bytes.to_le_bytes());
+    hasher.update(fields.limits.max_run_ms.to_le_bytes());
+    hasher.update(fields.test_vectors_hash);
+    text(&mut hasher, fields.nonce);
+    hasher.update(fields.timestamp.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// The canonical fields of a submission, with the vector commitment computed from the vectors themselves.
+pub fn signed_fields<'a>(
+    submission: &'a Submission,
+    commitment: &'a [u8; 32],
+    nonce: &'a str,
+    timestamp: u64,
+) -> SignedSubmission<'a> {
+    SignedSubmission {
+        action: ACTION_SUBMIT,
+        game_id: &submission.game_id,
+        chain_id: submission.chain_id,
+        version: submission.version,
+        module_hash: &submission.module_hash,
+        abi_version: submission.abi_version,
+        class: submission.class,
+        input_schema: &submission.input_schema,
+        output_schema: &submission.output_schema,
+        limits: submission.limits,
+        test_vectors_hash: commitment,
+        nonce,
+        timestamp,
+    }
+}
+
+/// Check that this submission was signed by the wallet it names, over exactly these fields.
+///
+/// Returns the signing address. Any failure is the same `BadProof`: the caller learns that the proof did not
+/// hold, not which field was wrong — a checker that answers "the fuel was different" is an oracle for
+/// reconstructing a captured proof field by field.
+pub fn verify_submission_proof(
+    fields: &SignedSubmission<'_>,
+    public_key_hex: &str,
+    signature_hex: &str,
+    now: u64,
+) -> Result<String, VerifierError> {
+    if fields.timestamp.abs_diff(now) > PROOF_WINDOW_SECONDS {
+        return Err(VerifierError::BadProof);
+    }
+    if public_key_hex.is_empty() || public_key_hex.len() > 16_384 {
+        return Err(VerifierError::BadProof);
+    }
+    if signature_hex.is_empty() || signature_hex.len() > 16_384 {
+        return Err(VerifierError::BadProof);
+    }
+    let public_key = hex::decode(public_key_hex).map_err(|_| VerifierError::BadProof)?;
+    let signature = hex::decode(signature_hex).map_err(|_| VerifierError::BadProof)?;
+    let digest = submit_digest(fields);
+    if !QuantumKeyPair::verify(&public_key, &digest, &signature) {
+        return Err(VerifierError::BadProof);
+    }
+    Ok(QuantumKeyPair::address_from_public_key(&public_key))
 }
 
 fn valid_name(value: &str) -> bool {
@@ -848,5 +1004,166 @@ mod tests {
         let mut other = stored.clone();
         other[0].expected_output_hash = sha3(b"a different outcome");
         assert_ne!(submitted.test_vectors_hash, vectors_hash(&other));
+    }
+
+    // --- the signed submission ------------------------------------------------------------------
+
+    /// Owned copies of the canonical fields, so a test can change exactly one of them.
+    #[derive(Clone)]
+    struct Base {
+        game: String,
+        chain: u32,
+        version: u32,
+        module: [u8; 32],
+        abi: u32,
+        class: VerifierClass,
+        input: String,
+        output: String,
+        limits: Limits,
+        vectors: [u8; 32],
+        nonce: String,
+        timestamp: u64,
+    }
+
+    impl Base {
+        fn new() -> Base {
+            Base {
+                game: GAME.to_string(),
+                chain: 1,
+                version: 1,
+                module: sha3(MODULE),
+                abi: 1,
+                class: VerifierClass::Replay,
+                input: "result/v1".into(),
+                output: "judgement/v1".into(),
+                limits: Limits { fuel: 10_000_000, memory_pages: 64, max_input_bytes: 4096, max_run_ms: 2_000 },
+                vectors: sha3(b"the published vectors"),
+                nonce: "00000000000000000000000000000001".into(),
+                timestamp: 1_764_000_000,
+            }
+        }
+
+        fn fields(&self) -> SignedSubmission<'_> {
+            SignedSubmission {
+                action: ACTION_SUBMIT,
+                game_id: &self.game,
+                chain_id: self.chain,
+                version: self.version,
+                module_hash: &self.module,
+                abi_version: self.abi,
+                class: self.class,
+                input_schema: &self.input,
+                output_schema: &self.output,
+                limits: self.limits,
+                test_vectors_hash: &self.vectors,
+                nonce: &self.nonce,
+                timestamp: self.timestamp,
+            }
+        }
+    }
+
+    #[test]
+    fn the_digest_is_deterministic_and_domain_separated() {
+        let base = Base::new();
+        assert_eq!(submit_digest(&base.fields()), submit_digest(&base.fields()), "the same fields, the same digest");
+        // A proof for one action is not a proof for another, even with every field identical.
+        let mut other = base.fields();
+        other.action = "approve";
+        assert_ne!(submit_digest(&base.fields()), submit_digest(&other));
+        // And it is not the catalog's domain: a digest of the same fields under another separator differs.
+        assert_ne!(submit_digest(&base.fields()), sha3(PROOF_DOMAIN.as_bytes()));
+    }
+
+    #[test]
+    fn changing_any_signed_field_invalidates_the_signature() {
+        let keypair = QuantumKeyPair::generate();
+        let base = Base::new();
+        let signature = hex::encode(keypair.sign(&submit_digest(&base.fields())));
+        let public_key = hex::encode(&keypair.public_key);
+
+        // The control: the untouched submission verifies, and resolves to the signer's address.
+        let signer = verify_submission_proof(&base.fields(), &public_key, &signature, base.timestamp).unwrap();
+        assert_eq!(signer, keypair.address());
+
+        // Every field the approval would depend on, changed one at a time. A signature that covered only the
+        // game, chain, version and hash would pass several of these — which is exactly why they are all in.
+        type Mutation = (&'static str, Box<dyn Fn(&mut Base)>);
+        let mutations: Vec<Mutation> = vec![
+            ("game_id", Box::new(|b: &mut Base| b.game = "fedcba9876543210fedcba9876543210".into())),
+            ("chain_id", Box::new(|b: &mut Base| b.chain = 2)),
+            ("version", Box::new(|b: &mut Base| b.version = 2)),
+            ("module_hash", Box::new(|b: &mut Base| b.module = sha3(b"a different module"))),
+            ("abi_version", Box::new(|b: &mut Base| b.abi = 2)),
+            ("verifier_class", Box::new(|b: &mut Base| b.class = VerifierClass::EventState)),
+            ("input_schema", Box::new(|b: &mut Base| b.input = "result/v2".into())),
+            ("output_schema", Box::new(|b: &mut Base| b.output = "judgement/v2".into())),
+            ("fuel", Box::new(|b: &mut Base| b.limits.fuel += 1)),
+            ("memory_pages", Box::new(|b: &mut Base| b.limits.memory_pages += 1)),
+            ("max_input_bytes", Box::new(|b: &mut Base| b.limits.max_input_bytes += 1)),
+            ("max_run_ms", Box::new(|b: &mut Base| b.limits.max_run_ms += 1)),
+            ("test_vectors_hash", Box::new(|b: &mut Base| b.vectors = sha3(b"a different vector set"))),
+            ("nonce", Box::new(|b: &mut Base| b.nonce = "00000000000000000000000000000002".into())),
+            ("timestamp", Box::new(|b: &mut Base| b.timestamp += 1)),
+        ];
+        for (field, mutate) in mutations {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                submit_digest(&changed.fields()),
+                submit_digest(&base.fields()),
+                "{field} must change the digest"
+            );
+            assert!(
+                verify_submission_proof(&changed.fields(), &public_key, &signature, changed.timestamp).is_err(),
+                "{field}: the original signature must not verify once {field} is changed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proof_outside_the_window_or_from_another_key_is_refused() {
+        let keypair = QuantumKeyPair::generate();
+        let other = QuantumKeyPair::generate();
+        let base = Base::new();
+        let signature = hex::encode(keypair.sign(&submit_digest(&base.fields())));
+
+        // Stale and future proofs are both refused.
+        for now in [base.timestamp + PROOF_WINDOW_SECONDS + 1, base.timestamp - PROOF_WINDOW_SECONDS - 1] {
+            assert_eq!(
+                verify_submission_proof(&base.fields(), &hex::encode(&keypair.public_key), &signature, now),
+                Err(VerifierError::BadProof)
+            );
+        }
+        // A signature by someone else proves nothing about the address the request names.
+        assert_eq!(
+            verify_submission_proof(&base.fields(), &hex::encode(&other.public_key), &signature, base.timestamp),
+            Err(VerifierError::BadProof)
+        );
+        // And a signature that is not hex, or is empty, is the same answer.
+        for bad in ["", "not-hex"] {
+            assert_eq!(
+                verify_submission_proof(&base.fields(), &hex::encode(&keypair.public_key), bad, base.timestamp),
+                Err(VerifierError::BadProof)
+            );
+        }
+    }
+
+    #[test]
+    fn the_encoding_cannot_be_rearranged_into_the_same_bytes() {
+        // Without length prefixes, "ab"+"c" and "a"+"bc" would hash identically. The canonical form prefixes
+        // every variable-length field, so a signature over one submission can never be read as another.
+        let mut one = Base::new();
+        one.input = "result/v1".into();
+        one.output = "judgement/v1".into();
+        let mut two = Base::new();
+        two.input = "result/v1judgement/v1".into();
+        two.output = String::new();
+        assert_ne!(submit_digest(&one.fields()), submit_digest(&two.fields()));
+
+        // The same argument for the class and nonce, which sit in the same stream.
+        let mut three = Base::new();
+        three.input = String::new();
+        three.output = "result/v1".into();
+        assert_ne!(submit_digest(&one.fields()), submit_digest(&three.fields()));
     }
 }
