@@ -669,6 +669,21 @@ impl GamesStore {
         }
     }
 
+    /// Every verifier, newest version last within each game. For the operator's own listing: it exposes no
+    /// secret — a hash, a class, a status and who submitted it — and an operator who cannot see what is
+    /// pending cannot review it.
+    pub fn verifiers_all(&self) -> Result<Vec<Verifier>, VerifierError> {
+        let guard = self.lock()?;
+        let mut statement =
+            guard.prepare(&format!("SELECT {COLUMNS} FROM verifier_registry ORDER BY game_id, version"))?;
+        let rows = statement.query_map([], |row| Ok(decode(row)))?;
+        let mut verifiers = Vec::new();
+        for row in rows {
+            verifiers.push(row??);
+        }
+        Ok(verifiers)
+    }
+
     pub fn verifier_versions(&self, game_id: &str) -> Result<Vec<Verifier>, VerifierError> {
         let guard = self.lock()?;
         let mut statement = guard.prepare(&format!(

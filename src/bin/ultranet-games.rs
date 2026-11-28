@@ -57,12 +57,101 @@ async fn main() {
         "payout-resolve" => payout_resolve(&args[1..]),
         "close-day" => close_day(&args[1..]).await,
         "backup" => backup(&args[1..]),
-        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, close-day or backup".into()),
+        "verifier-list" => verifier_list(),
+        "verifier-approve" => verifier_approve(&args[1..]),
+        "verifier-revoke" => verifier_revoke(&args[1..]),
+        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, \
+                  close-day, backup, verifier-list, verifier-approve or verifier-revoke"
+            .into()),
     };
     if let Err(error) = result {
         eprintln!("ultranet-games: {error}");
         std::process::exit(1);
     }
+}
+
+/// The verifier registry, as an operator sees it: what was submitted, what is approved, what was revoked and
+/// by whom. No module bytes and no secrets — a hash, a class, a status and the people involved.
+fn verifier_list() -> Result<(), String> {
+    let store = open_store()?;
+    let all = store.verifiers_all().map_err(|error| error.to_string())?;
+    if all.is_empty() {
+        println!("no verifier has been submitted on this service");
+        return Ok(());
+    }
+    for verifier in all {
+        let approval = match (verifier.approved_by.as_deref(), verifier.approved_at) {
+            (Some(by), Some(at)) => format!("  approved by {by} at {at}"),
+            _ => String::new(),
+        };
+        let revocation = match (verifier.revoked_reason.as_deref(), verifier.revoked_at) {
+            (Some(reason), Some(at)) => format!("  revoked at {at}: {reason}"),
+            _ => String::new(),
+        };
+        println!(
+            "{}  game {}  v{}  {}  {}\n  module {}\n  vectors {}\n  submitted by {}{}{}",
+            verifier.verifier_id,
+            verifier.game_id,
+            verifier.version,
+            verifier.class.as_str(),
+            verifier.status.as_str(),
+            hex::encode(verifier.module_hash),
+            hex::encode(verifier.test_vectors_hash),
+            verifier.submitted_by,
+            approval,
+            revocation,
+        );
+    }
+    Ok(())
+}
+
+/// Approve one version, given the module's exact bytes on disk.
+///
+/// The bytes are read from a file rather than trusted from the row: this command is the operator's half of
+/// the rule that the approved module is the module the service can actually run. The operator's address is
+/// supplied here because this program runs on the host, with the host's own authority — there is no HTTP body
+/// to trust and no second authorization path; the store still refuses an approver who is the submitter.
+fn verifier_approve(args: &[String]) -> Result<(), String> {
+    let id = flag(args, "--id").ok_or("verifier-approve needs --id <verifier id>")?;
+    let module_path =
+        flag(args, "--module").ok_or("verifier-approve needs --module <path to the exact module bytes>")?;
+    let operator = flag(args, "--operator").ok_or("verifier-approve needs --operator <approver address>")?;
+    if operator.len() != 64 || !operator.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("--operator must be a 64-character hex address".into());
+    }
+    let module = std::fs::read(&module_path).map_err(|error| format!("{module_path}: {error}"))?;
+    if module.is_empty() {
+        return Err(format!("{module_path} is empty"));
+    }
+    let store = open_store()?;
+    let approved = store
+        .verifier_approve(&id, &module, &operator, now_unix())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "approved {} for game {} at version {}; the game is now offered under {}",
+        approved.verifier_id, approved.game_id, approved.version, approved.verifier_id
+    );
+    Ok(())
+}
+
+/// Revoke one approved version, with the reason that will be shown on the row for as long as it exists.
+fn verifier_revoke(args: &[String]) -> Result<(), String> {
+    let id = flag(args, "--id").ok_or("verifier-revoke needs --id <verifier id>")?;
+    let reason = flag(args, "--reason").ok_or("verifier-revoke needs --reason <why>")?;
+    if reason.trim().is_empty() {
+        return Err("--reason must say why the verifier is being revoked".into());
+    }
+    let store = open_store()?;
+    let revoked = store.verifier_revoke(&id, &reason, now_unix()).map_err(|error| error.to_string())?;
+    println!("revoked {} for game {}", revoked.verifier_id, revoked.game_id);
+    Ok(())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
