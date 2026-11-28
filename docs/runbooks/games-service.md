@@ -161,6 +161,49 @@ login**, so put these limits at the edge (the Records Service's own limits are i
 The Caddyfile edit in this repository was **not machine-validated** (Caddy is not installed where it was
 written): run `caddy validate` on the host before reloading.
 
+### 3.1 The website and cross-origin reads
+
+The catalog page (`/games`) is a browser client, so how it reaches `/api/games/explore` decides whether it
+works at all. **Prefer the same-origin arrangement**, which needs no CORS and no second origin:
+
+* the site is served at `https://ultranetwork.cc` (or `dashboard.…`);
+* the proxy also publishes `/api/games/*` there, beside the site;
+* `website/.env.example`'s `NEXT_PUBLIC_API_BASE_URL` points at that origin;
+* `GAMES_CORS_ORIGINS` stays **unset**.
+
+If the API stays on its own host (`https://api.ultranetwork.cc`) while the site is on another, the browser
+is making a cross-origin request and the service must be told which origin may read it:
+
+```sh
+# /etc/ultranet-games/games.env — the site's origin exactly, no path, no trailing slash
+GAMES_CORS_ORIGINS=https://ultranetwork.cc
+```
+
+What that grants, and what it does not:
+
+| | Cross-origin readable |
+|---|---|
+| `GET /api/games/status`, `GET /api/games/explore`, `GET /api/games/explore/{id}` | yes, from a listed origin |
+| preflight (`OPTIONS`) for those three, `GET` only | yes — `204` with `GET, OPTIONS` and `Accept` |
+| `/api/games/catalog*` (owner view), wallet, withdraw, results, `/internal/*` | **no** — those handlers never add the header |
+
+Deliberate limits: a wildcard is refused at startup, credentials are never allowed (there is no cookie
+session to carry — money only ever moves to the address credited), and `null` (a sandboxed frame) never
+matches. An origin that is not listed still gets a `200`/`404` body from the server, but the browser will
+not hand it to the page, which is the same thing as far as a site is concerned.
+
+Check it from the host once the route is live; a same-origin deployment must show nothing for the first
+request and the allowlisted origin for the second:
+
+```sh
+curl -si https://api.example.com/api/games/explore | grep -i access-control   # expect no output
+curl -si -H 'Origin: https://ultranetwork.cc' https://api.example.com/api/games/explore | grep -i access-control
+# access-control-allow-origin: https://ultranetwork.cc
+curl -si -X OPTIONS -H 'Origin: https://ultranetwork.cc' \
+  -H 'Access-Control-Request-Method: GET' https://api.example.com/api/games/explore | head -1
+# HTTP/2 204
+```
+
 ---
 
 ## 4. Going live — in this order

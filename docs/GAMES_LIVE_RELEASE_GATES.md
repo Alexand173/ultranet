@@ -91,3 +91,30 @@ missing part named. **BLOCKED** = not built.
 
 Until then the catalog is honest by construction: only free games can be published, and no page claims a
 payment or a reward is live.
+
+## Local service verification — 2026-11-28
+
+The service itself has now been run for real, on this workstation, against a throwaway database and
+throwaway credentials, reading the production node's **public ledger read-only** to confirm its chains
+(#1 and #3 both answered `200`). Nothing was installed or started on a production host, no transaction was
+signed or sent, and both games were configured record-only (`GAMES_GRID_PAYS=false`, `GAMES_CHESS_PAYS=false`).
+
+| Evidence | Result |
+|---|---|
+| `ultranet-games check-config` | valid; bind `127.0.0.1:8095`, both games RECORD ONLY, owner key not held, wildcard allowlist refused with exit 1 |
+| startup | `listening … origins=http://localhost:3000`, 24 workers, on 8095 |
+| `GET /api/games/status` | `200`, `accepting`/`paying`, both game rules, `withdraw_min_units: 100` |
+| `GET /api/games/explore` | `200`, `{"games":[],"economics":{…false}}` — the catalog is honest, nothing invented |
+| `GET /api/games/explore/{unknown}` and `{malformed}` | `404 {"code":"not_found","message":"no such game"}` — identical, so an id cannot be probed |
+| `OPTIONS /api/games/explore` (allowlisted origin) | `204`, `GET, OPTIONS`, `Accept`, `max-age 600`, no credentials |
+| `OPTIONS` asking for `POST`, or from an unlisted origin | `403`, no `Access-Control-Allow-Origin` |
+| graceful shutdown | `SIGINT → accept thread stopped → workers shut down`, in order |
+| storefront against it (no interception) | `200` + empty state, `404` + "no such game", malformed id handled with **no request**, service stopped → unavailable with retry, service back → recovered without a reload |
+
+What this does **not** prove: a populated catalog over a socket. Registering a game requires an AppChain
+owner's signature, and no owner key was used. Populated responses are covered by the in-process HTTP tests
+above, which run the real handlers against a fake chain rather than against production data.
+
+The one remaining deployment dependency is unchanged and is *not* code: the service is not installed on
+the host, so `/api/games/*` still reaches the node and answers `404`. See `docs/GAMES_MARKETPLACE.md` §4
+for the three things a deployment must do, and `deploy/Caddyfile.example` for the route.

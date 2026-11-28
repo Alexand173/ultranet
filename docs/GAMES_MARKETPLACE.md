@@ -128,10 +128,12 @@ them is true of production**, and the page correctly renders "Catalog unavailabl
 2. **The reverse proxy publishes it.** A `/api/games/*` handler to `127.0.0.1:8095` in the edge
    configuration (`deploy/Caddyfile.example`). Without one, `/api/*` falls through to the node, which has no
    such route, and the browser gets `404`.
-3. **The browser is allowed to read it cross-origin.** The site and the API are different origins, and
-   `src/games/api.rs` sends no CORS headers. Either publish the catalog same-origin, or have the proxy add a
-   single explicit `Access-Control-Allow-Origin` for the site's origin on `GET` (never `*`, never
-   credentials). This is a deployment decision about an origin allowlist, so it is not made here.
+3. **The browser is allowed to read it.** If the site and the API share an origin, nothing is needed.
+   If they do not, set `GAMES_CORS_ORIGINS=<the site's origin>` in `games.env`; the service then answers the
+   preflight and adds `Access-Control-Allow-Origin` to the three public GET routes only. The allowlist is
+   empty by default, refuses a wildcard at startup, and never sends `Access-Control-Allow-Credentials` —
+   the owner view, the wallet, withdrawals and result submission are not cross-origin readable at all. See
+   `docs/runbooks/games-service.md` §3.1.
 
 Until then the page is not lying: an unavailable catalog is shown as unavailable, with the reason and a
 retry, and no game is invented to fill it.

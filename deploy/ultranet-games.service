@@ -25,8 +25,14 @@ LoadCredentialEncrypted=games-payout-signer.json:/etc/ultranet-games/secrets/gam
 LoadCredentialEncrypted=games-abuse.key:/etc/ultranet-games/secrets/games-abuse.key.cred
 LoadCredentialEncrypted=games-records-peer.key:/etc/ultranet-games/secrets/games-records-peer.key.cred
 
+# `check-config` validates the environment, the credential shapes and the payout address, and refuses to
+# start if the chain owner's key is present here. It opens no socket and reads nothing from the network.
 ExecStartPre=/opt/ultranet-games/ultranet-games check-config
 ExecStart=/opt/ultranet-games/ultranet-games serve
+# Readiness probe, for a monitoring system rather than systemd:
+#   curl -fsS http://127.0.0.1:8095/api/games/status   → 200 with the rules in force and the two switches.
+# There is deliberately no /health route: a service that answers "ok" while its database is unwritable
+# would be worse than one that answers with the state it is actually in.
 
 StateDirectory=ultranet-games
 StateDirectoryMode=0700
