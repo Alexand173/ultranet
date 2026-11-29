@@ -8376,7 +8376,158 @@ mod reward_pools {
 // carry. Splitting them this way keeps the byte-identity claim provable here and the behaviour
 // claim where the behaviour lives.
 mod shipped_grid_verifier {
-    use crate::games::adapter::{AdapterModule, RuntimeLimits};
+    use crate::games::adapter::{compare_runs, AdapterModule, Outcome, RunRecord, RuntimeLimits};
+    use crate::games::service::{date_start, shift_date};
+    use crate::ultragrid::{self, Turn};
+
+    /// The AppChain grid is anchored to (`Policy::standard`), the chain the payload names.
+    const CHAIN_ID: u32 = 1;
+    /// A fixed player, so the digest is deterministic and the run is reproducible.
+    const PLAYER: [u8; 32] = [7u8; 32];
+    /// Days chosen for the calendar edges the day number hides: a leap day, a year end, a year start, and an
+    /// ordinary day. The payload carries a day *number*, so these are where an off-by-one would show.
+    const PARITY_DATES: [&str; 4] = ["2024-02-29", "2025-12-31", "2026-01-01", "2026-11-16"];
+    /// A game with no anchor before the day and one with an anchor: the seed must distinguish them.
+    const ROOTS: [[u8; 32]; 2] = [[0u8; 32], [0x5au8; 32]];
+    const DAY_SECONDS: u64 = 86_400;
+
+    fn shipped_module() -> AdapterModule {
+        AdapterModule::compile(
+            crate::games::adapters::GRID_VERIFIER,
+            RuntimeLimits::default(),
+        )
+        .expect("the shipped module compiles")
+    }
+
+    /// The day number the payload carries: the service's own date, converted once, here.
+    fn day_number(date: &str) -> u32 {
+        u32::try_from(date_start(date).expect("a valid date") / DAY_SECONDS)
+            .expect("a day in range")
+    }
+
+    /// The payload exactly as `adapters/grid-verifier/src/lib.rs` documents it: the module's ABI adds
+    /// `abi(1) || player(32) || u32le(len) || payload` itself, so this is the payload only.
+    fn payload(chain_id: u32, day: u32, root: &[u8; 32], level: u8, answer: &[Turn]) -> Vec<u8> {
+        assert!(
+            answer.len() <= 255,
+            "a payload cannot carry more than 255 turns"
+        );
+        let mut payload = Vec::with_capacity(44 + answer.len() * 3);
+        payload.push(1); // payload version
+        payload.push(1); // game: UltraGrid
+        payload.extend_from_slice(&chain_id.to_le_bytes());
+        payload.extend_from_slice(&day.to_le_bytes());
+        payload.extend_from_slice(root);
+        payload.push(level);
+        payload.push(answer.len() as u8);
+        for turn in answer {
+            payload.extend_from_slice(&turn.cell.to_le_bytes());
+            payload.push(turn.turns);
+        }
+        payload
+    }
+
+    /// What the built-in verifier says, in the module's own vocabulary. The mapping is the documented
+    /// contract: a win is a win, a well-formed answer that does not solve is a loss, anything the engine
+    /// refuses is invalid — never a loss, so a refusal cannot be mistaken for a bad player.
+    fn built_in(puzzle: &ultragrid::Puzzle, answer: &[Turn]) -> Outcome {
+        built_in_full(puzzle, answer).0
+    }
+
+    /// The same verdict with the move count the module also reports.
+    ///
+    /// The score is `moves` — quarter turns *made*, not turns needed — and it is reported for a loss as well
+    /// as a win, because it is a fact about the answer rather than about the prize. A refusal has no move
+    /// count at all, and the module writes zero for it; that is the documented convention, not a measurement.
+    fn built_in_full(puzzle: &ultragrid::Puzzle, answer: &[Turn]) -> (Outcome, u32) {
+        match ultragrid::verify(puzzle, answer) {
+            Ok(outcome) if outcome.win => (Outcome::Win, outcome.moves),
+            Ok(outcome) => (Outcome::Loss, outcome.moves),
+            Err(_) => (Outcome::Invalid, 0),
+        }
+    }
+
+    /// The module's verdict, through the real execution path (`validate_result`, which also requires two
+    /// runs to agree byte for byte and in fuel).
+    fn module_verdict(module: &AdapterModule, payload: &[u8]) -> Outcome {
+        module
+            .validate_result(&PLAYER, payload)
+            .expect("the module must run")
+            .output
+            .outcome
+    }
+
+    /// The identical two-run rule of `validate_result` — two fresh runs must agree on every output byte and
+    /// on the fuel they burned — but keeping the raw 38 bytes, which `ValidatedResult` deliberately does not
+    /// hand back. Same contract, one field more: nothing here relaxes determinism.
+    fn module_record(module: &AdapterModule, payload: &[u8]) -> RunRecord {
+        let first = module
+            .run_once(&PLAYER, payload)
+            .expect("the module must run");
+        let second = module
+            .run_once(&PLAYER, payload)
+            .expect("the module must run");
+        compare_runs(&first, &second).expect("two runs of the shipped module must agree");
+        first
+    }
+
+    /// The exact bytes the host writes into the module's input region: what a refusal's digest covers.
+    fn framed(player: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+        let mut input = Vec::with_capacity(37 + payload.len());
+        input.push(1); // ABI version
+        input.extend_from_slice(player);
+        input.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        input.extend_from_slice(payload);
+        input
+    }
+
+    /// The result-digest recipe exactly as `adapters/grid-verifier/src/lib.rs` documents it:
+    /// `SHA3-256("UltraGrid/result/v1" ‖ seed ‖ level ‖ u32le(count) ‖ player ‖ count × (u16le cell, u8 turns))`.
+    ///
+    /// Written a second time here on purpose, and sharing no code with the module. The built-in verifier has
+    /// **no digest at all** — `ultragrid::Outcome` is `moves`, `connected`, `par`, `limit`, `win` — so there is
+    /// no second implementation to compare a digest against, and a copy of the module's own function would
+    /// prove only that a function equals itself. Following the written recipe independently is the only check
+    /// that means anything: it is the check an auditor, or a later service-side verifier, would run.
+    fn documented_result_digest(
+        seed: &[u8; 32],
+        level: u8,
+        player: &[u8; 32],
+        answer: &[Turn],
+    ) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"UltraGrid/result/v1");
+        hasher.update(seed);
+        hasher.update([level]);
+        hasher.update((answer.len() as u32).to_le_bytes());
+        hasher.update(player);
+        for turn in answer {
+            hasher.update(turn.cell.to_le_bytes());
+            hasher.update([turn.turns]);
+        }
+        hasher.finalize().into()
+    }
+
+    /// The recipe for a payload the ABI could not read at all: `SHA3-256("UltraGrid/refused/v1" ‖ input)` over
+    /// the exact framed bytes, so a refusal cannot be replayed against a different message.
+    fn documented_refusal_digest(input: &[u8]) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"UltraGrid/refused/v1");
+        hasher.update(input);
+        hasher.finalize().into()
+    }
+
+    /// The 38 bytes the ABI fixes: `abi(1) ‖ outcome(1) ‖ u32le(score) ‖ digest(32)`.
+    fn documented_output(outcome: Outcome, score: u32, digest: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(38);
+        out.push(1);
+        out.push(outcome as u8);
+        out.extend_from_slice(&score.to_le_bytes());
+        out.extend_from_slice(digest);
+        out
+    }
 
     #[test]
     fn the_shipped_grid_verifier_is_a_module_the_runtime_accepts() {
@@ -8393,6 +8544,453 @@ mod shipped_grid_verifier {
             <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(crate::games::adapters::GRID_VERIFIER)),
             "the pin is the SHA3-256 of the bytes in the repository, recomputed, not copied from a note"
         );
+    }
+
+    /// B1a's gate: for every level of several days and two anchor roots, the shipped module must return
+    /// exactly the verdict the built-in `ultragrid::verify` returns. A match here also proves both derived
+    /// the same puzzle from the same chain, day and anchor root — the module regenerates it, it is never
+    /// handed one — and that the payload encoding this harness writes is the one the module reads.
+    #[test]
+    fn the_module_and_the_built_in_verifier_agree_at_every_level() {
+        let module = shipped_module();
+        for date in PARITY_DATES {
+            let day = day_number(date);
+            for (root_index, root) in ROOTS.iter().enumerate() {
+                let seed = ultragrid::daily_seed(CHAIN_ID, date, root).expect("a seed");
+                for level in 0..ultragrid::LEVELS_PER_DAY as u8 {
+                    let generated = ultragrid::generate(&seed, level);
+                    let puzzle = &generated.puzzle;
+                    let reference = &generated.reference;
+
+                    let incomplete: Vec<Turn> =
+                        reference[..reference.len().saturating_sub(2)].to_vec();
+                    let mut out_of_range = reference.clone();
+                    out_of_range[0].cell = u16::MAX;
+
+                    let cases = [
+                        ("the reference solution", reference.clone()),
+                        ("an incomplete answer", incomplete),
+                        ("no answer at all", Vec::new()),
+                        ("a cell that does not exist", out_of_range),
+                    ];
+
+                    for (what, answer) in cases {
+                        let record =
+                            module_record(&module, &payload(CHAIN_ID, day, root, level, &answer));
+                        let (outcome, score) = built_in_full(puzzle, &answer);
+                        let context = format!("{date} level {level} root {root_index} on {what}");
+                        assert_eq!(
+                            record.output.outcome, outcome,
+                            "{context}: the module and the built-in verifier disagree on the outcome"
+                        );
+                        assert_eq!(
+                            record.output.score, score,
+                            "{context}: the module and the built-in verifier disagree on the score"
+                        );
+                        // The digest is checked against the written recipe, not against the module's own
+                        // function: see `documented_result_digest` for why that is the only meaningful check.
+                        let digest = documented_result_digest(&seed, level, &PLAYER, &answer);
+                        assert_eq!(
+                            record.output.result_digest, digest,
+                            "{context}: the module's digest is not the documented recipe"
+                        );
+                        assert_eq!(
+                            record.raw_output,
+                            documented_output(outcome, score, &digest),
+                            "{context}: the serialized output is not abi || outcome || score || digest"
+                        );
+                    }
+
+                    // And the reference route is a win under the built-in rule, so the agreement above is
+                    // not the agreement of two refusals.
+                    assert_eq!(
+                        built_in(puzzle, reference),
+                        Outcome::Win,
+                        "{date} level {level} root {root_index}: the reference route must solve it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A payload that names another day or another anchor root must never win, even carrying a winning
+    /// answer. This is a deliberate divergence from `ultragrid::verify` — which is only ever handed the
+    /// correct puzzle — and it is what makes the module safe to run without trusting the caller.
+    #[test]
+    fn a_payload_for_another_day_or_root_never_wins_under_the_module() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[1];
+        let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let generated = ultragrid::generate(&seed, 0);
+
+        let winning = payload(CHAIN_ID, day, &root, 0, &generated.reference);
+        assert_eq!(
+            module_verdict(&module, &winning),
+            Outcome::Win,
+            "the control must win"
+        );
+
+        let other_day = payload(CHAIN_ID, day + 1, &root, 0, &generated.reference);
+        assert_ne!(
+            module_verdict(&module, &other_day),
+            Outcome::Win,
+            "another day must not win"
+        );
+
+        let mut flipped = root;
+        flipped[0] ^= 0xff;
+        let other_root = payload(CHAIN_ID, day, &flipped, 0, &generated.reference);
+        assert_ne!(
+            module_verdict(&module, &other_root),
+            Outcome::Win,
+            "another anchor root must not win"
+        );
+
+        let other_chain = payload(CHAIN_ID + 1, day, &root, 0, &generated.reference);
+        assert_ne!(
+            module_verdict(&module, &other_chain),
+            Outcome::Win,
+            "another chain must not win"
+        );
+    }
+
+    /// A payload the module cannot read is *invalid*, never a loss: a malformed message must not be recorded
+    /// as a player who failed the puzzle.
+    #[test]
+    fn payload_framing_the_module_cannot_read_is_invalid_not_a_loss() {
+        let module = shipped_module();
+        let day = day_number("2026-11-16");
+        let root = ROOTS[0];
+        let seed = ultragrid::daily_seed(CHAIN_ID, "2026-11-16", &root).expect("a seed");
+        let generated = ultragrid::generate(&seed, 0);
+        let good = payload(CHAIN_ID, day, &root, 0, &generated.reference);
+
+        let mut wrong_payload_version = good.clone();
+        wrong_payload_version[0] = 2;
+        let mut wrong_game = good.clone();
+        wrong_game[1] = 2;
+        // A header that declares a turn it does not carry.
+        let mut lying_count = good[..44].to_vec();
+        lying_count[43] = 1;
+
+        let cases = [
+            ("an empty payload", Vec::new()),
+            ("a header one byte short", good[..43].to_vec()),
+            (
+                "a payload version the module does not speak",
+                wrong_payload_version,
+            ),
+            ("a game the module is not", wrong_game),
+            (
+                "a declared turn count that does not match the bytes",
+                lying_count,
+            ),
+        ];
+
+        for (what, malformed) in cases {
+            let record = module_record(&module, &malformed);
+            assert_eq!(
+                record.output.outcome,
+                Outcome::Invalid,
+                "{what} must be refused as invalid"
+            );
+            // A refusal is serialized like any other verdict, with a zero score, and its digest names the
+            // exact bytes refused — so two different malformed payloads never share a commitment.
+            assert_eq!(
+                record.raw_output,
+                documented_output(
+                    Outcome::Invalid,
+                    0,
+                    &documented_refusal_digest(&framed(&PLAYER, &malformed))
+                ),
+                "{what}: a refusal must serialise as invalid, a zero score and a digest over the exact \
+                 framed input"
+            );
+        }
+    }
+
+    /// Two *different* malformed payloads must commit to two different refusals: the refusal digest covers
+    /// the exact framed input, not merely the fact that something was refused. Without this, a refusal could
+    /// be replayed against a message it never saw, and two distinct bad messages would share a commitment.
+    ///
+    /// Distinct in what is wrong, not only in length: one speaks a payload version the module does not know,
+    /// the other declares a turn its bytes do not carry. Both are refused by the ABI frame rather than by the
+    /// engine, which is the path whose digest this pins.
+    #[test]
+    fn two_different_refusals_commit_to_two_different_digests() {
+        let module = shipped_module();
+        let day = day_number("2026-11-16");
+        let root = ROOTS[0];
+
+        let mut bad_version = payload(CHAIN_ID, day, &root, 0, &[]);
+        bad_version[0] = 2;
+        let mut lying_count = payload(CHAIN_ID, day, &root, 0, &[]);
+        lying_count[43] = 1;
+
+        let cases = [
+            ("a payload version the module does not speak", bad_version),
+            (
+                "a declared turn count that does not match the bytes",
+                lying_count,
+            ),
+        ];
+
+        let mut digests = Vec::with_capacity(cases.len());
+        for (what, malformed) in cases {
+            let record = module_record(&module, &malformed);
+            // The expected value comes from the written recipe (`UltraGrid/refused/v1 ‖ framed input`),
+            // implemented independently in `documented_refusal_digest` — never from the module's own code.
+            let expected = documented_refusal_digest(&framed(&PLAYER, &malformed));
+
+            assert_eq!(
+                record.output.outcome,
+                Outcome::Invalid,
+                "{what}: a payload the ABI cannot read must be refused, not judged"
+            );
+            assert_eq!(
+                record.output.result_digest, expected,
+                "{what}: the module's refusal digest is not the documented recipe"
+            );
+            assert_eq!(
+                record.raw_output[6..38],
+                expected,
+                "{what}: the digest must occupy bytes 6..38 of the serialized output"
+            );
+            assert_eq!(
+                record.raw_output,
+                documented_output(Outcome::Invalid, 0, &expected),
+                "{what}: a refusal serialises as abi || invalid || zero score || digest"
+            );
+            digests.push(expected);
+        }
+
+        assert_ne!(
+            digests[0], digests[1],
+            "two different refused inputs must not share a refusal digest"
+        );
+    }
+
+    /// Answers the built-in engine refuses are refused the same way by the module, including the boundaries
+    /// of the payload's own fields: the largest cell index and the largest turn count.
+    #[test]
+    fn answers_the_built_in_verifier_rejects_are_rejected_as_invalid_by_the_module() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[0];
+        let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let generated = ultragrid::generate(&seed, 0);
+        let puzzle = &generated.puzzle;
+        let reference = &generated.reference;
+
+        let mut out_of_range = reference.clone();
+        out_of_range[0].cell = u16::MAX;
+        let mut duplicate = reference.clone();
+        duplicate.push(reference[0]);
+        let mut zero_turns = reference.clone();
+        zero_turns[0].turns = 0;
+        let mut too_many: Vec<Turn> = Vec::new();
+        for index in 0..255usize {
+            too_many.push(Turn {
+                cell: (index % puzzle.cells.len()) as u16,
+                turns: 1,
+            });
+        }
+
+        let cases = [
+            ("a cell index at the u16 ceiling", out_of_range),
+            ("the same cell twice", duplicate),
+            ("a turn of zero", zero_turns),
+            ("255 turns, the most a payload can declare", too_many),
+        ];
+
+        for (what, answer) in cases {
+            let verdict = module_verdict(&module, &payload(CHAIN_ID, day, &root, 0, &answer));
+            assert_eq!(verdict, built_in(puzzle, &answer), "disagreement on {what}");
+            assert_eq!(
+                verdict,
+                Outcome::Invalid,
+                "{what} must be invalid under both"
+            );
+        }
+    }
+
+    /// The service passes a date string; the payload carries a day number. This proves the two are the same
+    /// calendar, at the boundaries where an off-by-one would hide.
+    #[test]
+    fn the_service_date_and_the_modules_day_number_are_the_same_calendar() {
+        for date in [
+            "2024-02-29",
+            "2024-03-01",
+            "2025-12-31",
+            "2026-01-01",
+            "2026-11-16",
+        ] {
+            let day = day_number(date);
+            assert_eq!(
+                shift_date("1970-01-01", i64::from(day)).as_deref(),
+                Some(date),
+                "{date} does not round-trip through day {day}"
+            );
+        }
+        assert_eq!(day_number("2024-02-29") - day_number("2024-02-28"), 1);
+        assert_eq!(day_number("2024-03-01") - day_number("2024-02-29"), 1);
+        assert_eq!(
+            day_number("2025-01-01") - day_number("2024-01-01"),
+            366,
+            "2024 is a leap year"
+        );
+        assert_eq!(day_number("2026-01-01") - day_number("2025-01-01"), 365);
+    }
+
+    /// The seed is a function of chain, day and anchor root only — the same three fields the payload carries.
+    /// If any one of them did not reach the seed, the parity test above could still pass on one date by luck.
+    #[test]
+    fn the_same_chain_day_and_root_give_the_same_seed() {
+        let date = "2024-02-29";
+        let root = ROOTS[1];
+        let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        assert_eq!(
+            ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed"),
+            seed
+        );
+        assert_eq!(ultragrid::daily_set(&seed).len(), ultragrid::LEVELS_PER_DAY);
+
+        assert_ne!(
+            ultragrid::daily_seed(CHAIN_ID, "2024-03-01", &root).expect("a seed"),
+            seed,
+            "the day must reach the seed"
+        );
+        assert_ne!(
+            ultragrid::daily_seed(CHAIN_ID, date, &ROOTS[0]).expect("a seed"),
+            seed,
+            "the anchor root must reach the seed"
+        );
+        assert_ne!(
+            ultragrid::daily_seed(CHAIN_ID + 1, date, &root).expect("a seed"),
+            seed,
+            "the chain must reach the seed"
+        );
+    }
+
+    /// What one submission costs in the profile the node runs, measured rather than assumed.
+    ///
+    /// Ignored by default: it asserts nothing about the module, so the suite must not carry a timing test.
+    /// Run it explicitly, in release, so the numbers describe the binary that serves players:
+    ///
+    /// ```text
+    /// cargo test --release --lib -j 1 games::tests::shipped_grid_verifier::cost_of_a_submission \
+    ///     -- --ignored --nocapture
+    /// ```
+    ///
+    /// Cold and warm are separated because they are the same code under different conditions: compiling the
+    /// module and executing on a fresh engine is what a process pays once, and a warmed `run_once` is what a
+    /// submission pays on a process that has already served one.
+    #[test]
+    #[ignore = "a measurement, not an assertion: run explicitly with --ignored --nocapture"]
+    fn cost_of_a_submission() {
+        use std::time::{Duration, Instant};
+
+        fn report(label: &str, mut samples: Vec<Duration>) {
+            samples.sort();
+            let at = |quantile: f64| {
+                let index = ((samples.len() as f64 - 1.0) * quantile).round() as usize;
+                samples[index]
+            };
+            println!(
+                "{label}: n={} min={:?} median={:?} p95={:?} max={:?}",
+                samples.len(),
+                samples[0],
+                at(0.5),
+                at(0.95),
+                samples[samples.len() - 1]
+            );
+        }
+
+        const SAMPLES: usize = 50;
+        println!(
+            "profile: {} (a debug timing says nothing about a release deployment)",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[1];
+        let body = {
+            let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+            let generated = ultragrid::generate(&seed, 0);
+            payload(CHAIN_ID, day, &root, 0, &generated.reference)
+        };
+
+        // Cold: the module is compiled and then executed for the first time, which includes the one-off
+        // translation of the wasm into the interpreter's form.
+        let started = Instant::now();
+        let module = AdapterModule::compile(
+            crate::games::adapters::GRID_VERIFIER,
+            RuntimeLimits::default(),
+        )
+        .expect("the shipped module compiles");
+        let compile = started.elapsed();
+        let started = Instant::now();
+        let _ = module
+            .run_once(&PLAYER, &body)
+            .expect("the module must run");
+        let first_run = started.elapsed();
+        println!(
+            "module: {} bytes, SHA3-256 {}, limits fuel={} pages={} payload<={}",
+            crate::games::adapters::GRID_VERIFIER.len(),
+            hex::encode(module.hash()),
+            RuntimeLimits::default().fuel_per_run,
+            RuntimeLimits::default().max_memory_pages,
+            RuntimeLimits::default().max_payload_bytes
+        );
+        println!("cold: compile={compile:?} first run_once={first_run:?}");
+
+        let mut single = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let _ = module
+                .run_once(&PLAYER, &body)
+                .expect("the module must run");
+            single.push(started.elapsed());
+        }
+        report("warm run_once (one execution)", single);
+
+        let mut validated = Vec::with_capacity(SAMPLES);
+        let mut fuel = 0;
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let result = module
+                .validate_result(&PLAYER, &body)
+                .expect("the module must run twice");
+            validated.push(started.elapsed());
+            fuel = result.fuel_used;
+        }
+        report(
+            "warm validate_result (two executions + agreement)",
+            validated,
+        );
+        println!(
+            "fuel per execution: {fuel} of {}",
+            RuntimeLimits::default().fuel_per_run
+        );
+
+        // The host's own share of a submission: deriving the seed and regenerating the puzzle the built-in
+        // verifier replays. Measured here so the module's cost has something to be compared with.
+        let mut generated = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+            let _ = ultragrid::generate(&seed, 0);
+            generated.push(started.elapsed());
+        }
+        report("host-side seed + puzzle generation", generated);
     }
 }
 
