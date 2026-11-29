@@ -26,6 +26,12 @@
 //! * **It is not a display name.** Nothing here is derived from what a game is called in the UI; the catalog's
 //!   `name` is a label, and a label is not an identity.
 //!
+//! Chess is mapped as well. Its results are reported by the phone and nothing here has judged one, but that is
+//! a fact about approvals rather than about identity: a referee has to be submitted before it can be reviewed,
+//! and until this mapping existed chess could not even have one proposed. The mapping grants nothing —
+//! `approved_verifier_for("chess")` answers none until an operator approves a module, which is what keeps chess
+//! `record_only`.
+//!
 //! **Why the mapping lives in code rather than in `platform_games`.** The catalog's identity column is
 //! `game_id` itself — there is no alias column, and adding one is a migration that would change a live table.
 //! Built-in games are already catalogued in `rules.rs` rather than in the database, so their identity is
@@ -47,6 +53,20 @@ pub const REGISTRY_GAME_ID_DOMAIN: &str = "UltraNet/registry-game-id/v1";
 /// fails the test rather than silently re-pointing an approval.
 pub const GRID_REGISTRY_ID: &str = "7a358592d71c98b2d4682f4fda79ebbe";
 
+/// Chess's canonical registry identity: the first 16 bytes of
+/// `SHA3-256("UltraNet/registry-game-id/v1" ‖ "chess")`, hex-encoded.
+///
+/// Chess is on AppChain 3, and its results are reported by the phone, so nothing on this service has judged
+/// one. That is a fact about *approvals*, not about identity: a referee has to be submitted, reviewed and
+/// approved before it can judge anything, and a game with no registry identity could not have one submitted
+/// at all. This constant makes chess representable; it grants nothing. `approved_verifier_for("chess")` still
+/// answers none until an operator approves a module, which is what keeps chess `record_only`.
+///
+/// The derivation is the same recipe as Grid's, is not a display name, and is pinned by
+/// `the_chess_registry_id_is_the_documented_derivation` so an edit fails a test rather than silently
+/// re-pointing an approval.
+pub const CHESS_REGISTRY_ID: &str = "530bc94d06453de7d659cf0c5ca53487";
+
 /// The verifier-registry identity of `game`, or `None` when this game may not have one.
 ///
 /// Accepts an internal game id (`"grid"`) and returns the canonical registry id; accepts a canonical id and
@@ -55,9 +75,10 @@ pub const GRID_REGISTRY_ID: &str = "7a358592d71c98b2d4682f4fda79ebbe";
 pub fn registry_game_id(game: &str) -> Option<&str> {
     match game {
         GAME_GRID => Some(GRID_REGISTRY_ID),
-        // Chess has no deterministic referee, so nothing may judge its results and it has no registry
-        // identity. Naming one here would invite an approval for a game that cannot be verified.
-        GAME_CHESS => None,
+        // Chess has an identity so that a referee can be submitted for it through the same registry as every
+        // other game. It has no *approved* verifier, so it authorises nothing and stays `record_only`; the
+        // identity is what makes "submitted, awaiting review" a state chess can be in at all.
+        GAME_CHESS => Some(CHESS_REGISTRY_ID),
         // A catalog game's own id is already its registry id; it is returned as it stands, never re-derived.
         other if is_registry_game_id(other) => Some(other),
         _ => None,
@@ -113,9 +134,36 @@ mod tests {
     }
 
     #[test]
-    fn chess_has_no_registry_identity() {
-        // A reported result cannot be verified, so there is nothing for a verifier to be approved for.
-        assert_eq!(registry_game_id(GAME_CHESS), None);
+    fn the_chess_registry_id_is_the_documented_derivation() {
+        let mut hasher = Sha3_256::new();
+        hasher.update(REGISTRY_GAME_ID_DOMAIN.as_bytes());
+        hasher.update(GAME_CHESS.as_bytes());
+        let digest = hasher.finalize();
+        assert_eq!(hex::encode(&digest[..16]), CHESS_REGISTRY_ID);
+    }
+
+    #[test]
+    fn chess_resolves_to_its_canonical_registry_identity() {
+        // Chess has an identity so a referee can be submitted for it. That is representation, not approval:
+        // nothing here authorises a result, and `approved_verifier_for("chess")` still answers none.
+        assert_eq!(registry_game_id(GAME_CHESS), Some(CHESS_REGISTRY_ID));
+        assert!(is_registry_game_id(CHESS_REGISTRY_ID));
+        assert_ne!(registry_game_id(GAME_CHESS), Some(GAME_CHESS));
+    }
+
+    #[test]
+    fn the_two_built_in_identities_cannot_collide() {
+        // Distinct names, distinct digests. An approval for one game must never be found under the other's
+        // id, which is the failure that would let a Grid module authorise chess results.
+        assert_ne!(GRID_REGISTRY_ID, CHESS_REGISTRY_ID);
+        assert_ne!(registry_game_id(GAME_GRID), registry_game_id(GAME_CHESS));
+        for (internal, canonical) in [(GAME_GRID, GRID_REGISTRY_ID), (GAME_CHESS, CHESS_REGISTRY_ID)] {
+            // Stable: the same question twice, and the two spellings of one game, all give one answer. The
+            // canonical id resolves to itself, so a row can never be addressed two ways.
+            assert_eq!(registry_game_id(internal), registry_game_id(internal));
+            assert_eq!(registry_game_id(canonical), Some(canonical));
+            assert_eq!(registry_game_id(internal), registry_game_id(canonical));
+        }
     }
 
     #[test]
@@ -123,6 +171,11 @@ mod tests {
         assert_eq!(registry_game_id("gridtwo"), None);
         assert_eq!(registry_game_id(""), None);
         assert_eq!(registry_game_id("GRID"), None);
+        // A near miss of a mapped game is not a match: the mapping is exact, never a prefix or a case fold.
+        assert_eq!(registry_game_id("chess2"), None);
+        assert_eq!(registry_game_id("Chess"), None);
+        assert_eq!(registry_game_id("chess "), None);
+        assert_eq!(registry_game_id(" chess"), None);
     }
 
     #[test]

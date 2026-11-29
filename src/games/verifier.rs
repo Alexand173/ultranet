@@ -917,9 +917,12 @@ impl GamesStore {
     /// "Highest approved" rather than "latest submitted": a newer submission awaiting review must not
     /// silently displace the version that is actually approved.
     ///
-    /// The argument may be the game's internal id (`"grid"`) or its canonical registry id; both resolve to the
-    /// same row, so an approval made against the registry id is found by the name ingestion uses. A game with
-    /// no registry identity (`"chess"`) answers none rather than querying for a row that cannot exist.
+    /// The argument may be the game's internal id (`"grid"`, `"chess"`) or its canonical registry id; both
+    /// resolve to the same row, so an approval made against the registry id is found by the name ingestion
+    /// uses. A game with no registry identity answers none rather than querying for a row that cannot exist.
+    ///
+    /// Chess answers none for a different reason today: it has an identity, and nothing has been approved for
+    /// it, so it judges nothing and stays `record_only`.
     pub fn approved_verifier_for(&self, game: &str) -> Result<Option<Verifier>, VerifierError> {
         let game_id = match identity::registry_game_id(game) {
             Some(game_id) => game_id,
@@ -1237,12 +1240,13 @@ mod tests {
             by_internal
         );
 
-        // Chess has no deterministic referee, so it has no registry identity and must be refused rather than
-        // stored under a name nothing can resolve.
-        let mut chess = submission(1, module());
-        chess.game_id = GAME_CHESS.to_string();
+        // A short id that is not a built-in game has no registry identity, so it is refused rather than stored
+        // under a name nothing can resolve. This is the fail-closed half of the mapping, and it still holds
+        // now that both built-in games have identities.
+        let mut stranger = submission(1, module());
+        stranger.game_id = "gridtwo".to_string();
         assert!(matches!(
-            store.verifier_submit(&chess, 1_764_000_000),
+            store.verifier_submit(&stranger, 1_764_000_000),
             Err(VerifierError::Invalid(_))
         ));
     }
@@ -1542,10 +1546,35 @@ mod tests {
         assert!(store.verifier_versions(&stranger).unwrap().is_empty());
     }
 
+    /// Chess is eligible for the same registry as every other game: it has a canonical identity, so a referee
+    /// can be submitted for it and listed by either name. The row here is in memory and is never approved —
+    /// eligibility is not authorisation, and chess stays `record_only` until an operator approves a referee.
     #[test]
-    fn chess_is_excluded_from_the_listing() {
+    fn chess_is_eligible_for_the_registry_listing() {
+        use crate::games::identity::CHESS_REGISTRY_ID;
+
         let store = store();
+        // No rows yet: the listing answers empty, which is the truth rather than a refusal.
         assert!(store.verifier_versions(GAME_CHESS).unwrap().is_empty());
+
+        let mut draft = submission(1, module());
+        draft.game_id = GAME_CHESS.to_string();
+        draft.chain_id = 3;
+        let submitted = store.verifier_submit(&draft, 1_764_000_000).unwrap();
+        assert_eq!(submitted.game_id, CHESS_REGISTRY_ID, "stored under the canonical id");
+        assert_eq!(submitted.chain_id, 3, "chess is AppChain 3");
+
+        let listed = store.verifier_versions(GAME_CHESS).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].verifier_id, submitted.verifier_id);
+        assert_eq!(
+            store.verifier_versions(CHESS_REGISTRY_ID).unwrap(),
+            listed,
+            "the short id and the canonical id are one identity, two ways of asking"
+        );
+        // And it authorises nothing: a submitted row is not an approval, so chess is still record-only.
+        assert!(store.approved_verifier_for(GAME_CHESS).unwrap().is_none());
+        assert_eq!(submitted.status, VerifierStatus::Submitted);
     }
 
     fn catalog_rows(store: &GamesStore) -> i64 {
