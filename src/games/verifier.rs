@@ -261,6 +261,8 @@ pub enum VerifierError {
     ModuleMismatch,
     /// Approval was asked for before any test vector was published.
     NoTestVectors,
+    /// Approval was asked for a row whose stored vectors no longer hash to the commitment the submission signed.
+    VectorsMismatch,
     /// The approver is the submitter.
     SelfApproval,
     /// The row is not in a state where the requested transition is meaningful.
@@ -286,6 +288,11 @@ impl std::fmt::Display for VerifierError {
             VerifierError::NoTestVectors => {
                 write!(formatter, "a verifier is not approved before it publishes at least one test vector")
             }
+            VerifierError::VectorsMismatch => write!(
+                formatter,
+                "the stored test vectors do not match the commitment the submission signed, so this approval \
+                 would bless a vector set nobody signed"
+            ),
             VerifierError::SelfApproval => {
                 write!(formatter, "a verifier's submitter cannot approve it")
             }
@@ -559,6 +566,21 @@ pub fn validate_submission(submission: &Submission) -> Result<(), VerifierError>
             )));
         }
     }
+    // The commitment the owner signs is a hash over the vectors *in the order given*, while the stored rows
+    // read back in name order. Requiring the submitted order to be the name order is what keeps the two
+    // comparable, so an approval can prove the stored set is the set that was signed. Without this a
+    // legitimately ordered submission could never be re-derived, and an approval could not check anything.
+    if submission
+        .vectors
+        .windows(2)
+        .any(|pair| pair[0].name >= pair[1].name)
+    {
+        return Err(VerifierError::Invalid(
+            "test vectors must be listed in ascending name order: the commitment is computed over the order \
+             given, and an approval can only re-derive it from a canonical order"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -821,8 +843,15 @@ impl GamesStore {
         if approved_by == existing.submitted_by {
             return Err(VerifierError::SelfApproval);
         }
-        if self.verifier_vectors(verifier_id)?.is_empty() {
+        let vectors = self.verifier_vectors(verifier_id)?;
+        if vectors.is_empty() {
             return Err(VerifierError::NoTestVectors);
+        }
+        // The signature covered `test_vectors_hash`. If the stored rows no longer hash to it, the set in the
+        // database is not the set that was signed — an out-of-band change, or a bug — so the approval is
+        // refused rather than made to bless it.
+        if vectors_hash(&vectors) != existing.test_vectors_hash {
+            return Err(VerifierError::VectorsMismatch);
         }
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1069,6 +1098,68 @@ mod tests {
             store.verifier_submit(&chess, 1_764_000_000),
             Err(VerifierError::Invalid(_))
         ));
+    }
+
+    /// Two vectors out of name order cannot be submitted: the commitment is order-sensitive and the rows read
+    /// back sorted, so an approval could never re-derive one from the other.
+    #[test]
+    fn test_vectors_must_be_submitted_in_name_order() {
+        let store = store();
+        let mut out_of_order = submission(1, MODULE);
+        out_of_order.game_id = GAME_GRID.to_string();
+        out_of_order.vectors = vec![
+            TestVector {
+                name: "b-second".into(),
+                input_hash: sha3(b"second input"),
+                expected_output_hash: sha3(b"second output"),
+            },
+            TestVector {
+                name: "a-first".into(),
+                input_hash: sha3(b"first input"),
+                expected_output_hash: sha3(b"first output"),
+            },
+        ];
+        match store.verifier_submit(&out_of_order, 1_764_000_000) {
+            Err(VerifierError::Invalid(message)) => {
+                assert!(message.contains("ascending name order"), "{message}")
+            }
+            other => panic!("an out-of-order vector set must be refused, got {other:?}"),
+        }
+    }
+
+    /// An approval re-derives the vector commitment, so a set changed after submission — which nobody signed —
+    /// blocks it instead of being blessed into the registry.
+    #[test]
+    fn an_altered_vector_set_blocks_approval() {
+        let store = store();
+        let mut grid = submission(1, MODULE);
+        grid.game_id = GAME_GRID.to_string();
+        let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
+
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE verifier_test_vectors SET expected_output_hash = ?2
+                 WHERE verifier_id = ?1 AND name = 'a-win'",
+                rusqlite::params![submitted.verifier_id, &sha3(b"a different expectation")[..]],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_200),
+            Err(VerifierError::VectorsMismatch)
+        ));
+        // A refused approval leaves the row exactly where it was.
+        assert_eq!(
+            store
+                .verifier(&submitted.verifier_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            VerifierStatus::Submitted
+        );
+        assert!(store.approved_verifier_for(GAME_GRID).unwrap().is_none());
     }
 
     /// The listing resolves identity the same way submission and approval do, so an operator reviewing grid

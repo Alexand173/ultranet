@@ -278,6 +278,9 @@ fn map_verifier_error(error: super::verifier::VerifierError) -> GamesError {
         VerifierError::NoTestVectors => {
             GamesError::Invalid("a verifier is not approved before it publishes test vectors".into())
         }
+        VerifierError::VectorsMismatch => GamesError::Forbidden(
+            "the stored test vectors do not match the commitment the submission signed".into(),
+        ),
         VerifierError::SelfApproval => GamesError::Forbidden("a verifier's submitter cannot approve it".into()),
         VerifierError::WrongStatus { found, wanted } => GamesError::Invalid(format!(
             "a verifier that is {} cannot become {}",
