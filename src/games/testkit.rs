@@ -118,6 +118,18 @@ pub fn other_score_module() -> Vec<u8> {
     )
 }
 
+/// Declares adapter ABI 2. The exports are well typed and the module loads, so only running it reveals that
+/// this host does not speak its ABI — which is exactly the refusal a future ABI must get rather than a guess.
+pub fn future_abi_module() -> Vec<u8> {
+    compiled(
+        &JUDGE.replace(
+            r#"(func (export "adapter_abi_version") (result i32) i32.const 1)"#,
+            r#"(func (export "adapter_abi_version") (result i32) i32.const 2)"#,
+        ),
+        "future-abi-canary-never-public",
+    )
+}
+
 /// Runs and traps before producing anything.
 pub fn trap_module() -> Vec<u8> {
     compiled(&adapter("unreachable"), "trap-canary-never-public")

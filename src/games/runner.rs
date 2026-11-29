@@ -451,6 +451,22 @@ mod tests {
         );
     }
 
+    /// A module whose exports are well typed but whose `adapter_abi_version` answers 2. It loads; only running
+    /// it says which ABI it speaks, so the refusal has to come from the run and must not be a mismatch of some
+    /// other kind.
+    #[test]
+    fn a_module_that_answers_with_another_abi_is_refused_when_it_runs() {
+        let module = testkit::future_abi_module();
+        let error = run_vectors(&module, &verifier(&module, limits()), &testkit::vectors()).unwrap_err();
+        assert_eq!(
+            error,
+            RunnerError::RunFailed {
+                name: "a-empty".into(),
+                why: "the module speaks an adapter ABI this host does not run",
+            }
+        );
+    }
+
     #[test]
     fn a_memory_declaration_beyond_the_approved_pages_is_refused_at_load() {
         let module = testkit::wide_memory_module();
