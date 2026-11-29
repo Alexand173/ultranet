@@ -9967,6 +9967,191 @@ mod verifier_http {
         );
     }
 
+    /// The largest submission the registry accepts, through the route that has to carry it.
+    ///
+    /// Sixty-four vectors filling the registry's one-megabyte byte budget, which is exactly what the body
+    /// limit is sized for. The bytes are the fixture judge's rather than Grid's: Grid's four vectors encode
+    /// solutions produced outside this repository, so they cannot be reconstructed here (see the report). What
+    /// this proves is the arithmetic — a submission the registry calls valid always fits the body the route
+    /// accepts — and the acceptance itself.
+    #[actix_web::test]
+    async fn the_largest_submission_the_limit_accepts_fits_and_is_accepted() {
+        use crate::games::verifier::{MAX_TEST_VECTORS, MAX_VECTOR_BYTES};
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+
+        let per_input = (MAX_VECTOR_BYTES - 38 * MAX_TEST_VECTORS) / MAX_TEST_VECTORS;
+        let mut vectors = Vec::with_capacity(MAX_TEST_VECTORS);
+        for index in 0..MAX_TEST_VECTORS {
+            let payload = vec![1u8; per_input - 37];
+            vectors.push(crate::games::testkit::vector(&format!("v{index:02}-max"), &payload));
+        }
+        let published: usize = vectors
+            .iter()
+            .map(|vector| {
+                vector.input.as_ref().unwrap().len() + vector.expected_output.as_ref().unwrap().len()
+            })
+            .sum();
+        assert!(published <= MAX_VECTOR_BYTES, "{published} exceeds the byte budget");
+
+        let mut draft = submission(&game.game_id, 1, module());
+        draft.vectors = vectors;
+        draft.limits.max_input_bytes = u32::try_from(per_input).expect("a bound in range");
+        let body = signed_body(&draft, &keys, &nonce(), h.service.now());
+        let encoded = serde_json::to_vec(&body).expect("the body serialises");
+        assert!(
+            encoded.len() <= crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES,
+            "the largest valid submission is {} bytes and the route accepts {}",
+            encoded.len(),
+            crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES,
+        );
+
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+    }
+
+    /// A body one byte over the route's limit: refused from its declared length, before it is read. The answer
+    /// is `413` with the limit named, which is a different instruction from "what you published is wrong".
+    #[actix_web::test]
+    async fn a_body_above_the_route_limit_is_refused_before_it_is_read() {
+        let h = harness(Options::default());
+        let limit = crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES;
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post()
+                .uri("/api/games/verifiers")
+                .set_payload(vec![b'{'; limit + 1]),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (413, Some("payload_too_large")),
+            "{reply}"
+        );
+        assert!(reply.contains(&limit.to_string()), "the refusal names the limit: {reply}");
+    }
+
+    /// A body exactly at the limit is measured and accepted as a body — then refused for what it contains.
+    /// With the test above this pins the boundary at the configured figure rather than near it.
+    #[actix_web::test]
+    async fn a_body_at_the_limit_is_measured_and_not_refused_for_its_size() {
+        let h = harness(Options::default());
+        let limit = crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES;
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post()
+                .uri("/api/games/verifiers")
+                .set_payload(vec![b'{'; limit]),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{reply}"
+        );
+    }
+
+    /// The approval route has its own limit, and it is checked only after the operator has proved they may
+    /// approve: an unauthenticated caller learns nothing about it.
+    #[actix_web::test]
+    async fn an_approval_body_above_its_limit_is_refused_after_authorisation() {
+        let h = harness(Options::default());
+        let limit = crate::games::api::max_verifier_approve_body_bytes();
+        let uri = "/api/games/verifiers/00000000000000000000000000000000/approve";
+        let (status, reply) = send_configured(
+            &h,
+            Some(OPERATOR),
+            TestRequest::post().uri(uri).set_payload(vec![b'{'; limit + 1]),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (413, Some("payload_too_large")),
+            "{reply}"
+        );
+        let (status, _) = send_configured(
+            &h,
+            None,
+            TestRequest::post().uri(uri).set_payload(vec![b'{'; limit + 1]),
+        )
+        .await;
+        assert_eq!(status, 403, "authorisation comes before the body");
+    }
+
+    /// The approval limit follows what the runtime will load, and it can carry the module the platform ships.
+    /// Under the shared 32 KiB limit the shipped Grid module could never be approved over HTTP at all.
+    #[test]
+    fn the_approval_limit_follows_the_runtime_and_fits_the_shipped_module() {
+        let host = crate::games::adapter::RuntimeLimits::default().max_module_bytes;
+        let limit = crate::games::api::max_verifier_approve_body_bytes();
+        assert_eq!(limit, 2 * host + 4 * 1024);
+        let shipped = crate::games::adapters::GRID_VERIFIER.len();
+        assert!(shipped <= host, "the shipped module must be one the runtime loads");
+        assert!(
+            2 * shipped + 64 <= limit,
+            "the shipped module is {shipped} bytes, {} as hex, and the route accepts {limit}",
+            2 * shipped
+        );
+    }
+
+    /// Bytes that do not hash to what a vector publishes are refused over the route, for either field.
+    #[actix_web::test]
+    async fn vector_bytes_that_do_not_match_their_hashes_are_refused() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+        for field in ["input", "expected_output"] {
+            let mut body = signed_body(&draft, &keys, &nonce(), h.service.now());
+            let mut bytes = hex::decode(body["test_vectors"][0][field].as_str().unwrap()).unwrap();
+            bytes[0] ^= 1;
+            body["test_vectors"][0][field] = json!(hex::encode(&bytes));
+            let (status, reply) = send(
+                &h,
+                None,
+                TestRequest::post().uri("/api/games/verifiers").set_json(body),
+            )
+            .await;
+            assert_eq!(
+                (status, parsed(&reply)["code"].as_str()),
+                (400, Some("invalid_request")),
+                "{field}: {reply}"
+            );
+            assert!(reply.contains("does not hash"), "{field}: {reply}");
+        }
+        let (status, reply) = listing(&h, &game.game_id).await;
+        assert_eq!(
+            (status, parsed(&reply)["verifiers"].as_array().map(Vec::len)),
+            (200, Some(0)),
+            "nothing was stored"
+        );
+    }
+
+    /// The verifier route's limit did not widen any other route. Forty kilobytes is above the shared ceiling
+    /// and far below the verifier one, and another route still refuses it as a body it will not accept.
+    #[actix_web::test]
+    async fn the_verifier_limit_did_not_widen_other_routes() {
+        let h = harness(Options::default());
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post()
+                .uri("/api/games/catalog")
+                .set_payload(vec![b'{'; 40 * 1024]),
+        )
+        .await;
+        assert_eq!(status, 400, "{reply}");
+        assert_eq!(parsed(&reply)["code"].as_str(), Some("invalid_request"));
+    }
+
     #[actix_web::test]
     async fn vectors_that_could_not_be_evidence_are_refused_before_a_row_exists() {
         let h = harness(Options::default());

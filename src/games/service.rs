@@ -167,6 +167,11 @@ pub enum GamesError {
     AuthRateLimited,
     #[error("{0}")]
     NotFound(String),
+    /// The request body is larger than the limit this route declares. Separate from [`GamesError::Invalid`]
+    /// because "too big" and "malformed" are different answers: one tells a client to publish less, the other
+    /// that what it published is wrong.
+    #[error("the request body is larger than the {limit} bytes this route accepts")]
+    PayloadTooLarge { limit: usize },
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -203,6 +208,7 @@ impl GamesError {
             GamesError::AuthFailed => "auth_failed",
             GamesError::SessionMismatch => "session_mismatch",
             GamesError::AuthRateLimited => "auth_rate_limited",
+            GamesError::PayloadTooLarge { .. } => "payload_too_large",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -222,6 +228,9 @@ impl GamesError {
             | GamesError::AdminProofInvalid => 401,
             GamesError::GameSuspended | GamesError::Forbidden(_) | GamesError::SessionMismatch => 403,
             GamesError::AnchorFailed(_) => 502,
+            // `413`, not `400`: the body was refused before it was parsed, and a client that resends the same
+            // bytes will be refused again for the same reason.
+            GamesError::PayloadTooLarge { .. } => 413,
             GamesError::NotFound(_) => 404,
             GamesError::BelowMinimum { .. }
             | GamesError::PayoutDailyCap
@@ -1197,6 +1206,19 @@ impl GamesService {
         public_key: String,
         signature: String,
     ) -> Result<verifier::Verifier, GamesError> {
+        // A submission body has a declared size, so the fields it carries have to be bounded as well, or "the
+        // largest valid submission" would have no maximum and the body limit would refuse something the
+        // registry calls valid. The nonce is the one variable-length field the registry does not already
+        // bound: it is 32 hex characters in every client this repository ships.
+        if nonce.is_empty()
+            || nonce.len() > verifier::MAX_SUBMISSION_NONCE_CHARS
+            || !nonce.chars().all(|character| character.is_ascii() && !character.is_control())
+        {
+            return Err(GamesError::Invalid(format!(
+                "the nonce must be 1 to {} printable characters",
+                verifier::MAX_SUBMISSION_NONCE_CHARS
+            )));
+        }
         let commitment = verifier::vectors_hash(&submission.vectors);
         let digest = {
             let fields = verifier::signed_fields(&submission, &commitment, &nonce, timestamp);

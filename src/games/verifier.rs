@@ -97,6 +97,20 @@ pub const MAX_SCHEMA_CHARS: usize = 64;
 /// The most vectors one submission may publish. Bounded so approval cannot be made slow by volume.
 pub const MAX_TEST_VECTORS: usize = 64;
 
+/// The most vector bytes — every input plus every expected output — one submission may publish.
+///
+/// Without this the largest "valid" submission has no maximum: [`Limits`] allows a megabyte per input and
+/// [`MAX_TEST_VECTORS`] allows sixty-four of them, so a submission could legitimately declare sixty-four
+/// megabytes of input, which is over a hundred megabytes of hex. A budget turns the request-body limit into a
+/// number that can be calculated and proved (`api::MAX_VERIFIER_SUBMIT_BODY_BYTES`) instead of a guess about
+/// what clients happen to send. One MiB is sixteen times what the Grid payload needs.
+pub const MAX_VECTOR_BYTES: usize = 1024 * 1024;
+
+/// The longest submission nonce accepted. A nonce is 16 random bytes — 32 hex characters — in every client
+/// this repository ships; the bound exists so the body limit has a finite maximum to be computed from, and is
+/// generous enough that no honest client meets it.
+pub const MAX_SUBMISSION_NONCE_CHARS: usize = 128;
+
 /// Which *kind* of evidence a verifier consumes. Recorded, not inferred: two verifiers with the same class
 /// and different schemas are still different contracts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -582,6 +596,7 @@ pub fn validate_submission(submission: &Submission) -> Result<(), VerifierError>
         )));
     }
     let mut seen = std::collections::BTreeSet::new();
+    let mut vector_bytes = 0usize;
     for vector in &submission.vectors {
         if !valid_name(&vector.name) {
             return Err(VerifierError::Invalid(
@@ -643,6 +658,15 @@ pub fn validate_submission(submission: &Submission) -> Result<(), VerifierError>
                  exactly {OUTPUT_BYTES}",
                 vector.name,
                 expected.len()
+            )));
+        }
+        // The total is bounded, so the request body that carries it can be bounded too. Checked after both
+        // byte fields so the message can say which limit was exceeded rather than which vector tipped it.
+        vector_bytes += input.len() + expected.len();
+        if vector_bytes > MAX_VECTOR_BYTES {
+            return Err(VerifierError::Invalid(format!(
+                "the submission publishes more than {MAX_VECTOR_BYTES} bytes of vector input and expected \
+                 output across its vectors"
             )));
         }
     }

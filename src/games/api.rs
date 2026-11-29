@@ -49,6 +49,7 @@ use actix_web::{
     http::{Method, StatusCode},
     web, App, HttpRequest, HttpResponse, HttpServer,
 };
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -69,6 +70,74 @@ pub(super) fn json_config() -> web::JsonConfig {
             );
             actix_web::error::InternalError::from_response(error, response).into()
         })
+}
+
+/// The room a verifier submission body needs beyond its vector bytes.
+///
+/// Counted rather than guessed: 64 vectors of a 64-character name, two 64-character hashes, 76 characters of
+/// expected-output hex and their JSON keys is about 23 KB; the public key and signature are bounded at 16 384
+/// hex characters each by `verifier::verify_submission_proof`, which is 32 KB; every other field — ids,
+/// schemas, numbers, the nonce and punctuation — is under 1 KB. That is roughly 56 KB, and 64 KiB leaves
+/// headroom. `the_largest_submission_the_limit_accepts_fits_and_is_accepted` measures the real body instead
+/// of trusting this arithmetic.
+const VERIFIER_SUBMIT_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// The largest verifier submission body this route accepts: 2 × 1 MiB + 64 KiB = 2 162 688 bytes.
+///
+/// Vector bytes cost two characters of JSON per byte, because they are hex, so the transferable maximum is
+/// twice `verifier::MAX_VECTOR_BYTES` plus the overhead above. The figure comes from the largest submission the
+/// registry will accept — 64 vectors within a one-megabyte byte budget — and not from the prepared Grid
+/// payload, which is four vectors and a few kilobytes. It is this route's limit only: every other route keeps
+/// [`MAX_JSON_BODY_BYTES`].
+pub const MAX_VERIFIER_SUBMIT_BODY_BYTES: usize =
+    VERIFIER_SUBMIT_OVERHEAD_BYTES + 2 * verifier::MAX_VECTOR_BYTES;
+
+/// The largest approval body this route accepts: the module the runtime would load, hex-encoded, plus JSON.
+///
+/// The handler used to accept any body up to the shared 32 KiB and then claim a 4 MiB module ceiling that the
+/// runtime would never honour — `RuntimeLimits::default().max_module_bytes` is what actually gets loaded. The
+/// limit now follows the runtime, because that is the only ceiling that means anything: half a megabyte of
+/// hex plus a little JSON.
+pub(super) fn max_verifier_approve_body_bytes() -> usize {
+    2 * super::adapter::RuntimeLimits::default().max_module_bytes + 4 * 1024
+}
+
+/// Read a JSON body under a limit the route declares, and say exactly which of three things happened.
+///
+/// A declared `Content-Length` above the limit is refused *before the body is read*, so an oversized request
+/// costs a header parse rather than a buffer. A body that lies about its length is stopped as it arrives,
+/// because the running size is checked before each chunk is kept. The outcomes are deliberately distinct — `413` for
+/// too large, `400` for anything that is not the JSON this route accepts, the handler's own answer for a body
+/// that parsed — so a client can tell "publish less" from "publish something valid".
+async fn read_limited_json<T: serde::de::DeserializeOwned>(
+    request: &HttpRequest,
+    payload: web::Payload,
+    limit: usize,
+) -> Result<T, GamesError> {
+    let declared = request
+        .headers()
+        .get(actix_web::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    if declared.is_some_and(|length| length > limit) {
+        return Err(GamesError::PayloadTooLarge { limit });
+    }
+    // Read the stream itself rather than handing it to an extractor, so the ceiling is this route's and the
+    // buffer is bounded as it arrives: a body that lies about its length cannot make this hold more than
+    // `limit`, because the running size is checked before every chunk is appended.
+    let mut body: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0).min(limit));
+    let mut stream = payload;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|_| GamesError::Invalid("the request body could not be read".into()))?;
+        if body.len() + chunk.len() > limit {
+            return Err(GamesError::PayloadTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| {
+        GamesError::Invalid("the request body is not the JSON this route accepts".into())
+    })
 }
 
 /// The header an operator presents. Not `Authorization`: the reverse proxy strips that on the games routes,
@@ -229,9 +298,19 @@ struct VerifierRevokeBody {
 
 async fn verifier_submit(
     service: web::Data<GamesService>,
-    body: web::Json<VerifierSubmitBody>,
+    request: HttpRequest,
+    payload: web::Payload,
 ) -> HttpResponse {
-    let (submission, nonce, timestamp, public_key, signature) = match body.into_inner().into_parts() {
+    // A submission carries the bytes of every test vector, so its body is far larger than any other route's.
+    // It reads under its own limit rather than widening the shared one.
+    let body =
+        match read_limited_json::<VerifierSubmitBody>(&request, payload, MAX_VERIFIER_SUBMIT_BODY_BYTES)
+            .await
+        {
+            Ok(body) => body,
+            Err(error) => return error_response(&error),
+        };
+    let (submission, nonce, timestamp, public_key, signature) = match body.into_parts() {
         Ok(parts) => parts,
         Err(error) => return error_response(&error),
     };
@@ -242,19 +321,31 @@ async fn verifier_approve(
     service: web::Data<GamesService>,
     request: HttpRequest,
     id: web::Path<String>,
-    body: web::Json<VerifierApproveBody>,
+    payload: web::Payload,
 ) -> HttpResponse {
+    // Authorisation before the body: half a megabyte of hex is not read for a caller who has not proved that
+    // they may approve anything.
     let operator = match operator_identity(&request) {
         Ok(operator) => operator,
         Err(error) => return error_response(&error),
     };
-    let module = match hex::decode(body.into_inner().module.trim()) {
+    let limit = max_verifier_approve_body_bytes();
+    let body = match read_limited_json::<VerifierApproveBody>(&request, payload, limit).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    let module = match hex::decode(body.module.trim()) {
         Ok(module) if !module.is_empty() => module,
         Ok(_) => return error_response(&GamesError::Invalid("the module is empty".into())),
         Err(_) => return error_response(&GamesError::Invalid("module must be hex".into())),
     };
-    if module.len() > 4 * 1024 * 1024 {
-        return error_response(&GamesError::Invalid("the module is larger than 4 MiB".into()));
+    // The runtime's own ceiling, so an oversized module is answered before it is hashed or compiled. Bodies
+    // past the limit above are refused earlier still, so this catches only the sliver between the two.
+    let module_limit = super::adapter::RuntimeLimits::default().max_module_bytes;
+    if module.len() > module_limit {
+        return error_response(&GamesError::Invalid(format!(
+            "the module is larger than the {module_limit} bytes this host loads"
+        )));
     }
     respond(service.approve_verifier(&id.into_inner(), &module, &operator))
 }
