@@ -27,6 +27,7 @@
 //! hash is a bad verifier, not a registry bug — which is why class and limits are recorded per version so a
 //! bad one can be revoked without touching the good ones.
 
+use super::identity;
 use super::store::{GamesStore, StoreError};
 use crate::QuantumKeyPair;
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
@@ -614,8 +615,25 @@ fn decode(row: &Row<'_>) -> Result<Verifier, VerifierError> {
 
 impl GamesStore {
     /// Record a submission. Never approves it: the status is `submitted` and nothing else.
+    ///
+    /// A built-in game may be named by its internal id (`"grid"`); the row is written against that game's
+    /// canonical registry id (`identity::GRID_REGISTRY_ID`), because the registry requires 32 hex characters
+    /// and storing the short id would create a second, invalid identity for the same game. A game with no
+    /// registry identity is refused here rather than stored under a name nothing can resolve. The caller's
+    /// signature was verified against what the caller sent, before this normalisation: this changes what is
+    /// stored, never what was proved.
     pub fn verifier_submit(&self, submission: &Submission, now: u64) -> Result<Verifier, VerifierError> {
-        validate_submission(submission)?;
+        let mut submission = submission.clone();
+        submission.game_id = match identity::registry_game_id(&submission.game_id) {
+            Some(game_id) => game_id.to_owned(),
+            None => {
+                return Err(VerifierError::Invalid(
+                    "this game has no verifier-registry identity, so no verifier can be submitted for it"
+                        .into(),
+                ))
+            }
+        };
+        validate_submission(&submission)?;
         let id = verifier_id(&submission.game_id, submission.version, &submission.module_hash);
         let commitment = vectors_hash(&submission.vectors);
         let mut guard = self.lock()?;
@@ -696,7 +714,17 @@ impl GamesStore {
         Ok(verifiers)
     }
 
-    pub fn verifier_versions(&self, game_id: &str) -> Result<Vec<Verifier>, VerifierError> {
+    /// Every version submitted for one game, oldest first.
+    ///
+    /// The argument may be the game's internal id (`"grid"`) or its canonical registry id: it is resolved
+    /// through `identity::registry_game_id`, like every other registry lookup, so an operator reviewing a
+    /// built-in game by the name it is played under sees the rows stored under the canonical id. A game with
+    /// no registry identity has no versions, and an unrecognised id is never queried verbatim.
+    pub fn verifier_versions(&self, game: &str) -> Result<Vec<Verifier>, VerifierError> {
+        let game_id = match identity::registry_game_id(game) {
+            Some(game_id) => game_id,
+            None => return Ok(Vec::new()),
+        };
         let guard = self.lock()?;
         let mut statement = guard.prepare(&format!(
             "SELECT {COLUMNS} FROM verifier_registry WHERE game_id = ?1 ORDER BY version"
@@ -737,7 +765,15 @@ impl GamesStore {
     ///
     /// "Highest approved" rather than "latest submitted": a newer submission awaiting review must not
     /// silently displace the version that is actually approved.
-    pub fn approved_verifier_for(&self, game_id: &str) -> Result<Option<Verifier>, VerifierError> {
+    ///
+    /// The argument may be the game's internal id (`"grid"`) or its canonical registry id; both resolve to the
+    /// same row, so an approval made against the registry id is found by the name ingestion uses. A game with
+    /// no registry identity (`"chess"`) answers none rather than querying for a row that cannot exist.
+    pub fn approved_verifier_for(&self, game: &str) -> Result<Option<Verifier>, VerifierError> {
+        let game_id = match identity::registry_game_id(game) {
+            Some(game_id) => game_id,
+            None => return Ok(None),
+        };
         let guard = self.lock()?;
         let row = guard
             .query_row(
@@ -960,6 +996,8 @@ pub fn validate_operator_token(token: &str) -> Result<(), VerifierError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::games::identity::GRID_REGISTRY_ID;
+    use crate::games::rules::{GAME_CHESS, GAME_GRID};
     use std::path::Path;
 
     const GAME: &str = "0123456789abcdef0123456789abcdef";
@@ -989,6 +1027,208 @@ mod tests {
                 expected_output_hash: sha3(b"output"),
             }],
         }
+    }
+
+    /// The mapping that makes a built-in game representable at all: a caller may name `grid`, the registry
+    /// stores the canonical id, and the approval lookup answers to both names without a second identity.
+    #[test]
+    fn a_built_in_game_is_submitted_and_found_under_its_registry_identity() {
+        let store = store();
+        let mut grid = submission(1, MODULE);
+        grid.game_id = GAME_GRID.to_string();
+
+        let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
+        assert_eq!(
+            submitted.game_id, GRID_REGISTRY_ID,
+            "the short id must not reach the registry"
+        );
+        assert_eq!(submitted.game_id.len(), 32);
+        // Nothing is approved yet, so nothing authorises a result under either name.
+        assert!(store.approved_verifier_for(GAME_GRID).unwrap().is_none());
+
+        store
+            .verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_200)
+            .unwrap();
+
+        // Found by the id ingestion uses and by the canonical id: one row, two ways of asking.
+        let by_internal = store.approved_verifier_for(GAME_GRID).unwrap().unwrap();
+        assert_eq!(by_internal.verifier_id, submitted.verifier_id);
+        assert_eq!(
+            store
+                .approved_verifier_for(GRID_REGISTRY_ID)
+                .unwrap()
+                .unwrap(),
+            by_internal
+        );
+
+        // Chess has no deterministic referee, so it has no registry identity and must be refused rather than
+        // stored under a name nothing can resolve.
+        let mut chess = submission(1, MODULE);
+        chess.game_id = GAME_CHESS.to_string();
+        assert!(matches!(
+            store.verifier_submit(&chess, 1_764_000_000),
+            Err(VerifierError::Invalid(_))
+        ));
+    }
+
+    /// The listing resolves identity the same way submission and approval do, so an operator reviewing grid
+    /// by the name it is played under sees what was stored under the canonical id.
+    #[test]
+    fn listing_a_built_in_game_resolves_to_its_registry_identity() {
+        let store = store();
+        let mut grid = submission(1, MODULE);
+        grid.game_id = GAME_GRID.to_string();
+        let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
+
+        let listed = store.verifier_versions(GAME_GRID).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].verifier_id, submitted.verifier_id);
+        assert_eq!(listed[0].game_id, GRID_REGISTRY_ID);
+    }
+
+    #[test]
+    fn listing_by_the_internal_and_canonical_ids_returns_the_same_rows() {
+        let store = store();
+        for version in [1u32, 2] {
+            let mut grid = submission(version, MODULE);
+            grid.game_id = GAME_GRID.to_string();
+            store.verifier_submit(&grid, 1_764_000_000).unwrap();
+        }
+
+        let by_internal = store.verifier_versions(GAME_GRID).unwrap();
+        let by_canonical = store.verifier_versions(GRID_REGISTRY_ID).unwrap();
+        assert_eq!(by_internal.len(), 2);
+        assert_eq!(by_internal, by_canonical);
+    }
+
+    /// A row can only be stored under a 32-character id (`CHECK (length(game_id) = 32)`), but not every such
+    /// id is a registry identity. The listing must refuse to ask for one rather than pass it to the database:
+    /// the row below exists, and a verbatim query would return it.
+    #[test]
+    fn an_id_with_no_registry_identity_is_never_queried_verbatim() {
+        let store = store();
+        let stranger = "z".repeat(32);
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO verifier_registry (verifier_id, game_id, chain_id, version, module_hash,
+                    abi_version, verifier_class, input_schema, output_schema, fuel, memory_pages,
+                    max_input_bytes, max_run_ms, status, submitted_by, approved_by, approved_at, revoked_at,
+                    revoked_reason, test_vectors_hash, created_at, updated_at)
+                 VALUES ('ffffffffffffffffffffffffffffffff', ?1, 1, 1, ?2, 1, 'replay', 'result/v1',
+                    'judgement/v1', 1000000, 64, 4096, 2000, 'submitted', ?3, NULL, NULL, NULL, NULL, ?4, 1,
+                    1)",
+                params![stranger, vec![0u8; 32], OWNER, vec![0u8; 32]],
+            )
+            .unwrap();
+
+        // The row is really in the table, and the unfiltered listing shows it...
+        assert_eq!(store.verifiers_all().unwrap().len(), 1);
+        // ...but the per-game listing refuses to fetch it, because the id is not an identity.
+        assert!(store.verifier_versions(&stranger).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chess_is_excluded_from_the_listing() {
+        let store = store();
+        assert!(store.verifier_versions(GAME_CHESS).unwrap().is_empty());
+    }
+
+    fn catalog_rows(store: &GamesStore) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM platform_games", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The full operational flow for the module the platform actually ships: submit it as `grid`, approve it
+    /// with the real bytes, then look it up and list it — with no `platform_games` row anywhere. Approval does
+    /// try to link the catalog, but linking a row that does not exist updates nothing and is not an error, so a
+    /// built-in game never needs a catalog row to be submitted, approved, found or listed.
+    #[test]
+    fn the_shipped_grid_module_is_submitted_approved_and_listed_without_a_catalog_row() {
+        use crate::games::adapters::GRID_VERIFIER;
+
+        let store = store();
+        assert_eq!(
+            catalog_rows(&store),
+            0,
+            "the fixture must start with no catalog game"
+        );
+
+        let mut grid = submission(1, GRID_VERIFIER);
+        grid.game_id = GAME_GRID.to_string();
+        let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
+        assert_eq!(
+            submitted.game_id, GRID_REGISTRY_ID,
+            "the row is stored under the canonical id"
+        );
+        assert_eq!(submitted.module_hash, sha3(GRID_VERIFIER));
+
+        let approved = store
+            .verifier_approve(
+                &submitted.verifier_id,
+                GRID_VERIFIER,
+                OPERATOR,
+                1_764_000_200,
+            )
+            .unwrap();
+        assert_eq!(approved.status, VerifierStatus::Approved);
+        assert_eq!(approved.version, 1);
+        assert_eq!(approved.module_hash, sha3(GRID_VERIFIER));
+        // The same digest the shipped-module test pins, recomputed here from the repository's bytes.
+        assert_eq!(
+            hex::encode(approved.module_hash),
+            "376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321"
+        );
+        // Approval linked the catalog and changed nothing: there was no row to promote, and none was invented.
+        assert_eq!(
+            catalog_rows(&store),
+            0,
+            "approval must not invent a catalog row"
+        );
+
+        for name in [GAME_GRID, GRID_REGISTRY_ID] {
+            let judging = store.approved_verifier_for(name).unwrap().unwrap();
+            assert_eq!(judging.verifier_id, submitted.verifier_id);
+            assert_eq!(judging.version, 1);
+            assert_eq!(judging.module_hash, sha3(GRID_VERIFIER));
+        }
+
+        let by_internal = store.verifier_versions(GAME_GRID).unwrap();
+        assert_eq!(by_internal.len(), 1);
+        assert_eq!(by_internal[0].verifier_id, submitted.verifier_id);
+        assert_eq!(
+            store.verifier_versions(GRID_REGISTRY_ID).unwrap(),
+            by_internal
+        );
+        assert_eq!(store.verifiers_all().unwrap().len(), 1);
+    }
+
+    /// Both names are one identity. Submitting the same module and version under the canonical id after
+    /// submitting it under `grid` names the same row, so it is refused as existing rather than stored twice
+    /// under two ids.
+    #[test]
+    fn submitting_under_both_names_is_one_identity_not_two() {
+        let store = store();
+        let mut by_internal = submission(1, MODULE);
+        by_internal.game_id = GAME_GRID.to_string();
+        let first = store.verifier_submit(&by_internal, 1_764_000_000).unwrap();
+
+        let mut by_canonical = submission(1, MODULE);
+        by_canonical.game_id = GRID_REGISTRY_ID.to_string();
+        let error = store
+            .verifier_submit(&by_canonical, 1_764_000_001)
+            .unwrap_err();
+        assert!(matches!(error, VerifierError::AlreadyExists), "{error:?}");
+
+        assert_eq!(store.verifier_versions(GAME_GRID).unwrap().len(), 1);
+        assert_eq!(store.verifier_versions(GRID_REGISTRY_ID).unwrap().len(), 1);
+        let all = store.verifiers_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].verifier_id, first.verifier_id);
     }
 
     #[test]

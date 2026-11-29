@@ -1024,14 +1024,22 @@ impl GamesStore {
             });
         }
 
-        let approved: Option<(String, i64, Vec<u8>, Vec<u8>)> = tx
-            .query_row(
-                "SELECT verifier_id, version, module_hash, test_vectors_hash FROM verifier_registry
-                 WHERE game_id = ?1 AND status = 'approved' ORDER BY version DESC LIMIT 1",
-                params![game_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
+        // The registry knows a built-in game by its canonical id, not by the short id that `wins.game` and
+        // every checkpoint root use. Resolving it here is what keeps the two identities from disagreeing: the
+        // verifier approved for `grid` is the verifier that judged these rows, so the checkpoint names it.
+        // A game with no registry identity has no verifier that could have judged it.
+        let approved: Option<(String, i64, Vec<u8>, Vec<u8>)> =
+            match super::identity::registry_game_id(game_id) {
+                Some(registry_game) => tx
+                    .query_row(
+                        "SELECT verifier_id, version, module_hash, test_vectors_hash FROM verifier_registry
+                         WHERE game_id = ?1 AND status = 'approved' ORDER BY version DESC LIMIT 1",
+                        params![registry_game],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?,
+                None => None,
+            };
         let binding = match approved {
             Some((verifier_id, version, module_hash, vectors_hash)) => Some(VerifierBinding {
                 verifier_id,
