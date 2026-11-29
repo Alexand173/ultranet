@@ -192,7 +192,9 @@ if [ "$VERIFY" -eq 1 ]; then
     # production runtime, so this proves the bytes just built are the bytes the host accepts — not that
     # the files on disk are still the ones that were built, which only `git status` can say.
     cargo test --locked -j 1 --lib the_shipped_grid_verifier -- --test-threads=1
-    cargo test --locked -j 1 --lib the_chess_referee -- --test-threads=1
+    # The chess group includes the canonical vectors, so `--verify` re-runs every one of them against
+    # the module that was just built, through the production runner.
+    cargo test --locked -j 1 --lib games::adapters -- --test-threads=1
 fi
 
 say ""

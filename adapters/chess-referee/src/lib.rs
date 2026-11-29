@@ -1,40 +1,46 @@
 //! Ultra Chess's referee, as a Games adapter module.
 //!
-//! **This module refuses every request.** No chess rule is implemented: it does not read a move, does not
-//! apply one, and cannot report a win, a loss or a draw. What it does do is speak adapter ABI 1
-//! (`src/games/adapter.rs`) exactly as this platform defines it — the five exports, the input region, the
-//! 38-byte verdict — so that "can a chess referee be built and executed here" is answered by bytes rather
-//! than by intent, and so that the day the rules exist there is a module, a build and a harness to put them
-//! in.
+//! The module speaks adapter ABI 1 exactly as `src/games/adapter.rs` defines it — the five exports, the
+//! input region, the 38-byte verdict — and adjudicates `result/v1` payloads:
+//! `docs/ULTRACHESS_REFEREE_SPEC_V1.md` is the format, `referee.rs` implements it, and `board.rs` holds
+//! the rules.
 //!
-//! The verdict for every request is the ABI's own `invalid` outcome: outcome byte 0, score 0, and a
-//! SHA3-256 over a chess-specific domain tag and the exact input bytes that were refused. That is the same
-//! representation UltraGrid's module already uses when it refuses a result it cannot read
-//! (`adapters/grid-verifier/src/lib.rs`, `invalid`), not a new one — the ABI has five outcome codes and
-//! `invalid` is the one that means "this result does not count". No refusal format was invented here.
+//! **What this module is.** A deterministic replay judge. Given a start position (the standard one, or a
+//! FEN the rules accept) and every move played, it applies each move, refuses the request if any move is
+//! illegal, and reads the result off the final position: checkmate, stalemate, insufficient material,
+//! repetition, the fifty- and seventy-five-move rules, or a draw the protocol recorded by agreement. The
+//! result it reports is the replay's, never the payload's claim.
 //!
-//! **Why not the negative return code.** A negative return tells the host the module could not read the
-//! request at all (`AdapterError::GuestRefused`), and then there is no verdict to record: the approval
-//! runner would report `RunFailed` and no vector could ever be published for the module. A refusal that is
-//! meant to be *judged* has to be a verdict, so it is one. The negative path is kept for exactly what the
-//! ABI reserves it for — a frame that cannot be read, i.e. a negative length or one longer than the input
-//! region.
+//! **What this module is not.** It does not verify that a human played, cannot tell a game produced by an
+//! engine from one played at a board, and has no clock, no time control and no resignation. Those are the
+//! reasons chess stays `record_only`: a referee makes a *reported* result checkable, and checkable is not
+//! the same as trustworthy. See `docs/GAMES_RULES_AND_PAYOUTS.md` §2.2.
 //!
-//! The payload is **not defined**. A chess result's bytes will be specified here, beside the rules, when
-//! those are written; until then nothing parses them. This module deliberately does not invent a layout,
-//! because a documented format that is not implemented is a claim about behaviour that does not exist.
+//! **Refusal.** A request this module cannot read is answered with the ABI's `invalid` outcome (0), score
+//! 0, and `sha3_256("UltraChess/refused/v1" || input)` — the same representation and the same domain the
+//! refusing generation of this module used, so a refusal means one thing across versions. A verdict uses
+//! `sha3_256("UltraChess/result/v1" || input || outcome || u32le(score))` instead, so a refusal and a
+//! verdict cannot be confused.
 //!
-//! Deterministic and bounded by construction: one pass over at most 4,200 input bytes, no allocation, no
-//! imports, no clock, no globals that survive a run, and every request — legal, illegal or not a game at
-//! all — taking the same branch.
+//! **Why not the negative return code for a refusal.** A negative return tells the host the module could
+//! not read the request at all (`AdapterError::GuestRefused`), and then there is no verdict to record: the
+//! approval runner would report `RunFailed` and no vector could ever be published for the module. A
+//! refusal that is meant to be *judged* has to be a verdict, so it is one. The negative path is kept for
+//! exactly what the ABI reserves it for — a frame that cannot be read, i.e. a negative length or one past
+//! the input region.
+//!
+//! Deterministic and bounded: no imports, no clock, no randomness, no allocation, one bounded pass over
+//! the move list, and every loop in the rules has a bound the source shows.
 
+mod board;
 mod referee;
 
-use referee::refuse;
+use referee::judge;
 
 /// The adapter ABI this module speaks. A future ABI is a different number and a different export set, never
 /// a reinterpretation of these bytes.
-const ABI_VERSION: i32 = 1;
+pub(crate) const ABI_BYTE: u8 = 1;
+const ABI_VERSION: i32 = ABI_BYTE as i32;
 /// The input region: the ABI's `1 + 32 + 4` header plus the host's 4,096-byte payload ceiling.
 const INPUT_BYTES: usize = 4_200;
 /// The ABI's fixed verdict length.
@@ -80,10 +86,10 @@ pub extern "C" fn adapter_run(length: i32) -> i32 {
     // SAFETY: the host wrote exactly `length` bytes at this address, and this module is single-run (the
     // runtime builds a fresh instance per run), so nothing else aliases the buffer.
     let input = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(INPUT) as *const u8, length) };
-    let verdict = refuse(input);
+    let verdict = judge(input);
     let out =
         unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(OUTPUT) as *mut u8, OUTPUT_BYTES) };
-    out[0] = ABI_VERSION as u8;
+    out[0] = ABI_BYTE;
     out[1] = verdict.outcome;
     out[2..6].copy_from_slice(&verdict.score.to_le_bytes());
     out[6..38].copy_from_slice(&verdict.digest);
@@ -93,6 +99,7 @@ pub extern "C" fn adapter_run(length: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use referee::{OUTCOME_CANCELLED, OUTCOME_INVALID, OUTCOME_LOSS, OUTCOME_WIN};
     use sha3::{Digest, Sha3_256};
     use std::sync::{Mutex, MutexGuard};
 
@@ -143,35 +150,26 @@ mod tests {
     /// The ABI's input frame, written the way the host writes it.
     fn frame(player: &[u8; 32], payload: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(37 + payload.len());
-        bytes.push(ABI_VERSION as u8);
+        bytes.push(ABI_BYTE);
         bytes.extend_from_slice(player);
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(payload);
         bytes
     }
 
-    /// A representative chess result: version, game, chain, then three moves and a trailing status byte.
-    ///
-    /// The layout is a stand-in for the format that will be specified with the rules, and it is implemented
-    /// nowhere — no byte of it is read by this module, and no test mirrors a decision taken from it. It
-    /// exists so the refusing tests offer something that looks like a game rather than zeros.
-    fn chess_result() -> Vec<u8> {
-        let mut payload = vec![1u8, 2u8];
-        payload.extend_from_slice(&3u32.to_le_bytes()); // AppChain 3
-        for (from, to, promotion) in [(12u8, 28u8, 0u8), (52u8, 36u8, 0u8), (11u8, 27u8, 0u8)] {
-            payload.extend_from_slice(&[from, to, promotion]);
+    /// A standard-start payload carrying `moves` as square triples.
+    fn payload(moves: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut out = vec![1u8, 2u8];
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&20_000u32.to_le_bytes());
+        out.push(0); // player is white
+        out.push(0); // standard start, no agreement
+        out.push(0); // claimed: unfinished
+        out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+        for (from, to, promo) in moves {
+            out.extend_from_slice(&[*from, *to, *promo]);
         }
-        payload.push(0);
-        payload
-    }
-
-    /// The refusal digest, computed from the documented recipe rather than from the module, so an
-    /// expectation cannot be satisfied by measuring the thing it is supposed to check.
-    fn refusal_digest(input: &[u8]) -> [u8; 32] {
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"UltraChess/refused/v1");
-        hasher.update(input);
-        hasher.finalize().into()
+        out
     }
 
     #[test]
@@ -181,7 +179,7 @@ mod tests {
         // The two regions must be separate, or a verdict would destroy the request it is about. Checked by
         // behaviour rather than by comparing addresses: Rust promises nothing about where a `static` lands
         // relative to another, so an ordering assertion would hold on one build and fail on the next.
-        let input = frame(&PLAYER, &chess_result());
+        let input = frame(&PLAYER, &payload(&[(12, 28, 0)])); // 1. e4
         let _guard = region();
         write_input(&input);
         assert_eq!(adapter_run(input.len() as i32), OUTPUT_BYTES as i32);
@@ -200,40 +198,69 @@ mod tests {
         );
     }
 
-    /// The whole purpose of this module, asserted over the shapes a request can arrive in.
+    /// The ABI boundary: whatever the payload is, the answer is 38 bytes of the documented shape.
     #[test]
-    fn every_request_is_refused_with_the_abis_own_invalid_outcome() {
+    fn every_request_produces_a_verdict_of_the_abi_shape() {
         let cases: [(&str, Vec<u8>); 5] = [
             ("no payload at all", frame(&PLAYER, &[])),
             ("a single byte", frame(&PLAYER, &[1])),
-            ("a reported result", frame(&PLAYER, &chess_result())),
-            ("a result from another player", frame(&[0x11u8; 32], &chess_result())),
+            ("a game that is merely unfinished", frame(&PLAYER, &payload(&[(12, 28, 0)]))),
+            ("a game white loses", frame(&PLAYER, &payload(&[
+                (13, 21, 0), // f2f3
+                (52, 36, 0), // e7e5
+                (14, 30, 0), // g2g4
+                (59, 31, 0), // d8h4
+            ]))),
             ("the largest payload the host may pass", frame(&PLAYER, &vec![0xaa; 4_096])),
         ];
+        let mut seen_loss = false;
         for (what, input) in cases {
             let (code, verdict) = judged(&input);
             assert_eq!(code, OUTPUT_BYTES as i32, "{what}: the module must return a verdict");
-            assert_eq!(verdict[0], ABI_VERSION as u8, "{what}: the verdict's ABI byte");
-            assert_eq!(verdict[1], 0, "{what}: the outcome must be `invalid`");
-            assert_eq!(&verdict[2..6], &0u32.to_le_bytes(), "{what}: a refusal is worth nothing");
-            // The five ABI codes are 0..=4; a refusal is 0 and must never be 1 (win), 2 (loss) or 3 (tie).
-            assert!(!matches!(verdict[1], 1 | 2 | 3 | 4), "{what}: a refusal must not claim an outcome");
-            assert_eq!(&verdict[6..38], &refusal_digest(&input), "{what}: the digest is over the refused bytes");
+            assert_eq!(verdict[0], ABI_BYTE, "{what}: the verdict's ABI byte");
+            assert!(verdict[1] <= 4, "{what}: an outcome code outside the ABI's five");
+            assert_eq!(&verdict[6..38], &refusal_or_verdict(&input, verdict[1], &verdict[2..6]), "{what}: the digest");
+            seen_loss |= verdict[1] == OUTCOME_LOSS;
         }
+        assert!(seen_loss, "the fool's mate in the cases above must be a loss for white");
+    }
+
+    /// The digest of whatever just happened, rebuilt from the documented recipes rather than read back.
+    fn refusal_or_verdict(input: &[u8], outcome: u8, score: &[u8]) -> [u8; 32] {
+        let score = u32::from_le_bytes([score[0], score[1], score[2], score[3]]);
+        let mut hasher = Sha3_256::new();
+        if outcome == OUTCOME_INVALID {
+            hasher.update(b"UltraChess/refused/v1");
+            hasher.update(input);
+        } else {
+            hasher.update(b"UltraChess/result/v1");
+            hasher.update(input);
+            hasher.update([outcome]);
+            hasher.update(score.to_le_bytes());
+        }
+        hasher.finalize().into()
     }
 
     #[test]
-    fn two_executions_of_one_request_are_byte_identical() {
-        let input = frame(&PLAYER, &chess_result());
+    fn the_same_request_gets_the_same_verdict_every_time() {
+        let input = frame(&PLAYER, &payload(&[(12, 28, 0), (52, 36, 0)]));
         let first = judged(&input);
         let second = judged(&input);
-        assert_eq!(first, second, "a refusal must be the same refusal every time");
-        // And the request is what decides it: a different result is refused, but not identically.
-        let mut other = chess_result();
-        other.push(9);
-        let third = judged(&frame(&PLAYER, &other));
-        assert_eq!(third.1[..6], first.1[..6], "the verdict's fields are the same");
-        assert_ne!(third.1[6..], first.1[6..], "the commitment is not");
+        assert_eq!(first, second, "a referee that answers differently twice is not a referee");
+        assert_eq!(first.1[1], OUTCOME_CANCELLED, "the game is unfinished, and says so");
+        // And a different request is a different answer, so the first assertion is not trivially true.
+        let other = judged(&frame(&PLAYER, &payload(&[(12, 28, 0)])));
+        assert_ne!(other.1[6..], first.1[6..]);
+    }
+
+    #[test]
+    fn a_game_black_wins_is_a_win_for_a_black_player() {
+        let game = [(13u8, 21u8, 0u8), (52, 36, 0), (14, 30, 0), (59, 31, 0)]; // 1. f3 e5 2. g4 Qh4#
+        let mut payload = payload(&game);
+        payload[10] = 1; // the player is black
+        let (code, verdict) = judged(&frame(&PLAYER, &payload));
+        assert_eq!(code, OUTPUT_BYTES as i32);
+        assert_eq!(verdict[1], OUTCOME_WIN, "the same game, from the other side");
     }
 
     #[test]
@@ -248,22 +275,6 @@ mod tests {
             core::ptr::write_bytes(core::ptr::addr_of_mut!(INPUT).cast::<u8>(), 0, INPUT_BYTES);
         }
         assert_eq!(adapter_run(INPUT_BYTES as i32), OUTPUT_BYTES as i32);
-    }
-
-    #[test]
-    fn the_refusal_commits_to_the_bytes_and_to_its_own_domain() {
-        let first = frame(&PLAYER, &chess_result());
-        let mut second = first.clone();
-        let last = second.len() - 1;
-        second[last] ^= 1; // one different byte in the status field
-        let (_, one) = judged(&first);
-        let (_, two) = judged(&second);
-        assert_eq!(one[..6], two[..6], "the verdict is the same whatever was refused");
-        assert_ne!(one[6..], two[6..], "but the commitment distinguishes the two requests");
-        // Domain separation, not a bare hash: a refusal must not be mistakable for a plain digest of the
-        // request, and it must not share a namespace with another game's refusals.
-        let bare: [u8; 32] = Sha3_256::digest(&first).into();
-        assert_ne!(&one[6..38], &bare, "the domain tag is part of what is hashed");
-        assert_ne!(referee::REFUSAL_DOMAIN, &b"UltraGrid/refused/v1"[..], "each game tags its own refusals");
+        assert_eq!(read_output()[1], OUTCOME_INVALID, "a frame of zeros is not a game");
     }
 }

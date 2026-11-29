@@ -8,10 +8,11 @@
 # `cargo build --target wasm32-unknown-unknown` produces a module this service will not load. This file
 # is the single place that answers "how is this module built", exactly as adapters/grid-verifier's does.
 #
-# The memory numbers are smaller than the Grid module's because this module refuses rather than solves:
-# it needs the ABI's 4,232-byte buffer pair and enough stack to hash one request. Starting at four
-# pages and declaring the host's ceiling of sixteen keeps the declaration inside the limit the host
-# enforces (16 pages / 1 MiB) with room to grow, which is what the runtime checks at load.
+# The memory declaration has to hold three things at once: the 12 KiB of Zobrist tables the repetition
+# rule is built on, the 20 KiB of repetition history (one 128-bit key per position, up to 1,300 plies),
+# the ABI's 4,232-byte buffer pair, and a stack deep enough for a move generator — plus room to grow for
+# the page the allocator may take. Ten pages (640 KiB) with the host's ceiling of sixteen declared as the
+# maximum leaves that comfortable and stays inside what the runtime checks at load (16 pages / 1 MiB).
 #
 # Path remapping is deliberately **not** here: the prefixes that need it are the builder's own, and this
 # file cannot interpolate them. scripts/build-adapters.sh discovers them and passes --remap-path-prefix
@@ -28,12 +29,12 @@ rustflags = [
     "-C",
     "link-arg=--compress-relocations",
     # The host refuses a module whose memory declares no maximum, and refuses a maximum above its own
-    # 16-page limit. Shortening the stack is what leaves room for the buffers inside the initial memory:
-    # rustc's wasm default is a 1 MiB stack, which alone is the whole of the host's allowance.
+    # 16-page limit. The stack is named explicitly because rustc's wasm default is 1 MiB, which alone
+    # would be the whole of the host's allowance and would leave nothing for the rules.
     "-C",
     "link-arg=-zstack-size=131072",
     "-C",
-    "link-arg=--initial-memory=262144",
+    "link-arg=--initial-memory=655360",
     "-C",
     "link-arg=--max-memory=1048576",
 ]
