@@ -1,0 +1,23 @@
+[package]
+name = "chess-referee"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: this crate is not built by the node's cargo invocation, only by
+# scripts/build-adapters.sh, which produces the .wasm bytes. Same shape as adapters/grid-verifier,
+# so there is one answer to "how is an adapter built".
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sha3 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
