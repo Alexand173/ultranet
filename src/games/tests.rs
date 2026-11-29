@@ -10991,3 +10991,225 @@ mod checkpoints {
         assert!(h.anchorer.calls.lock().unwrap().is_empty());
     }
 }
+
+/// The two-key shadow gate, against a real registry and the real shipped module bytes.
+///
+/// These are integration tests on purpose: the facts the gate reads are a database row and a 29,360-byte
+/// module, so a mutation of either must be visible here. The decision matrix itself — every reason code, every
+/// refusal — is tested beside the code, in `src/games/shadow.rs`, where it needs no I/O.
+///
+/// Nothing here can activate shadow execution: the capability and the producer constants are false and pinned
+/// by their own test. `decide` takes `capable` and `producer_present` as arguments precisely so that both
+/// keys can be held on in a test without flipping a constant in the shipped binary.
+mod dual_key_shadow_gate {
+    use crate::games::config::GamesConfig;
+    use crate::games::rules::GAME_GRID;
+    use crate::games::shadow::{self, ShadowGate, ShadowReason};
+    use crate::games::store::GamesStore;
+    use crate::games::verifier::{sha3, Limits, Submission, TestVector, VerifierClass};
+    use std::path::Path;
+
+    const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OPERATOR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn store() -> GamesStore {
+        GamesStore::open(Path::new(":memory:")).expect("an in-memory registry")
+    }
+
+    /// Limits inside every host ceiling, so a failure in these tests is about the thing under test.
+    fn host_limits() -> Limits {
+        Limits {
+            fuel: 5_000_000,
+            memory_pages: 16,
+            max_input_bytes: 4_096,
+            max_run_ms: 2_000,
+        }
+    }
+
+    /// The limits `verifier.rs`'s own tests submit: fuel 10,000,000 and 64 pages. They are inside the
+    /// registry's validation range and outside what this host enforces, which is exactly the case the gate
+    /// must catch rather than approve into a fiction.
+    fn research_limits() -> Limits {
+        Limits {
+            fuel: 10_000_000,
+            memory_pages: 64,
+            max_input_bytes: 4_096,
+            max_run_ms: 2_000,
+        }
+    }
+
+    fn submission(version: u32, module: &[u8], limits: Limits) -> Submission {
+        Submission {
+            game_id: GAME_GRID.to_string(),
+            chain_id: 1,
+            version,
+            module_hash: sha3(module),
+            abi_version: 1,
+            class: VerifierClass::Replay,
+            input_schema: "result/v1".into(),
+            output_schema: "judgement/v1".into(),
+            limits,
+            submitted_by: OWNER.to_string(),
+            vectors: vec![TestVector {
+                name: "a-win".into(),
+                input_hash: sha3(b"input"),
+                expected_output_hash: sha3(b"output"),
+            }],
+        }
+    }
+
+    /// Submit and approve `module` for the canonical Grid identity, the way an operator would.
+    fn approved(module: &[u8], limits: Limits) -> GamesStore {
+        let store = store();
+        let submitted = store
+            .verifier_submit(&submission(1, module, limits), 1_764_000_000)
+            .expect("a submission");
+        store
+            .verifier_approve(&submitted.verifier_id, module, OPERATOR, 1_764_000_200)
+            .expect("an approval");
+        store
+    }
+
+    /// Both keys held on, as a capable binary would see them. `PRODUCER_PRESENT` is still whatever the shipped
+    /// constant says, so the only state reachable here is "everything ready except the producer".
+    fn gate_with_both_keys(store: &GamesStore) -> ShadowGate {
+        shadow::decide(
+            true,
+            true,
+            shadow::PRODUCER_PRESENT,
+            shadow::registry_facts(store),
+        )
+    }
+
+    #[test]
+    fn the_shipped_module_approved_still_waits_for_a_producer() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        let gate = gate_with_both_keys(&store);
+
+        assert!(!gate.active, "no producer exists, so nothing may run");
+        assert_eq!(gate.reason, ShadowReason::ProducerNotImplemented);
+        // The gate reached the verifier, hashed the real bytes and agreed with the approval: reaching this
+        // reason is the evidence that registry, hash, ABI probe and limits all passed.
+        let verifier = gate.verifier.expect("an approved verifier was found");
+        assert_eq!(verifier.version, 1);
+        assert_eq!(
+            verifier.module_hash,
+            sha3(crate::games::adapters::GRID_VERIFIER),
+            "the gate compared the hash of the bytes it would execute"
+        );
+    }
+
+    #[test]
+    fn an_approval_for_other_bytes_is_a_critical_refusal() {
+        let mut other = crate::games::adapters::GRID_VERIFIER.to_vec();
+        other.push(0);
+        let store = approved(&other, host_limits());
+        let gate = gate_with_both_keys(&store);
+
+        assert!(!gate.active);
+        assert_eq!(gate.reason, ShadowReason::ModuleHashMismatch);
+        assert!(
+            gate.reason.is_critical(),
+            "a byte mismatch is never routine"
+        );
+        assert!(gate.detail.is_some(), "the refusal must name both hashes");
+    }
+
+    #[test]
+    fn a_revocation_after_startup_blocks_the_next_decision() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        // The startup decision, taken while the approval was live.
+        let startup = gate_with_both_keys(&store);
+        assert_eq!(startup.reason, ShadowReason::ProducerNotImplemented);
+
+        let verifier_id = startup
+            .verifier
+            .expect("an approved verifier was found")
+            .verifier_id;
+        store
+            .verifier_revoke(&verifier_id, "suspected key reuse", 1_764_000_400)
+            .expect("a revocation");
+
+        // The next authorisation read sees the revocation and refuses: nothing cached keeps shadow eligible.
+        let after = gate_with_both_keys(&store);
+        assert!(!after.active);
+        assert_eq!(after.reason, ShadowReason::ApprovedVerifierRevoked);
+        assert!(after.verifier.is_none());
+    }
+
+    #[test]
+    fn limits_this_host_cannot_enforce_are_refused() {
+        // The registry accepts these; the host cannot honour them, so the gate must not pretend they were
+        // approved into effect.
+        let store = approved(crate::games::adapters::GRID_VERIFIER, research_limits());
+        let gate = gate_with_both_keys(&store);
+        assert!(!gate.active);
+        assert_eq!(gate.reason, ShadowReason::LimitsIncompatible);
+    }
+
+    #[test]
+    fn nothing_approved_means_nothing_authorised() {
+        let store = store();
+        let gate = gate_with_both_keys(&store);
+        assert!(!gate.active);
+        assert_eq!(gate.reason, ShadowReason::ApprovedVerifierMissing);
+        assert!(gate.verifier.is_none());
+    }
+
+    /// The shipped binary's own gate: with both constants as they are, even a request on a fully approved
+    /// registry cannot activate anything — and with no request the registry is never read at all.
+    #[test]
+    fn the_shipped_gate_refuses_a_request_it_cannot_satisfy() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        let requested = shadow::gate(&store, true);
+        assert!(!requested.active);
+        assert!(requested.requested);
+        assert!(
+            !requested.capable,
+            "this binary is not built with the capability"
+        );
+        assert_eq!(requested.reason, ShadowReason::NotCapable);
+
+        let unrequested = shadow::gate(&store, false);
+        assert!(!unrequested.active);
+        assert_eq!(unrequested.reason, ShadowReason::NotRequested);
+        assert!(
+            unrequested.verifier.is_none(),
+            "a request nobody made must not read the registry"
+        );
+    }
+
+    /// A minimal configuration, through the same parser the service uses at startup.
+    fn config(games_grid_shadow: Option<&str>) -> Result<GamesConfig, String> {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "GAMES_PAYOUT_ADDRESS" => Some("c".repeat(64)),
+                "GAMES_CHESS_CHAIN_ID" => Some("3".to_string()),
+                "GAMES_GRID_SHADOW" => games_grid_shadow.map(str::to_string),
+                _ => None,
+            }
+        };
+        GamesConfig::from_lookup(&lookup)
+    }
+
+    #[test]
+    fn the_runtime_key_defaults_off_and_rejects_nonsense() {
+        assert!(
+            !config(None).expect("a minimal configuration").grid_shadow,
+            "an absent line must request nothing"
+        );
+        for truthy in ["true", "1", "  yes "] {
+            assert!(
+                config(Some(truthy)).expect("a boolean").grid_shadow,
+                "{truthy} must parse as a request"
+            );
+        }
+        assert!(!config(Some("false")).expect("a boolean").grid_shadow);
+
+        let error = config(Some("maybe")).expect_err("nonsense must stop startup");
+        assert!(
+            error.contains("GAMES_GRID_SHADOW"),
+            "the error must name the variable: {error}"
+        );
+    }
+}

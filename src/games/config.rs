@@ -150,6 +150,11 @@ pub struct GamesConfig {
     /// means those routes do not exist at all, which is the default. Never logged, never echoed in an error,
     /// and never compared with anything but a constant-time comparison.
     pub operator_token: Option<String>,
+    /// The *runtime* half of the two-key shadow gate: whether the operator asks for UltraGrid shadow
+    /// execution. This is a request, not an activation. Nothing runs unless the binary was also built with
+    /// `shadow::GAMES_GRID_SHADOW_CAPABLE`, a verifier is approved for the canonical Grid identity, the
+    /// approved hash is the hash of the bytes this binary would execute, and a producer exists. Default off.
+    pub grid_shadow: bool,
     /// Browser origins allowed to read the public catalog directly. Empty is the same-origin deployment:
     /// the reverse proxy serves `/api/games/*` beside the site, and no browser reads it cross-origin.
     pub cors_origins: Vec<String>,
@@ -338,6 +343,9 @@ impl GamesConfig {
             abuse_key_credential: text("GAMES_ABUSE_KEY_CREDENTIAL", "games-abuse.key"),
             anchor,
             hosting_enabled,
+            // A request, never an activation: the binary's capability and the verifier registry decide the
+            // rest, and nothing here can stand in for either.
+            grid_shadow: boolean("GAMES_GRID_SHADOW", false)?,
             probe_key_credential: text("GAMES_PROBE_KEY_CREDENTIAL", "games-probe-master.key"),
             // Parsed, not passed through: a wildcard, a path or a missing scheme is a startup error, so a
             // deployment cannot widen who reads the catalog by accident.

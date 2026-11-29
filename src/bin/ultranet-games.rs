@@ -42,6 +42,7 @@ use UltraNet::{
         hosting::Prober,
         rules::format_units,
         service::{system_clock, GamesService},
+        shadow::GAMES_GRID_SHADOW_CAPABLE,
         store::GamesStore,
     },
 };
@@ -494,10 +495,70 @@ async fn verify_chains_at_start(service: &GamesService) -> Result<(), String> {
     Ok(())
 }
 
+/// Report the two-key shadow gate, once, at startup.
+///
+/// One event per start and none per request: the gate is decided here, and the value it produces is what a
+/// producer would hold, so a requested-but-inactive shadow cannot produce a line for every submission. A
+/// journal line is not a delivered notification — nothing in this service pages anyone — and the runbook says
+/// where an operator looks.
+///
+/// A refusal is ordinary: players are unaffected, the built-in verifier remains authoritative, and this
+/// function returns `()` so there is nothing a caller could have made conditional on the answer.
+fn report_shadow_gate(service: &GamesService, requested: bool) {
+    let gate = service.shadow_gate(requested);
+    if !gate.worth_reporting() {
+        return;
+    }
+    let (verifier_id, verifier_version, module_hash) = match gate.verifier.as_ref() {
+        None => ("none".to_string(), 0, String::new()),
+        Some(verifier) => (
+            verifier.verifier_id.clone(),
+            verifier.version,
+            hex::encode(verifier.module_hash),
+        ),
+    };
+    // The field list is written once and the level is chosen by the caller: `tracing` needs a constant level,
+    // and a refusal must be an `error` when it is critical without becoming three copies of the same line.
+    macro_rules! emit {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+                event = "games.grid.shadow_gate",
+                requested = gate.requested,
+                capable = gate.capable,
+                active = gate.active,
+                reason = %gate.reason.code(),
+                game_id = "grid",
+                registry_game_id = UltraNet::games::identity::GRID_REGISTRY_ID,
+                verifier_id = %verifier_id,
+                verifier_version,
+                module_hash = %module_hash,
+                detail = %gate.detail.as_deref().unwrap_or(""),
+                action = if gate.active {
+                    "shadow_execution_active"
+                } else {
+                    "shadow_execution_disabled"
+                },
+                player_impact = "none",
+                "{}",
+                gate.reason.sentence()
+            )
+        };
+    }
+    if gate.active {
+        emit!(tracing::Level::INFO);
+    } else if gate.reason.is_critical() {
+        emit!(tracing::Level::ERROR);
+    } else {
+        emit!(tracing::Level::WARN);
+    }
+}
+
 async fn serve() -> Result<(), String> {
     let config = GamesConfig::from_env()?;
     let service = build_service(&config)?;
     verify_chains_at_start(&service).await?;
+    report_shadow_gate(&service, config.grid_shadow);
     if !config.policy.chess.pays {
         tracing::warn!(
             "chess is configured as record-only: wins are recorded and anchored but not paid"
@@ -575,6 +636,19 @@ fn check_config() -> Result<(), String> {
             "nobody (same-origin deployment)".to_string()
         } else {
             config.cors_origins.join(", ")
+        }
+    );
+
+    // The two-key gate, shown as a build fact and a request. Neither alone reaches shadow execution, and a
+    // request without them both can never execute a shadow judgement.
+    println!(
+        "Grid shadow:       capable={}, requested={}{}",
+        GAMES_GRID_SHADOW_CAPABLE,
+        config.grid_shadow,
+        if GAMES_GRID_SHADOW_CAPABLE && config.grid_shadow {
+            " (both keys on; an approved verifier and a producer are still required)"
+        } else {
+            " (inactive: both keys must be on, and this binary still has no producer)"
         }
     );
 

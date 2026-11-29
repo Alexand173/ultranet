@@ -19,6 +19,7 @@ use super::{
     registry::RegistryError,
     roots::{self, ChessResult, GridResult},
     rules::{self, Policy, RecordedReason, GAME_CHESS, GAME_GRID},
+    shadow::{self, ShadowGate},
     store::{
         DayRow, GamesStore, Outcome as WinOutcome, PayoutRow, PayoutState, StoreError, WalletView,
         WinInput, UTC_DAY_SECONDS,
@@ -1750,6 +1751,16 @@ impl GamesService {
             .store
             .payout(id)?
             .map(|payout| self.payout_view(&payout)))
+    }
+
+    /// The two-key shadow gate as this process sees it: the runtime request in, the effective state out.
+    ///
+    /// Called once at startup, never from a request path. The value it returns is what a producer would hold;
+    /// re-evaluating per submission would put a registry read on the hot path and turn one startup alert into
+    /// an alert per player. The gate can only ever refuse here — [`super::shadow::PRODUCER_PRESENT`] is false,
+    /// so no configuration reaches `active`.
+    pub fn shadow_gate(&self, requested: bool) -> ShadowGate {
+        shadow::gate(&self.store, requested)
     }
 
     pub fn status(&self) -> Result<StatusResponse, GamesError> {
