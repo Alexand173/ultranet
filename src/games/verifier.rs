@@ -27,10 +27,11 @@
 //! hash is a bad verifier, not a registry bug — which is why class and limits are recorded per version so a
 //! bad one can be revoked without touching the good ones.
 
+use super::adapter::OUTPUT_BYTES;
 use super::identity;
 use super::store::{GamesStore, StoreError};
 use crate::QuantumKeyPair;
-use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
 use sha3::{Digest, Sha3_256};
 
@@ -73,6 +74,16 @@ CREATE TABLE verifier_test_vectors (
     expected_output_hash BLOB NOT NULL CHECK (length(expected_output_hash) = 32),
     PRIMARY KEY (verifier_id, name)
 );
+";
+
+/// Schema 12 to 13: the bytes each published vector names.
+///
+/// Both columns are nullable because the rows written before this step genuinely have no bytes. An approval
+/// refuses such a row rather than guessing (see `runner::RunnerError::VectorNotExecutable`), which is the
+/// truthful outcome: the vector was published as a hash, and a hash is not something a runtime can execute.
+pub(super) const VECTOR_BYTES_SCHEMA: &str = "
+ALTER TABLE verifier_test_vectors ADD COLUMN input BLOB;
+ALTER TABLE verifier_test_vectors ADD COLUMN expected_output BLOB;
 ";
 
 pub const CLASS_REPLAY: &str = "replay";
@@ -191,6 +202,16 @@ pub struct TestVector {
     pub name: String,
     pub input_hash: [u8; 32],
     pub expected_output_hash: [u8; 32],
+    /// The bytes the host writes into the module: `u8 abi_version || 32-byte player || u32le payload_len ||
+    /// payload`. `None` only for a row written before schema 13, which published a hash and no bytes.
+    ///
+    /// The bytes are not part of [`vectors_hash`] or of the signed digest on purpose: the digest commits to
+    /// the hashes, and the hashes commit to the bytes. Adding them to the digest would have meant changing the
+    /// encoding every existing client signs; re-deriving the hashes at submission and again at approval binds
+    /// the bytes to the signature without touching it.
+    pub input: Option<Vec<u8>>,
+    /// The exact 38 output bytes the module produced for this input.
+    pub expected_output: Option<Vec<u8>>,
 }
 
 /// Everything a submission carries. Validation lives in `validate_submission`, before anything is written.
@@ -263,6 +284,9 @@ pub enum VerifierError {
     NoTestVectors,
     /// Approval was asked for a row whose stored vectors no longer hash to the commitment the submission signed.
     VectorsMismatch,
+    /// The published vectors could not be executed, or a run did not produce the output published for it.
+    /// The message is a closed-set sentence from `runner`, never a runtime's own error text.
+    NotExecutable(String),
     /// The approver is the submitter.
     SelfApproval,
     /// The row is not in a state where the requested transition is meaningful.
@@ -292,6 +316,11 @@ impl std::fmt::Display for VerifierError {
                 formatter,
                 "the stored test vectors do not match the commitment the submission signed, so this approval \
                  would bless a vector set nobody signed"
+            ),
+            VerifierError::NotExecutable(message) => write!(
+                formatter,
+                "the published vectors do not pass, so this module has not been shown to judge anything: \
+                 {message}"
             ),
             VerifierError::SelfApproval => {
                 write!(formatter, "a verifier's submitter cannot approve it")
@@ -565,6 +594,57 @@ pub fn validate_submission(submission: &Submission) -> Result<(), VerifierError>
                 vector.name
             )));
         }
+        // A vector either carries the bytes it names or it is not evidence. Refused here, before the row
+        // exists, so an owner cannot sign for a vector no approval could ever execute and an operator cannot
+        // be handed a module with nothing to run it against.
+        let input = vector.input.as_deref().ok_or_else(|| {
+            VerifierError::Invalid(format!(
+                "the test vector {:?} carries no `input` bytes: a hash cannot be executed, so an approval \
+                 could not run it",
+                vector.name
+            ))
+        })?;
+        if input.len() > usize::try_from(submission.limits.max_input_bytes).unwrap_or(usize::MAX) {
+            return Err(VerifierError::Invalid(format!(
+                "the test vector {:?} has {} input bytes, more than the {} this submission approves",
+                vector.name,
+                input.len(),
+                submission.limits.max_input_bytes
+            )));
+        }
+        if sha3(input) != vector.input_hash {
+            return Err(VerifierError::Invalid(format!(
+                "the test vector {:?} does not hash to the `input_hash` it publishes",
+                vector.name
+            )));
+        }
+        if let Err(why) = super::runner::split_input(input) {
+            return Err(VerifierError::Invalid(format!(
+                "the test vector {:?} is not an adapter input: {why}",
+                vector.name
+            )));
+        }
+        let expected = vector.expected_output.as_deref().ok_or_else(|| {
+            VerifierError::Invalid(format!(
+                "the test vector {:?} carries no `expected_output`: there would be nothing to compare a run \
+                 against",
+                vector.name
+            ))
+        })?;
+        if sha3(expected) != vector.expected_output_hash {
+            return Err(VerifierError::Invalid(format!(
+                "the test vector {:?} does not hash to the `expected_output_hash` it publishes",
+                vector.name
+            )));
+        }
+        if expected.len() != OUTPUT_BYTES {
+            return Err(VerifierError::Invalid(format!(
+                "the test vector {:?} publishes an expected output of {} bytes; the adapter ABI's output is \
+                 exactly {OUTPUT_BYTES}",
+                vector.name,
+                expected.len()
+            )));
+        }
     }
     // The commitment the owner signs is a hash over the vectors *in the order given*, while the stored rows
     // read back in name order. Requiring the submitted order to be the name order is what keeps the two
@@ -635,6 +715,52 @@ fn decode(row: &Row<'_>) -> Result<Verifier, VerifierError> {
     })
 }
 
+/// Read one row through whatever connection is in hand: the pooled guard, or the transaction that has already
+/// taken the write lock. The approval path uses the second, so every fact it decides on is read inside the
+/// transaction that records the decision.
+fn read_verifier(connection: &Connection, verifier_id: &str) -> Result<Option<Verifier>, VerifierError> {
+    let row = connection
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM verifier_registry WHERE verifier_id = ?1"),
+            params![verifier_id],
+            |row| Ok(decode(row)),
+        )
+        .optional()?;
+    match row {
+        Some(decoded) => Ok(Some(decoded?)),
+        None => Ok(None),
+    }
+}
+
+/// The published vectors, in name order, with the bytes each one names when the row was written after schema
+/// 13. A `None` here is not a defect of this function: it is the honest state of a vector published as a hash.
+fn read_vectors(connection: &Connection, verifier_id: &str) -> Result<Vec<TestVector>, VerifierError> {
+    let mut statement = connection.prepare(
+        "SELECT name, input_hash, expected_output_hash, input, expected_output
+         FROM verifier_test_vectors WHERE verifier_id = ?1 ORDER BY name",
+    )?;
+    let rows = statement.query_map(params![verifier_id], |row| {
+        let name: String = row.get(0)?;
+        let input_hash: Vec<u8> = row.get(1)?;
+        let output_hash: Vec<u8> = row.get(2)?;
+        let input: Option<Vec<u8>> = row.get(3)?;
+        let expected: Option<Vec<u8>> = row.get(4)?;
+        Ok((name, input_hash, output_hash, input, expected))
+    })?;
+    let mut vectors = Vec::new();
+    for row in rows {
+        let (name, input_hash, output_hash, input, expected) = row?;
+        vectors.push(TestVector {
+            name,
+            input_hash: blob32(input_hash, "vector input hash")?,
+            expected_output_hash: blob32(output_hash, "vector output hash")?,
+            input,
+            expected_output: expected,
+        });
+    }
+    Ok(vectors)
+}
+
 impl GamesStore {
     /// Record a submission. Never approves it: the status is `submitted` and nothing else.
     ///
@@ -696,9 +822,17 @@ impl GamesStore {
         })?;
         for vector in &submission.vectors {
             tx.execute(
-                "INSERT INTO verifier_test_vectors (verifier_id, name, input_hash, expected_output_hash)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![id, vector.name, &vector.input_hash[..], &vector.expected_output_hash[..]],
+                "INSERT INTO verifier_test_vectors (verifier_id, name, input_hash, expected_output_hash,
+                    input, expected_output)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    vector.name,
+                    &vector.input_hash[..],
+                    &vector.expected_output_hash[..],
+                    vector.input.as_deref(),
+                    vector.expected_output.as_deref(),
+                ],
             )?;
         }
         tx.commit()?;
@@ -708,17 +842,7 @@ impl GamesStore {
 
     pub fn verifier(&self, verifier_id: &str) -> Result<Option<Verifier>, VerifierError> {
         let guard = self.lock()?;
-        let row = guard
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM verifier_registry WHERE verifier_id = ?1"),
-                params![verifier_id],
-                |row| Ok(decode(row)),
-            )
-            .optional()?;
-        match row {
-            Some(decoded) => Ok(Some(decoded?)),
-            None => Ok(None),
-        }
+        read_verifier(&guard, verifier_id)
     }
 
     /// Every verifier, newest version last within each game. For the operator's own listing: it exposes no
@@ -761,26 +885,7 @@ impl GamesStore {
 
     pub fn verifier_vectors(&self, verifier_id: &str) -> Result<Vec<TestVector>, VerifierError> {
         let guard = self.lock()?;
-        let mut statement = guard.prepare(
-            "SELECT name, input_hash, expected_output_hash FROM verifier_test_vectors
-             WHERE verifier_id = ?1 ORDER BY name",
-        )?;
-        let rows = statement.query_map(params![verifier_id], |row| {
-            let name: String = row.get(0)?;
-            let input: Vec<u8> = row.get(1)?;
-            let output: Vec<u8> = row.get(2)?;
-            Ok((name, input, output))
-        })?;
-        let mut vectors = Vec::new();
-        for row in rows {
-            let (name, input, output) = row?;
-            vectors.push(TestVector {
-                name,
-                input_hash: blob32(input, "vector input hash")?,
-                expected_output_hash: blob32(output, "vector output hash")?,
-            });
-        }
-        Ok(vectors)
+        read_vectors(&guard, verifier_id)
     }
 
     /// The verifier that may judge this game's results right now: the highest approved version, or none.
@@ -817,12 +922,20 @@ impl GamesStore {
     /// Approve a version, given the module's actual bytes, and promote its game in the same transaction.
     ///
     /// The bytes are required, not optional: this is the only place that can establish that the hash in the
-    /// registry names a module the service can run, and an approval without that is a claim.
+    /// registry names a module the service can run, and an approval without that is a claim. Since schema 13
+    /// it establishes more than that — every published vector is *executed* against those bytes, under the
+    /// approved fuel and memory, and the run must produce the published output byte for byte. A module that
+    /// merely hashes correctly is no longer approvable.
     ///
     /// Promotion is part of the approval, not a second step a caller may forget: a game whose scheme says
     /// `verified_adapter` while the registry holds no approved version would be exactly the inconsistency
     /// that makes a publication gate meaningless. Both writes share one transaction, so a failure leaves
     /// neither.
+    ///
+    /// Every fact the decision rests on is read **inside** that transaction. Reading the row and its vectors
+    /// first and writing afterwards would leave a window in which the vector set could change between "they
+    /// pass" and "this is approved" — the substitution this registry exists to prevent. Executing a module
+    /// while holding the write lock costs concurrency, and buys the guarantee.
     pub fn verifier_approve(
         &self,
         verifier_id: &str,
@@ -830,7 +943,9 @@ impl GamesStore {
         approved_by: &str,
         now: u64,
     ) -> Result<Verifier, VerifierError> {
-        let existing = self.verifier(verifier_id)?.ok_or(VerifierError::NotFound)?;
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = read_verifier(&tx, verifier_id)?.ok_or(VerifierError::NotFound)?;
         if existing.status != VerifierStatus::Submitted {
             return Err(VerifierError::WrongStatus {
                 found: existing.status,
@@ -843,7 +958,7 @@ impl GamesStore {
         if approved_by == existing.submitted_by {
             return Err(VerifierError::SelfApproval);
         }
-        let vectors = self.verifier_vectors(verifier_id)?;
+        let vectors = read_vectors(&tx, verifier_id)?;
         if vectors.is_empty() {
             return Err(VerifierError::NoTestVectors);
         }
@@ -853,8 +968,11 @@ impl GamesStore {
         if vectors_hash(&vectors) != existing.test_vectors_hash {
             return Err(VerifierError::VectorsMismatch);
         }
-        let mut guard = self.lock()?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // And the set has to work. This is the step that turns "the operator approved these hashes" into
+        // "this module produced these answers on these inputs", which is the only version of the claim worth
+        // recording. Any refusal here leaves the row `submitted`: the transaction is dropped and rolled back.
+        super::runner::run_vectors(module, &existing, &vectors)
+            .map_err(|error| VerifierError::NotExecutable(error.to_string()))?;
         let stamp = i64::try_from(now).unwrap_or(i64::MAX);
         let changed = tx.execute(
             "UPDATE verifier_registry SET status = 'approved', approved_by = ?2, approved_at = ?3, updated_at = ?3
@@ -1032,7 +1150,12 @@ mod tests {
     const GAME: &str = "0123456789abcdef0123456789abcdef";
     const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OPERATOR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 the only module the registry may approve";
+    /// The bytes every positive test approves. Real, runnable adapter bytes: approval executes the published
+    /// vectors now, so a module that only looked like a module would be refused — which is the point.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
 
     fn store() -> GamesStore {
         GamesStore::open(Path::new(":memory:")).unwrap()
@@ -1048,13 +1171,13 @@ mod tests {
             class: VerifierClass::Replay,
             input_schema: "result/v1".into(),
             output_schema: "judgement/v1".into(),
-            limits: Limits { fuel: 10_000_000, memory_pages: 64, max_input_bytes: 4096, max_run_ms: 2_000 },
+            // Within what this host enforces: approval refuses limits it could not honour, so a fixture that
+            // claimed more fuel or pages than the runtime applies would be refused for the right reason.
+            limits: Limits { fuel: 5_000_000, memory_pages: 16, max_input_bytes: 4096, max_run_ms: 2_000 },
             submitted_by: OWNER.to_string(),
-            vectors: vec![TestVector {
-                name: "a-win".into(),
-                input_hash: sha3(b"input"),
-                expected_output_hash: sha3(b"output"),
-            }],
+            // Real vectors for the real module above: approval now runs them, so a placeholder hash would
+            // make every positive test a refusal test.
+            vectors: crate::games::testkit::one_vector(),
         }
     }
 
@@ -1063,7 +1186,7 @@ mod tests {
     #[test]
     fn a_built_in_game_is_submitted_and_found_under_its_registry_identity() {
         let store = store();
-        let mut grid = submission(1, MODULE);
+        let mut grid = submission(1, module());
         grid.game_id = GAME_GRID.to_string();
 
         let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
@@ -1076,7 +1199,7 @@ mod tests {
         assert!(store.approved_verifier_for(GAME_GRID).unwrap().is_none());
 
         store
-            .verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_200)
+            .verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_200)
             .unwrap();
 
         // Found by the id ingestion uses and by the canonical id: one row, two ways of asking.
@@ -1092,7 +1215,7 @@ mod tests {
 
         // Chess has no deterministic referee, so it has no registry identity and must be refused rather than
         // stored under a name nothing can resolve.
-        let mut chess = submission(1, MODULE);
+        let mut chess = submission(1, module());
         chess.game_id = GAME_CHESS.to_string();
         assert!(matches!(
             store.verifier_submit(&chess, 1_764_000_000),
@@ -1105,19 +1228,11 @@ mod tests {
     #[test]
     fn test_vectors_must_be_submitted_in_name_order() {
         let store = store();
-        let mut out_of_order = submission(1, MODULE);
+        let mut out_of_order = submission(1, module());
         out_of_order.game_id = GAME_GRID.to_string();
         out_of_order.vectors = vec![
-            TestVector {
-                name: "b-second".into(),
-                input_hash: sha3(b"second input"),
-                expected_output_hash: sha3(b"second output"),
-            },
-            TestVector {
-                name: "a-first".into(),
-                input_hash: sha3(b"first input"),
-                expected_output_hash: sha3(b"first output"),
-            },
+            crate::games::testkit::vector("b-second", &[1]),
+            crate::games::testkit::vector("a-first", &[]),
         ];
         match store.verifier_submit(&out_of_order, 1_764_000_000) {
             Err(VerifierError::Invalid(message)) => {
@@ -1127,12 +1242,195 @@ mod tests {
         }
     }
 
+    /// The case a commitment cannot catch: the module's bytes hash to what was submitted, the vectors hash to
+    /// what was signed, and the module still does not produce the published answers. Only executing them can
+    /// tell, which is what this gate adds.
+    #[test]
+    fn approval_refuses_a_module_that_does_not_answer_the_published_vectors() {
+        let store = store();
+        // The fixture vectors were measured from a judge that writes 7; this module writes 9.
+        let other = crate::games::testkit::other_score_module();
+        let submitted = store
+            .verifier_submit(&submission(1, &other), 1_764_000_000)
+            .unwrap();
+        match store.verifier_approve(&submitted.verifier_id, &other, OPERATOR, 1_764_000_200) {
+            Err(VerifierError::NotExecutable(message)) => {
+                assert!(message.contains("did not produce the output published"), "{message}")
+            }
+            other => panic!("a module that answers differently must not be approved, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .verifier(&submitted.verifier_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            VerifierStatus::Submitted
+        );
+    }
+
+    /// A row published before schema 13 carries hashes and no bytes. It cannot be executed, so it cannot be
+    /// approved — and the refusal says which vector and why, rather than pretending an empty run passed.
+    #[test]
+    fn a_vector_published_before_its_bytes_existed_cannot_be_approved() {
+        let store = store();
+        let submitted = store
+            .verifier_submit(&submission(1, module()), 1_764_000_000)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE verifier_test_vectors SET input = NULL, expected_output = NULL WHERE verifier_id = ?1",
+                params![submitted.verifier_id],
+            )
+            .unwrap();
+        // The hashes are untouched, so the commitment still matches the signature: the only thing missing is
+        // the bytes that would make the vector runnable.
+        assert_eq!(
+            vectors_hash(&store.verifier_vectors(&submitted.verifier_id).unwrap()),
+            submitted.test_vectors_hash
+        );
+        match store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_200) {
+            Err(VerifierError::NotExecutable(message)) => {
+                assert!(message.contains("without its input bytes"), "{message}")
+            }
+            other => panic!("a vector with no bytes must not be approved, got {other:?}"),
+        }
+    }
+
+    /// A refusal is not a half-approval: the row keeps its status and approver, and the game stays unpromoted.
+    /// The checks and the write share one transaction, so there is no state in between to be left behind.
+    #[test]
+    fn a_refused_approval_leaves_the_row_and_the_catalog_exactly_as_they_were() {
+        let store = store();
+        catalog_row(&store);
+        let other = crate::games::testkit::other_score_module();
+        let submitted = store
+            .verifier_submit(&submission(1, &other), 1_764_000_000)
+            .unwrap();
+
+        let refusals: [(&str, Box<dyn Fn() -> VerifierError>); 3] = [
+            // The bytes are not the submitted bytes.
+            (
+                "module mismatch",
+                Box::new(|| {
+                    store
+                        .verifier_approve(&submitted.verifier_id, b"not the module", OPERATOR, 1_764_000_100)
+                        .unwrap_err()
+                }),
+            ),
+            // The approver is the submitter.
+            (
+                "self approval",
+                Box::new(|| {
+                    store
+                        .verifier_approve(&submitted.verifier_id, &other, OWNER, 1_764_000_100)
+                        .unwrap_err()
+                }),
+            ),
+            // The right bytes, the right approver, and the module does not answer the vectors.
+            (
+                "not executable",
+                Box::new(|| {
+                    store
+                        .verifier_approve(&submitted.verifier_id, &other, OPERATOR, 1_764_000_100)
+                        .unwrap_err()
+                }),
+            ),
+        ];
+        for (label, refuse) in refusals {
+            let error = refuse();
+            assert!(
+                matches!(
+                    error,
+                    VerifierError::ModuleMismatch
+                        | VerifierError::SelfApproval
+                        | VerifierError::NotExecutable(_)
+                ),
+                "{label}: {error:?}"
+            );
+            let row = store.verifier(&submitted.verifier_id).unwrap().unwrap();
+            assert_eq!(row.status, VerifierStatus::Submitted, "{label} moved the status");
+            assert_eq!(row.approved_by, None, "{label} recorded an approver");
+            assert_eq!(row.approved_at, None, "{label} recorded an approval time");
+            assert_eq!(
+                scheme(&store),
+                ("record_only".to_string(), None),
+                "{label} promoted the game"
+            );
+        }
+        // And the entry point is not wedged by the refusals: an honest version of the same game approves.
+        let honest = store
+            .verifier_submit(&submission(2, module()), 1_764_000_200)
+            .unwrap();
+        store
+            .verifier_approve(&honest.verifier_id, module(), OPERATOR, 1_764_000_300)
+            .expect("the judge's own module, against its own vectors");
+        assert_eq!(scheme(&store).0, "verified_adapter");
+    }
+
+    /// A submission cannot publish a vector it cannot justify: no bytes, bytes that do not hash to what it
+    /// declares, or an expectation that is not the ABI's 38 bytes.
+    #[test]
+    fn a_submission_refuses_a_vector_that_is_not_what_it_declares() {
+        let store = store();
+        let cases: Vec<(&str, Box<dyn Fn(&mut Submission)>)> = vec![
+            (
+                "no input",
+                Box::new(|s: &mut Submission| s.vectors[0].input = None),
+            ),
+            (
+                "no expected output",
+                Box::new(|s: &mut Submission| s.vectors[0].expected_output = None),
+            ),
+            (
+                "input does not match its hash",
+                Box::new(|s: &mut Submission| s.vectors[0].input.as_mut().unwrap()[37] ^= 1),
+            ),
+            (
+                "expected output does not match its hash",
+                Box::new(|s: &mut Submission| {
+                    s.vectors[0].expected_output.as_mut().unwrap()[1] ^= 1
+                }),
+            ),
+            (
+                "expected output of the wrong length",
+                Box::new(|s: &mut Submission| {
+                    let short = vec![0u8; 37];
+                    s.vectors[0].expected_output_hash = sha3(&short);
+                    s.vectors[0].expected_output = Some(short);
+                }),
+            ),
+            (
+                "input that is not an adapter input",
+                Box::new(|s: &mut Submission| {
+                    let nonsense = vec![9u8; 40];
+                    s.vectors[0].input_hash = sha3(&nonsense);
+                    s.vectors[0].input = Some(nonsense);
+                }),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut bad = submission(1, module());
+            mutate(&mut bad);
+            let error = store
+                .verifier_submit(&bad, 1_764_000_000)
+                .expect_err(label);
+            assert!(matches!(error, VerifierError::Invalid(_)), "{label}: {error:?}");
+            assert!(
+                store.verifier_versions(GAME).unwrap().is_empty(),
+                "{label} left a row behind"
+            );
+        }
+    }
+
     /// An approval re-derives the vector commitment, so a set changed after submission — which nobody signed —
     /// blocks it instead of being blessed into the registry.
     #[test]
     fn an_altered_vector_set_blocks_approval() {
         let store = store();
-        let mut grid = submission(1, MODULE);
+        let mut grid = submission(1, module());
         grid.game_id = GAME_GRID.to_string();
         let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
 
@@ -1147,7 +1445,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_200),
+            store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_200),
             Err(VerifierError::VectorsMismatch)
         ));
         // A refused approval leaves the row exactly where it was.
@@ -1167,7 +1465,7 @@ mod tests {
     #[test]
     fn listing_a_built_in_game_resolves_to_its_registry_identity() {
         let store = store();
-        let mut grid = submission(1, MODULE);
+        let mut grid = submission(1, module());
         grid.game_id = GAME_GRID.to_string();
         let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
 
@@ -1181,7 +1479,7 @@ mod tests {
     fn listing_by_the_internal_and_canonical_ids_returns_the_same_rows() {
         let store = store();
         for version in [1u32, 2] {
-            let mut grid = submission(version, MODULE);
+            let mut grid = submission(version, module());
             grid.game_id = GAME_GRID.to_string();
             store.verifier_submit(&grid, 1_764_000_000).unwrap();
         }
@@ -1251,6 +1549,10 @@ mod tests {
 
         let mut grid = submission(1, GRID_VERIFIER);
         grid.game_id = GAME_GRID.to_string();
+        // Vectors measured from the shipped judge itself: approval runs them, and this test is about the row
+        // being storable, approvable and findable — not about what Grid decides. An empty payload is the one
+        // input whose shape this test does not have to know, and the judge answers it with a refusal.
+        grid.vectors = crate::games::testkit::vectors_from_module(GRID_VERIFIER, &[("a-empty", &[])]);
         let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
         assert_eq!(
             submitted.game_id, GRID_REGISTRY_ID,
@@ -1304,11 +1606,11 @@ mod tests {
     #[test]
     fn submitting_under_both_names_is_one_identity_not_two() {
         let store = store();
-        let mut by_internal = submission(1, MODULE);
+        let mut by_internal = submission(1, module());
         by_internal.game_id = GAME_GRID.to_string();
         let first = store.verifier_submit(&by_internal, 1_764_000_000).unwrap();
 
-        let mut by_canonical = submission(1, MODULE);
+        let mut by_canonical = submission(1, module());
         by_canonical.game_id = GRID_REGISTRY_ID.to_string();
         let error = store
             .verifier_submit(&by_canonical, 1_764_000_001)
@@ -1338,18 +1640,18 @@ mod tests {
             ("submitted_by", Box::new(|s: &mut Submission| s.submitted_by = "short".into())),
         ];
         for (field, mutate) in cases {
-            let mut bad = submission(1, MODULE);
+            let mut bad = submission(1, module());
             mutate(&mut bad);
             let error = store.verifier_submit(&bad, 1_764_000_000).expect_err(field);
             assert!(matches!(error, VerifierError::Invalid(_)), "{field}: {error:?}");
         }
 
         // A submission with no vectors is refused at validation, and one with duplicates by name too.
-        let mut no_vectors = submission(2, MODULE);
+        let mut no_vectors = submission(2, module());
         no_vectors.vectors.clear();
         assert!(store.verifier_submit(&no_vectors, 1_764_000_000).is_err());
 
-        let mut duplicates = submission(3, MODULE);
+        let mut duplicates = submission(3, module());
         duplicates.vectors.push(duplicates.vectors[0].clone());
         assert!(store.verifier_submit(&duplicates, 1_764_000_000).is_err());
 
@@ -1360,19 +1662,19 @@ mod tests {
     #[test]
     fn submission_is_not_approval_and_the_submitter_cannot_approve() {
         let store = store();
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
         assert_eq!(submitted.status, VerifierStatus::Submitted);
         assert_eq!(submitted.approved_by, None);
         // Not approved, so it authorises nothing yet.
         assert!(store.approved_verifier_for(GAME).unwrap().is_none());
 
         let error = store
-            .verifier_approve(&submitted.verifier_id, MODULE, OWNER, 1_764_000_100)
+            .verifier_approve(&submitted.verifier_id, module(), OWNER, 1_764_000_100)
             .expect_err("a submitter must not approve their own verifier");
         assert_eq!(error, VerifierError::SelfApproval);
 
         let approved = store
-            .verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_200)
+            .verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_200)
             .unwrap();
         assert_eq!(approved.status, VerifierStatus::Approved);
         assert_eq!(approved.approved_by.as_deref(), Some(OPERATOR));
@@ -1382,7 +1684,7 @@ mod tests {
     #[test]
     fn only_the_bytes_that_were_submitted_can_be_approved() {
         let store = store();
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
         let error = store
             .verifier_approve(&submitted.verifier_id, b"\0asm a different module", OPERATOR, 1_764_000_100)
             .expect_err("the approval must name a module the service can actually run");
@@ -1395,7 +1697,7 @@ mod tests {
     #[test]
     fn approval_needs_published_test_vectors() {
         let store = store();
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
         // Simulate a row whose vectors were never written: approval must refuse rather than trust the
         // submission's own claim that it published some.
         {
@@ -1403,7 +1705,7 @@ mod tests {
             guard.execute("DELETE FROM verifier_test_vectors WHERE verifier_id = ?1", params![submitted.verifier_id]).unwrap();
         }
         let error = store
-            .verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_100)
+            .verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_100)
             .expect_err("no vectors, no approval");
         assert_eq!(error, VerifierError::NoTestVectors);
     }
@@ -1411,12 +1713,12 @@ mod tests {
     #[test]
     fn a_version_is_unique_and_a_new_one_is_a_new_row() {
         let store = store();
-        let first = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let first = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
         assert_eq!(
-            store.verifier_submit(&submission(1, MODULE), 1_764_000_001).unwrap_err(),
+            store.verifier_submit(&submission(1, module()), 1_764_000_001).unwrap_err(),
             VerifierError::AlreadyExists
         );
-        let second = store.verifier_submit(&submission(2, MODULE), 1_764_000_002).unwrap();
+        let second = store.verifier_submit(&submission(2, module()), 1_764_000_002).unwrap();
         assert_ne!(first.verifier_id, second.verifier_id);
         assert_eq!(store.verifier_versions(GAME).unwrap().len(), 2);
     }
@@ -1424,23 +1726,23 @@ mod tests {
     #[test]
     fn the_highest_approved_version_is_the_one_that_judges() {
         let store = store();
-        let one = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
-        let two = store.verifier_submit(&submission(2, MODULE), 1_764_000_001).unwrap();
-        store.verifier_approve(&one.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
+        let one = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
+        let two = store.verifier_submit(&submission(2, module()), 1_764_000_001).unwrap();
+        store.verifier_approve(&one.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
         // A newer submission awaiting review must not displace the approved one.
         let judging = store.approved_verifier_for(GAME).unwrap().unwrap();
         assert_eq!(judging.version, 1);
 
-        store.verifier_approve(&two.verifier_id, MODULE, OPERATOR, 1_764_000_200).unwrap();
+        store.verifier_approve(&two.verifier_id, module(), OPERATOR, 1_764_000_200).unwrap();
         assert_eq!(store.approved_verifier_for(GAME).unwrap().unwrap().version, 2);
     }
 
     #[test]
     fn a_revoked_verifier_stops_authorising_and_stays_on_record() {
         let store = store();
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
-        store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
-        let hash = submission(1, MODULE).module_hash;
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
+        store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
+        let hash = submission(1, module()).module_hash;
         assert!(store.approved_verifier_for(GAME).unwrap().unwrap().authorises(GAME, &hash, 1));
 
         let revoked = store
@@ -1456,7 +1758,7 @@ mod tests {
         assert!(!revoked.authorises(GAME, &hash, 1));
         // ...and a revoked row cannot be re-approved by a quiet call; a new version is the way forward.
         assert!(matches!(
-            store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_400),
+            store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_400),
             Err(VerifierError::WrongStatus { .. })
         ));
     }
@@ -1464,9 +1766,9 @@ mod tests {
     #[test]
     fn a_different_module_or_version_never_authorises() {
         let store = store();
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
-        let approved = store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
-        let right = sha3(MODULE);
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
+        let approved = store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
+        let right = sha3(module());
         let wrong = sha3(b"some other module");
         assert!(approved.authorises(GAME, &right, 1));
         assert!(!approved.authorises(GAME, &wrong, 1), "a different module hash must not authorise");
@@ -1477,7 +1779,7 @@ mod tests {
     #[test]
     fn the_vector_commitment_names_what_was_published() {
         let store = store();
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
         let stored = store.verifier_vectors(&submitted.verifier_id).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "a-win");
@@ -1544,11 +1846,11 @@ mod tests {
         catalog_row(&store);
         assert_eq!(scheme(&store), ("record_only".to_string(), None));
 
-        let submitted = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
         // Submission alone changes nothing about the game: proposing a judge is not appointing one.
         assert_eq!(scheme(&store), ("record_only".to_string(), None));
 
-        store.verifier_approve(&submitted.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
+        store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
         assert_eq!(
             scheme(&store),
             ("verified_adapter".to_string(), Some(submitted.verifier_id.clone())),
@@ -1567,10 +1869,10 @@ mod tests {
     fn revoking_an_older_version_leaves_a_newer_approved_one_in_charge() {
         let store = store();
         catalog_row(&store);
-        let one = store.verifier_submit(&submission(1, MODULE), 1_764_000_000).unwrap();
-        let two = store.verifier_submit(&submission(2, MODULE), 1_764_000_001).unwrap();
-        store.verifier_approve(&one.verifier_id, MODULE, OPERATOR, 1_764_000_100).unwrap();
-        store.verifier_approve(&two.verifier_id, MODULE, OPERATOR, 1_764_000_110).unwrap();
+        let one = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
+        let two = store.verifier_submit(&submission(2, module()), 1_764_000_001).unwrap();
+        store.verifier_approve(&one.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
+        store.verifier_approve(&two.verifier_id, module(), OPERATOR, 1_764_000_110).unwrap();
         assert_eq!(scheme(&store).1, Some(two.verifier_id.clone()), "the newer approved version is in charge");
 
         // Revoking the older one must not unpublish a game the newer one still judges.
@@ -1608,7 +1910,7 @@ mod tests {
                 game: GAME.to_string(),
                 chain: 1,
                 version: 1,
-                module: sha3(MODULE),
+                module: sha3(module()),
                 abi: 1,
                 class: VerifierClass::Replay,
                 input: "result/v1".into(),
@@ -1649,6 +1951,63 @@ mod tests {
         assert_ne!(submit_digest(&base.fields()), submit_digest(&other));
         // And it is not the catalog's domain: a digest of the same fields under another separator differs.
         assert_ne!(submit_digest(&base.fields()), sha3(PROOF_DOMAIN.as_bytes()));
+    }
+
+    /// A known-answer test for the digest an owner is asked to sign.
+    ///
+    /// The values were produced by a separate implementation written from the documented layout above (domain
+    /// separator, `u32le` lengths, `u32le`/`u64le` integers, the field order literally as written), not by
+    /// calling this function. Two implementations agreeing on the same fields is the only way to know that
+    /// what an owner signs is what the service recomputes — the one mistake here would be silent and would
+    /// look exactly like a bad key.
+    ///
+    /// The fields are the prepared Grid verifier payload. Two timestamps are pinned because the digest is a
+    /// function of the timestamp and a proof is only valid for [`PROOF_WINDOW_SECONDS`]: the value an owner
+    /// signs must be recomputed at the moment they sign it, and this shows that it changes when they do.
+    #[test]
+    fn the_prepared_grid_payload_digest_agrees_with_an_independent_implementation() {
+        let module_hash: [u8; 32] = hex::decode(
+            "376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let vectors_hash: [u8; 32] = hex::decode(
+            "0d3312c9a1440ec6adbe192a0a3477fb88d04d8e4b963859481ddd9e2e514302",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let fields = |timestamp: u64| SignedSubmission {
+            action: ACTION_SUBMIT,
+            game_id: "7a358592d71c98b2d4682f4fda79ebbe",
+            chain_id: 1,
+            version: 1,
+            module_hash: &module_hash,
+            abi_version: 1,
+            class: VerifierClass::Replay,
+            input_schema: "result/v1",
+            output_schema: "judgement/v1",
+            limits: Limits { fuel: 5_000_000, memory_pages: 16, max_input_bytes: 4_096, max_run_ms: 100 },
+            test_vectors_hash: &vectors_hash,
+            nonce: "46252d982e3c45ba88f7b8ec51c72b00",
+            timestamp,
+        };
+        assert_eq!(
+            hex::encode(submit_digest(&fields(1_795_962_336))),
+            "7766ef011d1fb9235684722168990ff7b71af8742ff55935bbb13f15aa309b78",
+            "the digest for the payload's original timestamp"
+        );
+        assert_eq!(
+            hex::encode(submit_digest(&fields(1_795_966_633))),
+            "eb58dfc1296d95940cdee74b91cd8e2a4afbd570f71c0b574eca5da0a497a7a7",
+            "the digest for the refreshed timestamp"
+        );
+        assert_ne!(
+            submit_digest(&fields(1_795_962_336)),
+            submit_digest(&fields(1_795_966_633)),
+            "the timestamp is signed, so refreshing it must change what is signed"
+        );
     }
 
     #[test]

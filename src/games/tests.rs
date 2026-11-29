@@ -9431,9 +9431,19 @@ mod verifier_http {
     const CHAIN: u32 = 7;
     /// Longer than `MIN_OPERATOR_TOKEN_CHARS`, and distinctive enough that a leak can be looked for verbatim.
     const OPERATOR: &str = "route-test-operator-token-0123456789abcdef";
-    /// The bytes an operator approves. The trailing text is a canary: it must never reach a client.
-    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 module-bytes-canary-never-public";
-    const SECOND_MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 second-version-canary-never-public";
+    /// The bytes an operator approves: a real adapter, because approval executes the published vectors and a
+    /// module that only looked like one would be refused. The canary text sits in a custom section, so it is
+    /// genuinely inside these bytes — and must still never reach a client.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
+
+    /// The same judge with different bytes: version 2 of the same behaviour, and a different hash.
+    fn second_module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::second_judge_module)
+    }
 
     fn nonce() -> String {
         let mut fresh = [0u8; 16];
@@ -9472,12 +9482,10 @@ mod verifier_http {
         serde_json::from_str(body).unwrap_or(Value::Null)
     }
 
+    /// One real vector for the fixture judge: the bytes it names, and the output it really produces. Approval
+    /// executes this, so a placeholder hash here would make every positive case a refusal.
     fn vectors() -> Vec<TestVector> {
-        vec![TestVector {
-            name: "grid.level-1.win".into(),
-            input_hash: [1u8; 32],
-            expected_output_hash: [2u8; 32],
-        }]
+        vec![crate::games::testkit::vector("grid.level-1.win", &[1])]
     }
 
     /// The submission a wallet would sign, in one place, so the signed fields and the JSON cannot drift.
@@ -9492,8 +9500,10 @@ mod verifier_http {
             class: verifier::VerifierClass::Replay,
             input_schema: "grid.answer.v1".into(),
             output_schema: "grid.verdict.v1".into(),
+            // Inside what the host enforces: approval executes these vectors under exactly these limits, and
+            // a fuel budget beyond the runtime's ceiling is refused rather than quietly honoured.
             limits: verifier::Limits {
-                fuel: 10_000_000,
+                fuel: 5_000_000,
                 memory_pages: 16,
                 max_input_bytes: 1_024,
                 max_run_ms: 500,
@@ -9525,6 +9535,8 @@ mod verifier_http {
                 "name": vector.name,
                 "input_hash": hex::encode(vector.input_hash),
                 "expected_output_hash": hex::encode(vector.expected_output_hash),
+                "input": vector.input.as_deref().map(hex::encode),
+                "expected_output": vector.expected_output.as_deref().map(hex::encode),
             })).collect::<Vec<_>>(),
             "nonce": nonce,
             "timestamp": now,
@@ -9654,7 +9666,7 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let draft = submission(&game.game_id, 1, MODULE);
+        let draft = submission(&game.game_id, 1, module());
 
         let (status, body) = submit(&h, &keys, &draft).await;
         let created = parsed(&body);
@@ -9662,7 +9674,7 @@ mod verifier_http {
         assert_eq!(created["status"].as_str(), Some("submitted"), "a submission is never an approval");
         assert_eq!(created["submitted_by"].as_str(), Some(address(&keys).as_str()));
         assert_eq!(created["game_id"].as_str(), Some(game.game_id.as_str()));
-        assert_eq!(created["module_hash"].as_str(), Some(hex::encode(verifier::sha3(MODULE)).as_str()));
+        assert_eq!(created["module_hash"].as_str(), Some(hex::encode(verifier::sha3(module())).as_str()));
         assert_eq!(created["version"].as_u64(), Some(1));
         assert_eq!(created["approved_by"], Value::Null);
 
@@ -9683,7 +9695,7 @@ mod verifier_http {
         );
         assert_eq!(
             listed["verifiers"][0]["module_hash"].as_str(),
-            Some(hex::encode(verifier::sha3(MODULE)).as_str())
+            Some(hex::encode(verifier::sha3(module())).as_str())
         );
 
         // A game with nothing submitted is an empty list, not an error: the portal asks before it submits.
@@ -9696,7 +9708,7 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let draft = submission(&game.game_id, 1, MODULE);
+        let draft = submission(&game.game_id, 1, module());
         let now = h.service.now();
 
         // Every field the digest covers. Changing any one of them after signing must break the proof: a
@@ -9714,7 +9726,7 @@ mod verifier_http {
             ("output_schema", json!("grid.verdict.v2")),
             ("verifier_class", json!("event_state")),
             ("version", json!(2)),
-            ("module_hash", json!(hex::encode(verifier::sha3(SECOND_MODULE)))),
+            ("module_hash", json!(hex::encode(verifier::sha3(second_module())))),
             (
                 "test_vectors",
                 json!([{ "name": "grid.level-1.win", "input_hash": hex::encode([1u8; 32]),
@@ -9766,7 +9778,7 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let draft = submission(&game.game_id, 1, MODULE);
+        let draft = submission(&game.game_id, 1, module());
 
         // The body has no `submitted_by`. Sending one is refused rather than ignored, so there is no
         // accepted request in which the field could have come from the caller.
@@ -9788,7 +9800,7 @@ mod verifier_http {
         // Replaying the identical request is refused by the registry's uniqueness, and does not make a
         // second row: the same id, the same version, one record. A version nothing has used yet, so the
         // refusal is about the replay and not about a version already taken.
-        let fresh_draft = submission(&game.game_id, 3, MODULE);
+        let fresh_draft = submission(&game.game_id, 3, module());
         let body = signed_body(&fresh_draft, &keys, &nonce(), h.service.now());
         let (first, _) = send(
             &h,
@@ -9812,10 +9824,10 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
 
         // No operator surface configured: the routes do not exist, which is not the same as refusing.
-        let (status, body) = approve_unconfigured(&h, &id, MODULE).await;
+        let (status, body) = approve_unconfigured(&h, &id, module()).await;
         assert_eq!((status, parsed(&body)["code"].as_str()), (404, Some("not_found")), "{body}");
         let (status, body) = revoke_unconfigured(&h, &id, "no").await;
         assert_eq!((status, parsed(&body)["code"].as_str()), (404, Some("not_found")));
@@ -9826,14 +9838,14 @@ mod verifier_http {
             Some(OPERATOR),
             TestRequest::post()
                 .uri(&format!("/api/games/verifiers/{id}/approve"))
-                .set_json(json!({ "module": hex::encode(MODULE) })),
+                .set_json(json!({ "module": hex::encode(module()) })),
         )
         .await;
         assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")), "{body}");
-        let (status, body) = approve(&h, Some("not-the-token-not-the-token-12345"), &id, MODULE).await;
+        let (status, body) = approve(&h, Some("not-the-token-not-the-token-12345"), &id, module()).await;
         assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")));
         // A prefix of the real token is not a match: the comparison covers every byte.
-        let (status, _) = approve(&h, Some(&OPERATOR[..OPERATOR.len() - 1]), &id, MODULE).await;
+        let (status, _) = approve(&h, Some(&OPERATOR[..OPERATOR.len() - 1]), &id, module()).await;
         assert_eq!(status, 403);
 
         // Nothing was approved by any of that.
@@ -9844,7 +9856,7 @@ mod verifier_http {
 
         // The right token works, and the approver is an identity derived from the token — never the
         // submitter, and never something the request supplied.
-        let (status, body) = approve(&h, Some(OPERATOR), &id, MODULE).await;
+        let (status, body) = approve(&h, Some(OPERATOR), &id, module()).await;
         let approved = parsed(&body);
         assert_eq!(status, 200, "{body}");
         assert_eq!(approved["status"].as_str(), Some("approved"));
@@ -9852,7 +9864,7 @@ mod verifier_http {
         assert_ne!(approved["approved_by"].as_str(), approved["submitted_by"].as_str());
 
         // And the token appears in no response at all.
-        for body in [&body, &approve(&h, Some(OPERATOR), &id, MODULE).await.1] {
+        for body in [&body, &approve(&h, Some(OPERATOR), &id, module()).await.1] {
             assert!(!body.contains(OPERATOR), "the operator token leaked: {body}");
         }
     }
@@ -9862,17 +9874,17 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
 
         // Bytes that do not hash to the submitted hash would name a module the service cannot run.
-        let (status, body) = approve(&h, Some(OPERATOR), &id, SECOND_MODULE).await;
+        let (status, body) = approve(&h, Some(OPERATOR), &id, second_module()).await;
         assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")), "{body}");
         assert!(body.contains("do not match the submitted hash"), "{body}");
         let unlinked = h.service.catalog_game(&game.game_id).unwrap();
         assert_eq!(unlinked.validation_scheme, catalog::SCHEME_RECORD_ONLY);
         assert_eq!(unlinked.adapter_ref, None);
 
-        let (status, body) = approve(&h, Some(OPERATOR), &id, MODULE).await;
+        let (status, body) = approve(&h, Some(OPERATOR), &id, module()).await;
         let approved = parsed(&body);
         assert_eq!(status, 200, "{body}");
         assert_eq!(approved["approved_by"].as_str(), Some(operator_identity(OPERATOR).as_str()));
@@ -9881,12 +9893,78 @@ mod verifier_http {
         // module and version.
         let stored = h.service.store().verifier(&id).unwrap().unwrap();
         assert_eq!(stored.status, verifier::VerifierStatus::Approved);
-        assert_eq!(stored.module_hash, verifier::sha3(MODULE));
+        assert_eq!(stored.module_hash, verifier::sha3(module()));
         let promoted = h.service.catalog_game(&game.game_id).unwrap();
         assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
         assert_eq!(promoted.adapter_ref.as_deref(), Some(stored.verifier_id.as_str()));
         assert_eq!(promoted.adapter_version, stored.version);
         assert_eq!(promoted.game_id, game.game_id);
+    }
+
+    /// A module that hashes correctly, loads correctly and answers one number differently. Everything the
+    /// registry checked before the gate existed passes, so this is the case only execution can refuse — and it
+    /// must be a `400` with a reason, never a `500`, never a runtime's own error text, never module bytes.
+    #[actix_web::test]
+    async fn an_approval_that_cannot_execute_the_vectors_is_a_reasoned_400() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let wrong = crate::games::testkit::other_score_module();
+        // The published vectors are the ones measured from the fixture judge (score 7); these bytes write 9.
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, &wrong)).await;
+
+        let (status, body) = approve(&h, Some(OPERATOR), &id, &wrong).await;
+        assert_eq!(
+            (status, parsed(&body)["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{body}"
+        );
+        assert!(body.contains("did not produce the output published"), "{body}");
+        // A refusal explains itself in this service's words: no runtime internals, no hex of the module.
+        assert!(!body.contains("module-bytes-canary-never-public"), "{body}");
+        assert!(!body.to_lowercase().contains("wasmi"), "{body}");
+
+        // Nothing was approved by it, and the catalog game was not promoted.
+        assert_eq!(
+            h.service.store().verifier(&id).unwrap().unwrap().status,
+            verifier::VerifierStatus::Submitted
+        );
+        assert_eq!(
+            h.service.catalog_game(&game.game_id).unwrap().validation_scheme,
+            catalog::SCHEME_RECORD_ONLY
+        );
+    }
+
+    /// A submission from a client that predates the stored vector bytes. It is refused, in words that say
+    /// what is missing — not accepted and then found unusable at approval, when the owner has already signed
+    /// for it and an operator has already been asked to review it.
+    #[actix_web::test]
+    async fn a_submission_without_vector_bytes_is_refused_with_a_reason() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+        let body = signed_body(&draft, &keys, &nonce(), h.service.now());
+        // Strip the bytes the way an older client would never have sent them. The signature still covers the
+        // hashes, so nothing about the proof changes: only the executability of what it published.
+        let mut body = body;
+        for vector in body["test_vectors"].as_array_mut().unwrap() {
+            vector.as_object_mut().unwrap().remove("input");
+            vector.as_object_mut().unwrap().remove("expected_output");
+        }
+        let (status, reply) = send(&h, None, TestRequest::post().uri("/api/games/verifiers").set_json(body)).await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{reply}"
+        );
+        assert!(reply.contains("carries no `input` bytes"), "{reply}");
+        let (status, reply) = listing(&h, &game.game_id).await;
+        assert_eq!(
+            (status, parsed(&reply)["verifiers"].as_array().map(Vec::len)),
+            (200, Some(0)),
+            "nothing was stored"
+        );
     }
 
     #[actix_web::test]
@@ -9896,13 +9974,13 @@ mod verifier_http {
         let game = register(&h, &keys).await;
 
         // No vectors: an approval with nothing to check is an opinion.
-        let mut empty = submission(&game.game_id, 1, MODULE);
+        let mut empty = submission(&game.game_id, 1, module());
         empty.vectors.clear();
         let (status, body) = submit(&h, &keys, &empty).await;
         assert_eq!((status, parsed(&body)["code"].as_str()), (400, Some("invalid_request")), "{body}");
 
         // Two vectors with the same name: one would silently shadow the other.
-        let mut duplicate = submission(&game.game_id, 1, MODULE);
+        let mut duplicate = submission(&game.game_id, 1, module());
         let mut second = duplicate.vectors[0].clone();
         second.expected_output_hash = [3u8; 32];
         duplicate.vectors.push(second);
@@ -9910,7 +9988,7 @@ mod verifier_http {
         assert_eq!(status, 400);
 
         // A name that is not a stable identifier.
-        let mut shouting = submission(&game.game_id, 1, MODULE);
+        let mut shouting = submission(&game.game_id, 1, module());
         shouting.vectors[0].name = "Level ONE".into();
         let (status, _) = submit(&h, &keys, &shouting).await;
         assert_eq!(status, 400);
@@ -9924,8 +10002,8 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
-        assert_eq!(approve(&h, Some(OPERATOR), &id, MODULE).await.0, 200);
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &id, module()).await.0, 200);
 
         for reason in ["", "   "] {
             let (status, body) = revoke(&h, Some(OPERATOR), &id, reason).await;
@@ -9966,10 +10044,10 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let first = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
-        assert_eq!(approve(&h, Some(OPERATOR), &first, MODULE).await.0, 200);
-        let second = submit_ok(&h, &keys, &submission(&game.game_id, 2, SECOND_MODULE)).await;
-        assert_eq!(approve(&h, Some(OPERATOR), &second, SECOND_MODULE).await.0, 200);
+        let first = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &first, module()).await.0, 200);
+        let second = submit_ok(&h, &keys, &submission(&game.game_id, 2, second_module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &second, second_module()).await.0, 200);
 
         // v2 is the highest approved version, so the catalog points at it.
         let linked = h.service.catalog_game(&game.game_id).unwrap();
@@ -10000,8 +10078,8 @@ mod verifier_http {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = register(&h, &keys).await;
-        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, MODULE)).await;
-        assert_eq!(approve(&h, Some(OPERATOR), &id, MODULE).await.0, 200);
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &id, module()).await.0, 200);
         assert_eq!(
             revoke(&h, Some(OPERATOR), &id, "operator note: the signing key is suspect").await.0,
             200
@@ -10060,13 +10138,21 @@ mod publication_gate {
     use crate::games::{
         catalog::{self, CatalogGame},
         service::AdminProof,
-        verifier::{self, Submission, TestVector},
+        verifier::{self, Submission},
     };
 
     const CHAIN: u32 = 7;
     const OPERATOR: &str = "publication-gate-operator-0123456789abcdef";
-    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 publication-gate-module-v1";
-    const LATER: &[u8] = b"\x00asm\x01\x00\x00\x00 publication-gate-module-v2";
+    /// Real audit-runnable modules: this gate approves through the same store path, so its bytes are executed.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
+
+    fn later() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::second_judge_module)
+    }
 
     fn nonce() -> String {
         let mut fresh = [0u8; 16];
@@ -10158,18 +10244,16 @@ mod publication_gate {
             class: verifier::VerifierClass::Replay,
             input_schema: "grid.answer.v1".into(),
             output_schema: "grid.verdict.v1".into(),
+            // Inside what the host enforces: approval executes these vectors under exactly these limits, and
+            // a fuel budget beyond the runtime's ceiling is refused rather than quietly honoured.
             limits: verifier::Limits {
-                fuel: 10_000_000,
+                fuel: 5_000_000,
                 memory_pages: 16,
                 max_input_bytes: 1_024,
                 max_run_ms: 500,
             },
             submitted_by: String::new(),
-            vectors: vec![TestVector {
-                name: "grid.level-1.win".into(),
-                input_hash: [1u8; 32],
-                expected_output_hash: [2u8; 32],
-            }],
+            vectors: crate::games::testkit::vectors(),
         }
     }
 
@@ -10217,8 +10301,8 @@ mod publication_gate {
         let game = reward_game(&h, &keys).await;
 
         // A reward game submits a verifier, and an operator approves those exact bytes.
-        let submitted = submit(&h, &keys, submission(&game.game_id, 1, MODULE)).await;
-        let approved = approve(&h, &submitted.verifier_id, MODULE);
+        let submitted = submit(&h, &keys, submission(&game.game_id, 1, module())).await;
+        let approved = approve(&h, &submitted.verifier_id, module());
         let promoted = h.service.catalog_game(&game.game_id).unwrap();
         assert_eq!(
             promoted.validation_scheme,
@@ -10268,8 +10352,8 @@ mod publication_gate {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = reward_game(&h, &keys).await;
-        let submitted = submit(&h, &keys, submission(&game.game_id, 1, MODULE)).await;
-        let approved = approve(&h, &submitted.verifier_id, MODULE);
+        let submitted = submit(&h, &keys, submission(&game.game_id, 1, module())).await;
+        let approved = approve(&h, &submitted.verifier_id, module());
 
         let published = set_published(&h, &keys, &game, true).await.unwrap();
         assert_eq!(published.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
@@ -10282,7 +10366,7 @@ mod publication_gate {
         // The registry still holds the approval that justified it, for the same game and module.
         let backing = h.service.store().approved_verifier_for(&game.game_id).unwrap().unwrap();
         assert_eq!(backing.verifier_id, approved.verifier_id);
-        assert_eq!(backing.module_hash, verifier::sha3(MODULE));
+        assert_eq!(backing.module_hash, verifier::sha3(module()));
         assert_eq!(backing.version, published.adapter_version);
 
         // And a player now sees it, described as verified.
@@ -10297,10 +10381,10 @@ mod publication_gate {
         let h = harness(Options::default());
         let keys = owner_of(&h, CHAIN);
         let game = reward_game(&h, &keys).await;
-        let first = submit(&h, &keys, submission(&game.game_id, 1, MODULE)).await;
-        approve(&h, &first.verifier_id, MODULE);
-        let second = submit(&h, &keys, submission(&game.game_id, 2, LATER)).await;
-        approve(&h, &second.verifier_id, LATER);
+        let first = submit(&h, &keys, submission(&game.game_id, 1, module())).await;
+        approve(&h, &first.verifier_id, module());
+        let second = submit(&h, &keys, submission(&game.game_id, 2, later())).await;
+        approve(&h, &second.verifier_id, later());
 
         // The catalog follows the highest approval, v2.
         let linked = h.service.catalog_game(&game.game_id).unwrap();
@@ -10369,14 +10453,18 @@ mod checkpoints {
         catalog::{self, CatalogGame},
         checkpoint::{self, BuildOutcome, Checkpoint, CheckpointStatus, EligibleEvidence},
         service::AdminProof,
-        verifier::{self, Submission, TestVector},
+        verifier::{self, Submission},
     };
 
     const THRESHOLD: u64 = 2;
     const INTERVAL: u64 = 600;
     /// A chain the catalog games in these tests are registered on, away from the grid's day anchors.
     const CATALOG_CHAIN: u32 = 7;
-    const MODULE: &[u8] = b"\x00asm\x01\x00\x00\x00 checkpoint-test-module";
+    /// The module the checkpoint binds to. Executable, because approving it goes through the same gate.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
 
     fn policy_with(h: &Harness, game: &str, chain: u32, threshold: u64, interval: u64) {
         h.service
@@ -10489,11 +10577,7 @@ mod checkpoints {
                 max_run_ms: 500,
             },
             submitted_by: A.to_string(),
-            vectors: vec![TestVector {
-                name: "grid.level-1.win".into(),
-                input_hash: [1u8; 32],
-                expected_output_hash: [2u8; 32],
-            }],
+            vectors: crate::games::testkit::one_vector(),
         };
         let submitted = store.verifier_submit(&submission, 1_000).unwrap();
         store.verifier_approve(&submitted.verifier_id, module, B, 1_001).unwrap()
@@ -10846,7 +10930,7 @@ mod checkpoints {
         let h = harness(Options::default());
         let keys = owner_of(&h, CATALOG_CHAIN);
         let game = register_game(&h, &keys, CATALOG_CHAIN).await;
-        let approved = approve_verifier(h.service.store(), &game.game_id, MODULE);
+        let approved = approve_verifier(h.service.store(), &game.game_id, module());
         let promoted = h.service.catalog_game(&game.game_id).unwrap();
         assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
 
@@ -10859,9 +10943,9 @@ mod checkpoints {
         // Bound at checkpoint level, and only at checkpoint level: the rows themselves carry no verifier.
         assert_eq!(first.verifier_id.as_deref(), Some(approved.verifier_id.as_str()));
         assert_eq!(first.verifier_version, Some(approved.version));
-        assert_eq!(first.verifier_module_hash, Some(verifier::sha3(MODULE)));
+        assert_eq!(first.verifier_module_hash, Some(verifier::sha3(module())));
         let binding = first.verifier_binding().expect("a binding");
-        assert_eq!(binding.module_hash, verifier::sha3(MODULE));
+        assert_eq!(binding.module_hash, verifier::sha3(module()));
 
         // Revoking unlinks the catalog, and the next checkpoint stops claiming a verifier at all.
         h.service.store().verifier_revoke(&approved.verifier_id, "withdrawn", h.service.now()).unwrap();
@@ -11006,7 +11090,7 @@ mod dual_key_shadow_gate {
     use crate::games::rules::GAME_GRID;
     use crate::games::shadow::{self, ShadowGate, ShadowReason};
     use crate::games::store::GamesStore;
-    use crate::games::verifier::{sha3, Limits, Submission, TestVector, VerifierClass};
+    use crate::games::verifier::{sha3, Limits, Submission, VerifierClass};
     use std::path::Path;
 
     const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -11026,16 +11110,23 @@ mod dual_key_shadow_gate {
         }
     }
 
-    /// The limits `verifier.rs`'s own tests submit: fuel 10,000,000 and 64 pages. They are inside the
-    /// registry's validation range and outside what this host enforces, which is exactly the case the gate
-    /// must catch rather than approve into a fiction.
-    fn research_limits() -> Limits {
-        Limits {
-            fuel: 10_000_000,
-            memory_pages: 64,
-            max_input_bytes: 4_096,
-            max_run_ms: 2_000,
-        }
+    /// Widen an approved row's fuel past the host ceiling, behind the approval's back.
+    ///
+    /// Approval no longer accepts such limits at all (the runner refuses to execute under a bound the host
+    /// cannot apply), so a row like this can only come from before that rule or from an out-of-band edit.
+    /// The gate still has to catch it: it is the second reader, and it must not treat an unenforceable
+    /// approval as if it were in effect.
+    fn widen_fuel_out_of_band(store: &GamesStore) {
+        let widened = crate::games::adapter::RuntimeLimits::default().fuel_per_run + 1;
+        let changed = store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE verifier_registry SET fuel = ?1",
+                rusqlite::params![widened as i64],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture must actually widen a row");
     }
 
     fn submission(version: u32, module: &[u8], limits: Limits) -> Submission {
@@ -11050,11 +11141,9 @@ mod dual_key_shadow_gate {
             output_schema: "judgement/v1".into(),
             limits,
             submitted_by: OWNER.to_string(),
-            vectors: vec![TestVector {
-                name: "a-win".into(),
-                input_hash: sha3(b"input"),
-                expected_output_hash: sha3(b"output"),
-            }],
+            // Measured from the module itself: approval executes these, so they have to be what it does. An
+            // empty payload is the input whose shape this fixture does not need to know.
+            vectors: crate::games::testkit::vectors_from_module(module, &[("a-empty", &[])]),
         }
     }
 
@@ -11101,8 +11190,9 @@ mod dual_key_shadow_gate {
 
     #[test]
     fn an_approval_for_other_bytes_is_a_critical_refusal() {
-        let mut other = crate::games::adapters::GRID_VERIFIER.to_vec();
-        other.push(0);
+        // A different module, approvable in its own right: the refusal under test is the gate comparing the
+        // approved hash with the bytes this binary would execute, not the module being unusable.
+        let other = crate::games::testkit::second_judge_module();
         let store = approved(&other, host_limits());
         let gate = gate_with_both_keys(&store);
 
@@ -11139,9 +11229,8 @@ mod dual_key_shadow_gate {
 
     #[test]
     fn limits_this_host_cannot_enforce_are_refused() {
-        // The registry accepts these; the host cannot honour them, so the gate must not pretend they were
-        // approved into effect.
-        let store = approved(crate::games::adapters::GRID_VERIFIER, research_limits());
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        widen_fuel_out_of_band(&store);
         let gate = gate_with_both_keys(&store);
         assert!(!gate.active);
         assert_eq!(gate.reason, ShadowReason::LimitsIncompatible);

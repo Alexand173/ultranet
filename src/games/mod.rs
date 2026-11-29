@@ -31,11 +31,14 @@ pub mod registry;
 pub mod registry_anchor;
 pub mod roots;
 pub mod rules;
+pub mod runner;
 pub mod service;
 pub mod shadow;
 pub mod store;
 pub mod usage;
 pub mod verifier;
 
+#[cfg(test)]
+mod testkit;
 #[cfg(test)]
 mod tests;

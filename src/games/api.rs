@@ -121,6 +121,13 @@ struct VerifierVectorBody {
     name: String,
     input_hash: String,
     expected_output_hash: String,
+    /// The bytes `input_hash` commits to, hex, exactly as the host writes them into the module. Required for
+    /// a submission to be accepted: approval executes them, and a hash cannot be executed. Optional in the
+    /// parser only so that a client written before this field existed gets a clear refusal instead of a body
+    /// the extractor rejects.
+    input: Option<String>,
+    /// The 38 output bytes the module produced for that input, hex.
+    expected_output: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +152,17 @@ struct VerifierSubmitBody {
     signature: String,
 }
 
+/// Optional hex bytes. `None` stays `None` so the store can refuse a vector that carries no bytes with a
+/// message about the vector rather than about the JSON.
+fn bytes(value: Option<&str>, what: &str) -> Result<Option<Vec<u8>>, GamesError> {
+    match value {
+        None => Ok(None),
+        Some(text) => hex::decode(text.trim())
+            .map(Some)
+            .map_err(|_| GamesError::Invalid(format!("{what} must be hex"))),
+    }
+}
+
 fn hash32(value: &str, what: &str) -> Result<[u8; 32], GamesError> {
     let bytes = hex::decode(value.trim())
         .map_err(|_| GamesError::Invalid(format!("{what} must be hex")))?;
@@ -167,6 +185,8 @@ impl VerifierSubmitBody {
                     name: vector.name,
                     input_hash: hash32(&vector.input_hash, "input_hash")?,
                     expected_output_hash: hash32(&vector.expected_output_hash, "expected_output_hash")?,
+                    input: bytes(vector.input.as_deref(), "input")?,
+                    expected_output: bytes(vector.expected_output.as_deref(), "expected_output")?,
                 })
             })
             .collect::<Result<Vec<_>, GamesError>>()?;

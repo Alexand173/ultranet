@@ -281,6 +281,11 @@ fn map_verifier_error(error: super::verifier::VerifierError) -> GamesError {
         VerifierError::VectorsMismatch => GamesError::Forbidden(
             "the stored test vectors do not match the commitment the submission signed".into(),
         ),
+        // The vectors were executed and did not pass. A `400`, because what is wrong is the submitted
+        // artefact rather than the request's authority: the module does not do what it published. The message
+        // is the runner's own closed-set sentence, so no runtime error text reaches a client and a refusal
+        // never arrives as a 500.
+        VerifierError::NotExecutable(message) => GamesError::Invalid(message),
         VerifierError::SelfApproval => GamesError::Forbidden("a verifier's submitter cannot approve it".into()),
         VerifierError::WrongStatus { found, wanted } => GamesError::Invalid(format!(
             "a verifier that is {} cannot become {}",
