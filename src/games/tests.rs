@@ -591,6 +591,7 @@ impl Harness {
             result: "player_win".into(),
             plies: 40,
             app: Some("0.1.0".into()),
+            payload: None,
         }
     }
 
@@ -888,6 +889,62 @@ async fn a_chess_report_must_be_plausible() {
         .wins_for_day("chess", DAY)
         .unwrap()
         .is_empty());
+}
+
+/// The payload of one canonical vector, as the referee would receive it: the ABI frame minus its 37-byte
+/// header. The vectors were adjudicated by an independent reference, so this is a position whose result is
+/// known for a reason other than the code under test.
+fn vector_payload(name: &str) -> Vec<u8> {
+    let vector = crate::games::chess_vectors::VECTORS
+        .iter()
+        .find(|vector| vector.name == name)
+        .expect("the vector exists");
+    let frame = hex::decode(vector.input).expect("hex");
+    frame[37..].to_vec()
+}
+
+#[tokio::test]
+async fn a_chess_win_the_board_supports_is_recorded_with_the_referees_answer() {
+    let h = harness(Options::default());
+    // A back-rank mate delivered by White, from the canonical vectors.
+    let payload = vector_payload("checkmate/back-rank-rook");
+    let mut request = h.chess(A, GAME_ID_1);
+    // `plies` is the client's own count and stays inside the caps; the payload is what the board is judged
+    // from, and the referee's answer — not that number — is what the receipt records beside it.
+    request.plies = 40;
+    request.payload = Some(hex::encode(&payload));
+    let response = h.service.submit_chess_result(request, None).await.unwrap();
+    assert_eq!(response.outcome, Some("rewarded"));
+    assert!(
+        !response.verified,
+        "the board was replayed, but no approved verifier judges chess — the receipt still says so"
+    );
+    let win = &h.service.store().wins_for_day("chess", DAY).unwrap()[0];
+    let detail: serde_json::Value = serde_json::from_str(&win.detail).unwrap();
+    assert_eq!(detail["board"]["board"], "win");
+    assert_eq!(detail["board"]["payload"], serde_json::json!(hex::encode(&payload)));
+}
+
+#[tokio::test]
+async fn a_chess_win_the_board_contradicts_is_refused_rather_than_recorded() {
+    let h = harness(Options::default());
+    // The same request with an unfinished board: a claim the referee does not support.
+    let mut request = h.chess(A, GAME_ID_1);
+    request.payload = Some(hex::encode(vector_payload("unfinished/two-plies")));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::AnswerRefused(reason)) => assert!(reason.contains("unfinished"), "{reason}"),
+        other => panic!("a win the board does not support must be refused, got {other:?}"),
+    }
+    // And a payload from the wrong game is refused before the referee is asked.
+    let mut wrong_game = h.chess(A, GAME_ID_2);
+    let mut payload = vector_payload("unfinished/two-plies");
+    payload[1] = 1; // UltraGrid's game byte
+    wrong_game.payload = Some(hex::encode(&payload));
+    assert!(matches!(
+        h.service.submit_chess_result(wrong_game, None).await,
+        Err(GamesError::Invalid(_))
+    ));
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -11494,12 +11551,12 @@ mod dual_key_shadow_gate {
 // signature verifies. What is left for the service is the part a pure function cannot do: the position
 // the event is bound to, the record it becomes, and the replay it must not become.
 
-/// A `result/v1` payload for `moves`, standard start, the player white, nothing claimed.
-fn chess_payload(moves: &[(u8, u8, u8)]) -> Vec<u8> {
+/// A `result/v1` payload for `moves`, standard start, `side` to move, nothing claimed.
+fn chess_payload_for(side: u8, moves: &[(u8, u8, u8)]) -> Vec<u8> {
     let mut out = vec![1u8, 2];
     out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
     out.extend_from_slice(&20_000u32.to_le_bytes());
-    out.push(0); // player is white
+    out.push(side); // the side the submitting address plays
     out.push(0); // standard start, no agreement
     out.push(0); // claimed: unfinished
     out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
@@ -11572,14 +11629,90 @@ fn signed_event(
 const EVENT_MATCH: &str = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44";
 const OTHER_MATCH: &str = "99999999-0000-0000-0000-000000000000";
 
-/// 1. e4 e5, unfinished: the board an event may decide.
-fn unfinished_board() -> Vec<u8> {
-    chess_payload(&[(12, 28, 0), (52, 36, 0)])
+/// One participant's declaration of a match, signed by `signer`. The message is the same shape for both
+/// signatures: the players, the chain, the match and the signer's own nonce and timestamp.
+fn match_declaration(
+    action: &str,
+    match_id: &str,
+    white_address: &str,
+    black_address: &str,
+    signer: &QuantumKeyPair,
+    nonce: &str,
+    timestamp: u64,
+) -> crate::games::service::MatchRequest {
+    use crate::games::event::EventProof;
+    use crate::games::matches::{match_digest, MatchFields};
+    let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+    let fields = MatchFields {
+        game_id,
+        chain_id: CHESS_CHAIN,
+        match_id,
+        white: white_address,
+        black: black_address,
+        nonce,
+        timestamp,
+    };
+    let digest = match_digest(&fields);
+    let proof = EventProof {
+        public_key: hex::encode(&signer.public_key),
+        signature: hex::encode(signer.sign(&digest)),
+    };
+    crate::games::service::MatchRequest {
+        action: action.to_string(),
+        game_id: game_id.to_string(),
+        chain_id: CHESS_CHAIN,
+        match_id: match_id.to_string(),
+        white: white_address.to_string(),
+        black: black_address.to_string(),
+        nonce: nonce.to_string(),
+        timestamp,
+        proof: crate::games::service::EventProofBody {
+            public_key: proof.public_key,
+            signature: proof.signature,
+        },
+    }
+}
+
+/// A match between two wallets, fully declared: White creates it and Black accepts it.
+async fn declare_match(h: &Harness, match_id: &str, white: &QuantumKeyPair, black: &QuantumKeyPair) {
+    let (w, b) = (white.address(), black.address());
+    let now = h.service.now();
+    h.service
+        .register_match(match_declaration("create", match_id, &w, &b, white, "0123456789abcdef", now))
+        .await
+        .expect("White may declare the match");
+    h.service
+        .register_match(match_declaration("join", match_id, &w, &b, black, "fedcba9876543210", now))
+        .await
+        .expect("Black may accept it");
+}
+
+/// A match against no wallet at all: the shape of a game against a local computer. One signature.
+async fn declare_solo_match(h: &Harness, match_id: &str, player: &QuantumKeyPair) {
+    use crate::games::matches::NO_WALLET;
+    let now = h.service.now();
+    h.service
+        .register_match(match_declaration(
+            "create",
+            match_id,
+            &player.address(),
+            NO_WALLET,
+            player,
+            "0123456789abcdef",
+            now,
+        ))
+        .await
+        .expect("a match against a machine needs one signature");
+}
+
+/// 1. e4 e5, unfinished: the board an event may decide, written from `side`'s point of view.
+fn unfinished_board(side: u8) -> Vec<u8> {
+    chess_payload_for(side, &[(12, 28, 0), (52, 36, 0)])
 }
 
 /// Fool's mate: the board already has a result, so no event may give it another one.
-fn mated_board() -> Vec<u8> {
-    chess_payload(&[(13, 21, 0), (52, 36, 0), (14, 30, 0), (59, 31, 0)])
+fn mated_board(side: u8) -> Vec<u8> {
+    chess_payload_for(side, &[(13, 21, 0), (52, 36, 0), (14, 30, 0), (59, 31, 0)])
 }
 
 #[tokio::test]
@@ -11587,7 +11720,8 @@ async fn one_player_resigning_is_recorded_with_the_evidence_that_proves_it() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = unfinished_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
     let request = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
     let response = h.service.submit_signed_event(request).await.unwrap();
     assert_eq!(response.outcome, "white_wins", "black resigned");
@@ -11612,7 +11746,8 @@ async fn two_players_signing_the_same_message_record_a_draw() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = unfinished_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
     let request = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
     let response = h.service.submit_signed_event(request).await.unwrap();
     assert_eq!(response.outcome, "draw");
@@ -11625,7 +11760,8 @@ async fn a_signature_from_a_wallet_that_is_not_a_player_is_refused() {
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     let stranger = QuantumKeyPair::generate();
-    let payload = unfinished_board();
+    let payload = unfinished_board(0);
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
     // The stranger signs the message that names the *real* players: the bytes are right, the wallet is not.
     let mut request = signed_event(EventKind::Resign, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
     request.proofs[0].public_key = hex::encode(&stranger.public_key);
@@ -11646,7 +11782,8 @@ async fn a_replayed_event_is_refused_even_when_it_is_re_signed() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = unfinished_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
     let now = h.service.now();
     let first = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
     assert!(h.service.submit_signed_event(first).await.is_ok());
@@ -11676,7 +11813,8 @@ async fn an_event_cannot_change_a_position_that_already_has_a_result() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = mated_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = mated_board(0);
     let now = h.service.now();
     // A draw agreed over a checkmate is not a draw. The refusal is the board's, and it happens before
     // anything is written.
@@ -11704,7 +11842,9 @@ async fn an_event_belongs_to_its_own_match_and_to_its_own_position() {
     use crate::games::event::{EventKind, state_commitment};
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = unfinished_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_match(&h, OTHER_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
     let now = h.service.now();
     // An event for one match, and then the same signatures offered for another: the match id is inside the
     // signed message, so the bytes no longer verify.
@@ -11736,7 +11876,8 @@ async fn an_event_bound_to_another_position_is_refused_before_any_signature_is_c
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = unfinished_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
     let now = h.service.now();
     let mut request = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
     // The commitment the client claims is for a different game, so the bytes the players signed are not
@@ -11753,11 +11894,256 @@ async fn half_an_agreement_is_not_an_agreement() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    let payload = unfinished_board();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
     let mut request = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
     request.proofs.truncate(1);
     assert!(matches!(
         h.service.submit_signed_event(request).await,
         Err(GamesError::EventProofInvalid(_))
     ));
+}
+
+// --- match registration: the match an event is bound to -----------------------------------------
+//
+// An event proves who said the game is over. These are the tests for the other half: that the game
+// exists, that its players declared it, and that no client can invent either.
+
+#[tokio::test]
+async fn an_event_for_a_match_nobody_registered_is_refused() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let payload = unfinished_board(1);
+    // Correctly signed by both players, about a match that does not exist. The registration is the missing
+    // fact, and it is what makes the event mean anything.
+    let request = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
+    assert!(matches!(
+        h.service.submit_signed_event(request).await,
+        Err(GamesError::UnknownMatch)
+    ));
+    assert!(h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_match_between_two_wallets_is_not_open_until_the_opponent_signs() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let payload = unfinished_board(0);
+    let now = h.service.now();
+    // Only White has declared. The match exists, and it is not playable yet: an "opponent" who never agreed
+    // cannot be beaten, because there is nothing to beat.
+    let declared = h
+        .service
+        .register_match(match_declaration(
+            "create",
+            EVENT_MATCH,
+            &white.address(),
+            &black.address(),
+            &white,
+            "0123456789abcdef",
+            now,
+        ))
+        .await
+        .expect("White may declare it");
+    assert_eq!(declared.state, "pending");
+    let resign = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    match h.service.submit_signed_event(resign).await {
+        Err(GamesError::MatchNotActive(state)) => assert_eq!(state, "pending"),
+        other => panic!("a pending match must refuse an event, got {other:?}"),
+    }
+    // Black's own signature is what opens it, and then the same event is accepted.
+    h.service
+        .register_match(match_declaration(
+            "join",
+            EVENT_MATCH,
+            &white.address(),
+            &black.address(),
+            &black,
+            "fedcba9876543210",
+            now,
+        ))
+        .await
+        .expect("Black may accept it");
+    let payload = unfinished_board(1);
+    let resign = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert_eq!(h.service.submit_signed_event(resign).await.unwrap().outcome, "white_wins");
+}
+
+#[tokio::test]
+async fn a_stranger_cannot_declare_a_match_between_two_other_wallets() {
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let stranger = QuantumKeyPair::generate();
+    let now = h.service.now();
+    // The stranger signs a declaration naming two other wallets. The bytes are well formed; the wallet is not
+    // a player, so the declaration is refused and no match exists.
+    assert!(matches!(
+        h.service
+            .register_match(match_declaration(
+                "create",
+                EVENT_MATCH,
+                &white.address(),
+                &black.address(),
+                &stranger,
+                "0123456789abcdef",
+                now,
+            ))
+            .await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+    assert!(h
+        .service
+        .store()
+        .match_row(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_event_naming_an_opponent_the_registration_does_not_is_refused() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let invented = QuantumKeyPair::generate();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
+    // A registered match with Black, and an event that swaps in an address Black never agreed to. The player
+    // cannot choose its own opponent after the fact.
+    let request = signed_event(EventKind::Resign, 0, EVENT_MATCH, &payload, &white, &invented, "0123456789abcdef", h.service.now());
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::MatchMismatch(what)) => assert!(what.contains("players"), "{what}"),
+        other => panic!("a substituted opponent must be refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_match_cannot_be_registered_twice_and_only_the_other_player_may_accept_it() {
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let now = h.service.now();
+    let declaration = |action: &str, signer: &QuantumKeyPair, nonce: &str| {
+        match_declaration(action, EVENT_MATCH, &white.address(), &black.address(), signer, nonce, now)
+    };
+    h.service
+        .register_match(declaration("create", &white, "0123456789abcdef"))
+        .await
+        .expect("the first declaration");
+    // The same declaration again: a declaration is a fact, not an upsert.
+    assert!(matches!(
+        h.service.register_match(declaration("create", &white, "0123456789abcdef")).await,
+        Err(GamesError::MatchExists)
+    ));
+    // White accepting White's own match is not a second participant.
+    assert!(matches!(
+        h.service.register_match(declaration("join", &white, "fedcba9876543210")).await,
+        Err(GamesError::Forbidden(_))
+    ));
+    // A third wallet is not the opponent either.
+    let stranger = QuantumKeyPair::generate();
+    assert!(matches!(
+        h.service.register_match(declaration("join", &stranger, "fedcba9876543211")).await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+    h.service
+        .register_match(declaration("join", &black, "fedcba9876543210"))
+        .await
+        .expect("Black may accept it");
+    // And it cannot be accepted twice.
+    match h.service.register_match(declaration("join", &black, "fedcba9876543212")).await {
+        Err(GamesError::MatchNotActive(state)) => assert_eq!(state, "active"),
+        other => panic!("a second acceptance has nothing to do, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_match_against_a_machine_is_open_at_once_and_its_player_can_resign() {
+    use crate::games::event::{event_digest, state_commitment, EventFields, EventKind, EventProof};
+    use crate::games::matches::NO_WALLET;
+    let h = harness(Options::default());
+    let player = QuantumKeyPair::generate();
+    // The shape of a game against a local computer: one human, no wallet on the other side. No second
+    // signature can be produced for an address no key hashes to, so the match opens on the first one.
+    declare_solo_match(&h, EVENT_MATCH, &player).await;
+    assert_eq!(
+        h.service
+            .registered_match(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .state,
+        "active"
+    );
+
+    let payload = unfinished_board(0);
+    let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+    let commitment = state_commitment(game_id, CHESS_CHAIN, EVENT_MATCH, &payload);
+    let address = player.address();
+    let fields = EventFields {
+        kind: EventKind::Resign,
+        game_id,
+        chain_id: CHESS_CHAIN,
+        match_id: EVENT_MATCH,
+        state_commitment: commitment,
+        white: &address,
+        black: NO_WALLET,
+        side: 0,
+        nonce: "0123456789abcdef",
+        timestamp: h.service.now(),
+    };
+    let proof = EventProof {
+        public_key: hex::encode(&player.public_key),
+        signature: hex::encode(player.sign(&event_digest(&fields))),
+    };
+    let white = player.address();
+    let request = crate::games::service::SignedEventRequest {
+        game_id: game_id.to_string(),
+        chain_id: CHESS_CHAIN,
+        match_id: EVENT_MATCH.to_string(),
+        kind: "resign".to_string(),
+        side: 0,
+        payload: hex::encode(&payload),
+        state_commitment: hex::encode(commitment),
+        white,
+        black: NO_WALLET.to_string(),
+        nonce: "0123456789abcdef".to_string(),
+        timestamp: fields.timestamp,
+        proofs: vec![crate::games::service::EventProofBody {
+            public_key: proof.public_key,
+            signature: proof.signature,
+        }],
+    };
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert_eq!(response.outcome, "black_wins", "the human resigned, so the machine won");
+    assert_eq!(response.signers, vec![player.address()]);
+    assert!(response.authenticated, "the answer says what it established");
+}
+
+#[tokio::test]
+async fn a_settled_match_refuses_a_second_result() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
+    let now = h.service.now();
+    let resign = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert_eq!(h.service.submit_signed_event(resign).await.unwrap().outcome, "white_wins");
+    // The match is settled, and a draw agreed afterwards cannot revise it: one match, one event.
+    let draw = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "fedcba9876543210", now);
+    match h.service.submit_signed_event(draw).await {
+        Err(GamesError::EventAlreadyRecorded) => {}
+        other => panic!("a settled match must refuse a second result, got {other:?}"),
+    }
+    let row = h
+        .service
+        .store()
+        .match_row(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .expect("the match exists");
+    assert_eq!(row.outcome.as_deref(), Some("white_wins"), "the settled result is the one event");
 }

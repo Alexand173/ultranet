@@ -22,8 +22,9 @@ use thiserror::Error;
 /// observed about an owner-hosted endpoint (see `hosting.rs`); 11 adds the verifier registry and its test
 /// vectors; 12 adds checkpoints and their exact evidence membership; 13 adds the bytes each test vector
 /// names, so an approval can execute it instead of trusting a hash it cannot run; 14 adds the signed
-/// game events a resignation or an agreed draw is proved by.
-pub(crate) const SCHEMA_VERSION: i64 = 14;
+/// game events a resignation or an agreed draw is proved by; 15 adds the match registrations those events
+/// are bound to.
+pub(crate) const SCHEMA_VERSION: i64 = 15;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -45,6 +46,15 @@ pub enum StoreError {
     /// A signed event is already recorded for this match, or this exact event was recorded before.
     #[error("this match already has that event recorded")]
     AlreadyRecorded,
+    /// A match with that identity is already registered. Registrations are declarations, not upserts.
+    #[error("that match is already registered")]
+    MatchExists,
+    /// An event names a match nobody registered. The write is refused rather than the event being orphaned.
+    #[error("no match is registered under that game and id")]
+    MatchMissing,
+    /// The match exists but is not open: still waiting for the opponent's signature, or already settled.
+    #[error("that match is {0} and cannot take that write")]
+    MatchNotOpen(String),
     #[error("the balance {available} is below the withdrawal minimum {minimum}")]
     BelowMinimum { available: u64, minimum: u64 },
     #[error("today's withdrawal ceiling has been reached")]
@@ -1128,15 +1138,153 @@ impl GamesStore {
         Ok(())
     }
 
+    /// Register one match, as one of its players declared it. A declaration is never an upsert: a second
+    /// registration for the same `(game, match_id)` is refused, because the first one is what somebody already
+    /// signed.
+    pub fn insert_match(&self, input: &MatchInput, now: u64) -> Result<MatchRow, StoreError> {
+        let connection = self.lock()?;
+        let written = connection.execute(
+            "INSERT INTO matches (game, match_id, chain_id, white, black, creator, state, digest, \
+             created_at, activated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                input.game,
+                input.match_id,
+                i64::from(input.chain_id),
+                input.white,
+                input.black,
+                input.creator,
+                input.state.code(),
+                &input.digest[..],
+                to_i64(now)?,
+                match input.state {
+                    super::matches::MatchState::Active => Some(to_i64(now)?),
+                    _ => None,
+                },
+            ],
+        );
+        match written {
+            Ok(_) => Ok(MatchRow {
+                game: input.game.clone(),
+                match_id: input.match_id.clone(),
+                chain_id: input.chain_id,
+                white: input.white.clone(),
+                black: input.black.clone(),
+                creator: input.creator.clone(),
+                state: input.state,
+                outcome: None,
+                digest: input.digest,
+                created_at: now,
+                activated_at: (input.state == super::matches::MatchState::Active).then_some(now),
+                settled_at: None,
+            }),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::MatchExists)
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// The registration for one match, if the players declared one.
+    pub fn match_row(&self, game: &str, match_id: &str) -> Result<Option<MatchRow>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT chain_id, white, black, creator, state, outcome, digest, created_at, \
+                 activated_at, settled_at FROM matches WHERE game = ?1 AND match_id = ?2",
+                params![game, match_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Vec<u8>>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((chain_id, white, black, creator, state, outcome, digest, created_at, activated_at, settled_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(MatchRow {
+            game: game.to_string(),
+            match_id: match_id.to_string(),
+            chain_id: u32::try_from(chain_id)
+                .map_err(|_| StoreError::Malformed("a match chain id is not a u32".into()))?,
+            white,
+            black,
+            creator,
+            state: super::matches::MatchState::parse(&state)
+                .ok_or_else(|| StoreError::Malformed(format!("a match is in an unknown state: {state}")))?,
+            outcome,
+            digest: digest
+                .try_into()
+                .map_err(|_| StoreError::Malformed("a stored match digest is not 32 bytes".into()))?,
+            created_at: to_u64(created_at)?,
+            activated_at: activated_at.map(to_u64).transpose()?,
+            settled_at: settled_at.map(to_u64).transpose()?,
+        }))
+    }
+
+    /// The second participant accepts a pending match. Only `pending` may become `active`, and only once:
+    /// a second acceptance has nothing to do and is refused rather than silently ignored.
+    pub fn activate_match(
+        &self,
+        game: &str,
+        match_id: &str,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE matches SET state = 'active', digest = ?3, activated_at = ?4 \
+             WHERE game = ?1 AND match_id = ?2 AND state = 'pending'",
+            params![game, match_id, &digest[..], to_i64(now)?],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        match self.match_row(game, match_id)? {
+            None => Err(StoreError::MatchMissing),
+            Some(row) => Err(StoreError::MatchNotOpen(row.state.code().into())),
+        }
+    }
+
     /// Record one authenticated event. The two unique constraints are the replay lock: see
     /// [`SIGNED_EVENTS_SCHEMA`].
+    ///
+    /// The match row is settled inside the same transaction, and the write fails when there is no `active`
+    /// match to settle. That is what makes the lifecycle a constraint rather than a convention: an event
+    /// cannot be stored for a match nobody registered, for one still waiting for its opponent, or for one that
+    /// already has a result.
     pub fn record_signed_event(
         &self,
         input: &SignedEventInput,
         now: u64,
     ) -> Result<RecordedSignedEvent, StoreError> {
-        let connection = self.lock()?;
-        let written = connection.execute(
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A match has one event, whatever that event is. Asked before the lifecycle so the answer names the
+        // reason that is actually true — "this match already has its event" — rather than the state that
+        // recording it produced.
+        let already = tx
+            .query_row(
+                "SELECT 1 FROM signed_events WHERE game = ?1 AND match_id = ?2",
+                params![input.game, input.match_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if already.is_some() {
+            return Err(StoreError::AlreadyRecorded);
+        }
+        let written = tx.execute(
             "INSERT INTO signed_events (game, chain_id, match_id, kind, state_commitment, payload, \
              board_outcome, outcome, digest, nonce, timestamp, proofs, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -1157,11 +1305,35 @@ impl GamesStore {
             ],
         );
         match written {
-            Ok(_) => Ok(RecordedSignedEvent {
-                outcome: input.outcome.clone(),
-                digest: input.digest,
-                created_at: now,
-            }),
+            Ok(_) => {
+                // The match is settled by the same transaction that stores the evidence for settling it. A
+                // match that is not `active` — unknown, still `pending`, or already `settled` — rolls the
+                // insert back, so an event can never exist without a match to belong to.
+                let settled = tx.execute(
+                    "UPDATE matches SET state = 'settled', outcome = ?3, settled_at = ?4 \
+                     WHERE game = ?1 AND match_id = ?2 AND state = 'active'",
+                    params![input.game, input.match_id, input.outcome, to_i64(now)?],
+                )?;
+                if settled != 1 {
+                    let state = tx
+                        .query_row(
+                            "SELECT state FROM matches WHERE game = ?1 AND match_id = ?2",
+                            params![input.game, input.match_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    return match state {
+                        None => Err(StoreError::MatchMissing),
+                        Some(state) => Err(StoreError::MatchNotOpen(state)),
+                    };
+                }
+                tx.commit()?;
+                Ok(RecordedSignedEvent {
+                    outcome: input.outcome.clone(),
+                    digest: input.digest,
+                    created_at: now,
+                })
+            }
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -1210,6 +1382,41 @@ impl GamesStore {
     }
 }
 
+/// One match registration, as it is written down.
+#[derive(Clone, Debug)]
+pub struct MatchInput {
+    /// The registry game id the event will also name — the platform's identity, not a display name.
+    pub game: String,
+    pub match_id: String,
+    pub chain_id: u32,
+    pub white: String,
+    pub black: String,
+    /// The wallet that signed the declaration first. Only the *other* player may accept it.
+    pub creator: String,
+    /// `Active` when the other side has no wallet, `Pending` when it must still sign.
+    pub state: super::matches::MatchState,
+    pub digest: [u8; 32],
+}
+
+/// A registered match, as it is read back.
+#[derive(Clone, Debug)]
+pub struct MatchRow {
+    pub game: String,
+    pub match_id: String,
+    pub chain_id: u32,
+    pub white: String,
+    pub black: String,
+    pub creator: String,
+    pub state: super::matches::MatchState,
+    /// The result an event decided, once one has. `None` until the match is settled.
+    pub outcome: Option<String>,
+    /// The digest of the latest declaration this match was accepted with.
+    pub digest: [u8; 32],
+    pub created_at: u64,
+    pub activated_at: Option<u64>,
+    pub settled_at: Option<u64>,
+}
+
 /// One authenticated event, as it is written down.
 #[derive(Clone, Debug)]
 pub struct SignedEventInput {
@@ -1253,7 +1460,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 13] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 14] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1267,6 +1474,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (12, upgrade_to_checkpoints),
         (13, upgrade_to_verifier_vector_bytes),
         (14, upgrade_to_signed_events),
+        (15, upgrade_to_match_registration),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1476,6 +1684,38 @@ const SIGNED_EVENTS_SCHEMA: &str = "
 
 fn upgrade_to_signed_events(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, SIGNED_EVENTS_SCHEMA, 14)
+}
+
+/// The matches an event is bound to.
+///
+/// The primary key is the pair every event already names, so a match cannot be registered twice and cannot be
+/// addressed two ways. `state` is a one-way ladder — `pending`, then `active`, then `settled` — and the event
+/// write moves `active` to `settled` in the same transaction that stores the event, which is what makes "one
+/// match, one result" a fact about the database rather than a hope about the service. `creator` is kept so
+/// that only the *other* participant can accept a pending match.
+const MATCHES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS matches (
+        game TEXT NOT NULL,
+        match_id TEXT NOT NULL,
+        chain_id INTEGER NOT NULL CHECK (chain_id > 0),
+        white TEXT NOT NULL,
+        black TEXT NOT NULL,
+        creator TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','active','settled')),
+        outcome TEXT,
+        digest BLOB NOT NULL CHECK (length(digest) = 32),
+        created_at INTEGER NOT NULL,
+        activated_at INTEGER,
+        settled_at INTEGER,
+        PRIMARY KEY (game, match_id),
+        CHECK (white <> black)
+    );
+    CREATE INDEX IF NOT EXISTS matches_by_player ON matches (white, game, state);
+    CREATE INDEX IF NOT EXISTS matches_by_opponent ON matches (black, game, state);
+";
+
+fn upgrade_to_match_registration(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, MATCHES_SCHEMA, 15)
 }
 
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {
@@ -2126,6 +2366,41 @@ mod tests {
             GamesStore::open(&copy).unwrap().totals().unwrap(),
             store.totals().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database written before match registration existed upgrades to it, and the upgrade can run twice:
+    /// the step adds tables only and says so with `IF NOT EXISTS`, so a version marker that was rolled back
+    /// does not turn into a startup failure.
+    #[test]
+    fn a_database_from_before_match_registration_upgrades_to_it() {
+        let dir = std::env::temp_dir().join(format!("games-schema-15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("games.db");
+        {
+            let store = GamesStore::open(&path).unwrap();
+            let connection = store.lock().unwrap();
+            connection.execute_batch("DROP TABLE matches;").unwrap();
+            connection
+                .execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'", [])
+                .unwrap();
+        }
+        let store = GamesStore::open(&path).expect("a schema-14 database upgrades");
+        assert!(
+            store
+                .match_row(super::super::identity::CHESS_REGISTRY_ID, "abcdef0123456789")
+                .unwrap()
+                .is_none(),
+            "the table exists and is empty"
+        );
+        // Running the same step again is a no-op rather than an error, which is what makes a rolled-back
+        // version marker recoverable instead of fatal.
+        let connection = store.lock().unwrap();
+        connection
+            .execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'", [])
+            .unwrap();
+        drop(connection);
+        assert!(GamesStore::open(&path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
