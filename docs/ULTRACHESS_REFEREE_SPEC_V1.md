@@ -204,6 +204,11 @@ two is what an operator should know.
 
 ## 7. What this does not do
 
+Resignation and a draw agreed between the players are **not** in this payload: they are authenticated
+events, specified in `GAME_EVENTS_V1.md`, because a Dilithium5 key and signature for two players is about
+14 KB and this payload is 4,096 bytes. The referee judges the board; the event says who declared it over.
+
+
 No time control, no clock, no resignation (a resignation is a `claimed` field's business, not the
 board's), no draw offers mid-game, no anti-cheat, and no statement that a human played. It answers one
 question — *what does this move list make the result* — and nothing else. Chess is `record_only`; see

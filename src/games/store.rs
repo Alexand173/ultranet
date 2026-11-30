@@ -21,8 +21,9 @@ use thiserror::Error;
 /// model, endpoint, category, ULTRA utility and publication to a catalog game; 10 adds what the platform has
 /// observed about an owner-hosted endpoint (see `hosting.rs`); 11 adds the verifier registry and its test
 /// vectors; 12 adds checkpoints and their exact evidence membership; 13 adds the bytes each test vector
-/// names, so an approval can execute it instead of trusting a hash it cannot run.
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+/// names, so an approval can execute it instead of trusting a hash it cannot run; 14 adds the signed
+/// game events a resignation or an agreed draw is proved by.
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -37,9 +38,13 @@ pub enum StoreError {
     NumericRange,
     #[error("games record is malformed: {0}")]
     Malformed(String),
-    /// A chess game id is already recorded for a different address or day.
+    /// A chess game id is already recorded for a different address or day, or an event is already recorded
+    /// for this match. Either way the second write names something the first one already settled.
     #[error("that game id belongs to a different result")]
     Conflict,
+    /// A signed event is already recorded for this match, or this exact event was recorded before.
+    #[error("this match already has that event recorded")]
+    AlreadyRecorded,
     #[error("the balance {available} is below the withdrawal minimum {minimum}")]
     BelowMinimum { available: u64, minimum: u64 },
     #[error("today's withdrawal ceiling has been reached")]
@@ -1123,6 +1128,76 @@ impl GamesStore {
         Ok(())
     }
 
+    /// Record one authenticated event. The two unique constraints are the replay lock: see
+    /// [`SIGNED_EVENTS_SCHEMA`].
+    pub fn record_signed_event(
+        &self,
+        input: &SignedEventInput,
+        now: u64,
+    ) -> Result<RecordedSignedEvent, StoreError> {
+        let connection = self.lock()?;
+        let written = connection.execute(
+            "INSERT INTO signed_events (game, chain_id, match_id, kind, state_commitment, payload, \
+             board_outcome, outcome, digest, nonce, timestamp, proofs, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                input.game,
+                i64::from(input.chain_id),
+                input.match_id,
+                input.kind,
+                &input.state_commitment[..],
+                &input.payload[..],
+                i64::from(input.board_outcome),
+                input.outcome,
+                &input.digest[..],
+                input.nonce,
+                to_i64(input.timestamp)?,
+                input.proofs,
+                to_i64(now)?,
+            ],
+        );
+        match written {
+            Ok(_) => Ok(RecordedSignedEvent {
+                outcome: input.outcome.clone(),
+                digest: input.digest,
+                created_at: now,
+            }),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::AlreadyRecorded)
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// The event recorded for one match, if any. Used by tests and by the operator's report.
+    pub fn signed_event(&self, game: &str, match_id: &str) -> Result<Option<RecordedSignedEvent>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT outcome, digest, created_at FROM signed_events WHERE game = ?1 AND match_id = ?2",
+                params![game, match_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((outcome, digest, created_at)) => {
+                let digest: [u8; 32] = digest
+                    .try_into()
+                    .map_err(|_| StoreError::Malformed("a stored event digest is not 32 bytes".into()))?;
+                Ok(Some(RecordedSignedEvent { outcome, digest, created_at: to_u64(created_at)? }))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Totals for the operator's status line.
     pub fn totals(&self) -> Result<(u64, u64, u64), StoreError> {
         let connection = self.lock()?;
@@ -1133,6 +1208,35 @@ impl GamesStore {
         )?;
         Ok((to_u64(row.0)?, to_u64(row.1)?, to_u64(row.2)?))
     }
+}
+
+/// One authenticated event, as it is written down.
+#[derive(Clone, Debug)]
+pub struct SignedEventInput {
+    pub game: String,
+    pub chain_id: u32,
+    pub match_id: String,
+    pub kind: String,
+    /// The commitment the players signed, recomputed by the service from `payload` — never the client's copy.
+    pub state_commitment: [u8; 32],
+    /// The `result/v1` bytes the referee judged, stored so the evidence can be re-checked later.
+    pub payload: Vec<u8>,
+    /// The referee's outcome byte for that payload at acceptance.
+    pub board_outcome: u8,
+    pub outcome: String,
+    pub digest: [u8; 32],
+    pub nonce: String,
+    pub timestamp: u64,
+    /// The proofs as JSON: public key and signature per signer, exactly as received.
+    pub proofs: String,
+}
+
+/// What an event decided, once it is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedSignedEvent {
+    pub outcome: String,
+    pub digest: [u8; 32],
+    pub created_at: u64,
 }
 
 fn migrate(connection: &Connection) -> Result<(), StoreError> {
@@ -1149,7 +1253,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 12] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 13] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1162,6 +1266,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (11, upgrade_to_verifier_registry),
         (12, upgrade_to_checkpoints),
         (13, upgrade_to_verifier_vector_bytes),
+        (14, upgrade_to_signed_events),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1339,6 +1444,38 @@ fn upgrade_to_checkpoints(connection: &Connection) -> Result<(), StoreError> {
 /// executed, which is the one reading this step must not create.
 fn upgrade_to_verifier_vector_bytes(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, super::verifier::VECTOR_BYTES_SCHEMA, 13)
+}
+
+/// The events a resignation or an agreed draw is proved by.
+///
+/// One row per event, keyed twice: `digest` refuses the same event twice, and `(game, match_id)` refuses a
+/// *different* event for a match that already has one — so re-signing a resignation with a fresh nonce is
+/// still one resignation, and a draw cannot be added beside it. The payload, the commitment and every
+/// proof are stored verbatim: the row is evidence, and what makes it evidence is that anyone can re-check
+/// it without asking this service.
+const SIGNED_EVENTS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS signed_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        game TEXT NOT NULL,
+        chain_id INTEGER NOT NULL,
+        match_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed')),
+        state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
+        payload BLOB NOT NULL,
+        board_outcome INTEGER NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('white_wins','black_wins','draw')),
+        digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+        nonce TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        proofs TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (game, match_id)
+    );
+    CREATE INDEX IF NOT EXISTS signed_events_by_created ON signed_events (created_at);
+";
+
+fn upgrade_to_signed_events(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, SIGNED_EVENTS_SCHEMA, 14)
 }
 
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {

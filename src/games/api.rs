@@ -40,6 +40,7 @@
 use super::service::{
     AdminProof,
     date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
+    SignedEventRequest,
 };
 use super::cors;
 use super::verifier;
@@ -438,6 +439,8 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/auth/logout", web::post().to(auth_logout))
         .route("/api/games/grid/answers", web::post().to(grid_answer))
         .route("/api/games/chess/results", web::post().to(chess_result))
+        // Generic: any game whose players want to record an authenticated resignation or agreed draw.
+        .route("/api/games/events", web::post().to(signed_event))
         .route("/api/games/wallet/{address}", web::get().to(wallet))
         .route("/api/games/withdraw", web::post().to(withdraw))
         .route("/api/games/payouts/{id}", web::get().to(payout));
@@ -606,6 +609,28 @@ async fn grid_answer(
             .submit_grid_answer(body.into_inner(), client.as_deref())
             .await,
     )
+}
+
+/// The largest event body this route accepts.
+///
+/// A draw is two public keys and two signatures, hex (about 20 KB), plus the `result/v1` payload it is
+/// bound to, hex (at most 8 KB), plus JSON. The shared 32 KiB is not enough for the worst case, and
+/// widening it for every route would let any client push 48 KiB at the sign-in endpoints, so this route
+/// declares its own — the same arrangement the verifier submission uses.
+pub const MAX_EVENT_BODY_BYTES: usize = 48 * 1024;
+
+async fn signed_event(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    payload: web::Payload,
+) -> HttpResponse {
+    // No session: the signatures are the authentication, and a session would only add a second way to be
+    // wrong about who is asking.
+    let body = match read_limited_json::<SignedEventRequest>(&request, payload, MAX_EVENT_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.submit_signed_event(body).await)
 }
 
 async fn chess_result(

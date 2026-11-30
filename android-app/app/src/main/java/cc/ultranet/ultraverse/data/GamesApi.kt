@@ -115,6 +115,50 @@ internal class UltraNetGamesApi(
         return call("POST", "/chess/results", body, ::parseWin)
     }
 
+    /**
+     * One authenticated game event: a resignation by one player, or a draw both of them signed.
+     *
+     * The proofs travel as hex, which is what the service verifies — the public key is the identity, so
+     * there is no address field to trust. The answer says what the service decided, and nothing is shown
+     * to the player as authenticated until this returns an outcome.
+     */
+    suspend fun submitSignedEvent(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        kind: String,
+        side: Int,
+        payloadHex: String,
+        stateCommitmentHex: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+        proofs: List<Pair<String, String>>,
+    ): GamesResult<EventReport> {
+        val body = JSONObject()
+            .put("game_id", gameId)
+            .put("chain_id", chainId)
+            .put("match_id", matchId)
+            .put("kind", kind)
+            .put("side", side)
+            .put("payload", payloadHex)
+            .put("state_commitment", stateCommitmentHex)
+            .put("white", white)
+            .put("black", black)
+            .put("nonce", nonce)
+            .put("timestamp", timestamp)
+            .put(
+                "proofs",
+                JSONArray().also { array ->
+                    proofs.forEach { (publicKey, signature) ->
+                        array.put(JSONObject().put("public_key", publicKey).put("signature", signature))
+                    }
+                },
+            )
+        return call("POST", "/events", body, ::parseEvent)
+    }
+
     suspend fun wallet(address: String): GamesResult<WalletReport> =
         call("GET", "/wallet/$address", null, ::parseWallet)
 
@@ -169,6 +213,25 @@ internal class UltraNetGamesApi(
             connection.disconnect()
         }
     }
+
+    /** What the service decided about a signed event. */
+    data class EventReport(
+        val kind: String,
+        val outcome: String,
+        val digest: String,
+        val signers: List<String>,
+        val verified: Boolean,
+    )
+
+    private fun parseEvent(json: JSONObject): EventReport = EventReport(
+        kind = json.optString("kind"),
+        outcome = json.optString("outcome"),
+        digest = json.optString("digest"),
+        signers = json.optJSONArray("signers")?.let { array ->
+            (0 until array.length()).map { index -> array.optString(index) }
+        }.orEmpty(),
+        verified = json.optBoolean("verified", false),
+    )
 
     private fun JSONObject.optLongOrNull(name: String): Long? = if (has(name) && !isNull(name)) optLong(name) else null
 

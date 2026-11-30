@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod chain;
 pub mod cors;
+pub mod event;
 pub mod evidence_dependencies;
 pub mod fence;
 pub mod hosting;

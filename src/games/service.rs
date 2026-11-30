@@ -172,6 +172,18 @@ pub enum GamesError {
     /// that what it published is wrong.
     #[error("the request body is larger than the {limit} bytes this route accepts")]
     PayloadTooLarge { limit: usize },
+    /// A signature on a game event did not verify, or the event is not the one that was signed.
+    #[error("the event proof did not verify: {0}")]
+    EventProofInvalid(String),
+    /// This match already has an event, or this exact event has already been recorded.
+    #[error("this match already has that event recorded")]
+    EventAlreadyRecorded,
+    /// The position already has a result, so an event cannot give it another one.
+    #[error("the position already has a result; an event cannot change it")]
+    BoardAlreadyDecided,
+    /// No referee is shipped for this game, so an event cannot be checked against a position.
+    #[error("{0}")]
+    NoReferee(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -209,6 +221,10 @@ impl GamesError {
             GamesError::SessionMismatch => "session_mismatch",
             GamesError::AuthRateLimited => "auth_rate_limited",
             GamesError::PayloadTooLarge { .. } => "payload_too_large",
+            GamesError::EventProofInvalid(_) => "event_proof_invalid",
+            GamesError::EventAlreadyRecorded => "event_already_recorded",
+            GamesError::BoardAlreadyDecided => "board_already_decided",
+            GamesError::NoReferee(_) => "no_referee",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -217,9 +233,13 @@ impl GamesError {
         match self {
             GamesError::Invalid(_)
             | GamesError::DateMismatch { .. }
-            | GamesError::AnswerRefused(_) => 400,
+            | GamesError::AnswerRefused(_)
+            | GamesError::EventProofInvalid(_)
+            | GamesError::NoReferee(_) => 400,
             GamesError::Conflict
             | GamesError::ResultConflict
+            | GamesError::EventAlreadyRecorded
+            | GamesError::BoardAlreadyDecided
             | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -378,6 +398,58 @@ pub struct ChessResultRequest {
     pub plies: u32,
     #[serde(default)]
     pub app: Option<String>,
+}
+
+/// One signature on a game event: a public key and the signature it made over the canonical digest.
+///
+/// There is no address field. The address that counts is derived from the public key by the verifier, so a
+/// client cannot claim to be a player it holds no key for.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventProofBody {
+    pub public_key: String,
+    pub signature: String,
+}
+
+/// A signed resignation or a mutually agreed draw, submitted with the position it is about.
+///
+/// The payload travels with the event because the event is bound to it: the service recomputes the state
+/// commitment from these exact bytes and refuses an event whose commitment is anything else.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedEventRequest {
+    pub game_id: String,
+    pub chain_id: u32,
+    pub match_id: String,
+    /// `resign` or `draw_agreed`.
+    pub kind: String,
+    /// The resigning side: 0 white, 1 black. Unused — and required to be 0 — for a draw.
+    #[serde(default)]
+    pub side: u8,
+    /// The `result/v1` payload, hex: the exact bytes the referee replays.
+    pub payload: String,
+    /// The commitment the players signed, hex. Checked against a recomputation, never trusted.
+    pub state_commitment: String,
+    pub white: String,
+    pub black: String,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub proofs: Vec<EventProofBody>,
+}
+
+/// What an authenticated event decided. `verified` is false and stays false: no approved verifier judges
+/// chess, and an event authenticates *who said so*, never a payout.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SignedEventResponse {
+    pub game: String,
+    pub match_id: String,
+    pub kind: String,
+    pub outcome: String,
+    pub digest: String,
+    /// The addresses the signatures proved, derived from the keys.
+    pub signers: Vec<String>,
+    pub verified: bool,
+    pub recorded_at: u64,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -1628,6 +1700,129 @@ impl GamesService {
 
     /// Record a chess win the phone reports. The server cannot replay it: the opponent runs on the phone.
     /// The receipt is therefore marked unverified, and the caps are the only protection, as documented.
+    /// Authenticate one resignation or agreed draw, check it against the position, and record it.
+    ///
+    /// The order is the rule: shape, then the commitment (recomputed here, never taken from the client),
+    /// then the signatures, then the board. A position that already has a result refuses the event before
+    /// anything is written, so a mate cannot be turned into a draw and a decided match cannot be resigned.
+    pub async fn submit_signed_event(
+        &self,
+        request: SignedEventRequest,
+    ) -> Result<SignedEventResponse, GamesError> {
+        use super::event;
+        self.require_accepting()?;
+        let kind = event::EventKind::parse(&request.kind)
+            .ok_or_else(|| GamesError::Invalid("the event kind is not one this service knows".into()))?;
+        if request.chain_id != self.policy.chess.chain_id {
+            return Err(GamesError::Invalid("the event names a chain this game does not play on".into()));
+        }
+        let limit = super::adapter::RuntimeLimits::default().max_payload_bytes;
+        let payload = hex::decode(&request.payload)
+            .map_err(|_| GamesError::Invalid("the payload is not hex".into()))?;
+        if payload.is_empty() || payload.len() > limit {
+            return Err(GamesError::Invalid(format!(
+                "the payload is outside the {limit}-byte input bound"
+            )));
+        }
+        let claimed: [u8; 32] = hex::decode(&request.state_commitment)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| GamesError::Invalid("the state commitment is not 32 bytes of hex".into()))?;
+        let commitment =
+            event::state_commitment(&request.game_id, request.chain_id, &request.match_id, &payload);
+        if commitment != claimed {
+            return Err(GamesError::Invalid("the event is bound to a different position".into()));
+        }
+        let fields = event::EventFields {
+            kind,
+            game_id: &request.game_id,
+            chain_id: request.chain_id,
+            match_id: &request.match_id,
+            state_commitment: commitment,
+            white: &request.white,
+            black: &request.black,
+            side: request.side,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+        };
+        let proofs: Vec<event::EventProof> = request
+            .proofs
+            .iter()
+            .map(|proof| event::EventProof {
+                public_key: proof.public_key.clone(),
+                signature: proof.signature.clone(),
+            })
+            .collect();
+        let now = self.now();
+        let verified =
+            event::verify(&fields, &proofs, now).map_err(|error| GamesError::EventProofInvalid(error.to_string()))?;
+        if !self.board_is_undecided(&request.game_id, &payload, &request.white)? {
+            return Err(GamesError::BoardAlreadyDecided);
+        }
+        let input = super::store::SignedEventInput {
+            game: request.game_id.clone(),
+            chain_id: request.chain_id,
+            match_id: request.match_id.clone(),
+            kind: kind.as_str().to_string(),
+            state_commitment: commitment,
+            payload,
+            board_outcome: super::adapter::Outcome::Cancelled as u8,
+            outcome: verified.outcome.as_str().to_string(),
+            digest: verified.digest,
+            nonce: request.nonce.clone(),
+            timestamp: request.timestamp,
+            proofs: serde_json::to_string(&request.proofs)
+                .map_err(|error| GamesError::Internal(error.to_string()))?,
+        };
+        let recorded = match self.store.record_signed_event(&input, now) {
+            Ok(recorded) => recorded,
+            Err(super::store::StoreError::AlreadyRecorded) => return Err(GamesError::EventAlreadyRecorded),
+            Err(error) => return Err(GamesError::Internal(error.to_string())),
+        };
+        Ok(SignedEventResponse {
+            game: input.game,
+            match_id: input.match_id,
+            kind: input.kind,
+            outcome: recorded.outcome,
+            digest: hex::encode(recorded.digest),
+            signers: verified.signers,
+            verified: false,
+            recorded_at: recorded.created_at,
+        })
+    }
+
+    /// Whether the position a payload describes is still undecided, asked of the referee the platform ships.
+    ///
+    /// Only one question is put to the referee, and it can only ever *refuse* an event: a position that
+    /// already has a result keeps it. This is not an approval of the module — nothing here marks a result
+    /// `verified`, and chess pays nothing — so the answer never authorises money. It exists because a
+    /// resignation of a mated position and a draw agreed after mate are not results, they are contradictions.
+    fn board_is_undecided(
+        &self,
+        game_id: &str,
+        payload: &[u8],
+        player_hex: &str,
+    ) -> Result<bool, GamesError> {
+        if game_id != crate::games::identity::CHESS_REGISTRY_ID {
+            return Err(GamesError::NoReferee(
+                "this game ships no referee, so an event cannot be checked against a position".into(),
+            ));
+        }
+        let player: [u8; 32] = hex::decode(player_hex)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| GamesError::Invalid("a player address is not 32 bytes".into()))?;
+        let module = super::adapter::AdapterModule::compile(
+            super::adapters::CHESS_REFEREE,
+            super::adapter::RuntimeLimits::default(),
+        )
+        .map_err(|error| GamesError::Internal(format!("the chess referee did not load: {error}")))?;
+        let record = module.run_once(&player, payload).map_err(|error| {
+            GamesError::Invalid(format!("the payload is not a game the referee can read: {error}"))
+        })?;
+        Ok(record.output.outcome == super::adapter::Outcome::Cancelled)
+    }
+
     pub async fn submit_chess_result(
         &self,
         request: ChessResultRequest,
