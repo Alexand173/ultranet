@@ -1134,11 +1134,11 @@ impl GamesStore {
     /// than `now - 30 days`; a board created exactly 30 days ago is kept, because the window is a whole 30
     /// days and that boundary is inside it.
     ///
-    /// Only `grid_boards` is touched. A pruned board comes back, byte for byte, if someone asks for that day
-    /// again — its seed is derived, not remembered — and a day's aggregate is frozen once, so a re-derived
-    /// board cannot move an anchor. Nor can this strand a day that still has to close: a day is only ever
-    /// closed within `catch_up_days` of ending, so a board 30 days old belongs to a day that is already past
-    /// ever closing.
+    /// Only `grid_boards` is touched. A pruned board is served again, byte for byte, if someone asks for that
+    /// day — its seed is derived rather than remembered, so the row is written back with the same bytes on the
+    /// next miss — and a day's aggregate is frozen once, so a re-derived board cannot move an anchor. Nor can
+    /// this strand a day that still has to close: a day is only ever closed within `catch_up_days` of ending,
+    /// and a board 30 days old belongs to a day already past that.
     pub fn prune_grid_boards(&self, now: u64) -> Result<usize, StoreError> {
         let cutoff = to_i64(now.saturating_sub(GRID_BOARDS_RETENTION_SECONDS))?;
         let connection = self.lock()?;
@@ -2806,6 +2806,9 @@ mod tests {
     fn only_boards_past_the_thirty_day_window_are_pruned() {
         let store = store();
         let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        // The policy is thirty days, not merely "some window": every assertion below is written against the
+        // constant, so without this line a shortened window would keep all of them passing.
+        assert_eq!(window, 30 * super::UTC_DAY_SECONDS, "the approved retention window");
         let seed = [0x31u8; 32];
         let commitment = [0x32u8; 32];
         let cases: [(&str, &str, u64); 5] = [
@@ -2843,6 +2846,12 @@ mod tests {
         assert_eq!(back.commitment, commitment);
         // And with nothing expired, a second pass on the same clock deletes nothing and says so.
         assert_eq!(store.prune_grid_boards(NOW).unwrap(), 0);
+        // A clock smaller than the window is a cutoff at the epoch, not an underflow: no row is that old.
+        assert_eq!(
+            store.prune_grid_boards(0).unwrap(),
+            0,
+            "an earlier clock deletes nothing rather than everything"
+        );
     }
 
     /// Only `grid_boards` rows are deleted. The day a board was played for, and the wins that named it, are
@@ -2921,6 +2930,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index, 1, "the pass has an index to delete by");
+        // And the pass uses it. The step exists so an expired board is found by an index rather than by
+        // scanning every board the platform has ever served, so the plan is what makes the step worth
+        // having — the index merely existing would not.
+        let plan: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM grid_boards WHERE created_at < 0",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("grid_boards_by_created"),
+            "the delete finds expired boards by the step's index: {plan}"
+        );
 
         // Re-running the step is a no-op rather than an error, and damages nothing.
         {

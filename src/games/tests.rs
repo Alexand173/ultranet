@@ -2535,6 +2535,42 @@ mod http {
         assert_eq!(again.commitment, board.commitment);
     }
 
+    /// The pass runs because the worker runs it, not because an operator remembered to.
+    ///
+    /// Without this, deleting the one call in `run_worker` would leave every other retention test green:
+    /// they all call the pass themselves. The harness's clock is the clock the worker reads, and the first
+    /// tick runs the daily block immediately, so this waits for a tick rather than for an interval.
+    #[tokio::test]
+    async fn the_worker_runs_the_retention_pass_without_being_asked() {
+        let h = harness(Options {
+            anchor_games: vec![],
+            ..Options::default()
+        });
+        let window = crate::games::store::GRID_BOARDS_RETENTION_SECONDS;
+        let created = h.service.now() - window - 1;
+        h.service
+            .store()
+            .put_grid_board(DAY, A, &[0x31u8; 32], &[0x32u8; 32], created)
+            .unwrap();
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(Arc::clone(&h.service).run_worker(shutdown));
+        let mut pruned = false;
+        for _ in 0..100 {
+            if h.service.store().grid_board(DAY, A).unwrap().is_none() {
+                pruned = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.send(true).unwrap();
+        let _ = worker.await;
+        assert!(
+            pruned,
+            "the worker's own pass deleted the expired board, with nobody calling it"
+        );
+    }
+
     #[actix_web::test]
     async fn the_day_route_lets_a_phone_check_its_own_copy_of_the_seed() {
         let h = harness(Options::default());
