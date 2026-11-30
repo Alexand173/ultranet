@@ -5,6 +5,12 @@ module is **not registered, not approved and pays nothing**: chess stays `record
 operator submits and approves a verifier through the existing registry. Nothing in this document
 authorises a payout, and nothing here changes the adapter ABI or any signed verifier field.
 
+The service runs it on a reported win: `POST /api/games/chess/results` carries the payload and
+`Service::board_verdict` replays it, refusing a claim the board contradicts. The app sends one for
+Classic and Random. **Anti-Chess sends none**, because this format has no variant byte and a referee
+reading an anti game would apply the standard rules and refuse a win that really happened — that win
+is still reported and recorded, and its receipt says no board proved it.
+
 **Date:** 2026-11-29 · **AppChain:** #3 · **Registry game id:** `530bc94d06453de7d659cf0c5ca53487`
 
 ---

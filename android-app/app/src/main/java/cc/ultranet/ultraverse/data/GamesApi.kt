@@ -104,7 +104,20 @@ internal class UltraNetGamesApi(
         return call("POST", "/grid/answers", body, ::parseWin)
     }
 
-    suspend fun submitChessResult(address: String, gameId: String, mode: String, plies: Int): GamesResult<WinReport> {
+    /**
+     * Report a chess win, with the game itself when the app can describe it.
+     *
+     * [payloadHex] is the `result/v1` payload: the service replays it on its referee and refuses a win the
+     * board does not support. It is optional — a game the format cannot describe is still reported — but a
+     * receipt for a win that carried one says the board agreed.
+     */
+    suspend fun submitChessResult(
+        address: String,
+        gameId: String,
+        mode: String,
+        plies: Int,
+        payloadHex: String? = null,
+    ): GamesResult<WinReport> {
         val body = JSONObject()
             .put("address", address)
             .put("game_id", gameId)
@@ -112,6 +125,7 @@ internal class UltraNetGamesApi(
             .put("result", "player_win")
             .put("plies", plies)
             .put("app", "android")
+        if (payloadHex != null) body.put("payload", payloadHex)
         return call("POST", "/chess/results", body, ::parseWin)
     }
 

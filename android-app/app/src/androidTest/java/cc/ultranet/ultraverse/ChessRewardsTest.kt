@@ -12,7 +12,9 @@ import cc.ultranet.ultraverse.ui.chess.ChessWin
 import cc.ultranet.ultraverse.ui.chess.newChessGameId
 import cc.ultranet.ultraverse.ui.chess.serverCode
 import cc.ultranet.ultraverse.ui.theme.UltraVerseTheme
+import cc.ultranet.ultraverse.wallet.GameEventSigner
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -53,6 +55,23 @@ class ChessRewardsTest {
         assertEquals(ChessMode.Classic, wins[0].mode)
         assertEquals(1, wins[0].plies)
         assertTrue(wins[0].gameId.length in 16..64)
+
+        // The game itself goes with the win: the service's referee replays it and reads the result off the
+        // board, so the win it records is the position's rather than the screen's word for it.
+        val hex = wins[0].payloadHex
+        assertNotNull("a win a referee can read must carry the game", hex)
+        assertTrue("result/v1 of Ultra Chess on AppChain #3", hex!!.startsWith("010203000000"))
+        assertEquals("white, the side the address played", "00", hex.substring(20, 22))
+        assertEquals("FEN_START: mate in one is not the standard position", "01", hex.substring(22, 24))
+        assertEquals("claimed a win; the referee replays regardless", "01", hex.substring(24, 26))
+        assertEquals("one move", "0100", hex.substring(26, 30))
+        assertEquals(
+            "the starting position travels with the game",
+            "%02x".format(mateInOne.length),
+            hex.substring(30, 32),
+        )
+        assertTrue("and it is this position", hex.contains(GameEventSigner.toHex(mateInOne.toByteArray())))
+        assertTrue("a1-a8, the mate", hex.endsWith("003800"))
     }
 
     @Test

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.ui.tool.ToolTopBar
+import cc.ultranet.ultraverse.wallet.GameEventSigner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -133,7 +134,21 @@ internal fun ChessScreen(
     // A win by the player is reported once per game: the effect is keyed on the game and the result.
     val playerWon = (outcome as? ChessOutcome.Win)?.side == Side.White
     LaunchedEffect(gameId, playerWon) {
-        if (playerWon) onPlayerWin(ChessWin(gameId = gameId, mode = mode, plies = history.size))
+        if (!playerWon) return@LaunchedEffect
+        // The game itself travels with the win, so the service's referee can replay it and decide the
+        // result from the position rather than from this screen's word. A game the referee cannot read —
+        // Anti-Chess, or one too long to encode — is reported without a payload rather than not at all:
+        // the win is still recorded, and its receipt says nothing proved it.
+        val payload = runCatching {
+            ChessPayload.forWin(
+                mode = mode,
+                chainId = CHESS_CHAIN_ID,
+                day = ChessPayload.dayOf(System.currentTimeMillis()),
+                startFen = startFen,
+                moves = moves,
+            )
+        }.getOrNull()?.let(GameEventSigner::toHex)
+        onPlayerWin(ChessWin(gameId = gameId, mode = mode, plies = moves.size, payloadHex = payload))
     }
 
     // The computer only ever moves when it is its turn and the game is still running; keying on the
@@ -333,8 +348,18 @@ internal fun ChessScreen(
 private fun newPosition(mode: ChessMode): ChessPosition =
     if (mode == ChessMode.Random) ChessPosition.random(Random.Default) else ChessPosition.standard()
 
-/** A win by the player: what the app reports to the games service. */
-internal data class ChessWin(val gameId: String, val mode: ChessMode, val plies: Int)
+/**
+ * A win by the player: what the app reports to the games service.
+ *
+ * [payloadHex] is the `result/v1` game the service's referee replays — null when this game is one the
+ * format cannot describe, which is only Anti-Chess. Nothing about the reward is decided here.
+ */
+internal data class ChessWin(
+    val gameId: String,
+    val mode: ChessMode,
+    val plies: Int,
+    val payloadHex: String? = null,
+)
 
 /** The mode as the games service names it. */
 internal fun ChessMode.serverCode(): String = when (this) {

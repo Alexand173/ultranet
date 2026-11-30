@@ -7,9 +7,11 @@
 //! A test pins the Grid hash, so a changed module cannot slip in unnoticed.
 //!
 //! The chess module is the exception, and the difference is the point: it is built and executed, and
-//! nothing installs it. No registry row names it, no operator has approved it and no code path runs it
-//! outside the tests below. Its tests assert behaviour against vectors an independent reference produced —
-//! identity would matter for a module somebody approves, and nobody has approved this one.
+//! nothing installs it. No registry row names it and no operator has approved it, so it runs only where
+//! its verdict can refuse and cannot authorise money — `Service::board_verdict`, which judges a reported
+//! chess win against the payload the phone sent. Its tests assert behaviour against vectors an independent
+//! reference produced; identity would matter for a module somebody approves, and nobody has approved this
+//! one.
 
 /// UltraGrid's verifier: regenerates the day's puzzle from the chain, the date and the anchor root, then
 /// replays the answer on it. Source: `adapters/grid-verifier`, which includes `src/ultragrid/mod.rs`.
@@ -20,8 +22,8 @@ pub const GRID_VERIFIER: &[u8] = include_bytes!("adapters/grid-verifier.wasm");
 ///
 /// It replays a move list and reads the result off the final position — mate, stalemate, dead material,
 /// repetition, the fifty- and seventy-five-move rules, or a recorded agreement — and refuses a request
-/// whose moves are not legal. It is deliberately not registered: the service has no row for it, and
-/// nothing but the tests below executes it.
+/// whose moves are not legal. It is deliberately not registered: the service has no row for it. The
+/// service executes it in `board_verdict`, where a verdict can refuse a chess win and cannot pay one.
 pub const CHESS_REFEREE: &[u8] = include_bytes!("adapters/chess-referee.wasm");
 
 /// The ABI version each module declares, passed to `--adapter-version`.
@@ -214,6 +216,28 @@ mod tests {
             Err(RunnerError::OutputMismatch { name: "fools-mate/published-as-a-win".into() }),
             "a published win must not survive the run"
         );
+    }
+
+    /// The payload the phone builds for a reported win, replayed on the referee the service runs.
+    ///
+    /// The bytes are the game the app encodes when it sees this win — scholar's mate, the app as White,
+    /// AppChain #3, day 20,700 — written out from `docs/ULTRACHESS_REFEREE_SPEC_V1.md` §2 by a separate
+    /// implementation before either side ran. The app pins the same literal in `ChessResignationTest`, so a
+    /// change to either encoder fails here rather than in a player's receipt.
+    #[test]
+    fn the_payload_the_phone_builds_for_a_win_is_a_win_the_referee_reads() {
+        /// version 1, game 2, chain 3, day 20,700, white, standard start, a claimed win, seven plies:
+        /// 1.e4 e5 2.Qh5 Nc6 3.Bc4 Nf6 4.Qxf7#.
+        const PHONE_WIN: &str =
+            "010203000000dc50000000000107000c1c00342400032700392a00051a003e2d00273500";
+        let payload = hex::decode(PHONE_WIN).expect("the pinned payload is hex");
+        let module = module();
+        let record = module.run_once(&PLAYER, &payload).expect("the referee answers");
+        assert_eq!(record.output.outcome, Outcome::Win, "the win the phone reported");
+        assert_eq!(record.output.score, 7, "seven plies replayed, as the payload declares");
+        // The property the service's judgement rests on: two fresh instances, one verdict.
+        let again = module.run_once(&PLAYER, &payload).expect("the referee answers");
+        assert_eq!(compare_runs(&record, &again), Ok(()), "same bytes, same verdict, same fuel");
     }
 
     /// The module's own declarations, checked the way the host checks them at load.

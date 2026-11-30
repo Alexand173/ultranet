@@ -3,6 +3,7 @@ package cc.ultranet.ultraverse
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
+import cc.ultranet.ultraverse.ui.chess.ChessMode
 import cc.ultranet.ultraverse.ui.chess.ChessPayload
 import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
 import cc.ultranet.ultraverse.ui.chess.ChessResignationFlow
@@ -15,6 +16,7 @@ import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.wallet.SignedGameMessage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -140,6 +142,45 @@ class ChessResignationTest {
         assertEquals(56, ChessPayload.square(0))
         assertEquals(0, ChessPayload.square(56))
         assertEquals(12, ChessPayload.square(52)) // e2
+    }
+
+    @Test
+    fun a_reported_win_carries_the_game_the_services_referee_replays() {
+        // Scholar's mate as White: 1.e4 e5 2.Qh5 Nc6 3.Bc4 Nf6 4.Qxf7#. These expected bytes were written out
+        // from the spec's layout by a separate implementation, and `src/games/adapters.rs` replays the same
+        // literal on the referee — so a change to either encoder fails on one side of that pair.
+        val moves = listOf(
+            Move(from = 52, to = 36), // e2-e4
+            Move(from = 12, to = 28), // e7-e5
+            Move(from = 59, to = 31), // d1-h5
+            Move(from = 1, to = 18), // b8-c6
+            Move(from = 61, to = 34), // f1-c4
+            Move(from = 6, to = 21), // g8-f6
+            Move(from = 31, to = 13), // h5xf7
+        )
+        val encoded = ChessPayload.forWin(ChessMode.Classic, 3, 20_700, null, moves)
+        assertEquals(
+            "010203000000" + "dc500000" + "00" + "00" + "01" + "0700" + "0c1c00" + "342400" +
+                "032700" + "392a00" + "051a00" + "3e2d00" + "273500",
+            GameEventSigner.toHex(encoded!!),
+        )
+    }
+
+    @Test
+    fun a_win_the_format_cannot_describe_is_reported_without_a_payload() {
+        // `result/v1` has no variant byte, so a referee reading an Anti-Chess game would apply the standard
+        // rules and refuse a win that really happened. Nothing is invented to fill the gap: the win is still
+        // reported, and its receipt says no board proved it.
+        assertNull(ChessPayload.forWin(ChessMode.AntiChess, 3, 20_700, null, listOf(Move(from = 52, to = 36))))
+        // Random is ordinary chess from a shuffled start, which is exactly what the FEN field is for.
+        val random = ChessPayload.forWin(
+            ChessMode.Random,
+            3,
+            20_700,
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            emptyList(),
+        )
+        assertEquals("FEN_START", "01", GameEventSigner.toHex(random!!).substring(22, 24))
     }
 
     @Test

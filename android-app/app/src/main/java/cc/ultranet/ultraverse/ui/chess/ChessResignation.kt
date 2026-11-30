@@ -38,6 +38,9 @@ internal object ChessPayload {
     /** `claimed`, from the submitting side's point of view. A resignation claims nothing. */
     const val CLAIM_NONE = 0
 
+    /** `claimed` when the payload is the win that ended the game. The referee replays regardless. */
+    const val CLAIM_WIN = 1
+
     private const val MILLIS_PER_DAY = 86_400_000L
 
     /** Days since 1970-01-01, UTC — the `day` field, which the referee commits to and never reads. */
@@ -107,6 +110,29 @@ internal object ChessPayload {
             out.write(promotionCode(move.promotion))
         }
         return out.toByteArray()
+    }
+
+    /**
+     * The payload a reported win carries, or `null` when no referee can adjudicate this game.
+     *
+     * Classic and Random are ordinary chess from a start position, which is exactly what `result/v1`
+     * describes: the service's referee replays the moves and reads the result off the final position, so the
+     * win it records is the board's, not the screen's.
+     *
+     * Anti-Chess is not. The format carries no variant byte, so a referee reading an anti game would apply
+     * the standard rules and refuse a win that really happened. `null` here means the win is still reported
+     * and still recorded — its receipt simply says nothing proved it, which is the truth.
+     */
+    fun forWin(
+        mode: ChessMode,
+        chainId: Int,
+        day: Int,
+        startFen: String?,
+        moves: List<Move>,
+    ): ByteArray? = if (mode.kingIsRoyal) {
+        encode(chainId, day, Side.White, startFen, moves, claimed = CLAIM_WIN)
+    } else {
+        null
     }
 
     private fun u16(value: Int) = byteArrayOf((value and 0xFF).toByte(), ((value ushr 8) and 0xFF).toByte())

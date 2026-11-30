@@ -3,10 +3,11 @@
 Status as of 2026-11-28, on branch `feat/games-marketplace` (built on `main` at `f9ff4ba`), after the
 owner-hosted availability protocol (`docs/GAMES_MARKETPLACE_CONTRACT.md`).
 
-**Public LIVE is not ready. 12 of the 27 gates are met, 7 are partial and 8 are blocked.** The owner-hosted
+**Public LIVE is not ready. 12 of the 27 gates are met, 8 are partial and 7 are blocked.** The owner-hosted
 model is now real — the platform probes those endpoints and accepts a signed report — but nothing can be
-earned on either hosting model yet, Android reads none of it, and the Chess referee does not exist.
-No production system was touched, no token flow was enabled, nothing was pushed or deployed.
+earned on either hosting model yet, Android reads none of it, and the Chess referee exists without being
+approved or registered. No production system was touched, no token flow was enabled, nothing was pushed or
+deployed.
 
 Legend: **MET** = implemented and covered by a test named below. **PARTIAL** = some of it exists, with the
 missing part named. **BLOCKED** = not built.
@@ -26,10 +27,10 @@ missing part named. **BLOCKED** = not built.
 | 9 | Combined entry + reward model tested | **BLOCKED** | Depends on 7. The combined model can be declared and is refused at publication. |
 | 10 | Payment and reward security independently verified | **BLOCKED** | No external review. |
 | 11 | UltraGrid migration and deterministic verification complete | **PARTIAL** | The verifier module is shipped and pinned (`shipped_grid_verifier`); the play path still verifies in native Rust, and the public-reference-solution weakness is unchanged. |
-| 12 | Ultra Chess migration and deterministic referee complete | **BLOCKED** | No referee: legality, turn order, full history and terminal results are not validated deterministically. |
+| 12 | Ultra Chess migration and deterministic referee complete | **PARTIAL** | The referee exists (`adapters/chess-referee`), replays a `result/v1` move list, refuses an illegal or malformed move, and reads the result off the final position — mate, stalemate, dead material, repetition, the fifty- and seventy-five-move rules, an agreed draw. It is deterministic and pinned: every canonical vector reproduces byte for byte through the production runner against an independent reference (`python-chess 1.11.2`, `the_canonical_chess_vectors_match_the_module_byte_for_byte`), and the payload the phone builds is replayed on the referee (`the_payload_the_phone_builds_for_a_win_is_a_win_the_referee_reads`). It is now reachable from the live path: `POST /api/games/chess/results` runs it whenever a payload travels with the win (`Service::board_verdict`), and the app sends one for Classic and Random. **What is missing:** Anti-Chess — `result/v1` carries no variant byte, so a referee reading an anti game would apply the standard rules and refuse a real win; those wins are still reported and recorded, unproven. And the module is neither submitted nor approved, so a chess receipt stays `verified: false` and chess stays `record_only` (pays nothing) until an operator approves it. |
 | 13 | Existing AppChain, wallet, Records and other functionality preserved | **MET** | Full library suite green (see below); no Records file touched; AppChain fees, ownership and IDs untouched; the schema step is additive, and an older binary refuses a newer database rather than misreading it — so a rollback needs the matching database. |
 | 14 | Required CI checks and regression tests pass | **MET (locally)** | `cargo test --lib -- --test-threads=1` green, **682 passed, 0 failed, 1 ignored (770.24 s)** — 37 more than the 645 baseline, none removed; the `games::` subset alone is **500 passed, 0 failed (32.24 s)**; `ultranet-game-dev` **5 passed**; website `tsc` 0, `eslint` 0, `vitest` **175/175**, `next build` exit 0, `a11y` 0 violations on `/games`, `/games/developers` and the detail route. Not yet exercised by CI on a branch. |
-| 15 | No unresolved critical security or correctness issue remains | **BLOCKED** | The missing liveness check of the previous revision now exists, and the probe's attack surface is covered by tests. Still open: no Android client (gate 5), no Chess referee (gate 12), no playback or results ingestion for a third-party codebase, and no independent security review (gate 10). |
+| 15 | No unresolved critical security or correctness issue remains | **BLOCKED** | The missing liveness check of the previous revision now exists, and the probe's attack surface is covered by tests. Still open: no Android client (gate 5), no referee for Anti-Chess and no approved chess verifier (gate 12), no playback or results ingestion for a third-party codebase, and no independent security review (gate 10). |
 
 ## Website gates
 
@@ -117,7 +118,9 @@ This is rehearsal, not production: no production ledger, key, database or servic
 3. A results path for a third-party codebase, so an owner-hosted game can do more than prove it is up.
 4. A production decision on exposing `POST /internal/v1/game/{id}/availability` through the reverse proxy
    (today it is loopback-only), or an operator-run relay.
-5. The Chess referee — gate 12.
+5. An operator decision on the Chess referee — submit and approve it, or leave chess record-only. The
+   referee itself is built and now judges every reported win that carries a game; what is not built is a
+   way for the format to describe Anti-Chess, so that mode stays unproven. Gate 12.
 6. Independent security review — gate 10.
 
 Until then the catalog is honest by construction: only free games can be published, and no page claims a

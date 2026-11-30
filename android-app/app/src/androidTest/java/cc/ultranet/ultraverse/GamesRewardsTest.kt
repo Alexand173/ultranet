@@ -21,6 +21,7 @@ import cc.ultranet.ultraverse.ui.games.submitGridReward
 import cc.ultranet.ultraverse.ui.grid.practiceDay
 import cc.ultranet.ultraverse.ui.theme.UltraVerseTheme
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -141,6 +142,24 @@ class GamesRewardsTest {
         server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
         assertTrue(submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.AntiChess, 10)).positive)
         assertEquals(1, server.posts("/chess/results").size)
+    }
+
+    /**
+     * The game travels with the win, which is what lets the service replay it on the referee. An Anti-Chess
+     * win travels without one: `result/v1` cannot describe the variant, so a referee reading it would apply
+     * the standard rules and refuse a win that really happened.
+     */
+    @Test
+    fun aWinCarriesTheGameAndAnAntiWinSaysSoByItsAbsence() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+        assertTrue(submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.Classic, 40, "010203000000")).positive)
+        val sent = server.posts("/chess/results").single()
+        assertEquals("010203000000", JSONObject(sent.body).getString("payload"))
+
+        server.requests.clear()
+        assertTrue(submitChessReward(api, address, ChessWin("h".repeat(20), ChessMode.AntiChess, 40)).positive)
+        val anti = server.posts("/chess/results").single()
+        assertFalse("no referee reads the variant", JSONObject(anti.body).has("payload"))
     }
 
     // --- the Rewards card in the Games directory ---------------------------------------------

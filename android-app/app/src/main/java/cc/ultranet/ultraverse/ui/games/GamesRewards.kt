@@ -171,7 +171,9 @@ internal suspend fun submitChessReward(api: UltraNetGamesApi, address: String?, 
         "Too short to count: a game needs at least $CHESS_MIN_PLIES plies (half-moves) to be rewarded.",
         positive = false,
     )
-    else -> rewardNote(api.submitChessResult(address, win.gameId, win.mode.serverCode(), win.plies))
+    else -> rewardNote(
+        api.submitChessResult(address, win.gameId, win.mode.serverCode(), win.plies, win.payloadHex),
+    )
 }
 
 private val TESTING_NOTE =

@@ -63,6 +63,16 @@ class GamesApiTest {
         assertEquals("player_win", body.getString("result"))
         assertEquals(31, body.getInt("plies"))
         assertEquals("11111111-2222-3333-4444-555555555555", body.getString("game_id"))
+        // No game to hand over, so the request claims none. The service records the win unproven.
+        assertFalse(body.has("payload"))
+    }
+
+    @Test
+    fun aChessWinCarriesTheGameWhenTheAppHasOne() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+        api.submitChessResult(address, "g".repeat(20), "classic", 7, "010203000000")
+        val body = JSONObject(server.posts("/chess/results").single().body)
+        assertEquals("010203000000", body.getString("payload"))
     }
 
     @Test
