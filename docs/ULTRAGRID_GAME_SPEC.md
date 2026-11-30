@@ -144,6 +144,41 @@ Two facts worth saying plainly:
 
 So the bound on a determined farm is: wallets × 30 units/day, wallets limited by the faucet's own gate,
 total limited by the pool. The game is a **test of the loop**, not an income, and the screen must say so.
+
+### 5.1 An open defect: one answer, every wallet (found 2026-11-30)
+
+The table above is wrong about one row, and a test now says so:
+`src/games/tests.rs::an_answer_published_for_one_address_is_accepted_for_another` runs the attack and it
+succeeds. The seed binds the chain, the date and the previous anchor root — all public — and *not* the
+player, so every wallet plays the same ten boards on a given day. A winning turn list published by one
+player is, without modification, a winning and **rewarded** answer for every other player that copies it.
+The service cannot tell the copy from the original, because the submission contains nothing that differs
+between them.
+
+The test is deliberately not `#[ignore]`d: a known defect that CI hides is a defect nobody fixes. It is the
+evidence, and flipping it to expect a refusal is what closing this will look like.
+
+**What closing it requires** — the only mechanism that does not introduce a server-held secret, and therefore
+the only one that stays deterministic and independently verifiable:
+
+1. **A per-player day seed.** `SHA3-256("UltraGrid/day-seed/v2" || chain_id || date || previous_root ||
+   player)` replaces the player-independent derivation for the boards a player is served. A published answer
+   then solves exactly one address's board, and the digest the adapter already computes over the player
+   makes a replay across addresses visible.
+2. **A payload version bump, not a silent change.** `adapters/grid-verifier` refuses `version = 1` and accepts
+   `version = 2`. This changes the module's bytes and therefore its SHA3-256, so the prepared verifier
+   submission in `runbooks/games-service.md` (hash `37647045…`, four vectors) can no longer be approved as
+   it stands: a new module hash and a new canonical vector set, produced by `tools/ultragrid_reference.py`
+   (an independent Python implementation), have to go with it.
+3. **The client's day follows the player.** `GET /api/games/grid/day` takes the player's address, and the
+   Kotlin port derives the same seed. A wallet that is locked has no address, so it has no boards to play —
+   which is already true of submitting one.
+4. **Not closed by this document.** None of the above is implemented. Until it is, Grid is not complete and
+   the caps in §4 remain the only bound on the copy.
+
+The residual — a *program* solving its own board — is §5's original row and is unchanged by any of this: a
+player can always compute their own puzzle's route. What per-player derivation removes is the free ride on
+somebody else's published work.
 Phase-1 guards worth having, none of which is built: a minimum time between fetching a puzzle and
 submitting (a few seconds per turn of par), and a one-time eligibility check per address.
 

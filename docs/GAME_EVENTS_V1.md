@@ -39,6 +39,39 @@ The smallest change that keeps the board verdict deterministic *and* makes the e
 The residual trust is stated plainly: the service asserts "I checked these signatures", and a reader who
 disagrees can check them again from the stored bytes. What the service cannot do is invent one.
 
+## 1a. The match an event belongs to
+
+An event proves *who said the game is over*. It does not prove the game exists: the match id, both addresses
+and the chain are fields the client chooses. So a match must be **declared by its players** before any event
+is accepted for it (`src/games/matches.rs`, `POST /api/games/matches`).
+
+```text
+digest = SHA3-256(
+  "UltraNet/game-match/v1"
+    || u32le(len) || game_id
+    || u32le(chain_id)
+    || u32le(len) || match_id
+    || u32le(len) || white
+    || u32le(len) || black
+    || u32le(len) || nonce
+    || u64le(timestamp))
+```
+
+Three states, one direction: `pending` → `active` → `settled`.
+
+* **Two wallets**: the creator signs (`action: "create"`) and the row is `pending`; the opponent signs the
+  same participants (`action: "join"`) and it becomes `active`. A stranger cannot declare a match between two
+  other wallets, and an opponent who has not signed cannot be beaten, because the match is not open.
+* **A machine**: one side is `matches::NO_WALLET` (sixty-four zeros). No key hashes to that address, so there
+  is no second consent to wait for and the match is `active` on the first signature. That is how a game
+  against a local computer is declared without inventing a wallet for it.
+* **Settling**: the event write moves `active` → `settled` **in the same transaction** that stores the event.
+  A write with no `active` match to settle rolls back, so "one match, one result" is a constraint rather than
+  a convention.
+
+The service refuses an event whose `chain_id`, `white` or `black` differ from the registration: a player
+cannot choose its opponent after the fact. The chain a game plays on is the game's own, not the request's.
+
 ## 2. The canonical message
 
 Both players, and the service, must build identical bytes. SHA3-256 over:
@@ -90,6 +123,13 @@ The client sends its commitment; the service **recomputes it from the payload it
 the event unless the two are equal. A signature over a commitment to one position therefore cannot be
 used with another position.
 
+## 3a. The payload must agree with the event
+
+The commitment binds the event to the payload bytes. The payload's own header is checked as well: its
+`version` must be 1, its game byte must be Ultra Chess's (2), its `chain_id` must be the event's, and — for a
+resignation — its `player_side` must be the side that is resigning. Without the last rule a resignation could
+be attached to a position in which the *opponent* is to move, which is not a resignation of anything.
+
 ## 4. Verification, and what the answer means
 
 `event::verify(fields, proofs, now)` — pure, clock injected:
@@ -118,6 +158,13 @@ Three locks, cheapest first:
 3. **Match uniqueness** — `UNIQUE (game, match_id)`, so a *different* event for a match that already has
    one is refused too. A resignation re-signed with a fresh nonce is still one resignation.
 
+A repeat is answered `event_already_recorded`, asked *before* the lifecycle, because that is the reason that
+is actually true — the match having settled is the consequence, not the cause.
+
+The answer to a recorded event says what it established, so a client does not infer it from a 200:
+`authenticated` (signatures verified, registered match, open state), `board` (the referee read the position as
+`undecided`), and `verified: false` (no approved verifier judges chess, so nothing here is payable).
+
 ## 6. THE HTTP route
 
 `POST /api/games/events` — generic, not chess-specific: it names a `game_id` and the service refuses a
@@ -139,3 +186,10 @@ wrong about who is asking.
 It does not make chess payable, does not mark anything `verified`, and does not anchor the event (the
 `wins`/roots path is unchanged). It records an authenticated fact with its evidence, which is what a
 future payout gate would need and none of what a payout is.
+
+## 8. What a client does
+
+`ChessResignationFlow` (Android) is the reference implementation: describe the position as `result/v1`
+(`ChessPayload`), declare the match once per game (`match_id` is the game's own id), sign the event over the
+commitment, submit it, and show a result **only** when the answer says `authenticated`. The seed never leaves
+`WalletController`; it is handed the canonical preimage and returns a proof. A locked wallet sends nothing.

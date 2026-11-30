@@ -12147,3 +12147,65 @@ async fn a_settled_match_refuses_a_second_result() {
         .expect("the match exists");
     assert_eq!(row.outcome.as_deref(), Some("white_wins"), "the settled result is the one event");
 }
+
+// --- UltraGrid: the public-answer weakness, demonstrated -----------------------------------------
+//
+// This test is a defect, written down where it can be run. The day's puzzle is derived from the chain, the
+// date and the previous anchor root — all public — so every player plays the same ten boards, and a route
+// that wins for one address wins for every address that copies it. The service cannot tell the copy from the
+// original, because there is nothing in the submission that differs between them.
+//
+// It is deliberately **not** `#[ignore]`d: a known defect that CI hides is a defect nobody fixes. When the
+// fix lands (per-player puzzle derivation, Grid payload v2), this test must be rewritten to expect the second
+// submission to *fail*, and that rewrite is the evidence the weakness is closed.
+
+#[tokio::test]
+async fn an_answer_published_for_one_address_is_accepted_for_another() {
+    let h = harness(Options::default());
+    // One player solves level 0, and their turn list is, in effect, published: it is what any client that
+    // solved the same puzzle would send.
+    let request = h.grid_answer(A, 0).await;
+    let turns: Vec<TurnInput> = request
+        .answer
+        .iter()
+        .map(|turn| TurnInput { cell: turn.cell, turns: turn.turns })
+        .collect();
+    let original = h
+        .service
+        .submit_grid_answer(request, None)
+        .await
+        .expect("the first player's answer is a win");
+    assert!(original.win, "the route solves the puzzle");
+
+    // A second wallet sends the same turns. Nothing about the submission identifies who worked them out, and
+    // the board is identical, so it is a win again.
+    let copied = h
+        .service
+        .submit_grid_answer(
+            GridAnswerRequest {
+                address: B.to_string(),
+                date: h.service.today(),
+                level: 0,
+                answer: turns,
+            },
+            None,
+        )
+        .await
+        .expect("the copied answer is accepted");
+    assert!(
+        copied.win,
+        "the same turns from a different wallet are still a win: the puzzle does not depend on the player"
+    );
+    // And it paid: the copy is not merely accepted, it is rewarded.
+    assert_eq!(
+        copied.outcome,
+        Some("rewarded"),
+        "the copied answer is paid exactly like the original"
+    );
+    let wins = h.service.store().wins_for_day("grid", DAY).unwrap();
+    assert_eq!(wins.len(), 2, "two receipts, one puzzle, one route");
+    assert!(
+        wins.iter().all(|win| win.reward_units > 0),
+        "both were rewarded"
+    );
+}
