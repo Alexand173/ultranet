@@ -39,7 +39,7 @@ use chrono::{Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -391,7 +391,7 @@ impl From<ChainError> for GamesError {
 
 // --- requests and responses ------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnInput {
     pub cell: u16,
@@ -618,6 +618,9 @@ pub struct StatusResponse {
 #[derive(Clone)]
 pub struct GridDay {
     pub date: String,
+    /// The address this board belongs to. A v2 board is derived *for* a player, so the address is part of
+    /// what the day is, not a lookup detail.
+    pub player: [u8; 32],
     pub prev_root: [u8; 32],
     pub prev_anchor_sequence: Option<u64>,
     pub seed: [u8; 32],
@@ -649,8 +652,13 @@ pub struct DayView {
     /// The root of the anchor that seeded this day, or 32 zero bytes if there was none.
     pub prev_root: Option<String>,
     pub prev_anchor_seq: Option<u64>,
+    /// What the day commits to: the shared board's commitment for a v1 day, the aggregate of every
+    /// accepted player's own board for a v2 one.
     pub commitment: Option<String>,
     pub results_root: Option<String>,
+    /// 1 when the day was played on one shared board, 2 when each player had their own. An owner signing
+    /// an anchor needs this: it names which formula the `day_root` above was computed with.
+    pub root_version: u8,
 }
 
 impl DayView {
@@ -679,7 +687,14 @@ impl DayView {
         let day_root = root(&row.day_root, "day root")?;
         let results_root = root(&row.results_root, "results root")?;
         let prev_root = root(&row.prev_root, "previous root")?;
-        let commitment = root(&row.commitment, "commitment")?;
+        // Which column holds what the day commits to is a property of how the day was opened. A v2 day has
+        // no single board, so `commitment` is NULL by design and the aggregate is the value that matters —
+        // reading the wrong one here would either refuse a sound day or show an owner a value that is
+        // nowhere in the anchor.
+        let commitment = match row.root_version {
+            0 | 1 => root(&row.commitment, "commitment")?,
+            _ => root(&row.aggregate, "aggregate")?,
+        };
         let closed = state != "open";
         if closed && (day_root.is_none() || results_root.is_none()) {
             return Err(GamesError::Internal(
@@ -708,6 +723,7 @@ impl DayView {
             prev_anchor_seq: row.prev_anchor_sequence,
             commitment,
             results_root,
+            root_version: row.root_version,
         })
     }
 }
@@ -763,7 +779,9 @@ pub struct GamesService {
     anchorer: Option<Arc<dyn Anchorer>>,
     abuse_key: Vec<u8>,
     clock: Clock,
-    days: Mutex<HashMap<String, GridDay>>,
+    /// One entry per `(day, player)`: a v2 day has a board per address, so a day alone does not identify
+    /// what was cached.
+    days: Mutex<HashMap<(String, [u8; 32]), GridDay>>,
     payout_lock: tokio::sync::Mutex<()>,
     anchor_lock: tokio::sync::Mutex<()>,
     /// Serialises checkpoint passes within this process. Separate from `anchor_lock` because a day anchor and a
@@ -1567,6 +1585,47 @@ impl GamesService {
         }
     }
 
+    /// Whose board does this request ask for?
+    ///
+    /// The session decides when there is one; a query address may only *agree* with it. With no session, a
+    /// query address is accepted exactly when a submission without a token would be — the same
+    /// `require_player_auth` rule — so the day route and the submission route cannot drift apart. A signed-in
+    /// caller therefore cannot ask for somebody else's board by adding a parameter, and an address is never
+    /// taken from a request body.
+    pub fn day_player(
+        &self,
+        token: Option<&str>,
+        requested: Option<&str>,
+    ) -> Result<[u8; 32], GamesError> {
+        let signed_in = match token {
+            Some(token) => self.session_address(token)?,
+            None => None,
+        };
+        let address = match (signed_in, requested) {
+            (Some(signed_in), Some(asked)) => {
+                if self.normalize_address(asked)? != signed_in {
+                    return Err(GamesError::SessionMismatch);
+                }
+                signed_in
+            }
+            (Some(signed_in), None) => signed_in,
+            (None, Some(asked)) => {
+                if self.config.require_player_auth {
+                    return Err(GamesError::AuthRequired);
+                }
+                self.normalize_address(asked)?
+            }
+            (None, None) => {
+                return Err(GamesError::Invalid(
+                    "the day route needs the player's address, or a signed-in wallet".into(),
+                ))
+            }
+        };
+        roots::address_bytes(&address).ok_or_else(|| {
+            GamesError::Invalid("address must be 64 lowercase hex characters".into())
+        })
+    }
+
     /// Startup check: both games' AppChains exist on the ledger. A chain the node says is not registered
     /// is `Invalid` (definitive); a node that cannot be read is `ChainUnavailable` (try again).
     pub async fn verify_game_chains(&self) -> Result<(), GamesError> {
@@ -1643,64 +1702,110 @@ impl GamesService {
 
     // --- UltraGrid -------------------------------------------------------------------------
 
-    /// The seed inputs and puzzles of a Grid day, read from the ledger once and then fixed.
-    pub async fn grid_day(&self, date: &str) -> Result<GridDay, GamesError> {
+    /// The inputs a Grid day's boards are derived from, fixed the first time they are read from the ledger.
+    /// The **only** place that opens a day, so two callers can never open one differently.
+    ///
+    /// It returns the day's `root_version` as well as its inputs: that value, not the running build, decides
+    /// how the day is played and how it closes. A day that already exists keeps whatever version it was
+    /// opened under; a day that does not exist yet is opened as v2.
+    async fn grid_day_inputs(
+        &self,
+        date: &str,
+    ) -> Result<([u8; 32], Option<u64>, u8), GamesError> {
+        let chain_id = self.policy.grid.chain_id;
+        // "The inputs are already fixed" is `prev_root IS NOT NULL`, for both versions. A v2 day has no
+        // `seed` at all, so the old `seed.is_some()` test would reopen one on every call.
+        if let Some(row) = self.store.day_row(date, GAME_GRID)? {
+            if let Some(root) = row.prev_root.as_deref() {
+                let root: [u8; 32] = root.try_into().map_err(|_| {
+                    GamesError::Internal("stored previous root is malformed".into())
+                })?;
+                return Ok((root, row.prev_anchor_sequence, row.root_version));
+            }
+        }
+        let start = date_start(date).ok_or_else(|| GamesError::Invalid("bad date".into()))?;
+        let (root, sequence) = match self.chain.latest_anchor_before(chain_id, start).await? {
+            Some(point) => (point.root, Some(point.sequence)),
+            None => ([0u8; 32], None),
+        };
+        self.store
+            .put_grid_day_v2(date, &root, sequence, self.now())?;
+        // Whatever was stored first is the truth; a concurrent call may have opened the day already.
+        let row = self
+            .store
+            .day_row(date, GAME_GRID)?
+            .ok_or_else(|| GamesError::Internal("day row vanished".into()))?;
+        let stored: [u8; 32] = row
+            .prev_root
+            .as_deref()
+            .and_then(|value| value.try_into().ok())
+            .ok_or_else(|| GamesError::Internal("stored previous root is malformed".into()))?;
+        Ok((stored, row.prev_anchor_sequence, row.root_version))
+    }
+
+    /// The puzzles of one player's Grid day. v1 days keep their single shared board, byte for byte; v2 days
+    /// derive a board *for `player`* and freeze it the first time it is served, so a player's puzzles cannot
+    /// change while they are playing them.
+    pub async fn grid_day(&self, date: &str, player: &[u8; 32]) -> Result<GridDay, GamesError> {
         if !ultragrid::valid_date(date) {
             return Err(GamesError::Invalid("date must look like 2026-11-16".into()));
         }
+        let key = (date.to_string(), *player);
         if let Some(day) = self
             .days
             .lock()
             .map_err(|_| GamesError::Internal("lock".into()))?
-            .get(date)
+            .get(&key)
         {
             return Ok(day.clone());
         }
         let chain_id = self.policy.grid.chain_id;
-        let (prev_root, prev_sequence) = match self.store.day_row(date, GAME_GRID)? {
-            Some(row) if row.seed.is_some() => {
-                let root: [u8; 32] = row
-                    .prev_root
-                    .clone()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| {
-                        GamesError::Internal("stored previous root is malformed".into())
-                    })?;
-                (root, row.prev_anchor_sequence)
-            }
-            _ => {
-                let start =
-                    date_start(date).ok_or_else(|| GamesError::Invalid("bad date".into()))?;
-                match self.chain.latest_anchor_before(chain_id, start).await? {
-                    Some(point) => (point.root, Some(point.sequence)),
-                    None => ([0u8; 32], None),
+        let (prev_root, prev_sequence, version) = self.grid_day_inputs(date).await?;
+
+        // `first_serve` keeps the puzzles this call happened to generate, so the common path derives a board
+        // once. Any other call regenerates from the frozen seed, which is the only seed that counts.
+        let mut first_serve = None;
+        let seed = if version >= 2 {
+            let address = hex::encode(player);
+            match self.store.grid_board(date, &address)? {
+                Some(board) => board.seed,
+                None => {
+                    let seed = ultragrid::daily_seed_v2(chain_id, date, &prev_root, player)
+                        .ok_or_else(|| GamesError::Internal("could not derive a seed".into()))?;
+                    let puzzles = ultragrid::daily_set(&seed);
+                    let commitment = ultragrid::set_commitment(&puzzles);
+                    self.store
+                        .put_grid_board(date, &address, &seed, &commitment, self.now())?;
+                    first_serve = Some(puzzles);
+                    seed
                 }
             }
+        } else {
+            let seed = ultragrid::daily_seed(chain_id, date, &prev_root)
+                .ok_or_else(|| GamesError::Internal("could not derive a seed".into()))?;
+            // A v1 day was published with one seed and one commitment. If the stored seed disagrees, the row
+            // is damaged and guessing would publish a board nobody agreed to.
+            if let Some(stored) = self
+                .store
+                .day_row(date, GAME_GRID)?
+                .and_then(|row| row.seed)
+            {
+                if stored.as_slice() != seed.as_slice() {
+                    return Err(GamesError::Internal(
+                        "stored seed disagrees with the derived one".into(),
+                    ));
+                }
+            }
+            seed
         };
-        let seed = ultragrid::daily_seed(chain_id, date, &prev_root)
-            .ok_or_else(|| GamesError::Internal("could not derive a seed".into()))?;
-        let puzzles = ultragrid::daily_set(&seed);
+        let puzzles = match first_serve {
+            Some(puzzles) => puzzles,
+            None => ultragrid::daily_set(&seed),
+        };
         let commitment = ultragrid::set_commitment(&puzzles);
-        self.store.put_grid_day(
-            date,
-            &prev_root,
-            prev_sequence,
-            &seed,
-            &commitment,
-            self.now(),
-        )?;
-        // Whatever was stored first is the truth; if a concurrent call stored different inputs, use those.
-        let stored = self
-            .store
-            .day_row(date, GAME_GRID)?
-            .ok_or_else(|| GamesError::Internal("day row vanished".into()))?;
-        if stored.seed.as_deref() != Some(seed.as_slice()) {
-            return Err(GamesError::Internal(
-                "stored seed disagrees with the derived one".into(),
-            ));
-        }
         let day = GridDay {
             date: date.to_string(),
+            player: *player,
             prev_root,
             prev_anchor_sequence: prev_sequence,
             seed,
@@ -1711,10 +1816,12 @@ impl GamesService {
             .days
             .lock()
             .map_err(|_| GamesError::Internal("lock".into()))?;
-        if days.len() >= 8 {
+        // A day now has as many entries as it has players, so the old eight-entry ceiling would evict a
+        // working set and re-derive ten puzzles on nearly every request.
+        if days.len() >= 64 {
             days.clear();
         }
-        days.insert(date.to_string(), day.clone());
+        days.insert(key, day.clone());
         Ok(day)
     }
 
@@ -1735,7 +1842,12 @@ impl GamesService {
                 LEVELS_PER_DAY - 1
             )));
         }
-        let day = self.grid_day(&request.date).await?;
+        // The board an answer is verified against is the **submitting wallet's** board. An answer published
+        // by another address does not solve this one, which is the whole of v2.
+        let player = roots::address_bytes(&address).ok_or_else(|| {
+            GamesError::Invalid("address must be 64 lowercase hex characters".into())
+        })?;
+        let day = self.grid_day(&request.date, &player).await?;
         let puzzle = &day.puzzles[request.level as usize];
         let answer: Vec<Turn> = request
             .answer
@@ -2669,11 +2781,59 @@ impl GamesService {
 
     // --- closing and anchoring a day --------------------------------------------------------
 
+    /// What a Grid day's anchor commits to, and under which derivation.
+    ///
+    /// v1: the one board everyone played, exactly as stored. v2: the aggregate of every accepted player's
+    /// own board commitment, taken over the addresses that have a win and a frozen board, in raw-address
+    /// order. The aggregate is stored first-write-wins and then read back, so a second close — or a crash
+    /// between the write and the anchor — cannot change what the day anchors to.
+    async fn grid_day_commitment(&self, date: &str) -> Result<(u8, [u8; 32]), GamesError> {
+        let (_, _, version) = self.grid_day_inputs(date).await?;
+        if version < 2 {
+            let commitment = self
+                .store
+                .day_row(date, GAME_GRID)?
+                .and_then(|row| row.commitment)
+                .and_then(|value| value.try_into().ok())
+                .ok_or_else(|| {
+                    GamesError::Internal("a v1 grid day has no stored commitment".into())
+                })?;
+            return Ok((1, commitment));
+        }
+
+        // Only a player whose answer was accepted has a board the day is about. A board that was served and
+        // never won anything is not part of the set — it describes a game nobody finished.
+        let winners: BTreeSet<[u8; 32]> = self
+            .store
+            .wins_for_day(GAME_GRID, date)?
+            .iter()
+            .filter_map(|win| roots::address_bytes(&win.address))
+            .collect();
+        let boards: Vec<([u8; 32], [u8; 32])> = self
+            .store
+            .grid_boards_for_day(date)?
+            .iter()
+            .filter_map(|board| {
+                roots::address_bytes(&board.address).map(|address| (address, board.commitment))
+            })
+            .filter(|(address, _)| winners.contains(address))
+            .collect();
+        self.store
+            .set_day_aggregate(date, &ultragrid::set_aggregate(&boards), self.now())?;
+        let stored = self
+            .store
+            .day_row(date, GAME_GRID)?
+            .and_then(|row| row.aggregate)
+            .and_then(|value| value.try_into().ok())
+            .ok_or_else(|| GamesError::Internal("the grid aggregate was not stored".into()))?;
+        Ok((2, stored))
+    }
+
     fn results_roots(
         &self,
         game: &str,
         date: &str,
-        commitment: Option<&[u8; 32]>,
+        grid: Option<(u8, &[u8; 32])>,
     ) -> Result<([u8; 32], [u8; 32]), GamesError> {
         let wins = self.store.wins_for_day(game, date)?;
         let malformed =
@@ -2697,13 +2857,15 @@ impl GamesService {
                     });
                 }
                 let results_root = roots::grid_results_root(results);
-                let commitment = commitment.ok_or_else(|| {
+                let (version, value) = grid.ok_or_else(|| {
                     GamesError::Internal("a grid day needs its commitment".into())
                 })?;
-                Ok((
-                    results_root,
-                    roots::grid_day_root(date, commitment, &results_root),
-                ))
+                let day_root = if version >= 2 {
+                    roots::grid_day_root_v2(date, value, &results_root)
+                } else {
+                    roots::grid_day_root(date, value, &results_root)
+                };
+                Ok((results_root, day_root))
             }
             GAME_CHESS => {
                 let mut results = Vec::with_capacity(wins.len());
@@ -2750,13 +2912,13 @@ impl GamesService {
         let row = match existing {
             Some(row) if row.day_root.is_some() => row,
             _ => {
-                let commitment = if game == GAME_GRID {
-                    Some(self.grid_day(date).await?.commitment)
+                let grid = if game == GAME_GRID {
+                    Some(self.grid_day_commitment(date).await?)
                 } else {
                     None
                 };
                 let (results_root, day_root) =
-                    self.results_roots(game, date, commitment.as_ref())?;
+                    self.results_roots(game, date, grid.as_ref().map(|(v, c)| (*v, c)))?;
                 self.store
                     .close_day(date, game, &results_root, &day_root, now)?
             }

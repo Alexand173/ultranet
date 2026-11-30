@@ -560,9 +560,15 @@ async fn status(service: web::Data<GamesService>, request: HttpRequest) -> HttpR
 #[derive(Deserialize)]
 struct DayQuery {
     date: Option<String>,
+    /// The player whose board is asked for. It may be omitted only when a session already names one.
+    address: Option<String>,
 }
 
-async fn grid_day(service: web::Data<GamesService>, query: web::Query<DayQuery>) -> HttpResponse {
+async fn grid_day(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    query: web::Query<DayQuery>,
+) -> HttpResponse {
     let today = service.today();
     let date = query.date.clone().unwrap_or_else(|| today.clone());
     // Only today and yesterday: every other date would make the service read the ledger and write a
@@ -573,10 +579,18 @@ async fn grid_day(service: web::Data<GamesService>, query: web::Query<DayQuery>)
             "puzzles are published for today and yesterday only".into(),
         ));
     }
-    respond(service.grid_day(&date).await.map(|day| {
+    // A board belongs to an address, so the route has to know which one. The session wins; the query may
+    // only agree with it. See `GamesService::day_player` for the whole rule, which is the submission
+    // route's own.
+    let player = match service.day_player(session_token(&request).as_deref(), query.address.as_deref()) {
+        Ok(player) => player,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.grid_day(&date, &player).await.map(|day| {
         let closes_at = date_start(&date).map(|start| start + 86_400);
         json!({
             "date": day.date,
+            "player": hex::encode(day.player),
             "server_date": today,
             "chain_id": service.policy().grid.chain_id,
             "previous_anchor": day.prev_anchor_sequence.map(|sequence| json!({

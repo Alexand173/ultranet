@@ -23,8 +23,9 @@ use thiserror::Error;
 /// vectors; 12 adds checkpoints and their exact evidence membership; 13 adds the bytes each test vector
 /// names, so an approval can execute it instead of trusting a hash it cannot run; 14 adds the signed
 /// game events a resignation or an agreed draw is proved by; 15 adds the match registrations those events
-/// are bound to.
-pub(crate) const SCHEMA_VERSION: i64 = 15;
+/// are bound to; 16 adds the per-player Grid boards a v2 day is played on, and the version and aggregate
+/// columns that let a day say which derivation it was opened under.
+pub(crate) const SCHEMA_VERSION: i64 = 16;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -69,6 +70,14 @@ pub(super) fn to_i64(value: u64) -> Result<i64, StoreError> {
 
 pub(super) fn to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::NumericRange)
+}
+
+/// A 32-byte blob out of the database, or a named error when the row is damaged. A seed or a commitment
+/// that is not 32 bytes is a corrupt row, never something to round or pad.
+fn blob32(value: Vec<u8>, what: &str) -> Result<[u8; 32], StoreError> {
+    value
+        .try_into()
+        .map_err(|_| StoreError::Malformed(format!("a stored {what} is not 32 bytes")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +252,23 @@ pub struct DayRow {
     pub attempts: u32,
     pub last_error: Option<String>,
     pub updated_at: u64,
+    /// Which derivation this day was opened under: 1 is the shared board (`seed`, `commitment`), 2 is one
+    /// board per player (`grid_boards`, `aggregate`). A day already anchored is never recomputed, so this
+    /// value, not the build, decides how a day closes.
+    pub root_version: u8,
+    /// The v2 aggregate: every accepted player's board commitment, sorted by raw address. `None` until the
+    /// day closes, and `days.commitment` stays `None` for a v2 day because there is no single board.
+    pub aggregate: Option<Vec<u8>>,
+}
+
+/// One player's board for one day, as it was first derived. Frozen: a player's puzzles must not change
+/// while they are playing them, whatever the ledger or a later build would derive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridBoardRow {
+    pub day: String,
+    pub address: String,
+    pub seed: [u8; 32],
+    pub commitment: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -924,7 +950,7 @@ impl GamesStore {
         connection
             .query_row(
                 "SELECT day, game, prev_root, prev_anchor_seq, seed, commitment, results_root, day_root,
-                        state, anchor_tx, attempts, last_error, updated_at
+                        state, anchor_tx, attempts, last_error, updated_at, root_version, aggregate
                  FROM days WHERE day = ?1 AND game = ?2",
                 params![day, game],
                 |row| {
@@ -942,6 +968,8 @@ impl GamesStore {
                         row.get::<_, i64>(10)?,
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, i64>(12)?,
+                        row.get::<_, i64>(13)?,
+                        row.get::<_, Option<Vec<u8>>>(14)?,
                     ))
                 },
             )
@@ -961,6 +989,8 @@ impl GamesStore {
                     attempts: u32::try_from(r.10).map_err(|_| StoreError::NumericRange)?,
                     last_error: r.11,
                     updated_at: to_u64(r.12)?,
+                    root_version: u8::try_from(r.13).map_err(|_| StoreError::NumericRange)?,
+                    aggregate: r.14,
                 })
             })
             .transpose()
@@ -989,6 +1019,127 @@ impl GamesStore {
                 commitment.as_slice(),
                 to_i64(now)?
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Open a v2 day. It records the inputs the boards are derived from and nothing about any one board,
+    /// because a v2 day has as many boards as it has players. `seed` and `commitment` stay NULL.
+    pub fn put_grid_day_v2(
+        &self,
+        day: &str,
+        prev_root: &[u8; 32],
+        prev_anchor_sequence: Option<u64>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT OR IGNORE INTO days (day, game, prev_root, prev_anchor_seq, root_version, state, attempts, updated_at)
+             VALUES (?1, 'grid', ?2, ?3, 2, 'open', 0, ?4)",
+            params![
+                day,
+                prev_root.as_slice(),
+                prev_anchor_sequence.map(to_i64).transpose()?,
+                to_i64(now)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Freeze one player's board for a day. Never overwritten: once a player has been served a board they
+    /// must keep it for the rest of the day, whatever a later derivation or a concurrent call would say.
+    pub fn put_grid_board(
+        &self,
+        day: &str,
+        address: &str,
+        seed: &[u8; 32],
+        commitment: &[u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT OR IGNORE INTO grid_boards (day, address, seed, commitment, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                day,
+                address,
+                seed.as_slice(),
+                commitment.as_slice(),
+                to_i64(now)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn grid_board(&self, day: &str, address: &str) -> Result<Option<GridBoardRow>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT day, address, seed, commitment FROM grid_boards WHERE day = ?1 AND address = ?2",
+                params![day, address],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(day, address, seed, commitment)| {
+                Ok(GridBoardRow {
+                    day,
+                    address,
+                    seed: blob32(seed, "board seed")?,
+                    commitment: blob32(commitment, "board commitment")?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Every frozen board for a day, ordered by address so a caller that does not sort still gets a
+    /// canonical list. The aggregate sorts by raw bytes itself, so this order is a convenience only.
+    pub fn grid_boards_for_day(&self, day: &str) -> Result<Vec<GridBoardRow>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT day, address, seed, commitment FROM grid_boards WHERE day = ?1 ORDER BY address",
+        )?;
+        let rows = statement.query_map(params![day], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut boards = Vec::new();
+        for row in rows {
+            let (day, address, seed, commitment) = row?;
+            boards.push(GridBoardRow {
+                day,
+                address,
+                seed: blob32(seed, "board seed")?,
+                commitment: blob32(commitment, "board commitment")?,
+            });
+        }
+        Ok(boards)
+    }
+
+    /// The aggregate a v2 day anchors, written once. A second close must not be able to change what a day
+    /// commits to, so this is a no-op once a value exists; the caller reads the stored value back and
+    /// anchors that.
+    pub fn set_day_aggregate(
+        &self,
+        day: &str,
+        aggregate: &[u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE days SET aggregate = ?2, updated_at = ?3
+             WHERE day = ?1 AND game = 'grid' AND aggregate IS NULL",
+            params![day, aggregate.as_slice(), to_i64(now)?],
         )?;
         Ok(())
     }
@@ -1460,7 +1611,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 14] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 15] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1475,6 +1626,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (13, upgrade_to_verifier_vector_bytes),
         (14, upgrade_to_signed_events),
         (15, upgrade_to_match_registration),
+        (16, upgrade_to_grid_boards),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1716,6 +1868,69 @@ const MATCHES_SCHEMA: &str = "
 
 fn upgrade_to_match_registration(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, MATCHES_SCHEMA, 15)
+}
+
+/// Schema 15 to 16: one Grid board per address, and the day columns that name the derivation.
+///
+/// v2 derives a board for a wallet, so a day no longer has one seed and one commitment. The day row keeps
+/// `prev_root` (its inputs) and gains `root_version`, which records how the day was opened, and
+/// `aggregate`, the commitment every accepted player's board folds into. Each player's frozen board lives
+/// in `grid_boards`, written once, first come.
+///
+/// **No historical row is rewritten.** `days.seed` and `days.commitment` are already nullable, so a v2 day
+/// simply leaves them NULL; `root_version` defaults to 1, so every day that exists at the moment of the
+/// upgrade keeps its own seed, its own commitment and its own v1 root, byte for byte, and closes under the
+/// rules it was opened under.
+const GRID_BOARDS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS grid_boards (
+        day TEXT NOT NULL,
+        address TEXT NOT NULL,
+        seed BLOB NOT NULL CHECK (length(seed) = 32),
+        commitment BLOB NOT NULL CHECK (length(commitment) = 32),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (day, address)
+    );
+    CREATE INDEX IF NOT EXISTS grid_boards_by_day ON grid_boards (day);
+";
+
+fn upgrade_to_grid_boards(connection: &Connection) -> Result<(), StoreError> {
+    // The two column additions are separate from the batch above because `ALTER TABLE … ADD COLUMN` is the
+    // one DDL SQLite cannot repeat: a rolled-back version marker would make the second run fail with
+    // "duplicate column name" and the database would never open again. Every other step here is re-runnable
+    // by construction; these two are made so by looking first.
+    upgrade_step_with(connection, 16, |connection| {
+        connection.execute_batch(GRID_BOARDS_SCHEMA)?;
+        add_column_if_missing(connection, "days", "root_version", "INTEGER NOT NULL DEFAULT 1")?;
+        add_column_if_missing(connection, "days", "aggregate", "BLOB")?;
+        Ok(())
+    })
+}
+
+/// Add a column only when the table does not already have it, so a step can run twice.
+fn add_column_if_missing(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let present = {
+        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+        let mut present = false;
+        for name in names {
+            if name? == column {
+                present = true;
+                break;
+            }
+        }
+        present
+    };
+    if !present {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
 }
 
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {

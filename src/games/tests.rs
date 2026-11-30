@@ -14,7 +14,7 @@ use super::{
     registry::RegistryCaps,
     service::{
         date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
-        ServiceConfig, TurnInput,
+        GridDay, ServiceConfig, TurnInput,
     },
     store::{GamesStore, PayoutState},
 };
@@ -558,8 +558,20 @@ impl Harness {
         self.clock.store(start + 3_600, Ordering::SeqCst);
     }
 
+    /// One address's board for a day. Every fixture names whose board it means: a v2 board is derived for
+    /// an address, so `grid_day(date)` alone no longer identifies one.
+    async fn board(&self, address: &str, date: &str) -> GridDay {
+        let player = roots::address_bytes(address).expect("a fixture address");
+        self.service
+            .grid_day(date, &player)
+            .await
+            .expect("a board for the day")
+    }
+
     async fn grid_answer(&self, address: &str, level: u8) -> GridAnswerRequest {
-        let day = self.service.grid_day(&self.service.today()).await.unwrap();
+        // The answer is worked out on **this address's** board, which is what makes it a legitimate answer
+        // for this address and, by construction, not one for anybody else.
+        let day = self.board(address, &self.service.today()).await;
         let reference = ultragrid::generate(&day.seed, level).reference;
         GridAnswerRequest {
             address: address.to_string(),
@@ -621,8 +633,8 @@ async fn a_solved_grid_level_is_verified_recorded_and_rewarded() {
     let grid = response.grid.unwrap();
     assert!(grid.connected && grid.moves <= grid.limit);
 
-    // The stored receipt names the exact puzzle the engine builds for that day.
-    let day = h.service.grid_day(DAY).await.unwrap();
+    // The stored receipt names the exact puzzle the engine builds for that address's board.
+    let day = h.board(A, DAY).await;
     let wins = h.service.store().wins_for_day("grid", DAY).unwrap();
     assert_eq!(wins.len(), 1);
     assert!(wins[0].detail.contains(&hex::encode(day.puzzles[0].id())));
@@ -736,12 +748,18 @@ async fn the_days_puzzles_are_bound_to_the_ledgers_last_anchor_before_midnight()
     h.chain.add_anchor(1, 1, [0x11; 32], midnight - 7_200);
     h.chain.add_anchor(1, 2, [0x22; 32], midnight - 60); // the latest before the day began
     h.chain.add_anchor(1, 3, [0x33; 32], midnight + 600); // after midnight: must not seed today
-    let day = h.service.grid_day(DAY).await.unwrap();
+    let day = h.board(A, DAY).await;
     assert_eq!(day.prev_anchor_sequence, Some(2));
     assert_eq!(day.prev_root, [0x22; 32]);
     assert_eq!(
         day.seed,
-        ultragrid::daily_seed(1, DAY, &[0x22; 32]).unwrap()
+        ultragrid::daily_seed_v2(
+            1,
+            DAY,
+            &[0x22; 32],
+            &roots::address_bytes(A).expect("a fixture address")
+        )
+        .unwrap()
     );
     assert_eq!(
         day.commitment,
@@ -752,7 +770,7 @@ async fn the_days_puzzles_are_bound_to_the_ledgers_last_anchor_before_midnight()
 #[tokio::test]
 async fn a_day_with_no_earlier_anchor_uses_the_zero_root() {
     let h = harness(Options::default());
-    let day = h.service.grid_day(DAY).await.unwrap();
+    let day = h.board(A, DAY).await;
     assert_eq!(day.prev_anchor_sequence, None);
     assert_eq!(day.prev_root, [0u8; 32]);
 }
@@ -762,10 +780,10 @@ async fn once_a_day_is_published_a_later_anchor_cannot_change_its_puzzles() {
     let h = harness(Options::default());
     let midnight = date_start(DAY).unwrap();
     h.chain.add_anchor(1, 1, [0x11; 32], midnight - 60);
-    let before = h.service.grid_day(DAY).await.unwrap();
+    let before = h.board(A, DAY).await;
     // A different anchor appears that would now be "latest before midnight" if it could be backdated.
     h.chain.add_anchor(1, 2, [0x99; 32], midnight - 30);
-    let after = h.service.grid_day(DAY).await.unwrap();
+    let after = h.board(A, DAY).await;
     assert_eq!(before.seed, after.seed);
     assert_eq!(
         h.service
@@ -1398,7 +1416,6 @@ async fn expected_grid_root(
     date: &str,
     wins: &[(&str, u8, u16, [u8; 32])],
 ) -> [u8; 32] {
-    let day = h.service.grid_day(date).await.unwrap();
     let results = roots::grid_results_root(
         wins.iter()
             .map(|(address, level, moves, puzzle_id)| roots::GridResult {
@@ -1409,14 +1426,23 @@ async fn expected_grid_root(
             })
             .collect(),
     );
-    roots::grid_day_root(date, &day.commitment, &results)
+    // The v2 root commits to the **set** of accepted players' boards, sorted by raw address, so one
+    // player with three wins contributes one board. A BTreeSet is how the service dedupes, reproduced
+    // here from the rules rather than from the service.
+    let mut boards = std::collections::BTreeSet::new();
+    for (address, _, _, _) in wins {
+        let player = roots::address_bytes(address).unwrap();
+        boards.insert((player, h.board(address, date).await.commitment));
+    }
+    let aggregate = ultragrid::set_aggregate(&boards.into_iter().collect::<Vec<_>>());
+    roots::grid_day_root_v2(date, &aggregate, &results)
 }
 
 #[tokio::test]
 async fn the_daily_run_closes_yesterday_and_anchors_the_recomputable_root_exactly_once() {
     let h = harness(Options::default());
     let response = h.solve(A, 0).await;
-    let day = h.service.grid_day(DAY).await.unwrap();
+    let day = h.board(A, DAY).await;
     let moves = response.grid.unwrap().moves as u16;
     let expected = expected_grid_root(&h, DAY, &[(A, 0, moves, day.puzzles[0].id())]).await;
 
@@ -2465,6 +2491,45 @@ mod http {
         let midnight = date_start(DAY).unwrap();
         h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
         let app = app!(h);
+        // A board belongs to an address, so the route is asked for one. Without it there is no board to
+        // return, and that is a 400 rather than somebody's board at random.
+        let (status, body) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={A}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["date"], DAY);
+        assert_eq!(body["player"], A, "the answer names whose board it is");
+        assert_eq!(body["previous_anchor"]["sequence"], 4);
+        assert_eq!(body["previous_anchor"]["root"], "44".repeat(32));
+        let player = roots::address_bytes(A).unwrap();
+        let seed = ultragrid::daily_seed_v2(1, DAY, &[0x44; 32], &player).unwrap();
+        assert_eq!(body["seed"], hex::encode(seed));
+        assert_eq!(
+            body["commitment"],
+            hex::encode(ultragrid::set_commitment(&ultragrid::daily_set(&seed)))
+        );
+        assert_eq!(body["closes_at"], midnight + 86_400);
+        // The same day for another address is a different board: that is the whole point of the route.
+        let (status, other) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={B}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_ne!(other["seed"], body["seed"], "B's board is not A's");
+        // No address and no session: nothing to answer for.
         let (status, body) = json_of(
             call_service(
                 &app,
@@ -2473,23 +2538,17 @@ mod http {
             .await,
         )
         .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["date"], DAY);
-        assert_eq!(body["previous_anchor"]["sequence"], 4);
-        assert_eq!(body["previous_anchor"]["root"], "44".repeat(32));
-        let seed = ultragrid::daily_seed(1, DAY, &[0x44; 32]).unwrap();
-        assert_eq!(body["seed"], hex::encode(seed));
         assert_eq!(
-            body["commitment"],
-            hex::encode(ultragrid::set_commitment(&ultragrid::daily_set(&seed)))
+            (status.as_u16(), body["code"].as_str()),
+            (400, Some("invalid_request")),
+            "a day route with no address cannot say whose board it means"
         );
-        assert_eq!(body["closes_at"], midnight + 86_400);
         // Yesterday is published too; anything else is refused, and writes nothing.
         let (status, _) = json_of(
             call_service(
                 &app,
                 TestRequest::get()
-                    .uri("/api/games/grid/day?date=2026-11-15")
+                    .uri(&format!("/api/games/grid/day?date=2026-11-15&address={A}"))
                     .to_request(),
             )
             .await,
@@ -5741,14 +5800,22 @@ mod closed_day {
         assert_eq!((view.day.as_str(), view.game.as_str(), view.chain_id), (DAY, "grid", 1));
         assert_eq!(view.day_root, stored.day_root.as_ref().map(hex::encode));
         assert_eq!(view.results_root, stored.results_root.as_ref().map(hex::encode));
-        assert_eq!(view.commitment, stored.commitment.as_ref().map(hex::encode));
+        // A v2 day commits to the aggregate of its players' boards, not to one board's commitment, and the
+        // view says which derivation it is on so an owner knows which formula to check.
+        assert_eq!(stored.root_version, 2);
+        assert_eq!(view.root_version, 2);
+        assert!(
+            stored.commitment.is_none(),
+            "a v2 day stores no day-level board commitment"
+        );
+        assert_eq!(view.commitment, stored.aggregate.as_ref().map(hex::encode));
         assert_ne!(view.state, "open");
         // The root really is the documented function of the persisted parts, not a stored guess.
-        let commitment: [u8; 32] = stored.commitment.clone().unwrap().try_into().unwrap();
+        let aggregate: [u8; 32] = stored.aggregate.clone().unwrap().try_into().unwrap();
         let results_root: [u8; 32] = stored.results_root.clone().unwrap().try_into().unwrap();
         assert_eq!(
             view.day_root.as_deref(),
-            Some(hex::encode(roots::grid_day_root(DAY, &commitment, &results_root)).as_str())
+            Some(hex::encode(roots::grid_day_root_v2(DAY, &aggregate, &results_root)).as_str())
         );
         // Previous root and sequence are the anchor that was on the ledger before the day began.
         assert_eq!(view.prev_root.as_deref(), Some("44".repeat(32).as_str()));
@@ -5770,12 +5837,18 @@ mod closed_day {
     async fn an_open_day_is_open_and_carries_no_root() {
         let h = harness(Options::default());
         // Reading today's puzzles is what opens the day.
-        h.service.grid_day(&h.service.today()).await.unwrap();
+        h.board(A, &h.service.today()).await;
         let view = h.service.day_view("grid", DAY).unwrap();
         assert_eq!(view.state, "open");
         assert_eq!((view.day_root, view.results_root), (None, None));
         assert!(!view.anchor_failed);
-        assert!(view.commitment.is_some(), "the published puzzle commitment is persisted from the start");
+        // A v2 day has no single board, so it has no day-level commitment until it closes: what it commits
+        // to then is the aggregate of the players' own boards, and the row says which derivation it is on.
+        assert_eq!(view.root_version, 2);
+        assert!(
+            view.commitment.is_none(),
+            "a v2 day commits to nothing until its aggregate is fixed at the close"
+        );
     }
 
     #[tokio::test]
@@ -5938,7 +6011,10 @@ mod closed_day_http {
         let stored = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
         assert_eq!(body["day_root"], hex::encode(stored.day_root.unwrap()));
         assert_eq!(body["results_root"], hex::encode(stored.results_root.unwrap()));
-        assert_eq!(body["commitment"], hex::encode(stored.commitment.unwrap()));
+        // The day's commitment is the v2 aggregate: there is no single board for it to name.
+        assert_eq!(stored.root_version, 2);
+        assert_eq!(body["commitment"], hex::encode(stored.aggregate.unwrap()));
+        assert_eq!(body["root_version"], 2);
         // Nothing beyond the day itself: no seed, no error text, no operator data.
         let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -5946,7 +6022,7 @@ mod closed_day_http {
             keys,
             [
                 "anchor_failed", "anchor_tx", "chain_id", "commitment", "day", "day_root", "game",
-                "prev_anchor_seq", "prev_root", "results_root", "state", "success"
+                "prev_anchor_seq", "prev_root", "results_root", "root_version", "state", "success"
             ]
         );
     }
@@ -5966,7 +6042,7 @@ mod closed_day_http {
     #[actix_web::test]
     async fn an_open_day_is_reported_open_over_http() {
         let h = harness(Options::default());
-        h.service.grid_day(&h.service.today()).await.unwrap();
+        h.board(A, &h.service.today()).await;
         let (status, body, _) = get(&h, &format!("/api/games/days/grid/{DAY}")).await;
         assert_eq!(status, 200);
         assert_eq!(body["state"], "open");
@@ -12240,37 +12316,66 @@ async fn a_settled_match_refuses_a_second_result() {
     assert_eq!(row.outcome.as_deref(), Some("white_wins"), "the settled result is the one event");
 }
 
-// --- UltraGrid: the public-answer weakness, demonstrated -----------------------------------------
+// --- UltraGrid: the public-answer weakness, closed -----------------------------------------------
 //
-// This test is a defect, written down where it can be run. The day's puzzle is derived from the chain, the
-// date and the previous anchor root — all public — so every player plays the same ten boards, and a route
-// that wins for one address wins for every address that copies it. The service cannot tell the copy from the
-// original, because there is nothing in the submission that differs between them.
+// Until Grid payload v2 the day's puzzle was derived from the chain, the date and the previous anchor root —
+// all public — so every player played the same ten boards, and a route that won for one address won for
+// every address that copied it. The service could not tell the copy from the original, because nothing in
+// the submission differed between them. This test ran that attack and it succeeded.
 //
-// It is deliberately **not** `#[ignore]`d: a known defect that CI hides is a defect nobody fixes. When the
-// fix lands (per-player puzzle derivation, Grid payload v2), this test must be rewritten to expect the second
-// submission to *fail*, and that rewrite is the evidence the weakness is closed.
+// It now runs the same attack through the same path and requires it to fail, while both players' *own*
+// answers are still accepted and paid. That second half is what stops a blanket refusal from passing: a
+// verifier that simply rejected everything would fail at step 4 and again at step 8.
 
 #[tokio::test]
-async fn an_answer_published_for_one_address_is_accepted_for_another() {
+async fn an_answer_published_for_one_address_is_refused_for_another() {
     let h = harness(Options::default());
-    // One player solves level 0, and their turn list is, in effect, published: it is what any client that
-    // solved the same puzzle would send.
+
+    // 1–2. Two distinct players, one day, two different boards.
+    let board_a = h.board(A, DAY).await;
+    let board_b = h.board(B, DAY).await;
+    assert_ne!(
+        board_a.commitment, board_b.commitment,
+        "two addresses must not share a board commitment"
+    );
+    // 3. The ten puzzles are not merely committed differently, they *are* different.
+    assert_ne!(
+        board_a.puzzles[0].id(),
+        board_b.puzzles[0].id(),
+        "the tested level must be a different puzzle for each address"
+    );
+
+    // A solves level 0. Their turn list is, in effect, published: it is what any client that solved that
+    // board would send.
     let request = h.grid_answer(A, 0).await;
     let turns: Vec<TurnInput> = request
         .answer
         .iter()
-        .map(|turn| TurnInput { cell: turn.cell, turns: turn.turns })
+        .map(|turn| TurnInput {
+            cell: turn.cell,
+            turns: turn.turns,
+        })
         .collect();
+
+    // 4–5. A's own answer is accepted, and the win is persisted.
     let original = h
         .service
         .submit_grid_answer(request, None)
         .await
-        .expect("the first player's answer is a win");
-    assert!(original.win, "the route solves the puzzle");
+        .expect("the first player's own answer is a win");
+    assert!(original.win, "A's answer solves A's board");
+    assert!(
+        !original.duplicate,
+        "the first submission is not a duplicate"
+    );
+    let after_a = h.service.store().wins_for_day("grid", DAY).unwrap();
+    assert_eq!(after_a.len(), 1, "A's win is a persisted receipt");
+    assert_eq!(after_a[0].address, A);
 
-    // A second wallet sends the same turns. Nothing about the submission identifies who worked them out, and
-    // the board is identical, so it is a win again.
+    // 8's baseline: B's balance as it stands, before the copy is attempted. Not assumed to be zero.
+    let balance_before = h.service.store().wallet(B, DAY).unwrap().available;
+
+    // 6–7. The exact same bytes, sent as B, are refused — with a reason, not merely "no".
     let copied = h
         .service
         .submit_grid_answer(
@@ -12278,26 +12383,72 @@ async fn an_answer_published_for_one_address_is_accepted_for_another() {
                 address: B.to_string(),
                 date: h.service.today(),
                 level: 0,
+                answer: turns.clone(),
+            },
+            None,
+        )
+        .await;
+    match copied {
+        Err(GamesError::AnswerRefused(reason)) => {
+            assert!(!reason.is_empty(), "a refusal must say why");
+        }
+        other => panic!("the copied answer must be refused with a reason, got {other:?}"),
+    }
+
+    // 8. And it paid nothing: no receipt, no credit.
+    let balance_after = h.service.store().wallet(B, DAY).unwrap().available;
+    assert_eq!(
+        balance_before, balance_after,
+        "a refused copy must leave the copier's balance exactly where it was"
+    );
+    assert_eq!(
+        h.service.store().wins_for_day("grid", DAY).unwrap().len(),
+        1,
+        "a refused copy must record no win"
+    );
+
+    // 9. B's own answer, on B's own board, is a win. A blanket refusal cannot pass this.
+    let own = h.grid_answer(B, 0).await;
+    let b_own = h
+        .service
+        .submit_grid_answer(own, None)
+        .await
+        .expect("B's own answer is a win on B's own board");
+    assert!(b_own.win, "B can still play their own board");
+    assert_eq!(b_own.outcome, Some("rewarded"), "and is paid for it");
+
+    // 10. A resubmitting the same answer is a duplicate, not a second win. The response echoes the receipt
+    // that already exists — that is the established contract — so the proof that nothing was paid again is
+    // the balance, which must not move.
+    let balance_before_replay = h.service.store().wallet(A, DAY).unwrap().available;
+    let again = h
+        .service
+        .submit_grid_answer(
+            GridAnswerRequest {
+                address: A.to_string(),
+                date: h.service.today(),
+                level: 0,
                 answer: turns,
             },
             None,
         )
         .await
-        .expect("the copied answer is accepted");
-    assert!(
-        copied.win,
-        "the same turns from a different wallet are still a win: the puzzle does not depend on the player"
-    );
-    // And it paid: the copy is not merely accepted, it is rewarded.
+        .expect("a duplicate is answered, not an error");
+    assert!(again.duplicate, "A's second submission is a duplicate");
     assert_eq!(
-        copied.outcome,
-        Some("rewarded"),
-        "the copied answer is paid exactly like the original"
+        h.service.store().wallet(A, DAY).unwrap().available,
+        balance_before_replay,
+        "a duplicate repays nothing: the balance is unchanged"
     );
+
     let wins = h.service.store().wins_for_day("grid", DAY).unwrap();
-    assert_eq!(wins.len(), 2, "two receipts, one puzzle, one route");
+    assert_eq!(
+        wins.len(),
+        2,
+        "exactly two receipts: A's own win and B's own win, one board each"
+    );
     assert!(
         wins.iter().all(|win| win.reward_units > 0),
-        "both were rewarded"
+        "both legitimate wins were rewarded"
     );
 }
