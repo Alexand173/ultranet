@@ -71,13 +71,53 @@ internal class ChessPosition internal constructor(
         piece != ' ' && (piece.isUpperCase() == (side == Side.White))
     }
 
+    /**
+     * The position as a six-field FEN, so a game that did not start from the standard position can still be
+     * described to the referee (`result/v1` carries a FEN for exactly this).
+     *
+     * Ranks are written eighth-first, which is the array's own order, so the board is never re-sorted here.
+     */
+    fun fen(): String {
+        val board = (0 until 8).joinToString("/") { rank ->
+            val row = StringBuilder()
+            var empty = 0
+            for (file in 0 until 8) {
+                val piece = squares[square(file, rank)]
+                if (piece == ' ') {
+                    empty++
+                } else {
+                    if (empty > 0) {
+                        row.append(empty)
+                        empty = 0
+                    }
+                    row.append(piece)
+                }
+            }
+            if (empty > 0) row.append(empty)
+            row.toString()
+        }
+        val rights = buildString {
+            if (castling and WHITE_KINGSIDE != 0) append('K')
+            if (castling and WHITE_QUEENSIDE != 0) append('Q')
+            if (castling and BLACK_KINGSIDE != 0) append('k')
+            if (castling and BLACK_QUEENSIDE != 0) append('q')
+        }.ifEmpty { "-" }
+        val target = enPassant?.let { passable ->
+            // The array counts ranks from the top; algebraic notation counts them from White's side.
+            val file = 'a' + fileOf(passable)
+            val rank = 8 - rankOf(passable)
+            "$file$rank"
+        } ?: "-"
+        return "$board ${if (sideToMove == Side.White) "w" else "b"} $rights $target $halfmoveClock $fullmoveNumber"
+    }
+
     companion object {
         const val WHITE_KINGSIDE = 1
         const val WHITE_QUEENSIDE = 2
         const val BLACK_KINGSIDE = 4
         const val BLACK_QUEENSIDE = 8
 
-        private const val STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        internal const val STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
         internal fun square(file: Int, rank: Int): Int = rank * 8 + file
 

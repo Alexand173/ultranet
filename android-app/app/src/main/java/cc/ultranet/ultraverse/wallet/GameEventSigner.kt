@@ -19,6 +19,7 @@ internal object GameEventSigner {
 
     const val DOMAIN = "UltraNet/game-event/v1"
     const val STATE_DOMAIN = "UltraNet/game-state/v1"
+    const val MATCH_DOMAIN = "UltraNet/game-match/v1"
 
     const val RESIGN = "resign"
     const val DRAW_AGREED = "draw_agreed"
@@ -98,6 +99,69 @@ internal object GameEventSigner {
         out.write(u64(timestamp))
         return out.toByteArray()
     }
+
+    /**
+     * The bytes a player signs to declare a match: the counterpart of `src/games/matches.rs`.
+     *
+     * ```text
+     * "UltraNet/game-match/v1"
+     *   || u32le(len) || gameId
+     *   || u32le(chainId)
+     *   || u32le(len) || matchId
+     *   || u32le(len) || white
+     *   || u32le(len) || black
+     *   || u32le(len) || nonce
+     *   || u64le(timestamp)
+     * ```
+     *
+     * Both players sign this same shape — each with their own nonce and timestamp — and a match between two
+     * wallets is only open once both have. Against a computer, one side is [NO_WALLET] and one signature is
+     * enough, because nothing can sign for an address no key hashes to.
+     */
+    fun matchPreimage(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray {
+        require(GAME_ID.matches(gameId)) { "The game id must be 32 lowercase hexadecimal characters." }
+        require(chainId > 0) { "The chain id must be positive." }
+        require(MATCH.matches(matchId)) { "The match id must be 16 to 64 of a-z, 0-9, - and _." }
+        require(ADDRESS.matches(white) && ADDRESS.matches(black)) {
+            "Both player addresses must be 64 lowercase hexadecimal characters."
+        }
+        require(white != black) { "The two players must be different addresses." }
+        require(NONCE.matches(nonce)) { "The nonce must be 16 to 64 lowercase hexadecimal characters." }
+        require(timestamp >= 0) { "The timestamp must not be negative." }
+
+        val out = ByteArrayOutputStream(256)
+        out.write(MATCH_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(gameId.length))
+        out.write(gameId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(chainId))
+        out.write(u32(matchId.length))
+        out.write(matchId.toByteArray(StandardCharsets.UTF_8))
+        for (part in listOf(white, black, nonce)) {
+            out.write(u32(part.length))
+            out.write(part.toByteArray(StandardCharsets.UTF_8))
+        }
+        out.write(u64(timestamp))
+        return out.toByteArray()
+    }
+
+    /** The digest a player signs to declare a match. */
+    fun matchDigest(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray = NativeDilithium.sha3_256(matchPreimage(gameId, chainId, matchId, white, black, nonce, timestamp))
 
     /** The bytes the commitment is taken over: the exact payload the referee will replay. */
     fun stateCommitmentPreimage(gameId: String, chainId: Int, matchId: String, payload: ByteArray): ByteArray {

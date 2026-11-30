@@ -58,6 +58,7 @@ import cc.ultranet.ultraverse.ui.chess.ChessScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
 import cc.ultranet.ultraverse.ui.games.GameCatalog
+import cc.ultranet.ultraverse.ui.games.resignChessGame
 import cc.ultranet.ultraverse.ui.games.submitChessReward
 import cc.ultranet.ultraverse.ui.games.GamesScreen
 import cc.ultranet.ultraverse.ui.grid.GridScreen
@@ -411,6 +412,9 @@ internal fun UltraVerseApp(
                         chessRewardNote = submitChessReward(gamesApi, controller.state.storedWallet?.address, win).text
                     }
                 },
+                // The screen asks; this layer signs and submits; the service decides. Nothing here marks a
+                // game as resigned — only a verified answer from the service does that, inside the screen.
+                onResign = { snapshot -> resignChessGame(controller, gamesApi, snapshot) },
             )
 
             HomeSection.Grid -> GridScreen(

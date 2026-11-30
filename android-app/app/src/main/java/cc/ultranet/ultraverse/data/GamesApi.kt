@@ -122,6 +122,39 @@ internal class UltraNetGamesApi(
      * there is no address field to trust. The answer says what the service decided, and nothing is shown
      * to the player as authenticated until this returns an outcome.
      */
+    /**
+     * Declare a match, or accept one that is waiting for this player.
+     *
+     * A match is a signed statement by its players, not a session: the service derives the signer from the
+     * key, checks that the signer is one of the two players, and refuses a declaration naming two other
+     * wallets. Against the computer, `black` is the zero address and one signature is enough — there is no
+     * second party whose consent could be forged.
+     */
+    suspend fun registerMatch(
+        action: String,
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+        publicKeyHex: String,
+        signatureHex: String,
+    ): GamesResult<MatchReport> {
+        val body = JSONObject()
+            .put("action", action)
+            .put("game_id", gameId)
+            .put("chain_id", chainId)
+            .put("match_id", matchId)
+            .put("white", white)
+            .put("black", black)
+            .put("nonce", nonce)
+            .put("timestamp", timestamp)
+            .put("proof", JSONObject().put("public_key", publicKeyHex).put("signature", signatureHex))
+        return call("POST", "/matches", body, ::parseMatch)
+    }
+
     suspend fun submitSignedEvent(
         gameId: String,
         chainId: Int,
@@ -214,12 +247,32 @@ internal class UltraNetGamesApi(
         }
     }
 
+    /** A registered match, as the service answers for it. */
+    data class MatchReport(
+        val matchId: String,
+        val state: String,
+        val digest: String,
+        val signer: String,
+    )
+
+    internal fun parseMatch(json: JSONObject): MatchReport = MatchReport(
+        matchId = json.getString("match_id"),
+        state = json.getString("state"),
+        digest = json.optString("digest"),
+        signer = json.optString("signer"),
+    )
+
     /** What the service decided about a signed event. */
     data class EventReport(
         val kind: String,
         val outcome: String,
         val digest: String,
         val signers: List<String>,
+        /** The signatures verified and the position was checked — the result may be shown. */
+        val authenticated: Boolean,
+        /** The referee's reading of the position: `undecided`. */
+        val board: String,
+        /** No approved verifier judges chess, so nothing about this is payable. False, and it stays false. */
         val verified: Boolean,
     )
 
@@ -230,6 +283,10 @@ internal class UltraNetGamesApi(
         signers = json.optJSONArray("signers")?.let { array ->
             (0 until array.length()).map { index -> array.optString(index) }
         }.orEmpty(),
+        // What the service established: the signatures verified, the match was the registered one and the
+        // referee read the position as undecided. The app shows a result only when this is true.
+        authenticated = json.optBoolean("authenticated", false),
+        board = json.optString("board"),
         verified = json.optBoolean("verified", false),
     )
 
