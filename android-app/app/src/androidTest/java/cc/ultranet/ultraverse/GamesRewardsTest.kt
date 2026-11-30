@@ -117,9 +117,17 @@ class GamesRewardsTest {
 
     @Test
     fun noRequestIsMadeForAPracticeDayOrWithoutAWallet() = runBlocking {
-        val practice = practiceDay("2026-11-16", "offline")
+        val practice = practiceDay("2026-11-16", "offline", ByteArray(32) { 0x11 })
         assertEquals("Practice puzzles are not rewarded.", submitGridReward(api, address, practice, 0, emptyList()).text)
-        val official = cc.ultranet.ultraverse.ui.grid.GridDay("2026-11-16", 1, ByteArray(32), null, true, null)
+        val official = cc.ultranet.ultraverse.ui.grid.GridDay(
+            "2026-11-16",
+            1,
+            ByteArray(32),
+            null,
+            true,
+            null,
+            player = ByteArray(32) { 0x22 },
+        )
         assertEquals("Create a wallet to be credited for wins.", submitGridReward(api, null, official, 0, emptyList()).text)
         assertEquals("Create a wallet to be credited for wins.", submitChessReward(api, null, ChessWin("g".repeat(20), ChessMode.Classic, 40)).text)
         assertTrue("nothing may be sent in these cases", server.requests.isEmpty())
