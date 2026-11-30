@@ -24,8 +24,9 @@ use thiserror::Error;
 /// names, so an approval can execute it instead of trusting a hash it cannot run; 14 adds the signed
 /// game events a resignation or an agreed draw is proved by; 15 adds the match registrations those events
 /// are bound to; 16 adds the per-player Grid boards a v2 day is played on, and the version and aggregate
-/// columns that let a day say which derivation it was opened under.
-pub(crate) const SCHEMA_VERSION: i64 = 16;
+/// columns that let a day say which derivation it was opened under; 17 adds the index the board retention
+/// pass deletes by. No step deletes a row: pruning is the service's job, on the service's clock.
+pub(crate) const SCHEMA_VERSION: i64 = 17;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1126,6 +1127,28 @@ impl GamesStore {
         Ok(boards)
     }
 
+    /// Delete the boards past the retention window and say how many went.
+    ///
+    /// `now` is a parameter, not a reading: the service hands its own clock and a test hands a fixed one, so
+    /// this cannot quietly depend on the wall clock. A row goes when its `created_at` is **strictly** older
+    /// than `now - 30 days`; a board created exactly 30 days ago is kept, because the window is a whole 30
+    /// days and that boundary is inside it.
+    ///
+    /// Only `grid_boards` is touched. A pruned board comes back, byte for byte, if someone asks for that day
+    /// again — its seed is derived, not remembered — and a day's aggregate is frozen once, so a re-derived
+    /// board cannot move an anchor. Nor can this strand a day that still has to close: a day is only ever
+    /// closed within `catch_up_days` of ending, so a board 30 days old belongs to a day that is already past
+    /// ever closing.
+    pub fn prune_grid_boards(&self, now: u64) -> Result<usize, StoreError> {
+        let cutoff = to_i64(now.saturating_sub(GRID_BOARDS_RETENTION_SECONDS))?;
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM grid_boards WHERE created_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
     /// The aggregate a v2 day anchors, written once. A second close must not be able to change what a day
     /// commits to, so this is a no-op once a value exists; the caller reads the stored value back and
     /// anchors that.
@@ -1610,8 +1633,9 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .optional()?
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
-    // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 15] = [
+    // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
+    // at one version or the next.
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 16] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1627,6 +1651,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (14, upgrade_to_signed_events),
         (15, upgrade_to_match_registration),
         (16, upgrade_to_grid_boards),
+        (17, upgrade_to_grid_boards_retention),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1904,6 +1929,29 @@ fn upgrade_to_grid_boards(connection: &Connection) -> Result<(), StoreError> {
         add_column_if_missing(connection, "days", "aggregate", "BLOB")?;
         Ok(())
     })
+}
+
+/// How long a per-player board is kept, in seconds: the approved 30 days.
+///
+/// A board is a deterministic function of public inputs — the chain, the date, the previous anchor root and
+/// the player — so pruning one destroys nothing: the same bytes are re-derived the next time anyone asks for
+/// that day. What the row is worth keeping for is being the *frozen* copy a day's aggregate was taken over.
+pub const GRID_BOARDS_RETENTION_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// The index the retention pass deletes by. `created_at` is the column an expired board is found by, and
+/// without this index every pass is a full scan of every board the platform has ever served.
+const GRID_BOARDS_RETENTION_SCHEMA: &str = "
+    CREATE INDEX IF NOT EXISTS grid_boards_by_created ON grid_boards (created_at);
+";
+
+/// Step 17: the index, and nothing else.
+///
+/// The delete is deliberately **not** here. A migration cannot be scheduled, cannot be handed a clock in a
+/// test, and runs once per database — which would leave the table growing again the moment the upgrade was
+/// behind it. `upgrade_step` wraps this in one transaction and the index says `IF NOT EXISTS`, so a
+/// rolled-back version marker re-runs it harmlessly and no row is ever touched by the upgrade.
+fn upgrade_to_grid_boards_retention(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, GRID_BOARDS_RETENTION_SCHEMA, 17)
 }
 
 /// Add a column only when the table does not already have it, so a step can run twice.
@@ -2746,6 +2794,151 @@ mod tests {
             Some(seed.as_slice()),
             "re-running the step changed nothing"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The retention rule, on a fixed clock: a board strictly older than 30 days goes, a board at exactly
+    /// the boundary stays, and nothing younger is touched.
+    ///
+    /// The five fixtures differ by one second where it matters, so a `<` that became `<=` — the whole of the
+    /// rule — fails here rather than silently deleting a board a day early.
+    #[test]
+    fn only_boards_past_the_thirty_day_window_are_pruned() {
+        let store = store();
+        let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        let seed = [0x31u8; 32];
+        let commitment = [0x32u8; 32];
+        let cases: [(&str, &str, u64); 5] = [
+            ("2026-10-01", A, NOW - window - 1), // one second past the window: expired
+            ("2026-10-17", A, NOW - window),     // exactly 30 days: kept
+            ("2026-10-18", B, NOW - window + 1), // one second inside: kept
+            ("2026-11-16", A, NOW),              // today
+            ("2026-11-15", B, NOW - 86_400),     // yesterday
+        ];
+        for (day, address, created) in cases {
+            store
+                .put_grid_board(day, address, &seed, &commitment, created)
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.prune_grid_boards(NOW).unwrap(),
+            1,
+            "exactly one board is past the window"
+        );
+        let kept = |day: &str| store.grid_boards_for_day(day).unwrap().len();
+        assert_eq!(kept("2026-10-01"), 0, "the expired board is gone");
+        assert_eq!(kept("2026-10-17"), 1, "exactly 30 days old is still inside the window");
+        assert_eq!(kept("2026-10-18"), 1, "one second younger than the window");
+        assert_eq!(kept("2026-11-16"), 1, "today's board");
+        assert_eq!(kept("2026-11-15"), 1, "yesterday's board");
+
+        // A pruned board is reproducible rather than lost: the row is a frozen copy, and the seed it was
+        // frozen from is derived from public inputs. Asking for that day again re-inserts the same bytes.
+        store
+            .put_grid_board("2026-10-01", A, &seed, &commitment, NOW)
+            .unwrap();
+        let back = store.grid_board("2026-10-01", A).unwrap().unwrap();
+        assert_eq!(back.seed, seed);
+        assert_eq!(back.commitment, commitment);
+        // And with nothing expired, a second pass on the same clock deletes nothing and says so.
+        assert_eq!(store.prune_grid_boards(NOW).unwrap(), 0);
+    }
+
+    /// Only `grid_boards` rows are deleted. The day a board was played for, and the wins that named it, are
+    /// the day's evidence and are not the retention policy's business.
+    #[test]
+    fn pruning_boards_never_deletes_a_day_or_a_win() {
+        let store = store();
+        let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        let old = NOW - window - 86_400;
+        store
+            .put_grid_day(DAY, &[0x11u8; 32], Some(3), &[0x21u8; 32], &[0x22u8; 32], old)
+            .unwrap();
+        store
+            .put_grid_board(DAY, A, &[0x31u8; 32], &[0x32u8; 32], old)
+            .unwrap();
+        store
+            .record_win_unlimited(&grid_win(A, 0), &paying(), true, NOW)
+            .unwrap();
+
+        assert_eq!(store.prune_grid_boards(NOW).unwrap(), 1, "the board went");
+        assert!(
+            store.day_row(DAY, "grid").unwrap().is_some(),
+            "the day itself is untouched"
+        );
+        assert_eq!(
+            store.wins_for_day("grid", DAY).unwrap().len(),
+            1,
+            "and the win that named the board"
+        );
+    }
+
+    /// A database written before the retention index upgrades to 17 **without losing a board**, and the
+    /// upgrade deletes nothing: pruning is the service's pass, on the service's clock, and a migration that
+    /// deleted rows would be a delete nobody could schedule or test.
+    ///
+    /// The step is also re-runnable — `IF NOT EXISTS`, inside one transaction — which is what keeps a
+    /// rolled-back version marker recoverable instead of fatal.
+    #[test]
+    fn a_database_from_before_board_retention_upgrades_and_loses_no_board() {
+        let dir = std::env::temp_dir().join(format!("games-schema-17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("games.db");
+        let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        let expired_at = NOW - window - 86_400;
+        {
+            let store = GamesStore::open(&path).unwrap();
+            store
+                .put_grid_board(DAY, A, &[0x31u8; 32], &[0x32u8; 32], expired_at)
+                .unwrap();
+            store
+                .put_grid_board(DAY, B, &[0x33u8; 32], &[0x34u8; 32], NOW)
+                .unwrap();
+            // Put the file back the way a build from before this step left it.
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch(
+                    "DROP INDEX grid_boards_by_created;
+                     UPDATE meta SET value = '16' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        let store = GamesStore::open(&path).expect("a schema-16 database upgrades");
+        assert_eq!(
+            store.grid_boards_for_day(DAY).unwrap().len(),
+            2,
+            "the upgrade itself deleted no board, expired ones included"
+        );
+        let index: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'grid_boards_by_created'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "the pass has an index to delete by");
+
+        // Re-running the step is a no-op rather than an error, and damages nothing.
+        {
+            let connection = store.lock().unwrap();
+            super::upgrade_to_grid_boards_retention(&connection).expect("the step runs again");
+            super::upgrade_to_grid_boards_retention(&connection).expect("and again");
+        }
+        assert_eq!(
+            store.grid_boards_for_day(DAY).unwrap().len(),
+            2,
+            "re-running the step changed no row"
+        );
+
+        // The existing database, once the service runs its pass, keeps every board inside the window.
+        assert_eq!(store.prune_grid_boards(NOW).unwrap(), 1);
+        let left = store.grid_boards_for_day(DAY).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].address, B, "the board inside the window survived");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

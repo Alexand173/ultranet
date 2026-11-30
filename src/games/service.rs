@@ -2765,6 +2765,13 @@ impl GamesService {
                     }
                     Err(error) => tracing::warn!(error = %error, "daily run failed"),
                 }
+                // Boards past the retention window go on the same cadence as the day itself: the window
+                // moves one day at a time, so a pass every tick would be the same delete ten times a minute.
+                match self.run_retention_pass() {
+                    Ok(0) => {}
+                    Ok(count) => tracing::info!(count, "pruned grid boards past the retention window"),
+                    Err(error) => tracing::warn!(error = %error, "grid board retention pass failed"),
+                }
             }
             // Checkpoints run on the tick rather than on the daily pass: a threshold can be crossed at any
             // moment, and an interval that has elapsed should not wait for midnight. With no policy row this
@@ -2782,6 +2789,17 @@ impl GamesService {
                 _ = shutdown.changed() => {}
             }
         }
+    }
+
+    /// Delete the per-player boards past the retention window, on this service's clock.
+    ///
+    /// The store takes `now` as an argument, so the only clock a pass ever runs on is the one this service
+    /// was built with — the same clock the day and the payouts are dated by, and the one a test drives.
+    /// Returns how many rows went: zero on nearly every pass, because the window advances a day at a time.
+    pub fn run_retention_pass(&self) -> Result<usize, GamesError> {
+        self.store
+            .prune_grid_boards(self.now())
+            .map_err(|error| GamesError::Internal(error.to_string()))
     }
 
     // --- closing and anchoring a day --------------------------------------------------------

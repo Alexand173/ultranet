@@ -190,7 +190,7 @@ What closed it, and what each part is:
 |---|---|---|
 | Per-wallet seed | §2, `daily_seed_v2` | The board is derived *for* an address, so a published answer solves exactly one board |
 | Payload v2, v1 refused | `adapters/grid-verifier` | The player comes from the ABI frame, never the payload; a `version = 1` payload is `OUTCOME_INVALID` |
-| Frozen boards | `grid_boards` | A wallet's ten puzzles are fixed the first time they are served and never recomputed |
+| Frozen boards | `grid_boards` | A wallet's ten puzzles are fixed the first time they are served and never recomputed; the row is kept for 30 days (`GRID_BOARDS_RETENTION_SECONDS`), after which the same board is re-derived from the same inputs |
 | Day route identity | `GamesService::day_player` | The session names the player; `?address=` may only agree with it |
 | Aggregate anchor | §3, `set_aggregate` | The day commits to every accepted wallet's own board, sorted by raw address |
 | Phone | `GridEngine.dailySeedV2` | The phone derives the same board, and practice uses a domain of its own |

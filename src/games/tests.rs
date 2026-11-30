@@ -2485,6 +2485,56 @@ mod http {
         assert_eq!(body["games"][1]["verified"], false);
     }
 
+    /// The retention pass runs on the service's own clock, and its boundary is the window itself: a board
+    /// exactly 30 days old is kept, one second older is deleted.
+    ///
+    /// The clock is the harness's, so nothing here reads the wall clock — which is the only way a 30-day
+    /// rule can be asserted instead of waited for.
+    #[tokio::test]
+    async fn the_retention_pass_prunes_boards_on_the_services_clock() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let window = crate::games::store::GRID_BOARDS_RETENTION_SECONDS;
+        let board = h.board(A, DAY).await;
+        assert!(
+            h.service.store().grid_board(DAY, A).unwrap().is_some(),
+            "the board was frozen when it was served"
+        );
+
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            0,
+            "a board served today is inside the window"
+        );
+        h.advance(window);
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            0,
+            "exactly 30 days old is still inside the window, and is kept"
+        );
+        h.advance(1);
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            1,
+            "one second past the window, it goes"
+        );
+        assert!(
+            h.service.store().grid_board(DAY, A).unwrap().is_none(),
+            "the row is gone"
+        );
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            0,
+            "and a second pass on the same clock has nothing left to do"
+        );
+        // The day itself, and the board's derivation, are untouched: the same address asking again gets the
+        // same board, because a seed is computed rather than remembered.
+        let again = h.board(A, DAY).await;
+        assert_eq!(again.seed, board.seed);
+        assert_eq!(again.commitment, board.commitment);
+    }
+
     #[actix_web::test]
     async fn the_day_route_lets_a_phone_check_its_own_copy_of_the_seed() {
         let h = harness(Options::default());
