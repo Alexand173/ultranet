@@ -6141,6 +6141,79 @@ mod wallet_auth {
         matches!(result, Err(GamesError::AuthFailed))
     }
 
+    /// The day route's identity rule. Every case below is a case where a caller could otherwise choose
+    /// whose board they are shown, so the rule is asserted rather than assumed.
+    #[test]
+    fn the_day_route_takes_its_player_from_the_session_and_refuses_a_parameter_that_disagrees() {
+        let h = harness(Options::default());
+        let (keys, mine) = wallet();
+        let session = sign_in(&h, &keys, &mine);
+        let (_, somebody_else) = wallet();
+        assert_ne!(mine, somebody_else, "two wallets, two addresses");
+
+        // A session with no parameter: that wallet's own board.
+        assert_eq!(
+            hex::encode(h.service.day_player(Some(&session.token), None).unwrap()),
+            mine
+        );
+        // A parameter that agrees with the session: accepted, and it changes nothing.
+        assert_eq!(
+            hex::encode(h.service.day_player(Some(&session.token), Some(&mine)).unwrap()),
+            mine
+        );
+        // A parameter that disagrees: refused. A signed-in caller cannot read another player's board by
+        // adding a query parameter, which is the mistake this rule exists to prevent.
+        assert!(
+            matches!(
+                h.service.day_player(Some(&session.token), Some(&somebody_else)),
+                Err(GamesError::SessionMismatch)
+            ),
+            "a session and a parameter that name different wallets must not be resolved in the caller's favour"
+        );
+        // Nothing at all to go on.
+        assert!(matches!(
+            h.service.day_player(None, None),
+            Err(GamesError::Invalid(_))
+        ));
+        // A token that was never issued is not an anonymous request.
+        assert!(matches!(
+            h.service.day_player(Some(&"00".repeat(32)), Some(&mine)),
+            Err(GamesError::AuthRequired)
+        ));
+        // A malformed address is refused rather than trimmed or coerced.
+        assert!(matches!(
+            h.service.day_player(None, Some("not-an-address")),
+            Err(GamesError::Invalid(_))
+        ));
+    }
+
+    /// With no session, a board is public exactly when a submission without a token would be. The two
+    /// routes share `require_player_auth`, so they cannot answer differently about the same caller.
+    #[test]
+    fn an_unauthenticated_day_request_follows_the_player_auth_policy_and_nothing_else() {
+        let open = harness(Options::default());
+        assert!(
+            open.service.day_player(None, Some(A)).is_ok(),
+            "the default policy allows a public board"
+        );
+
+        let gated = harness(Options {
+            require_player_auth: true,
+            ..Options::default()
+        });
+        assert!(matches!(
+            gated.service.day_player(None, Some(A)),
+            Err(GamesError::AuthRequired)
+        ));
+        assert!(
+            matches!(
+                gated.service.require_player(None, A),
+                Err(GamesError::AuthRequired)
+            ),
+            "the submission route refuses the same caller the same way"
+        );
+    }
+
     #[test]
     fn a_wallet_that_signs_its_challenge_gets_a_session_for_its_own_address_and_no_other() {
         let h = harness(Options::default());
@@ -12314,6 +12387,154 @@ async fn a_settled_match_refuses_a_second_result() {
         .unwrap()
         .expect("the match exists");
     assert_eq!(row.outcome.as_deref(), Some("white_wins"), "the settled result is the one event");
+}
+
+// --- UltraGrid v2: one board per address, and what a day commits to -------------------------------
+
+#[tokio::test]
+async fn a_repeat_request_for_one_address_reuses_its_board_and_another_address_gets_its_own() {
+    let h = harness(Options::default());
+    let first = h.board(A, DAY).await;
+    let again = h.board(A, DAY).await;
+    assert!(
+        std::sync::Arc::ptr_eq(&first.puzzles, &again.puzzles),
+        "a served board is reused, not regenerated on every request"
+    );
+    let other = h.board(B, DAY).await;
+    assert!(!std::sync::Arc::ptr_eq(&first.puzzles, &other.puzzles));
+    assert_ne!(first.seed, other.seed, "two addresses, two boards");
+
+    let stored = h.service.store().grid_boards_for_day(DAY).unwrap();
+    assert_eq!(stored.len(), 2, "one frozen board per address that asked");
+    let mut addresses: Vec<&str> = stored.iter().map(|board| board.address.as_str()).collect();
+    addresses.sort_unstable();
+    let mut expected = vec![A, B];
+    expected.sort_unstable();
+    assert_eq!(addresses, expected);
+}
+
+#[tokio::test]
+async fn a_players_board_is_frozen_the_first_time_it_is_served() {
+    let h = harness(Options::default());
+    let first = h.board(A, DAY).await;
+    // An anchor that would change the derivation if it were run again, appearing after the board was served.
+    h.chain
+        .add_anchor(1, 9, [0x77; 32], date_start(DAY).unwrap() - 5);
+    let again = h.board(A, DAY).await;
+    assert_eq!(first.seed, again.seed, "the seed does not move under a player");
+    assert_eq!(first.commitment, again.commitment);
+    assert_eq!(first.puzzles[0].id(), again.puzzles[0].id());
+}
+
+#[tokio::test]
+async fn a_day_nobody_won_anchors_the_aggregate_of_no_players() {
+    let h = harness(Options::default());
+    h.next_day();
+    h.service.close_and_anchor("grid", DAY).await.unwrap();
+    let row = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
+    assert_eq!(row.root_version, 2);
+    let empty = ultragrid::set_aggregate(&[]);
+    assert_eq!(row.aggregate.as_deref(), Some(empty.as_slice()));
+    let results = roots::grid_results_root(Vec::new());
+    assert_eq!(
+        row.day_root.as_deref(),
+        Some(roots::grid_day_root_v2(DAY, &empty, &results).as_slice()),
+        "an empty day still commits to an aggregate — of nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_days_root_does_not_depend_on_the_order_wins_arrived_in() {
+    // The same two players play the same two levels; only the order their results arrive in differs.
+    async fn closed_root(first: &str, second: &str) -> [u8; 32] {
+        let h = harness(Options::default());
+        for address in [first, second] {
+            for level in [0u8, 1u8] {
+                assert!(h.solve(address, level).await.win);
+            }
+        }
+        h.next_day();
+        h.service.close_and_anchor("grid", DAY).await.unwrap();
+        h.service
+            .store()
+            .day_row(DAY, "grid")
+            .unwrap()
+            .unwrap()
+            .day_root
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+    assert_eq!(
+        closed_root(A, B).await,
+        closed_root(B, A).await,
+        "the same two players anchor the same root whichever of them submitted first"
+    );
+}
+
+#[tokio::test]
+async fn a_second_close_cannot_change_what_the_day_commits_to() {
+    let h = harness(Options::default());
+    assert!(h.solve(A, 0).await.win);
+    h.next_day();
+    let first = h.service.close_and_anchor("grid", DAY).await.unwrap();
+    let first_root = first.day_root.clone();
+    let first_aggregate = first.aggregate.clone();
+    assert!(first_aggregate.is_some());
+
+    let second = h.service.close_and_anchor("grid", DAY).await.unwrap();
+    assert_eq!(second.day_root, first_root, "the closed root is the stored root");
+    assert_eq!(second.aggregate, first_aggregate);
+
+    // Even a direct write is a no-op: the aggregate is written once and read back.
+    h.service
+        .store()
+        .set_day_aggregate(DAY, &[0xab; 32], date_start(DAY).unwrap() + 3_600)
+        .unwrap();
+    let after = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
+    assert_eq!(after.aggregate, first_aggregate, "a frozen aggregate stays frozen");
+}
+
+#[tokio::test]
+async fn a_day_opened_under_v1_still_closes_under_the_v1_rules_from_its_own_row() {
+    let h = harness(Options::default());
+    // A database from before this build: the day was opened with one seed and one commitment, and nothing
+    // per player. `put_grid_day` is the v1 write, and it leaves `root_version` at its default.
+    let seed = ultragrid::daily_seed(1, DAY, &[0u8; 32]).unwrap();
+    let commitment = ultragrid::set_commitment(&ultragrid::daily_set(&seed));
+    h.service
+        .store()
+        .put_grid_day(DAY, &[0u8; 32], None, &seed, &commitment, date_start(DAY).unwrap())
+        .unwrap();
+
+    let day = h.board(A, DAY).await;
+    assert_eq!(day.seed, seed, "a v1 day keeps its shared board");
+    assert_eq!(day.commitment, commitment);
+    assert_eq!(h.board(B, DAY).await.seed, seed, "and B plays the same board");
+
+    let response = h.solve(A, 0).await;
+    assert!(response.win);
+    h.next_day();
+    h.service.close_and_anchor("grid", DAY).await.unwrap();
+
+    let row = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
+    assert_eq!(row.root_version, 1, "the row keeps the version it was opened under");
+    assert!(row.aggregate.is_none(), "a v1 day has no aggregate");
+    let results = roots::grid_results_root(vec![roots::GridResult {
+        address: roots::address_bytes(A).unwrap(),
+        level: 0,
+        moves: response.grid.unwrap().moves as u16,
+        puzzle_id: day.puzzles[0].id(),
+    }]);
+    assert_eq!(
+        row.day_root.as_deref(),
+        Some(roots::grid_day_root(DAY, &commitment, &results).as_slice()),
+        "and it reconstructs its v1 root from that row alone"
+    );
+    assert!(
+        h.service.store().grid_boards_for_day(DAY).unwrap().is_empty(),
+        "a v1 day writes no per-player boards"
+    );
 }
 
 // --- UltraGrid: the public-answer weakness, closed -----------------------------------------------

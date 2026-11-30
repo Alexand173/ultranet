@@ -2510,6 +2510,71 @@ mod tests {
         assert_eq!(row.prev_root, Some(vec![1u8; 32]));
         assert_eq!(row.seed, Some(vec![2u8; 32]));
         assert_eq!(row.prev_anchor_sequence, Some(1));
+        // The default is what makes every pre-existing row a v1 day without being rewritten.
+        assert_eq!(row.root_version, 1);
+        assert!(row.aggregate.is_none());
+    }
+
+    #[test]
+    fn a_v2_day_stores_its_inputs_and_no_single_board() {
+        let store = store();
+        store
+            .put_grid_day_v2(DAY, &[4u8; 32], Some(6), NOW)
+            .unwrap();
+        let row = store.day_row(DAY, "grid").unwrap().unwrap();
+        assert_eq!(row.prev_root, Some(vec![4u8; 32]));
+        assert_eq!(row.prev_anchor_sequence, Some(6));
+        assert_eq!(row.root_version, 2);
+        assert!(
+            row.seed.is_none() && row.commitment.is_none(),
+            "a day with a board per player has no board of its own"
+        );
+        // And it is never opened a second time, whatever a later caller would derive.
+        store
+            .put_grid_day_v2(DAY, &[9u8; 32], None, NOW + 1)
+            .unwrap();
+        assert_eq!(
+            store.day_row(DAY, "grid").unwrap().unwrap().prev_root,
+            Some(vec![4u8; 32])
+        );
+    }
+
+    #[test]
+    fn a_players_board_is_written_once_and_never_replaced() {
+        let store = store();
+        store
+            .put_grid_board(DAY, "a", &[1u8; 32], &[2u8; 32], NOW)
+            .unwrap();
+        // A concurrent or later derivation must not be able to change what this player was served.
+        store
+            .put_grid_board(DAY, "a", &[9u8; 32], &[8u8; 32], NOW + 1)
+            .unwrap();
+        let board = store.grid_board(DAY, "a").unwrap().unwrap();
+        assert_eq!(board.seed, [1u8; 32]);
+        assert_eq!(board.commitment, [2u8; 32]);
+
+        store
+            .put_grid_board(DAY, "b", &[3u8; 32], &[4u8; 32], NOW)
+            .unwrap();
+        let boards = store.grid_boards_for_day(DAY).unwrap();
+        assert_eq!(boards.len(), 2, "one board per address, and both are kept");
+        assert!(store.grid_boards_for_day("another-day").unwrap().is_empty());
+        assert!(store.grid_board(DAY, "c").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_aggregate_is_written_once() {
+        let store = store();
+        store
+            .put_grid_day_v2(DAY, &[0u8; 32], None, NOW)
+            .unwrap();
+        store.set_day_aggregate(DAY, &[7u8; 32], NOW).unwrap();
+        store.set_day_aggregate(DAY, &[8u8; 32], NOW + 1).unwrap();
+        assert_eq!(
+            store.day_row(DAY, "grid").unwrap().unwrap().aggregate,
+            Some(vec![7u8; 32]),
+            "the first aggregate is the one the day commits to"
+        );
     }
 
     #[test]
@@ -2616,6 +2681,71 @@ mod tests {
             .unwrap();
         drop(connection);
         assert!(GamesStore::open(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database written before per-player boards existed upgrades to 16 **without losing a day**: the
+    /// v1 row comes back with its own version, seed and commitment, and can still rebuild its v1 root.
+    ///
+    /// The step is also re-runnable. That matters because the marker can be rolled back — and because
+    /// `ALTER TABLE ... ADD COLUMN` is the one statement SQLite refuses to repeat, so it has to look first.
+    #[test]
+    fn a_database_from_before_per_player_boards_upgrades_and_keeps_every_v1_day() {
+        let dir = std::env::temp_dir().join(format!("games-schema-16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("games.db");
+        let seed = [0x21u8; 32];
+        let commitment = [0x22u8; 32];
+        {
+            let store = GamesStore::open(&path).unwrap();
+            store
+                .put_grid_day(DAY, &[0x11u8; 32], Some(3), &seed, &commitment, NOW)
+                .unwrap();
+            let connection = store.lock().unwrap();
+            // Put the file back the way a build from before boards left it: no table, marker at 15. The two
+            // columns cannot be dropped on every SQLite this runs on, which is exactly why the step has to
+            // tolerate finding them already there.
+            connection
+                .execute_batch(
+                    "DROP TABLE grid_boards;
+                     UPDATE meta SET value = '15' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        let store = GamesStore::open(&path).expect("a schema-15 database upgrades");
+        let row = store.day_row(DAY, "grid").unwrap().unwrap();
+        assert_eq!(row.root_version, 1, "the day is still a v1 day");
+        assert_eq!(row.seed.as_deref(), Some(seed.as_slice()), "its own seed");
+        assert_eq!(
+            row.commitment.as_deref(),
+            Some(commitment.as_slice()),
+            "its own commitment"
+        );
+        assert_eq!(row.prev_root, Some(vec![0x11u8; 32]));
+        assert!(row.aggregate.is_none(), "nothing was invented for it");
+        // The new table exists, empty, and is usable.
+        assert!(store.grid_boards_for_day(DAY).unwrap().is_empty());
+        store
+            .put_grid_board(DAY, "a", &[0x31u8; 32], &[0x32u8; 32], NOW)
+            .unwrap();
+        assert_eq!(
+            store.grid_board(DAY, "a").unwrap().unwrap().seed,
+            [0x31u8; 32]
+        );
+
+        // A failed upgrade rolls back rather than leaving a half-upgraded file: the step is inside one
+        // transaction, so re-running it over a database that already has the columns must be a no-op.
+        {
+            let connection = store.lock().unwrap();
+            super::upgrade_to_grid_boards(&connection).expect("the step runs again without failing");
+            super::upgrade_to_grid_boards(&connection).expect("and again");
+        }
+        assert_eq!(
+            store.day_row(DAY, "grid").unwrap().unwrap().seed.as_deref(),
+            Some(seed.as_slice()),
+            "re-running the step changed nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

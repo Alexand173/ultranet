@@ -1597,8 +1597,13 @@ impl GamesService {
         token: Option<&str>,
         requested: Option<&str>,
     ) -> Result<[u8; 32], GamesError> {
+        // A token that was never issued is not "no session", it is a bad request: treating it as anonymous
+        // would let a caller drop an invalid credential and fall back to the parameter.
         let signed_in = match token {
-            Some(token) => self.session_address(token)?,
+            Some(token) => match self.session_address(token)? {
+                Some(address) => Some(address),
+                None => return Err(GamesError::AuthRequired),
+            },
             None => None,
         };
         let address = match (signed_in, requested) {
