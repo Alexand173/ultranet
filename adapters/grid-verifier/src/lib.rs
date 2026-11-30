@@ -9,7 +9,7 @@
 //! Payload (little-endian, 44 bytes + 3 per turn, at most 4,096 bytes):
 //!
 //! ```text
-//!  0      u8    version = 1
+//!  0      u8    version = 2
 //!  1      u8    game    = 1  (UltraGrid)
 //!  2..6   u32   chain_id
 //!  6..10  u32   day      days since 1970-01-01, UTC
@@ -19,24 +19,30 @@
 //! 44..    count × { u16 cell, u8 turns }
 //! ```
 //!
-//! The adapter derives the day's seed from the chain, the date and that anchor root, regenerates the
-//! puzzle from the seed, and replays the answer on it. A fabricated puzzle is impossible: the puzzle is
-//! never in the payload. Whether the declared day is *current* is the host's rule, not this module's —
-//! a module has no clock, which is exactly why it can be deterministic.
+//! The seed is **v2 and player-bound**: `SHA3-256("UltraGrid/day-seed/v2" || u32le(chain_id) || date ||
+//! previous_root || player)`, where `player` is read from the ABI frame and never from the payload. The
+//! adapter regenerates *this address's* board from that seed and replays the answer on it, so a winning
+//! turn list published by one player is worthless on another player's board. A fabricated puzzle is
+//! impossible: the puzzle is never in the payload. Whether the declared day is *current* is the host's
+//! rule, not this module's — a module has no clock, which is exactly why it can be deterministic.
 //!
-//! What this does not do: it does not stop a program from solving a puzzle whose seed is public. That is
-//! why the service still caps rewards per player and per day. See `docs/games-grid-chess-migration.md`.
+//! A `version = 1` payload is **refused**, not reinterpreted: it named a board that did not belong to
+//! anyone, and paying against one is the defect v2 closes. Its outcome is `OUTCOME_INVALID`, the same as
+//! any other payload this module could not read.
+//!
+//! What this does not do: it does not stop a program from solving *its own* board. That is why the
+//! service still caps rewards per player and per day. See `docs/games-grid-chess-migration.md`.
 
 #[path = "../../../src/ultragrid/mod.rs"]
 mod engine;
 
-use engine::{daily_seed, verify, Turn, LEVELS_PER_DAY};
+use engine::{daily_seed_v2, verify, Turn, LEVELS_PER_DAY};
 use sha3::{Digest, Sha3_256};
 
 const ABI_VERSION: i32 = 1;
 const INPUT_BYTES: usize = 4_200;
 const OUTPUT_BYTES: usize = 38;
-const PAYLOAD_VERSION: u8 = 1;
+const PAYLOAD_VERSION: u8 = 2;
 const GAME_GRID: u8 = 1;
 const HEADER_BYTES: usize = 44;
 
@@ -127,13 +133,15 @@ fn accept(payload: &[u8], player: &[u8]) -> Option<(u8, u32, [u8; 32])> {
         });
     }
 
-    // The puzzle is regenerated, never accepted: the same chain, day and anchor root always give the
-    // same ten puzzles, so there is nothing for a client to choose.
+    // The puzzle is regenerated, never accepted, and it is regenerated *for this player*: the board
+    // belongs to an address, so there is nothing for a client to choose and nothing for another address
+    // to reuse. The player comes from the ABI frame, which the host writes and the payload cannot reach.
+    let player: [u8; 32] = player.try_into().ok()?;
     let date = date_of_day(day)?;
-    let seed = daily_seed(chain_id, &date, &root)?;
+    let seed = daily_seed_v2(chain_id, &date, &root, &player)?;
     let puzzle = engine::puzzle(&seed, level);
 
-    let digest = result_digest(&seed, level, count, player, &answer);
+    let digest = result_digest(&seed, level, count, &player, &answer);
     let (outcome, score) = match verify(&puzzle, &answer) {
         Ok(outcome) if outcome.win => (OUTCOME_WIN, outcome.moves),
         // A well-formed answer that does not solve the puzzle is a loss, not a refusal: the player

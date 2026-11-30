@@ -8441,6 +8441,8 @@ mod shipped_grid_verifier {
     const CHAIN_ID: u32 = 1;
     /// A fixed player, so the digest is deterministic and the run is reproducible.
     const PLAYER: [u8; 32] = [7u8; 32];
+    /// A second, distinct address. A v2 board belongs to one address, so "somebody else" has to be real.
+    const OTHER_PLAYER: [u8; 32] = [0x9du8; 32];
     /// Days chosen for the calendar edges the day number hides: a leap day, a year end, a year start, and an
     /// ordinary day. The payload carries a day *number*, so these are where an off-by-one would show.
     const PARITY_DATES: [&str; 4] = ["2024-02-29", "2025-12-31", "2026-01-01", "2026-11-16"];
@@ -8470,7 +8472,7 @@ mod shipped_grid_verifier {
             "a payload cannot carry more than 255 turns"
         );
         let mut payload = Vec::with_capacity(44 + answer.len() * 3);
-        payload.push(1); // payload version
+        payload.push(2); // payload version: the board is derived for the player in the ABI frame
         payload.push(1); // game: UltraGrid
         payload.extend_from_slice(&chain_id.to_le_bytes());
         payload.extend_from_slice(&day.to_le_bytes());
@@ -8481,6 +8483,14 @@ mod shipped_grid_verifier {
             payload.extend_from_slice(&turn.cell.to_le_bytes());
             payload.push(turn.turns);
         }
+        payload
+    }
+
+    /// The historical payload: `version = 1`, the encoding that named a board belonging to no address.
+    /// Kept only so the refusal is proved rather than asserted, and so the v1 bytes stay reproducible.
+    fn payload_v1(chain_id: u32, day: u32, root: &[u8; 32], level: u8, answer: &[Turn]) -> Vec<u8> {
+        let mut payload = payload(chain_id, day, root, level, answer);
+        payload[0] = 1;
         payload
     }
 
@@ -8507,8 +8517,14 @@ mod shipped_grid_verifier {
     /// The module's verdict, through the real execution path (`validate_result`, which also requires two
     /// runs to agree byte for byte and in fuel).
     fn module_verdict(module: &AdapterModule, payload: &[u8]) -> Outcome {
+        module_verdict_for(module, &PLAYER, payload)
+    }
+
+    /// The same verdict, for a named player. v2 derives the board from the address in the ABI frame, so
+    /// "who is asking" is an input to the module and not a detail of the harness.
+    fn module_verdict_for(module: &AdapterModule, player: &[u8; 32], payload: &[u8]) -> Outcome {
         module
-            .validate_result(&PLAYER, payload)
+            .validate_result(player, payload)
             .expect("the module must run")
             .output
             .outcome
@@ -8593,7 +8609,7 @@ mod shipped_grid_verifier {
         // digest, not a prefix, so two modules cannot share a pin by accident.
         assert_eq!(
             hex::encode(module.hash()),
-            "376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321",
+            "049712d00a2db8d5a4c33888f7fae8aa74dbe9fa821d665c051bf5726c3dabe8",
             "the shipped UltraGrid verifier's bytes changed: rebuild with scripts/build-adapters.sh and update this pin, the runbook's identity table and any registered copy"
         );
         assert_eq!(
@@ -8613,7 +8629,7 @@ mod shipped_grid_verifier {
         for date in PARITY_DATES {
             let day = day_number(date);
             for (root_index, root) in ROOTS.iter().enumerate() {
-                let seed = ultragrid::daily_seed(CHAIN_ID, date, root).expect("a seed");
+                let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, root, &PLAYER).expect("a seed");
                 for level in 0..ultragrid::LEVELS_PER_DAY as u8 {
                     let generated = ultragrid::generate(&seed, level);
                     let puzzle = &generated.puzzle;
@@ -8679,7 +8695,7 @@ mod shipped_grid_verifier {
         let date = "2026-11-16";
         let day = day_number(date);
         let root = ROOTS[1];
-        let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
         let generated = ultragrid::generate(&seed, 0);
 
         let winning = payload(CHAIN_ID, day, &root, 0, &generated.reference);
@@ -8720,12 +8736,12 @@ mod shipped_grid_verifier {
         let module = shipped_module();
         let day = day_number("2026-11-16");
         let root = ROOTS[0];
-        let seed = ultragrid::daily_seed(CHAIN_ID, "2026-11-16", &root).expect("a seed");
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, "2026-11-16", &root, &PLAYER).expect("a seed");
         let generated = ultragrid::generate(&seed, 0);
         let good = payload(CHAIN_ID, day, &root, 0, &generated.reference);
 
         let mut wrong_payload_version = good.clone();
-        wrong_payload_version[0] = 2;
+        wrong_payload_version[0] = 1;
         let mut wrong_game = good.clone();
         wrong_game[1] = 2;
         // A header that declares a turn it does not carry.
@@ -8782,7 +8798,7 @@ mod shipped_grid_verifier {
         let root = ROOTS[0];
 
         let mut bad_version = payload(CHAIN_ID, day, &root, 0, &[]);
-        bad_version[0] = 2;
+        bad_version[0] = 1;
         let mut lying_count = payload(CHAIN_ID, day, &root, 0, &[]);
         lying_count[43] = 1;
 
@@ -8837,7 +8853,7 @@ mod shipped_grid_verifier {
         let date = "2026-11-16";
         let day = day_number(date);
         let root = ROOTS[0];
-        let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
         let generated = ultragrid::generate(&seed, 0);
         let puzzle = &generated.puzzle;
         let reference = &generated.reference;
@@ -8902,34 +8918,110 @@ mod shipped_grid_verifier {
         assert_eq!(day_number("2026-01-01") - day_number("2025-01-01"), 365);
     }
 
-    /// The seed is a function of chain, day and anchor root only — the same three fields the payload carries.
-    /// If any one of them did not reach the seed, the parity test above could still pass on one date by luck.
+    /// The seed is a function of the chain, the day, the anchor root **and the player** — the four fields
+    /// that decide a board. If any one of them did not reach the seed, the parity test above could still
+    /// pass on one date by luck.
     #[test]
-    fn the_same_chain_day_and_root_give_the_same_seed() {
+    fn the_same_chain_day_root_and_player_give_the_same_seed() {
         let date = "2024-02-29";
         let root = ROOTS[1];
-        let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
         assert_eq!(
-            ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed"),
+            ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed"),
             seed
         );
         assert_eq!(ultragrid::daily_set(&seed).len(), ultragrid::LEVELS_PER_DAY);
 
         assert_ne!(
-            ultragrid::daily_seed(CHAIN_ID, "2024-03-01", &root).expect("a seed"),
+            ultragrid::daily_seed_v2(CHAIN_ID, "2024-03-01", &root, &PLAYER).expect("a seed"),
             seed,
             "the day must reach the seed"
         );
         assert_ne!(
-            ultragrid::daily_seed(CHAIN_ID, date, &ROOTS[0]).expect("a seed"),
+            ultragrid::daily_seed_v2(CHAIN_ID, date, &ROOTS[0], &PLAYER).expect("a seed"),
             seed,
             "the anchor root must reach the seed"
         );
         assert_ne!(
-            ultragrid::daily_seed(CHAIN_ID + 1, date, &root).expect("a seed"),
+            ultragrid::daily_seed_v2(CHAIN_ID + 1, date, &root, &PLAYER).expect("a seed"),
             seed,
             "the chain must reach the seed"
         );
+        assert_ne!(
+            ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &OTHER_PLAYER).expect("a seed"),
+            seed,
+            "the player must reach the seed"
+        );
+    }
+
+    /// The historical payload is refused, not reinterpreted. It named a board that belonged to no address,
+    /// and a module that still judged one would keep paying the copy that the whole of v2 exists to stop.
+    ///
+    /// The answer here is the v1 board's own reference solution — a *winning* answer for the encoding this
+    /// payload speaks — so the refusal cannot be an accident of a bad answer.
+    #[test]
+    fn a_version_one_payload_is_refused_even_with_a_winning_answer_for_its_old_board() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[0];
+        let v1_seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let generated = ultragrid::generate(&v1_seed, 0);
+        let old = payload_v1(CHAIN_ID, day, &root, 0, &generated.reference);
+
+        let record = module_record(&module, &old);
+        assert_eq!(
+            record.output.outcome,
+            Outcome::Invalid,
+            "a v1 payload must be refused by the v2 module, whatever it carries"
+        );
+        assert_eq!(
+            record.raw_output,
+            documented_output(
+                Outcome::Invalid,
+                0,
+                &documented_refusal_digest(&framed(&PLAYER, &old))
+            ),
+            "a v1 refusal is serialised like any other refusal, over the exact framed bytes"
+        );
+    }
+
+    /// One turn list, two addresses, one day: a win for the player whose board it solves, and not a win for
+    /// anyone else. This is the property v2 exists for, asserted at the module rather than at the service,
+    /// so a service-side mistake cannot hide it.
+    #[test]
+    fn the_same_turn_list_is_not_a_win_for_another_player() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[1];
+
+        let mine = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
+        let theirs = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &OTHER_PLAYER).expect("a seed");
+        let board = ultragrid::daily_set(&mine);
+        let their_board = ultragrid::daily_set(&theirs);
+        assert_ne!(
+            ultragrid::set_commitment(&board),
+            ultragrid::set_commitment(&their_board),
+            "two addresses must not share a board"
+        );
+
+        let generated = ultragrid::generate(&mine, 0);
+        let answer = payload(CHAIN_ID, day, &root, 0, &generated.reference);
+        assert_eq!(
+            module_verdict_for(&module, &PLAYER, &answer),
+            Outcome::Win,
+            "the answer is a win for the address whose board it solves"
+        );
+        let copied = module_verdict_for(&module, &OTHER_PLAYER, &answer);
+        assert_ne!(
+            copied,
+            Outcome::Win,
+            "the same bytes must not be a win for another address"
+        );
+        // The verdict is about the puzzle, not the message: a copy is a *loss*, not a refusal, because a
+        // well-formed attempt on someone else's board is still an attempt.
+        assert_eq!(copied, Outcome::Loss);
     }
 
     /// What one submission costs in the profile the node runs, measured rather than assumed.

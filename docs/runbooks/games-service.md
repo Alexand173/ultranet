@@ -378,11 +378,33 @@ the runtime accepts it.
 | File | `src/games/adapters/grid-verifier.wasm` |
 | Source | `adapters/grid-verifier` — it includes `src/ultragrid/mod.rs`, the same generator the node and the phone use |
 | ABI / adapter version | 1 |
-| Size | 29,360 bytes |
-| SHA3-256 | `376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321` |
+| Payload version | 2 — `SHA3-256("UltraGrid/day-seed/v2" ‖ u32le(chain_id) ‖ date ‖ prev_root ‖ player)`, the player read from the ABI frame, never the payload |
+| Size | 29,428 bytes |
+| SHA3-256 | `049712d00a2db8d5a4c33888f7fae8aa74dbe9fa821d665c051bf5726c3dabe8` |
 | Rebuilt by | `./scripts/build-adapters.sh` (add `--verify` to prove the runtime accepts it) |
 | Reproduced on another machine by | `.github/workflows/adapter-reproducibility.yml` |
 | Pinned by | `src/games/tests.rs::the_shipped_grid_verifier_is_a_module_the_runtime_accepts` |
+
+**A `version = 1` payload is refused** by this module: `payload[0]` must be 2, and anything else is
+`OUTCOME_INVALID` (0) with a refusal digest. v1 named a board that belonged to no address, and paying
+against one is the defect v2 closes. A day already anchored under v1 stays recomputable — the engine's
+`daily_seed`, `set_commitment` and the `day-root/v1` layout are unchanged — but no new v1 submission is
+judged.
+
+**The four published vectors** are produced by `tools/ultragrid_reference.py --vectors`, an independent
+Python implementation of the rules, and replayed through this exact module by
+`src/games/tests.rs::the_vectors_the_independent_oracle_publishes_are_what_the_module_returns`:
+
+| Vector | Verdict |
+|---|---|
+| `the-grid-v1-payload-is-refused` | `01 00 00000000` — outcome 0, a refusal digest over the frame |
+| `the-grid-v2-empty-answer-is-a-loss` | `01 02 00000000` — outcome 2, board not joined |
+| `the-grid-v2-level-out-of-range-is-refused` | `01 00 00000000` — outcome 0, level 10 does not exist |
+| `the-grid-v2-reference-answer-is-a-win` | `01 01 03000000` — outcome 1, three turns |
+
+Their commitment is `b3a9fd2557e4ce51a1c532b2bae8e7470bcb4804652d6849954572c2a9eb4c5b`, which is what a
+submission signs as `test_vectors_hash`. The digests an owner signs for this module are reproduced by
+`tools/ultragrid_reference.py --digests --module <hash>`; do not take them from an assertion's output.
 
 **A copy registered on a host must match that hash.** A host holding a different digest is running different
 bytes, and no game should be allowed to pay out against it.

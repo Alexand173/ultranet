@@ -1627,7 +1627,7 @@ mod tests {
         // The same digest the shipped-module test pins, recomputed here from the repository's bytes.
         assert_eq!(
             hex::encode(approved.module_hash),
-            "376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321"
+            "049712d00a2db8d5a4c33888f7fae8aa74dbe9fa821d665c051bf5726c3dabe8"
         );
         // Approval linked the catalog and changed nothing: there was no row to promote, and none was invented.
         assert_eq!(
@@ -2020,13 +2020,16 @@ mod tests {
     #[test]
     fn the_prepared_grid_payload_digest_agrees_with_an_independent_implementation() {
         let module_hash: [u8; 32] = hex::decode(
-            "376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321",
+            "049712d00a2db8d5a4c33888f7fae8aa74dbe9fa821d665c051bf5726c3dabe8",
         )
         .unwrap()
         .try_into()
         .unwrap();
+        // The commitment to the four published vectors, recomputed by `tools/ultragrid_reference.py
+        // --vectors` after the module moved to payload v2. The vectors themselves are v2 payloads, so
+        // this commitment could not stay where it was.
         let vectors_hash: [u8; 32] = hex::decode(
-            "0d3312c9a1440ec6adbe192a0a3477fb88d04d8e4b963859481ddd9e2e514302",
+            "b3a9fd2557e4ce51a1c532b2bae8e7470bcb4804652d6849954572c2a9eb4c5b",
         )
         .unwrap()
         .try_into()
@@ -2048,12 +2051,12 @@ mod tests {
         };
         assert_eq!(
             hex::encode(submit_digest(&fields(1_795_962_336))),
-            "7766ef011d1fb9235684722168990ff7b71af8742ff55935bbb13f15aa309b78",
+            "59247dc85671746facd0ecda7a7c2c7e4bac52e02802317eb05ad26d67b35280",
             "the digest for the payload's original timestamp"
         );
         assert_eq!(
             hex::encode(submit_digest(&fields(1_795_966_633))),
-            "eb58dfc1296d95940cdee74b91cd8e2a4afbd570f71c0b574eca5da0a497a7a7",
+            "42bc58228ce2b0a2c1732fc3b31dfa5812d3da0b3d4469ab081c730749df71d7",
             "the digest for the refreshed timestamp"
         );
         assert_ne!(
