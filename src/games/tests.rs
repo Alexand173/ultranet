@@ -9173,6 +9173,60 @@ mod shipped_grid_verifier {
         assert_eq!(copied, Outcome::Loss);
     }
 
+    /// The four published vectors, produced by `tools/ultragrid_reference.py --vectors` — an independent
+    /// implementation of the documented encodings — replayed through the module the platform ships.
+    ///
+    /// The frames are the exact bytes a host writes, player included, so this checks the ABI prefix, the v1
+    /// refusal and three v2 verdicts together. The expected bytes are not produced by this module, by the
+    /// engine or by anything in Rust: they are the oracle's. A disagreement means the phone, the node and an
+    /// auditor are not playing the same game.
+    #[test]
+    fn the_vectors_the_independent_oracle_publishes_are_what_the_module_returns() {
+        const VECTORS: [(&str, &str, &str); 4] = [
+            (
+                "the-grid-v1-payload-is-refused",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2c0000000101010000002551000022222222222222222222222222222222222222222222222222222222222222220000",
+                "0100000000000ef634ca3d8055f09d03992a71a3a374a28e55da72b16edb05921fe05c11c5ad",
+            ),
+            (
+                "the-grid-v2-empty-answer-is-a-loss",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2c0000000201010000002551000022222222222222222222222222222222222222222222222222222222222222220000",
+                "010200000000e7825b8f5d47da9bb2255189a6ed1218c56fe7e314320745f84698b99df2aa47",
+            ),
+            (
+                "the-grid-v2-level-out-of-range-is-refused",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2c0000000201010000002551000022222222222222222222222222222222222222222222222222222222222222220a00",
+                "0100000000008e6cb13127acc48ea98d372010692351e3b94fdf5bb10d381b8de0f2310709b7",
+            ),
+            (
+                "the-grid-v2-reference-answer-is-a-win",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2f0000000201010000002551000022222222222222222222222222222222222222222222222222222222222222220001080003",
+                "0101030000006af7d28319cf3179c1694840bca2727fcf315724769d66acfc92f3ef6c927fae",
+            ),
+        ];
+        let module = shipped_module();
+        for (name, frame_hex, expected_hex) in VECTORS {
+            let frame = hex::decode(frame_hex).expect("a hex vector");
+            assert_eq!(frame[0], 1, "{name}: the vector frames ABI version 1");
+            // The host writes `abi(1) || player(32) || u32le(len) || payload`. The player is the frame's, which
+            // is the point — the vector names whose board it is, and the module must be given that address.
+            let player: [u8; 32] = frame[1..33].try_into().expect("a player in the frame");
+            let declared = u32::from_le_bytes([frame[33], frame[34], frame[35], frame[36]]) as usize;
+            let payload = &frame[37..];
+            assert_eq!(
+                declared,
+                payload.len(),
+                "{name}: the vector's own frame is self-consistent"
+            );
+            let record = module.run_once(&player, payload).expect("the module must run");
+            assert_eq!(
+                hex::encode(&record.raw_output),
+                expected_hex,
+                "{name}: the module's verdict is not the one the independent oracle published"
+            );
+        }
+    }
+
     /// What one submission costs in the profile the node runs, measured rather than assumed.
     ///
     /// Ignored by default: it asserts nothing about the module, so the suite must not carry a timing test.

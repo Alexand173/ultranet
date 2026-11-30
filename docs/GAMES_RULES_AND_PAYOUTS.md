@@ -36,9 +36,10 @@ switched on it becomes `30 + 300 =` **330 units = 0.00033 `$ULTRA`**, and never 
 
 ### 2.1 UltraGrid
 
-- A day is ten puzzles, the same for everyone, built from a seed that binds the chain, the date and the
-  **last UltraGrid anchor mined before 00:00 UTC** (`ULTRAGRID_GAME_SPEC.md` §2). The operator cannot choose
-  a day's puzzles after seeing who is playing.
+- A day is ten puzzles **per wallet**, built from a seed that binds the chain, the date, the **last UltraGrid
+  anchor mined before 00:00 UTC** and the player's own address (`ULTRAGRID_GAME_SPEC.md` §2). The operator
+  cannot choose a day's puzzles after seeing who is playing, and an answer that solves one wallet's board
+  does not solve another's.
 - An answer is a list of `(tile, quarter-turns)`. The server replays it. Order does not matter, only the
   net turn per tile, so five taps on a bend are one turn.
 - A **win** is *connected within the move limit*. `par` is what the puzzle was built around and is not a
