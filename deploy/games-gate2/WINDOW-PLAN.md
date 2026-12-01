@@ -10,7 +10,8 @@ finished, and what makes us stop.
 | | |
 |---|---|
 | Artifacts | Prepared and internally consistent; `validate.mjs` passes 72/72 against the harness Caddy 2.8.4. The reviewed Games block was **re-validated under the host's own 2.6.2** — `validate` exit 0, `adapt` compiling the three body caps |
-| Binary | **Built 2026-12-01** from `45094dc`: `target/release/ultranet-games`, 19 082 416 bytes, sha256 `3553058842…0103c1`. **Not installed, never transferred** (`WINDOW-EVIDENCE.md`, Phase B) |
+| Binary | **Built cold 2026-12-01** from `41339e9` in an isolated empty target dir (619 crates, 137 s, no compiler cache): 19 082 416 bytes, sha256 `3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1` — the same hash a warm rebuild produced, so the earlier value is confirmed rather than replaced. Preserved at `~/.kombai/artifacts/games-gate2/ultranet-games-41339e9-cold-20261201`. **Not installed, never transferred** |
+| Host compatibility | **COMPATIBLE, measured 2026-12-01**: host glibc **2.39** against the `GLIBC_2.34` the ELF needs (213 `GLIBC_2.34` symbols exported), and `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1` all resolve through the loader; `x86_64`. Static result only — the first `ExecStart` is still the dynamic proof |
 | Production host | Identified read-only in Phase A: unit **`caddy.service`**, configuration **`/etc/caddy/Caddyfile`** (3 214 B, 108 lines, sha256 `52111a8c…`, no includes), reload `systemctl reload caddy` |
 | Apex | **Serves the application, does not redirect** — measured 2026-12-01: `200`, no `location`, same upstream as the dashboard host |
 | Approval | requested in `WINDOW-REQUEST.md` — **DRAFT**, operator, window and reference unassigned |
@@ -31,7 +32,7 @@ Each step's "may begin when" is a real gate; skipping one is how a window turns 
 | # | Step | May begin when | Finished when |
 |---|---|---|---|
 | 0 | Snapshot | Window approved, operator named | Services, versions and the proxy file are recorded (`INSTALL.md` §6, `ROLLBACK.md` §1.1). **The read-only half was done in Phase A on 2026-12-01**; the fresh `Caddyfile` copy is still owed, because taking it is a write |
-| 0a | **Loader check** | Step 0 recorded | `ldd --version` on the host is **2.34 or later** and `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1` all resolve. The artifact needs `GLIBC_2.34` and was built on glibc 2.43; nothing about the host's glibc has been measured. If it is below 2.34, **build on the host** — do not ship a closer-built artifact from elsewhere |
+| 0a | **Loader check** | Step 0 recorded | **Met read-only on 2026-12-01**: host `ldd --version` answers **2.39**, `GLIBC_2.34` is exported (213 symbols), and `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1` all resolve — **COMPATIBLE** against an ELF that needs 2.34. Re-run it in the window anyway: the first `ExecStart` is what actually proves the loader accepts this binary, and a below-2.34 answer still means **build on the host** rather than installing a library |
 | 1 | Install the service | Steps 0 and 0a recorded | Binary in place, unit loaded, loopback answering (`INSTALL.md` §1–§8, `VALIDATE.md` §4–§5) |
 | 2 | Rollback rehearsal | Service running on loopback | A full rollback has been performed once and the origin is back to `404` (`ROLLBACK.md` §1) |
 | 3 | Edge: CORS and route | Rollback rehearsed | Approved origin works, an unapproved one does not, public routes reach the service (`VALIDATE.md` §3, §6) |
@@ -49,10 +50,11 @@ first attempted while the route is live is an incident.
 Dedicated user, directories, binary, environment, four credentials, unit, first start. The failure modes that
 have already bitten elsewhere on this host, and what to do about each:
 
-* **The binary may not load at all.** It needs `GLIBC_2.34` at most and four sonames (`libssl.so.3`,
-  `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1`); it was built on Ubuntu 26.04 / glibc 2.43 and the host's glibc
-  has never been read. A loader failure looks like nothing to do with the Games service, so check it first
-  (step 0a) rather than diagnosing it from a `journalctl` that says `status=127`.
+* **A loader failure is the one fault that looks like nothing.** It needs `GLIBC_2.34` at most and four sonames
+  (`libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1`), and it is built on a glibc 2.43 host. Measured
+  2026-12-01 the production host answers 2.39 and resolves all four, so this is expected to be a non-event — but
+  if the first start ever answers `status=127`, read it as a loader mismatch (step 0a) before reading it as a
+  configuration fault, and rebuild on the host rather than installing libraries.
 * `serve` reads the ledger before it listens. If `/api/appchain/ledger/1` or `/3` does not answer, the service
   retries for about 30 s and then refuses to start; on a cold boot that can exhaust `StartLimitBurst=3`
   (`SECURITY.md` §6 item 5). Start the node first, wait for it, then start the service — and if it has already

@@ -15,13 +15,15 @@ Three rules govern every row:
    The decision is made from the host's answers below.
 
 Execution status: ☐ NOT STARTED  ☑ **IN PROGRESS**  ☐ COMPLETED  — **Phase A (read-only host inspection) was
-executed on 2026-12-01**, and **the build half of Phase B was executed the same day**: the release artifact
-exists and is checksummed below. Nothing has been installed, changed or reloaded — the binary has never been on
-the production host — and the window itself is not approved.
+executed on 2026-12-01**, and **the build half of Phase B was executed the same day**, twice: once against a warm
+target directory and once from an isolated empty one. The second build reproduced the first byte for byte, and the
+production host was then read read-only and assessed **COMPATIBLE** against that artifact. Nothing has been
+installed, changed or reloaded — the binary has never been on the production host — and the window itself is not
+approved.
 
 | Field | Value |
 |---|---|
-| Date and time | Phase A: **2026-12-01T18:14:59Z – 2026-12-01T18:18:31Z**; Phase B (build only): **2026-12-01T18:26:53Z – 2026-12-01T18:27:14Z** |
+| Date and time | Phase A: **2026-12-01T18:14:59Z – 2026-12-01T18:18:31Z**; Phase B warm build: **18:26:53Z – 18:27:14Z**; Phase B cold rebuild: **18:39:47Z – 18:42:04Z**; host compatibility read: **18:40:26Z – 18:42:50Z** |
 | Operator | `NOT PROVIDED` — no named human operator; Phase A was executed by the assistant session at the engineer's instruction (§9.1 A of `WINDOW-REQUEST.md` is still open) |
 | Host | **`ubuntu-4gb-nbg1-2`**, root, reached over the `production-faucet` SSH alias — no secret material recorded |
 | Approved maintenance window | `NOT PROVIDED` — Phase A is read-only and ran before any approval |
@@ -31,7 +33,7 @@ the production host — and the window itself is not approved.
 | Check | Expected result | Actual result | Evidence |
 |---|---|---|---|
 | Pre-deployment snapshot | Existing services and configuration recorded | **PASS** — host `ubuntu-4gb-nbg1-2`; `ultranet`, `ultranet-records`, `ultranet-faucet` all `active`; Caddy unit and config identified; config sha256 recorded; current public responses recorded. A fresh rollback **copy was not taken** (that is a write) — three pre-existing copies exist | Phase A, rows 1–6 and 10 |
-| Games binary | Correct version and SHA-256 | **PARTIAL — built and checksummed, not installed.** The artifact exists: `target/release/ultranet-games`, **19 082 416 bytes**, SHA-256 **`3553058842…0103c1`**, built from `45094dc` at `2026-12-01T18:27:14Z` (Phase B below). The row completes only when `sha256sum /opt/ultranet-games/ultranet-games` on the production host returns the same value — that read-back has **not** happened | Phase B, rows 1–8 |
+| Games binary | Correct version and SHA-256 | **PARTIAL — built cold, checksummed, host-compatible, not installed.** `target/release/ultranet-games`, **19 082 416 bytes**, SHA-256 **`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`**, from HEAD `41339e9` in an **isolated empty target dir** (619 crates compiled, 137 s, no compiler cache), preserved at `/home/valerian/.kombai/artifacts/games-gate2/ultranet-games-41339e9-cold-20261201`. Host assessed **COMPATIBLE** (glibc 2.39 ≥ the 2.34 the ELF needs; all sonames resolve). The row completes only when `sha256sum /opt/ultranet-games/ultranet-games` on the production host returns that hash — that read-back has **not** happened | Phase B rows 1–8; Phase B cold rows 1–13; compatibility table |
 | Dedicated system user | Correct ownership and permissions | **NOT PERFORMED** — Phase B; the account does not exist yet | — |
 | Environment file | All required variables present; secrets not printed | **NOT PERFORMED** — Phase B | — |
 | Four required credentials | All four exist and are readable by the service | **NOT PERFORMED** — Phase B | — |
@@ -148,23 +150,89 @@ is the pinned one: `rust-toolchain.toml` channel `1.97.0`, `cargo 1.97.0 (c980f4
 `sha256sum /tmp/ultranet-games` against the hash recorded at build time. The path in row 4 is therefore the exact
 input of the install step, byte for byte. Two things bound that claim, and both are stated rather than implied:
 
-* **The build was incremental, not cold.** The target directory was warm from earlier runs, so cargo recompiled
-  only the `UltraNet` crate (package version 3.0.0) and relinked (`21.01s`); the dependency graph was built by earlier invocations on this
-  host. Re-running the same command immediately afterwards printed
-  `Finished \`release\` profile [optimized] target(s) in 0.25s` with **no recompilation at all** — cargo's own
-  statement that the artifact matches the current sources, the pinned compiler and `Cargo.lock`. The ~1 hour in
-  `INSTALL.md` §1 is the cold figure; it was not paid here, and no clean build has been performed.
+* **This run was incremental, not cold.** The target directory was warm from earlier runs, so cargo recompiled
+  only the `UltraNet` crate (package version 3.0.0) and relinked (`21.01s`). That is why a **cold rebuild was then
+  run separately** — see "Phase B cold rebuild" below — and why the provenance of the artifact rests on *that*
+  run, not on this one.
 * **`--locked` was honoured.** `Cargo.lock` is unchanged (`git diff --quiet Cargo.lock`) and the tree is still
-  clean after the build, so the artifact comes from committed sources at `45094dc`, not from a modified tree. The
-  hardlink count of 2 is cargo's own link from `target/release/deps/ultranet_games-…`: same inode, same bytes.
+  clean after the build, so the artifact comes from committed sources, not from a modified tree. The hardlink
+  count of 2 is cargo's own link from `target/release/deps/ultranet_games-…`: same inode, same bytes.
 
-**One precondition this build exposes, for the install step.** The artifact needs **`GLIBC_2.34`** at most
-(`objdump -T` shows `GLIBC_2.32`, `2.33`, `2.34`; build host is on glibc 2.43, Ubuntu 26.04), and it links
-`libssl.so.3`, `libcrypto.so.3`, `libgcc_s.so.1`, `libz.so.1`, `libzstd.so.1`. Nothing has been measured on the
-production host about either, because that is a host read this phase did not perform. It belongs at the first
-step of the install: `ldd --version` on the host must be **2.34 or later** (Ubuntu 22.04 or later) and the three
-sonames must resolve, or the binary fails to start for a reason that looks nothing like its real cause. If the
-host is older, the answer is to build on the host, not to force the artifact.
+## Phase B cold rebuild — 2026-12-01, isolated target dir. Nothing installed.
+
+The requirement was a build that could not have reused anything: an empty `CARGO_TARGET_DIR`, not another run
+against the warm one. Every row below was read from that run.
+
+| # | Field | Value |
+|---|---|---|
+| 1 | Command | `CARGO_TARGET_DIR=/home/valerian/.kombai/builds/games-gate2/cold-target-20261201_183841 cargo build --release --locked --bin ultranet-games` |
+| 2 | Isolation | the directory **did not exist** before the run (`test ! -e`), was created empty, reported `PRE_EXISTING_ENTRIES=0`, and grew to **2.0 GB** during it |
+| 3 | Not a cache replay | **619 `Compiling` lines**; `RUSTC_WRAPPER` empty, `SCCACHE_DIR` empty, no `sccache` and no `ccache` in `PATH`, no `~/.cargo/config.toml` and no `.cargo/config.toml` in the repo — so every crate was compiled from source here |
+| 4 | Source | HEAD `41339e94c483cf88e114197854f57d5d83775da7`, branch `feat/games-marketplace`, `TREE_MODIFIED=0` at start; `--locked`, `Cargo.lock` unchanged |
+| 5 | Toolchain and build host | `DESKTOP-8261KCF`, WSL2, Ubuntu 26.04 LTS, kernel `6.6.87.2-microsoft-standard-WSL2`, 24 vCPU, glibc 2.43; `cargo 1.97.0 (c980f4866 2026-06-30)`, `rustc 1.97.0 (2d8144b78 2026-07-07)` |
+| 6 | Start / end (UTC) | `2026-12-01T18:39:47Z` → `2026-12-01T18:42:04Z` |
+| 7 | Duration | **137 s** (2m 17s) wall clock at default parallelism. The ~1 hour in `INSTALL.md` §1 is a `-j 1` build on a 4 GB host; it is not this machine, and the two figures are not comparable |
+| 8 | Exit status | **0** — `Finished \`release\` profile [optimized] target(s) in 2m 17s` |
+| 9 | Artifact path | `/home/valerian/.kombai/builds/games-gate2/cold-target-20261201_183841/release/ultranet-games`, mtime `18:42:04Z` |
+| 10 | Preserved copy | `/home/valerian/.kombai/artifacts/games-gate2/ultranet-games-41339e9-cold-20261201` — mode 0644, copied with `cp -p`, **not** inside the repo |
+| 11 | Size | **19 082 416 bytes** (18.2 MiB) |
+| 12 | Type / architecture | `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, not stripped`; `BuildID[sha1]=b2c3790c7a375c553a327c6b7a7714199e7c756f` |
+| 13 | SHA-256 | **`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`** — read twice, identical; the preserved copy hashes the same |
+| 14 | Direct `DT_NEEDED` | `libssl.so.3`, `libcrypto.so.3`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`, `ld-linux-x86-64.so.2` (`readelf -d`). `libz.so.1` and `libzstd.so.1` appear in `ldd` as transitive dependencies |
+| 15 | Highest required GLIBC version | **`GLIBC_2.34`** — `objdump -T` sorted, last versioned symbol; the tail is `2.29, 2.30, 2.32, 2.33, 2.34` |
+| 16 | Build log | `/home/valerian/.kombai/builds/games-gate2/cold-build-20261201_183841.log`, 22 126 bytes, sha256 `fb2b49abb38d44614a136232abc164077d6b2d1fa8647ac785ce4c3883e08bdf` |
+
+**The cold build reproduced the warm hash byte for byte** — same SHA-256, same `BuildID`, same 19 082 416 bytes.
+So the earlier hash is **not superseded: it is confirmed.** The only claim that changes is provenance, which no
+longer rests on a warm target directory. Had the two differed, the cold build's hash would have replaced the
+earlier one everywhere and the earlier artifact would have been withdrawn; they did not, so nothing in the package
+needs its hash rewritten.
+
+## Production host — GLIBC and library compatibility, read-only
+
+`ubuntu-4gb-nbg1-2` over the `production-faucet` alias, **2026-12-01T18:40:26Z** and re-read at **18:42:50Z**.
+Read-only: no package installed, no file written, no service or config touched.
+
+| # | Check | Command | Result |
+|---|---|---|---|
+| 1 | Timestamp | `date -u` | `2026-12-01T18:40:26Z` (first read), `2026-12-01T18:42:50Z` (confirmation) |
+| 2 | Hostname | `hostname` | `ubuntu-4gb-nbg1-2` |
+| 3 | OS / kernel | `/etc/os-release`, `uname -r` | Ubuntu 24.04.4 LTS, `6.8.0-147-generic` |
+| 4 | Architecture | `uname -m`, `dpkg --print-architecture` | `x86_64`, `amd64` — matches the ELF's `x86-64` |
+| 5 | GLIBC installed | `ldd --version` — **exit 0** | `ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39`; `getconf GNU_LIBC_VERSION` → `glibc 2.39`, exit 0 |
+| 6 | The required symbol version is exported | `objdump -T /lib/x86_64-linux-gnu/libc.so.6 \| grep -c GLIBC_2.34` | **213** `GLIBC_2.34` symbols (76 `GLIBC_2.39`), so the version is present, not merely a larger number |
+| 7 | Loader the ELF names | `ls -l /lib64/ld-linux-x86-64.so.2` | present → `../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2` |
+| 8 | `libssl.so.3` | `ldconfig -p`, then `ctypes.CDLL("libssl.so.3")` | **RESOLVED** — `/lib/x86_64-linux-gnu/libssl.so.3`, 696 512 B, 2026-09-16 |
+| 9 | `libcrypto.so.3` | same | **RESOLVED** — 5 309 400 B |
+| 10 | `libz.so.1` | same | **RESOLVED** → `libz.so.1.3` |
+| 11 | `libzstd.so.1` | same | **RESOLVED** → `libzstd.so.1.5.5` |
+| 12 | `libgcc_s.so.1`, `libm.so.6` | `ls -l` | present (both are direct `DT_NEEDED` of the ELF) |
+
+**Correction, recorded because it nearly became a false finding.** The first sweep piped `ldconfig -p` through
+`grep " $s "`, which needs a space *before* the name — and `ldconfig` lines begin with a tab, so all four sonames
+reported `NOT FOUND` on a host that has all four. The on-disk listing and the loader-level `ctypes.CDLL`
+resolution are the corrected evidence, and rows 8–11 are those. A grep pattern is not a test; it was reported as
+one when it should not have been.
+
+### Compatibility assessment — **COMPATIBLE**
+
+| Requirement, from the ELF | Host provides | Verdict |
+|---|---|---|
+| `GLIBC_2.34` — highest versioned symbol needed | glibc **2.39**, exporting 213 `GLIBC_2.34` symbols | **satisfied** |
+| `libssl.so.3`, `libcrypto.so.3` — direct `DT_NEEDED` | both resolve through the loader | **satisfied** |
+| `libz.so.1`, `libzstd.so.1` — transitive | both resolve | **satisfied** |
+| `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`, `ld-linux-x86-64.so.2` | all present | **satisfied** |
+| x86-64 dynamically-linked PIE | `x86_64` / `amd64` | **satisfied** |
+
+**No rebuild is needed, on the host or anywhere else**: the ELF needs 2.34, the host has 2.39. Had `ldd --version`
+answered below 2.34, the recommendation would have been the opposite — build on the host — and no library would
+have been installed to force this artifact to work.
+
+**What COMPATIBLE does not mean.** It is a static statement about symbols, sonames and architecture. It does not
+prove the process starts, binds `127.0.0.1:8095`, reads the ledger, or accepts the credentials — those are the
+first `ExecStart` and Phase C. That is why the `Games binary` row above stays **PARTIAL**: it moves only when the
+host's own `sha256sum /opt/ultranet-games/ultranet-games` returns
+`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`.
 
 ## Final gate decision
 
@@ -174,7 +242,7 @@ host is older, the answer is to build on the host, not to force the artifact.
 
 | Field | Value |
 |---|---|
-| Outstanding blockers (as of Phase B build, 2026-12-01) | named operator + window + change reference; **binary built but not installed** — no host read-back of `3553058842…0103c1` yet; four credentials not installed; Cloudflare values for the three groups; **apex permanent redirect not implemented (Phase A row 13)**; host glibc ≥ 2.34 unmeasured. The decision below is not taken until the later phases have run |
+| Outstanding blockers (as of the cold build and the compatibility read, 2026-12-01) | named operator + window + change reference; **binary built cold and host-compatible but not installed** — no host read-back of `3553058842…0103c1` yet; four credentials not installed; Cloudflare values for the three groups; **apex permanent redirect not implemented (Phase A row 13)**. Closed since the warm build: the glibc question — host is 2.39 and the ELF needs 2.34, **COMPATIBLE**, with all four sonames resolving. The decision below is not taken until the later phases have run |
 | Rollback performed | `YES / NO` |
 | Production configuration changed | `YES / NO` |
 | Final approval for public activation | `PENDING / APPROVED / NOT APPROVED` |
