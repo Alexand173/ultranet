@@ -76,8 +76,10 @@ sudoedit /etc/ultranet-games/games.env
 Fill in, and only these:
 
 * `GAMES_PAYOUT_ADDRESS` — from §5.1. Required; the service stops at start if it does not match the key.
-* `GAMES_CORS_ORIGINS` — confirm the origin that serves `/games` (§4 of `games.env.proposed`). This is the one
-  value whose absence produces no error anywhere: the service answers `200` and the browser discards it.
+* `GAMES_CORS_ORIGINS` — the approved storefront origin, taken from the block of that name in
+  `games.env.proposed` once the owner has decided it (one canonical origin with the other redirected, or both
+  listed). This is the one value whose absence produces no error anywhere: the service answers `200` and the
+  browser discards it. A trailing slash or a wildcard is a refusal to start, not a near miss.
 * `GAMES_CHESS_CHAIN_ID` — `3`. Already set; confirm it is not `2` (that is the Records Registry).
 
 Everything else is a decided value with its reasoning in the file. Both `_PAYS` lines stay `false`.

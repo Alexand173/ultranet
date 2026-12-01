@@ -17,7 +17,7 @@ things were wrong, and one was a defect that would have broken the portal on the
 | # | Finding | Where | Severity |
 |---|---|---|---|
 | 1 | **The games handler capped request bodies at 16 KB.** The service accepts 32 KiB on shared routes, **48 KiB** on `POST /api/games/events`, and **2 162 688 bytes** on `POST /api/games/verifiers`. A 16 KB edge cap answers `413` to requests the service would have accepted — and it answers them *before the service sees them*, so there is no log line where a developer would look. | `deploy/caddy/api.ultranetwork.cc.games.example`, `deploy/Caddyfile.example` | **Deployment-blocking.** Portal steps 3 (registration, ~15 KB of public key and signature), the events route and steps 8–9 (verifier submission) would fail. |
-| 2 | **The storefront's catalog read is cross-origin, and `GAMES_CORS_ORIGINS` was not part of the deployment.** The site is published at `https://dashboard.ultranetwork.cc` (`deploy/README.md`) and reads the API at `https://api.ultranetwork.cc` (`deploy/website.env.example`, `website/src/lib/links.ts`). Without the allowlist entry the server answers `200` and the **browser** discards it: the storefront keeps saying "Catalog unavailable" after the deployment, and nothing on the host looks wrong. | `games.env.proposed` §4 | **Blocking for the storefront**, not for the API. |
+| 2 | **The storefront's catalog read is cross-origin, and `GAMES_CORS_ORIGINS` was not part of the deployment.** The site is published at `https://dashboard.ultranetwork.cc` (`deploy/README.md`) and reads the API at `https://api.ultranetwork.cc` (`deploy/website.env.example`, `website/src/lib/links.ts`). The apex `https://ultranetwork.cc` answers the same application — measured 2026-12-01: same title, and `/learn`, `/validator`, `/docs/whitepaper` and `/operator` all `200` on both hosts — so a browser may reach the games pages from either origin, and the allowlist has to reflect the owner's choice rather than this file's assumption. Without the allowlist entry the server answers `200` and the **browser** discards it: the storefront keeps saying "Catalog unavailable" after the deployment, and nothing on the host looks wrong. | the `GAMES_CORS_ORIGINS` block of `games.env.proposed` | **Blocking for the storefront**, not for the API. |
 | 3 | **The unit required four credentials and the service treats two as optional.** The two optional ones are now documented as required-at-start instead, after checking what systemd actually supports (it supports no such thing — see `VALIDATE.md` §2). | `deploy/ultranet-games.service` comment | Operational: an installer must create two extra files. |
 | 4 | **Caddy reads `KB` as 1000 bytes, so every cap written in round units was smaller than the number it named.** The Records handler's `max_size 32KB` refused a 32 768-byte body that the Records service accepts — a 768-byte dead zone on every Records route, found by sending exactly the service's limit through the edge on 2026-12-01. All caps are byte counts now. | `deploy/caddy/api.ultranetwork.cc.games.example`, `deploy/Caddyfile.example` | Small, and it would have surfaced as an unexplained `413` on a borderline body with nothing in the service's log. |
 
@@ -32,7 +32,7 @@ that is not the one it looks like.
 | `README.md` | this |
 | `../ultranet-games.service` | the unit to install (one source of truth; the changed comment is the review diff) |
 | `../caddy/api.ultranetwork.cc.games.example` | the production-shaped site block, corrected and validated |
-| `games.env.proposed` | the values to install, with the decision points called out |
+| `games.env.proposed` | the values to install, with the decision points called out — the `GAMES_CORS_ORIGINS` block is the one still open |
 | `INSTALL.md` | exact commands: account, directories, binary, config, credentials, unit, proxy route |
 | `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
@@ -73,7 +73,10 @@ maintenance window is for. `VALIDATE.md` says how.
 
 1. ~~Review and accept `SECURITY.md` §4~~ — **closed** by Option C on 2026-12-01: the owner catalog is
    session-gated and owner-scoped, and `VALIDATE.md` §7 and §10 now check the closed behaviour.
-2. Decide the storefront origin for `GAMES_CORS_ORIGINS` (§4 of `games.env.proposed`).
+2. Decide the storefront origin for `GAMES_CORS_ORIGINS` (the block of that name in `games.env.proposed`).
+   The proposal carries `https://dashboard.ultranetwork.cc`, the origin `deploy/README.md` records; the apex
+   serves the same application, so the owner either makes one origin canonical and redirects the other, or
+   approves both entries. This is a decision, not a detail: a wrong value is silence, not an error.
 3. Generate and fund the payout wallet (§2.1 of `INSTALL.md`) — or install with payouts off and a zero
    balance, which is what this proposal assumes.
 4. Run the maintenance window in the order `WINDOW-PLAN.md` sets — `INSTALL.md`, a rollback rehearsal, the

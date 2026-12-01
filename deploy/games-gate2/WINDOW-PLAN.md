@@ -59,6 +59,12 @@ entry the API answers `200` and the browser discards the body, which reads as a 
 missing configuration. Set the **exact approved origin and nothing else**, verify the preflight and a real
 browser request, and verify that an unapproved origin is refused (`VALIDATE.md` §6.1).
 
+The value is not this window's to choose. The proposal carries `https://dashboard.ultranetwork.cc`, the origin
+`deploy/README.md` records; the apex `https://ultranetwork.cc` answers the same application (measured
+2026-12-01), so the owner either makes one origin canonical and redirects the other, or approves both entries.
+That decision belongs in the approval, not in the window: writing it here would be inventing a value at the
+one moment nobody is thinking about origins.
+
 ### 3. Credentials and the payout wallet
 
 Verify the four exist and that systemd — not root, not the operator's shell — can read them, without printing

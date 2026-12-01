@@ -186,7 +186,10 @@ Ordered by what would bite first. Each is something this package cannot settle b
 1. ~~The catalog enumeration decision (§4).~~ **Closed** by Option C on 2026-12-01; the deployment may now be
    called reviewed once the window's checks in `VALIDATE.md` §7 and §10 pass on the host.
 2. **The CORS origin.** A wrong or missing value is silent: the API answers `200`, the browser discards it, and
-   the storefront says "Catalog unavailable". `VALIDATE.md` §6.1 is the check.
+   the storefront says "Catalog unavailable". The proposal names `https://dashboard.ultranetwork.cc`, the origin
+   `deploy/README.md` records for the site; the apex answers the same application (measured 2026-12-01), so
+   either one origin is made canonical and the other redirects, or both are approved — **an owner decision, not
+   a technical one.** `VALIDATE.md` §6.1 is the check.
 3. **The payout wallet.** Generated, address matching the key, an offline encrypted copy taken before the
    plaintext is shredded — and, per §3, left unfunded during the first window.
 4. **All four credentials must exist before the first start.** There is no supported way to mark one optional

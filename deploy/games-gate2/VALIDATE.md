@@ -106,9 +106,9 @@ Expect, and accept only with these lines present:
 * the rules printed by `check-config`, with **RECORD ONLY** next to both games;
 * `chess is configured as record-only`;
 * `GAMES_RECORDS_URL is not set: days will not be anchored automatically`;
-* `the public catalog is readable from these origins` naming exactly the origin decided in
-  `games.env.proposed` §4 — or, if the line says `same-origin deployment`, the CORS value was lost and the
-  storefront will not work.
+* `the public catalog is readable from these origins` naming exactly the origin decided in the
+  `GAMES_CORS_ORIGINS` block of `games.env.proposed` — or, if the line says `same-origin deployment`, the CORS
+  value was lost and the storefront will not work.
 
 ## 5. Local health and binding
 
@@ -137,19 +137,87 @@ curl -sI  $BASE/api/games/explore                       | head -1     # 200 for 
 
 ### 6.1 The CORS read — the check that catches finding 2
 
+`ORIGIN` is the approved storefront origin, read back from the **host's** environment file rather than copied
+from this document — the two are the same only if the window installed it that way (`systemctl show
+ultranet-games -p Environment`, or `games.env`). `OTHER` is any origin that is not in that list.
+
 ```bash
-curl -si $BASE/api/games/explore | grep -i access-control        # no output: nothing sent to a plain request
-curl -si -H 'Origin: https://dashboard.ultranetwork.cc' $BASE/api/games/explore | grep -i access-control
-#   access-control-allow-origin: https://dashboard.ultranetwork.cc
-curl -si -X OPTIONS -H 'Origin: https://dashboard.ultranetwork.cc' \
-     -H 'Access-Control-Request-Method: GET' $BASE/api/games/explore | head -1     # HTTP/2 204
+ORIGIN=https://dashboard.ultranetwork.cc        # the value GAMES_CORS_ORIGINS actually holds on the host
+OTHER=https://not-approved.example              # not in the list; must never be granted anything
+BASE=https://api.ultranetwork.cc
 ```
 
-If the second command prints nothing, `GAMES_CORS_ORIGINS` is unset or names a different origin, and the
-storefront will show "Catalog unavailable" while every server-side check above passes. Fix the env file,
+**1. A request with no `Origin` gets no CORS header at all** — the same-origin behaviour must survive the
+allowlist:
+
+```bash
+curl -si $BASE/api/games/explore | grep -i '^access-control'        # no output
+```
+
+**2. The approved origin is echoed back exactly, with `Vary: Origin`, and nothing else.** An echo, not a
+wildcard; `https://api.ultranetwork.cc` is never itself an allowed origin:
+
+```bash
+curl -si -H "Origin: $ORIGIN" $BASE/api/games/explore | grep -i '^access-control\|^vary'
+#   access-control-allow-origin: https://dashboard.ultranetwork.cc
+#   vary: Origin
+curl -si -H "Origin: $ORIGIN" $BASE/api/games/explore | grep -ci 'access-control-allow-credentials'
+#   0 — this service has no cookie session, so credentials are never allowed and must not be offered
+```
+
+**3. An origin that is not on the list gets no header.** The body still comes back `200`; the browser is what
+refuses to hand it over, which is why this must be checked at the header and not at the status:
+
+```bash
+curl -si -H "Origin: $OTHER" $BASE/api/games/explore | head -1                        # 200
+curl -si -H "Origin: $OTHER" $BASE/api/games/explore | grep -i '^access-control'      # no output
+```
+
+**4. The preflight answers with the narrow policy, or refuses by name.** `204`, `GET, OPTIONS` only,
+`Accept` only, ten minutes:
+
+```bash
+curl -si -X OPTIONS -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: GET' $BASE/api/games/explore \
+  | grep -i '^HTTP/\|^access-control\|^vary'
+#   HTTP/2 204
+#   access-control-allow-origin: https://dashboard.ultranetwork.cc
+#   access-control-allow-methods: GET, OPTIONS
+#   access-control-allow-headers: Accept
+#   access-control-max-age: 600
+#   vary: Origin
+
+curl -si -X OPTIONS -H "Origin: $OTHER" -H 'Access-Control-Request-Method: GET' $BASE/api/games/explore | head -1
+#   403, body code "cors_origin_not_allowed"
+
+curl -si -X OPTIONS -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: POST' $BASE/api/games/explore | head -1
+#   403, body code "cors_method_not_allowed" — the catalog is readable cross-origin, and only readable
+```
+
+**5. Only the three public reads carry the header.** The owner view is not cross-origin readable, and adding
+the allowlist must not have made it so:
+
+```bash
+curl -si -H "Origin: $ORIGIN" "$BASE/api/games/catalog?chain_id=1" | head -1                  # 401
+curl -si -H "Origin: $ORIGIN" "$BASE/api/games/catalog?chain_id=1" | grep -i '^access-control' # no output
+curl -si -H "Origin: $ORIGIN" -X POST $BASE/api/games/withdraw -H 'content-type: application/json' \
+  -d '{"amount":1}' | head -1                                                                   # 401, no CORS header
+```
+
+**6. A real browser request.** The five checks above are headers; this one is the product: open
+`$ORIGIN/games` in a browser, and in the network panel confirm `GET $BASE/api/games/explore` returns `200`
+**with** `access-control-allow-origin: $ORIGIN`, the page renders a catalog or an explicit empty state, and
+the console shows no CORS error.
+
+If check 2 prints nothing, `GAMES_CORS_ORIGINS` is unset or names a different origin, and the storefront will
+show "Catalog unavailable" while every server-side check above passes. Fix the environment file,
 `systemctl restart ultranet-games`, and re-run. Do not "fix" it with a blanket
 `header Access-Control-Allow-Origin` at the edge: the service owns that decision, and a header here would make
 a wildcard real.
+
+**Until these six have been run against the installed production configuration, CORS is not known to work in
+production** — not from this document, not from `validate.mjs` (which tests the harness's stand-ins), and not
+from a local browser run. The evidence that counts is the output above, from the host, recorded in
+`WINDOW-EVIDENCE.md`.
 
 ## 7. Authentication is still required, and unchanged
 
