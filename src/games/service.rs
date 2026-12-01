@@ -349,6 +349,9 @@ impl From<StoreError> for GamesError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Conflict => GamesError::Conflict,
+            // A deleted result's key is spent: the client is refused exactly as it would be for a replay, and is
+            // not told anything about the row that used to be there.
+            StoreError::EvidenceDeleted => GamesError::Conflict,
             StoreError::BelowMinimum { available, minimum } => {
                 GamesError::BelowMinimum { available, minimum }
             }

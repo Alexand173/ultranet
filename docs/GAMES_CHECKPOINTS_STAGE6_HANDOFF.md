@@ -115,9 +115,11 @@ A checkpoint is a commitment, not an archive. Before deleting an evidence record
 | evidence count and range | `evidence_count`, `first_evidence_id`, `last_evidence_id` |
 | policy version in force | `policy_version` |
 
-`checkpoint_membership` rows are retained after deletion. They are what makes a checkpoint verifiable without
-the evidence: the leaf is stored, so an old inclusion proof can still be recomputed and compared with
-`merkle_root`. Deleting membership rows would destroy the only record of what a confirmed anchor committed to.
+`checkpoint_membership` rows **must be** retained after deletion — Stage 4 deletes nothing, so this was a
+requirement on Stage 6 rather than an observation of it. Stage 6 implements it: `delete_evidence` removes the
+`wins` row and nothing else, and membership stays. They are what makes a checkpoint verifiable without the
+evidence: the leaf is stored, so an old inclusion proof can still be recomputed and compared with `merkle_root`.
+Deleting membership rows would destroy the only record of what a confirmed anchor committed to.
 
 ## 5. Why confirmation is necessary but not sufficient
 
@@ -185,3 +187,51 @@ returns the checkpoint to `built`. There is deliberately no "mark it confirmed":
 
 A checkpoint that cannot be settled blocks the next one for its game. That is intended — a gap in the chain of
 predecessors would make continuity unverifiable, and forking is worse than waiting.
+
+## 9. What Stage 6 implemented against this contract
+
+Two Games database tables, migrations **18** and **19**. They are the next free steps because 13–17 were each
+spent by a stage that shipped first (verifier vector bytes, signed events, matches, per-player Grid boards, the
+retention index). Nothing was renumbered: a database that already ran 13–17 still opens.
+
+| Table | Step | What it is |
+|---|---|---|
+| `evidence` | 18 | The immutable per-row binding: verifier registry id and version, module hash, ABI version, the input the module was fed, the output it returned, their commitments, `verification_ref`, the fuel, the Stage 4 leaf and when it ran. `UPDATE` and `DELETE` abort by trigger. |
+| `verified_state` | 19 | The lifecycle record: the furthest state reached, the covering checkpoint, the dispute window, an open dispute, a retention hold, the permanent replay key, and the tombstone facts once the payload is gone. |
+
+`verification_ref` is not merely "a hash of the transcript". It is
+`SHA3("UltraVerify/transcript/v1" ‖ module_hash ‖ u32le(len(input)) ‖ input ‖ output)`. The module hash is
+inside it, so a re-supplied transcript can be audited after deletion and cannot be re-attributed to a different
+module. The audit reports two facts separately: whether the transcript matches, and whether the registry row
+still carries that hash.
+
+**Deletion is refused unless all eight hold**, and every failing reason is reported with a stable code rather
+than the first obstacle:
+
+| # | Condition | Code |
+|---|---|---|
+| 1 | a verification is recorded and it succeeded | `verification_missing` / `verification_rejected` |
+| 2 | the verification recorded sufficiency to re-verify | `sufficiency_not_recorded` |
+| 3 | `verification_ref` is persisted and matches the stored transcript | `transcript_missing` / `transcript_mismatch` |
+| 4 | the lifecycle record is written | `verified_state_missing` |
+| 5 | the covering checkpoint is confirmed, when the row requires it | `membership_missing` / `checkpoint_not_confirmed` |
+| 6 | the dispute window is recorded and has elapsed | `dispute_window_missing` / `dispute_window_open` |
+| 7 | no dispute is open | `dispute_open` |
+| 8 | no money-side or anti-replay dependency remains | `payout_dependency` / `replay_key_occupied` |
+
+Three further integrity checks ride along: the registry row must still match the binding and its approval
+window must have covered the moment of verification (`verifier_mismatch`,
+`verification_outside_approval_window` — an ordinary revocation *after* the fact does not block), and the live
+row must still hash to the leaf that was bound (`leaf_mismatch`).
+
+**Cleanup is atomic.** `delete_evidence` takes the write lock, re-derives the guard inside the transaction,
+writes the tombstone, removes exactly one `wins` row and bumps the fence; any failure rolls all of it back. The
+tombstone carries the ingestion key, ingestion consults it *before* the live rows, and a replay of a deleted
+result is refused rather than answered with a row that no longer exists.
+
+**Nothing is deletable today**, and that is the correct state rather than a gap: no approved verifier module has
+ever judged a row. Grid results are judged by the compiled built-in verifier (`ultragrid::verify`), which the
+registry has never seen, and chess results are unverified by definition. So grid checkpoints carry a `NULL`
+verifier binding — this is the fact §6 predicted a reader could misread as "the approved grid verifier" — and
+every existing row answers `verification_missing`. Bindings appear only when an approved module's hash matches
+the compiled module and the execution actually runs; that producer is a separate change.

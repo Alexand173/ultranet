@@ -26,7 +26,7 @@ use thiserror::Error;
 /// are bound to; 16 adds the per-player Grid boards a v2 day is played on, and the version and aggregate
 /// columns that let a day say which derivation it was opened under; 17 adds the index the board retention
 /// pass deletes by. No step deletes a row: pruning is the service's job, on the service's clock.
-pub(crate) const SCHEMA_VERSION: i64 = 17;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -45,6 +45,11 @@ pub enum StoreError {
     /// for this match. Either way the second write names something the first one already settled.
     #[error("that game id belongs to a different result")]
     Conflict,
+    /// The result's evidence was deleted under the Stage 6 retention policy, so its replay key is permanently
+    /// spent. There is no stored result to hand back — the payload is gone on purpose — so this is a refusal
+    /// rather than a duplicate. Treated exactly like a replay it is: one submission, one key, one prize.
+    #[error("that result's evidence was deleted and its key cannot be used again")]
+    EvidenceDeleted,
     /// A signed event is already recorded for this match, or this exact event was recorded before.
     #[error("this match already has that event recorded")]
     AlreadyRecorded,
@@ -516,6 +521,32 @@ impl GamesStore {
             .ok_or_else(|| StoreError::Malformed(format!("unknown game {}", input.game)))?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // A deleted result must not be able to come back. The tombstone carries the same key the lookups below
+        // would use, and it is consulted first: after a deletion there is no row to echo, so "duplicate" cannot
+        // be answered with a record. The check is the reason a tombstone is worth writing at all — a key that is
+        // preserved but never read protects nothing.
+        let tombstoned = if input.game == GAME_CHESS {
+            tx.query_row(
+                "SELECT 1 FROM verified_state WHERE deleted_at IS NOT NULL AND replay_key_game_item = ?1 LIMIT 1",
+                params![format!("{}|{}", input.game, input.item)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT 1 FROM verified_state WHERE deleted_at IS NOT NULL AND replay_key = ?1 LIMIT 1",
+                params![format!(
+                    "{}|{}|{}|{}",
+                    input.game, input.address, input.day, input.item
+                )],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        };
+        if tombstoned.is_some() {
+            return Err(StoreError::EvidenceDeleted);
+        }
 
         let existing = if input.game == GAME_CHESS {
             tx.query_row(
@@ -1233,7 +1264,13 @@ impl GamesStore {
 
         let mut statement = connection.prepare(
             "SELECT b.address, b.credited, b.paid, b.reserved,
-                    COALESCE((SELECT SUM(reward_units) FROM wins w WHERE w.address = b.address AND w.outcome = 'rewarded'), 0),
+                    COALESCE((SELECT SUM(reward_units) FROM wins w WHERE w.address = b.address AND w.outcome = 'rewarded'), 0)
+                        -- What a deletion removed still has to reconcile. A credited result whose payload was
+                        -- deleted under the Stage 6 retention policy is recorded in its tombstone, and the
+                        -- money was credited and is still owed whatever became of the payload: read both, or
+                        -- the audit would report a phantom shortfall in every balance that ever had one.
+                        + COALESCE((SELECT SUM(credited_units) FROM verified_state v
+                                    WHERE v.address = b.address AND v.deleted_at IS NOT NULL), 0),
                     COALESCE((SELECT SUM(amount_units) FROM payouts p WHERE p.address = b.address AND p.state = 'confirmed'), 0),
                     COALESCE((SELECT SUM(amount_units) FROM payouts p WHERE p.address = b.address AND p.state IN ('queued','signed','submitted')), 0)
              FROM balances b",
@@ -1253,7 +1290,7 @@ impl GamesStore {
             let (address, credited, paid, reserved, from_wins, from_confirmed, from_open) = row?;
             if credited != from_wins {
                 issues.push(format!(
-                    "{address}: credited {credited} but its rewarded wins sum to {from_wins}"
+                    "{address}: credited {credited} but its rewarded wins and deleted evidence sum to {from_wins}"
                 ));
             }
             if paid != from_confirmed {
@@ -1635,7 +1672,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 16] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 18] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1652,6 +1689,8 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (15, upgrade_to_match_registration),
         (16, upgrade_to_grid_boards),
         (17, upgrade_to_grid_boards_retention),
+        (18, upgrade_to_evidence_binding),
+        (19, upgrade_to_verified_state),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1952,6 +1991,27 @@ const GRID_BOARDS_RETENTION_SCHEMA: &str = "
 /// rolled-back version marker re-runs it harmlessly and no row is ever touched by the upgrade.
 fn upgrade_to_grid_boards_retention(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, GRID_BOARDS_RETENTION_SCHEMA, 17)
+}
+
+/// Step 18: the per-row verification binding, and nothing else.
+///
+/// The plan reserved this step for `evidence` when it was written; steps 13–17 were then spent by separately
+/// approved work (verifier vector bytes, signed events, matches, per-player Grid boards, the retention index).
+/// The step number moved, the contents did not, and no earlier step is renumbered — a database that already ran
+/// 13–17 must keep opening, which is the whole point of an append-only sequence.
+///
+/// Nothing is backfilled. A row written before this build has no binding, and "no binding" is the fact the
+/// deletion guard reads as *not verified*. Inventing bindings for history would be the one thing this table
+/// exists to prevent.
+fn upgrade_to_evidence_binding(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::evidence::EVIDENCE_SCHEMA, 18)
+}
+
+/// Step 19: the lifecycle record — the dispute window, disputes, holds, the permanent replay key and the
+/// tombstone. Separate from step 18 so that a database which already holds bindings can be opened by a build
+/// that only just learned to record lifecycle state, and so each migration stays a single, reviewable idea.
+fn upgrade_to_verified_state(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::evidence::VERIFIED_STATE_SCHEMA, 19)
 }
 
 /// Add a column only when the table does not already have it, so a step can run twice.
@@ -2510,8 +2570,10 @@ mod tests {
             .unwrap();
         let report = store.audit().unwrap();
         assert!(!report.ok());
+        // The message names what the sum is made of. Since Stage 6 it is "rewarded wins and deleted evidence",
+        // because a credited result whose payload was deleted is still owed and is still read here.
         assert!(
-            report.issues[0].contains("credited 17 but its rewarded wins sum to 10"),
+            report.issues[0].contains("credited 17 but its rewarded wins and deleted evidence sum to 10"),
             "{:?}",
             report.issues
         );

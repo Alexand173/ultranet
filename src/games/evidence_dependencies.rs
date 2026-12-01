@@ -61,9 +61,14 @@ pub struct ClassifiedReference {
 /// `evidence_id` column without adding it here fails
 /// `every_evidence_reference_in_the_migrated_schema_is_classified`.
 ///
-/// The last three entries name tables that Stage 6 has not created yet. They are classified now, on purpose:
-/// the moment those tables exist the discovery would find them, and an unclassified reference is a failure
-/// rather than a warning, so the manifest is written before the schema it describes.
+/// The Stage 6 entries were classified before those tables existed, on purpose: the moment they arrived the
+/// discovery would find them, and an unclassified reference is a failure rather than a warning. They arrived
+/// in migrations 18 (`evidence`) and 19 (`verified_state`), and the manifest needed no change to absorb them
+/// beyond the names — which is the property it was written for.
+///
+/// A reference this manifest does not know is **not** treated as "no dependency" by the guard: the guard asks
+/// the unclassified table itself whether it holds a row for the evidence being deleted, and blocks if it does.
+/// This list is therefore the fast, reviewed path; the probe is the fail-closed one.
 pub const CLASSIFIED_REFERENCES: &[ClassifiedReference] = &[
     ClassifiedReference {
         table: "checkpoint_membership",
@@ -91,36 +96,26 @@ pub const CLASSIFIED_REFERENCES: &[ClassifiedReference] = &[
         },
     },
     ClassifiedReference {
-        table: "evidence_verification",
+        table: "evidence",
         column: "evidence_id",
         kind: ReferenceKind::Provenance {
-            why: "The per-row verification binding itself: the audit record that says which module judged this \
-                  row and when. A deletion must preserve it.",
+            why: "The per-row verification binding itself (Stage 6, migration 18): the audit record that says \
+                  which module judged this row, on which transcript, and when. It is what makes a re-supplied \
+                  transcript answerable after the payload is gone, so a deletion must preserve it and it can \
+                  never be a reason to refuse one.",
         },
     },
     ClassifiedReference {
-        table: "evidence_dispute",
-        column: "evidence_id",
-        kind: ReferenceKind::Blocks {
-            check: CHECK_DISPUTE,
-            query: "SELECT 1 FROM evidence_dispute WHERE evidence_id = ?1 AND state = 'open'",
-        },
-    },
-    ClassifiedReference {
-        table: "evidence_hold",
-        column: "evidence_id",
-        kind: ReferenceKind::Blocks {
-            check: CHECK_HOLD,
-            query: "SELECT 1 FROM evidence_hold WHERE state = 'active' AND (evidence_id = ?1 OR game_id = \
-                    (SELECT game FROM wins WHERE id = ?1))",
-        },
-    },
-    ClassifiedReference {
-        table: "evidence_tombstone",
+        table: "verified_state",
         column: "evidence_id",
         kind: ReferenceKind::Provenance {
-            why: "The tombstone's own key: the durable record that this payload is gone and that its replay key \
-                  is spent. It is written by a deletion, never a reason to refuse one.",
+            why: "The lifecycle record and, once the payload is deleted, its tombstone (Stage 6, migration 19) \
+                  — including the permanent replay key that stops a deleted result being re-ingested. It is \
+                  the evidence's own state, written by the same lifecycle that deletes, and it must outlive \
+                  the payload. The checks it decides are still evaluated by the guard, just not as a \
+                  reference: an open dispute is its `open_dispute` column (check 11) and an active hold is its \
+                  `hold` column (check 14), so they are facts about this row rather than tables pointing at \
+                  it.",
         },
     },
 ];
