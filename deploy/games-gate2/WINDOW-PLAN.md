@@ -9,11 +9,15 @@ finished, and what makes us stop.
 
 | | |
 |---|---|
-| Artifacts | Prepared and internally consistent; `validate.mjs` passes 72/72 against Caddy 2.8.4 |
+| Artifacts | Prepared and internally consistent; `validate.mjs` passes 72/72 against the harness Caddy 2.8.4. The reviewed Games block was **re-validated under the host's own 2.6.2** — `validate` exit 0, `adapt` compiling the three body caps |
+| Binary | **Built 2026-12-01** from `45094dc`: `target/release/ultranet-games`, 19 082 416 bytes, sha256 `3553058842…0103c1`. **Not installed, never transferred** (`WINDOW-EVIDENCE.md`, Phase B) |
+| Production host | Identified read-only in Phase A: unit **`caddy.service`**, configuration **`/etc/caddy/Caddyfile`** (3 214 B, 108 lines, sha256 `52111a8c…`, no includes), reload `systemctl reload caddy` |
+| Apex | **Serves the application, does not redirect** — measured 2026-12-01: `200`, no `location`, same upstream as the dashboard host |
 | Approval | requested in `WINDOW-REQUEST.md` — **DRAFT**, operator, window and reference unassigned |
 | Security posture | Owner catalog closed (Option C); verifier listing recorded as accepted residual (`SECURITY.md` §5.1) |
-| Production origin | `https://api.ultranetwork.cc/api/games/*` answers **404** — no unit, nothing on 8095, no proxy route |
-| Gate 2 row | **PARTIAL**, and it stays PARTIAL until a host fills `WINDOW-EVIDENCE.md` |
+| Production origin | `https://api.ultranetwork.cc/api/games/*` answers **404** — no unit, nothing on 8095, no proxy route, and **0 `/api/games` matchers** in the adapted production config (Phase A row 7) |
+| Phases | **A complete** (read-only); **B build complete**; B install, C, D, E, F **not started** |
+| Gate 2 row | **PARTIAL / NOT EXECUTED**, and it stays PARTIAL until a host fills `WINDOW-EVIDENCE.md` |
 
 What the local pass proves: that the artifacts are what we think they are — route order, header stripping and
 preservation, body caps, that every env variable is read, that the four credential names match. What it cannot
@@ -26,8 +30,9 @@ Each step's "may begin when" is a real gate; skipping one is how a window turns 
 
 | # | Step | May begin when | Finished when |
 |---|---|---|---|
-| 0 | Snapshot | Window approved, operator named | Services, versions and the proxy file are recorded (`INSTALL.md` §6, `ROLLBACK.md` §1.1) |
-| 1 | Install the service | Step 0 recorded | Binary in place, unit loaded, loopback answering (`INSTALL.md` §1–§8, `VALIDATE.md` §4–§5) |
+| 0 | Snapshot | Window approved, operator named | Services, versions and the proxy file are recorded (`INSTALL.md` §6, `ROLLBACK.md` §1.1). **The read-only half was done in Phase A on 2026-12-01**; the fresh `Caddyfile` copy is still owed, because taking it is a write |
+| 0a | **Loader check** | Step 0 recorded | `ldd --version` on the host is **2.34 or later** and `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1` all resolve. The artifact needs `GLIBC_2.34` and was built on glibc 2.43; nothing about the host's glibc has been measured. If it is below 2.34, **build on the host** — do not ship a closer-built artifact from elsewhere |
+| 1 | Install the service | Steps 0 and 0a recorded | Binary in place, unit loaded, loopback answering (`INSTALL.md` §1–§8, `VALIDATE.md` §4–§5) |
 | 2 | Rollback rehearsal | Service running on loopback | A full rollback has been performed once and the origin is back to `404` (`ROLLBACK.md` §1) |
 | 3 | Edge: CORS and route | Rollback rehearsed | Approved origin works, an unapproved one does not, public routes reach the service (`VALIDATE.md` §3, §6) |
 | 4 | Auth, catalog and safety checks | Public routes answering | `VALIDATE.md` §7, §8, §10 pass; rate limits applied |
@@ -44,6 +49,10 @@ first attempted while the route is live is an incident.
 Dedicated user, directories, binary, environment, four credentials, unit, first start. The failure modes that
 have already bitten elsewhere on this host, and what to do about each:
 
+* **The binary may not load at all.** It needs `GLIBC_2.34` at most and four sonames (`libssl.so.3`,
+  `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1`); it was built on Ubuntu 26.04 / glibc 2.43 and the host's glibc
+  has never been read. A loader failure looks like nothing to do with the Games service, so check it first
+  (step 0a) rather than diagnosing it from a `journalctl` that says `status=127`.
 * `serve` reads the ledger before it listens. If `/api/appchain/ledger/1` or `/3` does not answer, the service
   retries for about 30 s and then refuses to start; on a cold boot that can exhaust `StartLimitBurst=3`
   (`SECURITY.md` §6 item 5). Start the node first, wait for it, then start the service — and if it has already
@@ -89,13 +98,22 @@ ones the ledger actually has. Two things are explicitly **not** this window's bu
 
 ### 5. Caddy, Cloudflare and the public API
 
-Determine the production Caddy unit and the real config path on the host — they are not in this repository, and
-assuming `caddy.service` or `/etc/caddy/Caddyfile` is how a fragment lands in the wrong place
-(`SECURITY.md` §6 item 7). Validate **the installed file**, not the example from this repo, then add the games
-routes as the reviewed diff. The edge rate limits are policy, not code, and the values for these three groups
-have not been chosen: `CLOUDFLARE_RULES.md` has no `/api/games/*` rule, and the runbook's suggestions cover an
-older surface (`SECURITY.md` §6 item 8). Decide them before the window; a limit set during the window is a limit
-nobody reviewed. Then test the public surface: routes, authentication, CORS, error bodies, and the two
+The unit and the file are no longer questions: Phase A identified **`caddy.service`** and
+**`/etc/caddy/Caddyfile`** (3 214 B, 108 lines, sha256 `52111a8c…`, no includes) and confirmed the host runs
+**Caddy 2.6.2**. Copy that file, add the reviewed diff, `validate` and `adapt` with the host's own binary, then
+`systemctl reload caddy` — validate **the installed file**, never the example in this repo. The real limits:
+
+* **The edge rate limits are not a fill-in.** The runbook's numbers are legacy: `6 / minute` on `withdraw` and a
+  `120 / minute` read group still name routes that exist, but `30 / minute` on writes names
+  `/api/games/grid/answers` and `/api/games/chess/results`, **neither of which is in the current API**
+  (`SECURITY.md` §6 item 8). So `/explore*`, `/events` and `/catalog*` have no verified precedent at all, and
+  `CLOUDFLARE_RULES.md` has no `/api/games/*` rule. Approve values before the window or record this row as not
+  verified; a limit invented in the window is a limit nobody reviewed.
+* **The apex is a separate change in a separate block.** It answers `200` with the application and no
+  `location`, from the origin and through Cloudflare alike, because its Caddy block proxies to the dashboard's
+  own upstream. A permanent redirect belongs there, not in `/api/games/*`, and until it exists the
+  single-origin allowlist is the whole of the protection — the apex must not be added to `GAMES_CORS_ORIGINS` to
+  compensate. Then test the public surface: routes, authentication, CORS, error bodies, and the two
 reads whose behaviour is now specific — the owner catalog (§10) and the verifier listing (§10.1, expected to
 answer and not to be reported as a finding).
 
