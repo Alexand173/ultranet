@@ -177,10 +177,12 @@ Stated plainly, because each is a release gate rather than a detail:
    owner-hosted game still cannot earn anything. Its availability is known; its results are not.
 2. **UltraNet-hosted runtime.** No build publication, version pinning, isolation, resource limits or
    rollback. The catalog can describe such a game; the platform cannot run one.
-3. **A management UI.** No web page signs, by design, but the owner-side client exists:
-   `ultranet-game-dev catalog-register | deploy | publish` sign with the owner's key on the owner's own
-   machine and send only the public key and signature (`docs/runbooks/first-game-registration.md`). Android
-   does not expose these commands; that is a UI gap, not a capability gap.
+3. **A hosted management surface.** There is now a browser portal — `/games/developers`, twelve steps from
+   the wallet to publication — which signs every change with a key held in the page and sends only a public
+   key and signature (`website/src/lib/games-admin.ts`). What does *not* exist is a deployment that serves it:
+   `/api/games/*` answers 404 on the production origin, so the portal is exercised against a local service
+   only. The owner-side CLI (`ultranet-game-dev catalog-register | deploy | publish`) remains the client that
+   works today, and Android still exposes neither.
 4. **Catalog results ingestion.** `reserve_reward*` has no production caller, so a catalog game's results
    cannot currently earn anything even if it were verified.
 5. **Android.** The app's Games screen is unchanged; it does not read `/api/games/explore`.

@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createLocalGameAdminProvider } from "@/lib/games-admin-signing";
 import { createLocalTransactionProvider } from "@/lib/transaction-signing";
 import { createLocalValidatorProvider } from "@/lib/validator-signing";
 import {
@@ -145,6 +146,11 @@ export default function WalletSessionProvider({ children }: { children: React.Re
         try {
           if (request.method === "ultranet_signValidatorProposal") {
             return await createLocalValidatorProvider(() => material).request(request);
+          }
+          // Game administration reads the key through a getter so the signer survives a re-unlock in the middle
+          // of a portal session, and so nothing outside this provider ever holds the material itself.
+          if (request.method === "ultranet_signGameAdmin") {
+            return await createLocalGameAdminProvider(() => materialRef.current).request(request);
           }
           return await createLocalTransactionProvider(material).request(request);
         } finally {

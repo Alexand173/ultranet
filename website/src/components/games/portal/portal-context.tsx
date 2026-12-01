@@ -1,0 +1,390 @@
+"use client";
+
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { fetchAppChainOverview } from "@/lib/appchains";
+import type { AppChainSummary } from "@/lib/appchains.types";
+import { providerSigner, type GameAdminSigner } from "@/lib/games-admin-signing";
+import {
+  fetchCatalogGame,
+  fetchChainGames,
+  fetchGameHistory,
+  fetchVerifierVersions,
+  hasConfiguration,
+  latestVerifier,
+} from "@/lib/games-portal";
+import type { AuditEntryRecord, CatalogGameRecord, VerifierVersionRecord } from "@/lib/games-portal.types";
+import {
+  logoutGamesSession,
+  requestGamesChallenge,
+  sessionRemainingSeconds,
+  verifyGamesChallenge,
+  type GamesSession,
+} from "@/lib/games-session";
+import { isGamesApiError } from "@/lib/games-transport";
+import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
+
+/**
+ * Everything the twelve steps read and change, in one place.
+ *
+ * The rule this file exists to enforce: every fact a step displays comes from the service, and every fact that
+ * is *not* from the service is either a local draft or explicitly marked as unknown. Nothing here remembers that
+ * an action succeeded — after a write it re-reads the record the service now holds, so a refresh and a second
+ * tab agree with it.
+ */
+
+export type SessionPhase = "signed-out" | "signing" | "live" | "expired";
+
+export interface PortalContextValue {
+  walletAddress: string | null;
+  walletState: "checking" | "none" | "locked" | "unlocked";
+  signer: GameAdminSigner | null;
+
+  session: GamesSession | null;
+  phase: SessionPhase;
+  sessionError: string | null;
+  sessionSecondsLeft: number;
+  signIn: () => Promise<void>;
+  signOut: () => Promise<void>;
+
+  chains: AppChainSummary[];
+  chainsLoading: boolean;
+  chainsError: string | null;
+  chainId: number | null;
+  chain: AppChainSummary | null;
+  selectChain: (chainId: number | null) => void;
+  /** The ledger's answer compared with the connected address: true, false, or null while unknowable. */
+  ownsChain: boolean | null;
+  ownershipNote: string;
+
+  games: CatalogGameRecord[];
+  gameId: string | null;
+  game: CatalogGameRecord | null;
+  selectGame: (gameId: string | null) => void;
+  history: AuditEntryRecord[];
+  configured: boolean;
+  verifier: VerifierVersionRecord | null;
+  versions: VerifierVersionRecord[];
+  catalogLoading: boolean;
+  catalogError: string | null;
+  reload: () => Promise<void>;
+  adoptGame: (game: CatalogGameRecord) => void;
+  adoptVerifier: (verifier: VerifierVersionRecord) => void;
+}
+
+const PortalContext = createContext<PortalContextValue | null>(null);
+
+const ADDRESS_PATTERN = /^[0-9a-f]{64}$/;
+
+export function PortalProvider({
+  children,
+  initialChainId,
+  initialGameId,
+  onChainSelected,
+  onGameSelected,
+}: {
+  children: ReactNode;
+  initialChainId: number | null;
+  initialGameId: string | null;
+  onChainSelected: (chainId: number | null) => void;
+  onGameSelected: (gameId: string | null) => void;
+}) {
+  const { walletAddress, sessionState, localProvider } = useWalletSession();
+
+  const [session, setSession] = useState<GamesSession | null>(null);
+  const [phase, setPhase] = useState<SessionPhase>("signed-out");
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [clock, setClock] = useState(() => Math.floor(Date.now() / 1000));
+
+  const [chains, setChains] = useState<AppChainSummary[]>([]);
+  const [chainsLoading, setChainsLoading] = useState(true);
+  const [chainsError, setChainsError] = useState<string | null>(null);
+
+  const [chainId, setChainId] = useState<number | null>(initialChainId);
+  const [games, setGames] = useState<CatalogGameRecord[]>([]);
+  const [gameId, setGameId] = useState<string | null>(initialGameId);
+  const [game, setGame] = useState<CatalogGameRecord | null>(null);
+  const [history, setHistory] = useState<AuditEntryRecord[]>([]);
+  const [versions, setVersions] = useState<VerifierVersionRecord[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+
+  const signer = useMemo<GameAdminSigner | null>(
+    () => (localProvider ? providerSigner(localProvider) : null),
+    [localProvider],
+  );
+
+  // A session expires while the page is open. Ticking keeps the countdown honest; the service is still the one
+  // that refuses an expired token, and this only decides what the page says before it does.
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Math.floor(Date.now() / 1000)), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (session && session.expiresAt <= clock && phase === "live") setPhase("expired");
+  }, [clock, phase, session]);
+
+  // The wallet was locked or replaced underneath the session: the session names an address nobody can prove any
+  // more, so it is dropped rather than shown as live.
+  useEffect(() => {
+    if (session && walletAddress && session.address !== walletAddress) {
+      setSession(null);
+      setPhase("signed-out");
+      setSessionError("The unlocked wallet changed. Sign in again with the new key.");
+    }
+  }, [session, walletAddress]);
+
+  const signIn = useCallback(async () => {
+    setSessionError(null);
+    const address = walletAddress;
+    if (!signer || !address || !ADDRESS_PATTERN.test(address)) {
+      setSessionError("Unlock the browser wallet first: the challenge is signed with its key.");
+      return;
+    }
+    setPhase("signing");
+    try {
+      const challenge = await requestGamesChallenge(address);
+      const created = await verifyGamesChallenge(challenge, signer);
+      setSession(created);
+      setPhase("live");
+    } catch (error) {
+      setPhase("signed-out");
+      setSessionError(
+        isGamesApiError(error)
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : "The sign-in could not be completed.",
+      );
+    }
+  }, [signer, walletAddress]);
+
+  const signOut = useCallback(async () => {
+    const token = session?.token;
+    setSession(null);
+    setPhase("signed-out");
+    setSessionError(null);
+    if (!token) return;
+    try {
+      await logoutGamesSession(token);
+    } catch {
+      // The token is gone from this tab either way; a failed revocation is the service's to report, not a
+      // reason to keep showing a session nobody holds.
+    }
+  }, [session]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setChainsLoading(true);
+    setChainsError(null);
+    fetchAppChainOverview(controller.signal)
+      .then((overview) => {
+        setChains(overview.chains);
+        setChainsLoading(false);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setChainsError(error instanceof Error ? error.message : "The AppChain list could not be read.");
+        setChainsLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  // Chain games and the selected game's record, audit trail and verifier versions, all re-read together so a
+  // step can never show a record from one moment beside an audit trail from another.
+  useEffect(() => {
+    if (chainId === null) {
+      setGames([]);
+      return;
+    }
+    const controller = new AbortController();
+    setCatalogLoading(true);
+    fetchChainGames(chainId, controller.signal)
+      .then((rows) => {
+        if (controller.signal.aborted) return;
+        setGames(rows);
+        setCatalogError(null);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setCatalogError(error instanceof Error ? error.message : "The catalog could not be read.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCatalogLoading(false);
+      });
+    return () => controller.abort();
+  }, [chainId, reloadToken]);
+
+  useEffect(() => {
+    if (!gameId) {
+      setGame(null);
+      setHistory([]);
+      setVersions([]);
+      return;
+    }
+    const controller = new AbortController();
+    setCatalogLoading(true);
+    Promise.all([
+      fetchCatalogGame(gameId, controller.signal),
+      fetchGameHistory(gameId, controller.signal),
+      fetchVerifierVersions(gameId, controller.signal),
+    ])
+      .then(([record, trail, verifierVersions]) => {
+        if (controller.signal.aborted) return;
+        setGame(record);
+        setHistory(trail);
+        setVersions(verifierVersions);
+        setCatalogError(null);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setCatalogError(error instanceof Error ? error.message : "The game could not be read.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCatalogLoading(false);
+      });
+    return () => controller.abort();
+  }, [gameId, reloadToken]);
+
+  const selectChain = useCallback(
+    (next: number | null) => {
+      setChainId(next);
+      setGameId(null);
+      setGame(null);
+      onChainSelected(next);
+      onGameSelected(null);
+    },
+    [onChainSelected, onGameSelected],
+  );
+
+  const selectGame = useCallback(
+    (next: string | null) => {
+      setGameId(next);
+      onGameSelected(next);
+    },
+    [onGameSelected],
+  );
+
+  const reload = useCallback(async () => {
+    setReloadToken((token) => token + 1);
+  }, []);
+
+  const adoptGame = useCallback(
+    (next: CatalogGameRecord) => {
+      setGame(next);
+      setGames((rows) => {
+        const known = rows.some((row) => row.gameId === next.gameId);
+        return known ? rows.map((row) => (row.gameId === next.gameId ? next : row)) : [...rows, next];
+      });
+      setGameId(next.gameId);
+      onGameSelected(next.gameId);
+      // The audit trail is what tells step 4 from step 7, so the record, the trail and the verifier versions are
+      // re-read together rather than assumed to have grown. Bumping the token is what makes that happen; nothing
+      // here records that the write "worked".
+      setReloadToken((token) => token + 1);
+    },
+    [onGameSelected],
+  );
+
+  const adoptVerifier = useCallback((next: VerifierVersionRecord) => {
+    setVersions((rows) => {
+      const without = rows.filter((row) => row.verifierId !== next.verifierId);
+      return [...without, next].sort((left, right) => left.version - right.version);
+    });
+  }, []);
+
+  const chain = useMemo(() => chains.find((entry) => entry.id === chainId) ?? null, [chainId, chains]);
+
+  const ownsChain = useMemo(() => {
+    if (!chain || !walletAddress) return null;
+    // An alias owner is not an address: nothing here can compare it, and guessing would be the one mistake that
+    // matters — treating a label as an authority.
+    if (chain.ownerKind !== "address") return null;
+    return chain.owner.toLowerCase() === walletAddress.toLowerCase();
+  }, [chain, walletAddress]);
+
+  const ownershipNote = useMemo(() => {
+    if (!chain) return "Choose an AppChain in step 2.";
+    if (chain.ownerKind !== "address") {
+      return "The ledger records an alias for this chain's owner, not an address, so this page cannot compare it with your wallet. Owner actions will still be judged by the service.";
+    }
+    if (!walletAddress) return "Unlock the wallet to compare its address with the chain's owner.";
+    return ownsChain
+      ? "The ledger names this wallet as the chain's owner."
+      : "The ledger names a different owner. Signed changes will be refused with 403.";
+  }, [chain, ownsChain, walletAddress]);
+
+  const value = useMemo<PortalContextValue>(
+    () => ({
+      walletAddress,
+      walletState: sessionState,
+      signer,
+      session,
+      phase,
+      sessionError,
+      sessionSecondsLeft: session ? sessionRemainingSeconds(session, clock) : 0,
+      signIn,
+      signOut,
+      chains,
+      chainsLoading,
+      chainsError,
+      chainId,
+      chain,
+      selectChain,
+      ownsChain,
+      ownershipNote,
+      games,
+      gameId,
+      game,
+      selectGame,
+      history,
+      configured: hasConfiguration(history),
+      verifier: latestVerifier(versions),
+      versions,
+      catalogLoading,
+      catalogError,
+      reload,
+      adoptGame,
+      adoptVerifier,
+    }),
+    [
+      adoptGame,
+      adoptVerifier,
+      catalogError,
+      catalogLoading,
+      chain,
+      chainId,
+      chains,
+      chainsError,
+      chainsLoading,
+      game,
+      gameId,
+      games,
+      history,
+      ownsChain,
+      ownershipNote,
+      phase,
+      reload,
+      selectChain,
+      selectGame,
+      session,
+      sessionError,
+      signIn,
+      signOut,
+      signer,
+      versions,
+      walletAddress,
+      sessionState,
+      clock,
+    ],
+  );
+
+  return <PortalContext.Provider value={value}>{children}</PortalContext.Provider>;
+}
+
+export function usePortal(): PortalContextValue {
+  const context = useContext(PortalContext);
+  if (!context) throw new Error("usePortal must be used inside PortalProvider.");
+  return context;
+}

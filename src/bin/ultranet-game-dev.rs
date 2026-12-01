@@ -519,6 +519,9 @@ same command with --withdraw."
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Imported here rather than at the top of the file: the binary itself never submits a verifier, so this is a
+    // test-only dependency on the registry's own digest functions.
+    use UltraNet::games::verifier;
 
     const GAME: &str = "0123456789abcdef0123456789abcdef";
     const WHEN: u64 = 1_764_000_000;
@@ -703,5 +706,118 @@ mod tests {
         assert!(chain_arg(&args(&["--chain", "0"])).unwrap_err().contains("not 0"));
         assert!(chain_arg(&args(&["--chain", "one"])).is_err());
         assert!(chain_arg(&args(&[])).unwrap_err().contains("--chain"));
+    }
+
+    /// The digests a **browser** signs, pinned to the service's own functions.
+    ///
+    /// `website/src/lib/games-admin.ts` builds the same bytes from a TypeScript transcription, and its tests pin
+    /// these exact constants; they were produced by a third, independent Python transcription of `catalog.rs`
+    /// and `verifier.rs`. Three implementations agreeing on one byte string is the property that matters: the
+    /// portal signs with the browser's key, and the service verifies with these functions, so a drift anywhere in
+    /// the chain shows up here rather than as a `proof_invalid` a developer cannot diagnose.
+    #[test]
+    fn the_digests_the_developer_portal_signs_are_the_ones_the_service_verifies() {
+        const PORTAL_NONCE: &str = "0123456789abcdef0123456789abcdef";
+        const PORTAL_TS: u64 = 1_764_000_000;
+
+        assert_eq!(
+            hex::encode(catalog::admin_digest(
+                catalog::ACTION_REGISTER,
+                7,
+                "",
+                "Neon Drift",
+                "Racing on the AppChain",
+                "",
+                PORTAL_NONCE,
+                PORTAL_TS
+            )),
+            "490adbb294683715894da041358e8f4296a09ae51015922095485667466db65b"
+        );
+        assert_eq!(
+            hex::encode(catalog::admin_digest(
+                catalog::ACTION_UPDATE,
+                7,
+                GAME,
+                "Neon Drift",
+                "Racing on the AppChain",
+                "",
+                PORTAL_NONCE,
+                PORTAL_TS
+            )),
+            "5e786d87e945897248b43b77e8990b1e6349fa3d1ed21cef6e7b5c0763179798"
+        );
+        assert_eq!(
+            hex::encode(catalog::config_digest(
+                "configure",
+                7,
+                GAME,
+                "owner_hosted",
+                "https://play.example.com",
+                "racing",
+                "none",
+                "",
+                PORTAL_NONCE,
+                PORTAL_TS
+            )),
+            "2e70dd2ea5f139e0322fbfed0b8d169ccf72a0d0109c18e4b5f694b8978d96ae"
+        );
+        assert_eq!(
+            hex::encode(catalog::config_digest(
+                "publish", 7, GAME, "", "", "", "", "true", PORTAL_NONCE, PORTAL_TS
+            )),
+            "4c00e1b075ccfee40e3d7203cd6e5f6d36e5c77578f15cc53d637c9a33b70875"
+        );
+
+        // The verifier submission: two vectors whose hashes are SHA3 over the bytes they commit to.
+        let alpha_input: Vec<u8> = (0u8..32).collect();
+        let alpha_output: Vec<u8> = (0u8..38).collect();
+        let beta_input: Vec<u8> = (1u8..33).collect();
+        let beta_output: Vec<u8> = (38u8..76).collect();
+        let vectors = vec![
+            verifier::TestVector {
+                name: "alpha".into(),
+                input_hash: UltraNet::games::verifier::sha3(&alpha_input),
+                expected_output_hash: UltraNet::games::verifier::sha3(&alpha_output),
+                input: Some(alpha_input.clone()),
+                expected_output: Some(alpha_output),
+            },
+            verifier::TestVector {
+                name: "beta".into(),
+                input_hash: UltraNet::games::verifier::sha3(&beta_input),
+                expected_output_hash: UltraNet::games::verifier::sha3(&beta_output),
+                input: Some(beta_input.clone()),
+                expected_output: Some(beta_output),
+            },
+        ];
+        let commitment = verifier::vectors_hash(&vectors);
+        assert_eq!(
+            hex::encode(commitment),
+            "1fb5d18adf260e9e615ef06e78a5c0652da44a5930e2d2dcdffb44edd0614a94"
+        );
+        let module_hash = UltraNet::games::verifier::sha3(&alpha_input);
+        let digest = verifier::submit_digest(&verifier::SignedSubmission {
+            action: verifier::ACTION_SUBMIT,
+            game_id: GAME,
+            chain_id: 7,
+            version: 1,
+            module_hash: &module_hash,
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "result/v1",
+            output_schema: "outcome/v1",
+            limits: verifier::Limits {
+                fuel: 10_000_000,
+                memory_pages: 16,
+                max_input_bytes: 4096,
+                max_run_ms: 2000,
+            },
+            test_vectors_hash: &commitment,
+            nonce: PORTAL_NONCE,
+            timestamp: PORTAL_TS,
+        });
+        assert_eq!(
+            hex::encode(digest),
+            "60a67d35d70a4203e5f28509fd120edd07fc911ec59983685601ed26d2b94ab5"
+        );
     }
 }

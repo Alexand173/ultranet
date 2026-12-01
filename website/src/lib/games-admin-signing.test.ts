@@ -1,0 +1,277 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  buildConfigureDeploymentBody,
+  buildPublishGameBody,
+  buildRegisterGameBody,
+  buildUpdateGameBody,
+  buildVerifierSubmitBody,
+  proofTimestampProblem,
+  providerSigner,
+  verifierCommitmentHex,
+  type GameAdminSigner,
+} from "@/lib/games-admin-signing";
+import { MAX_VERIFIER_SUBMIT_BODY_BYTES, freshNonce, sha3Hex } from "@/lib/games-admin";
+import type { UltraWalletProvider } from "@/lib/ultra-wallet";
+
+/**
+ * What leaves this page.
+ *
+ * Every body is checked for its exact key set, because the service's structs use `deny_unknown_fields`: one extra
+ * key is a 400 and one missing key is a 400, and both are indistinguishable to a developer staring at
+ * "invalid_request". The secret-key test is the security one: no body has a field a private key could travel in,
+ * and the signer is handed a digest, never the material.
+ */
+
+const GAME = "0123456789abcdef0123456789abcdef";
+const WHEN = 1_764_000_000;
+const NONCE = "0123456789abcdef0123456789abcdef";
+const PUBLIC_KEY = "ab".repeat(2_592);
+const SIGNATURE = "cd".repeat(4_627);
+
+/** A stand-in for the browser wallet: it signs nothing, and it records what it was asked to sign. */
+function recordingSigner(): { signer: GameAdminSigner; digests: Uint8Array[] } {
+  const digests: Uint8Array[] = [];
+  return {
+    digests,
+    signer: async (digest) => {
+      digests.push(Uint8Array.from(digest));
+      return { publicKey: PUBLIC_KEY, signature: SIGNATURE };
+    },
+  };
+}
+
+describe("catalog bodies", () => {
+  it("registers with exactly the fields the service accepts", async () => {
+    const { signer, digests } = recordingSigner();
+    const body = await buildRegisterGameBody(signer, { chainId: 7, name: "  Neon Drift ", description: " Racing ", nonce: NONCE, timestamp: WHEN });
+
+    expect(Object.keys(body).sort()).toEqual(
+      ["chain_id", "description", "name", "nonce", "public_key", "signature", "timestamp"].sort(),
+    );
+    expect(body.chain_id).toBe(7);
+    expect(body.name).toBe("Neon Drift");
+    expect(body.description).toBe("Racing");
+    expect(digests).toHaveLength(1);
+    expect(digests[0]).toHaveLength(32);
+  });
+
+  it("updates without a chain field, because the record already carries one", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildUpdateGameBody(signer, { chainId: 7, gameId: GAME, name: "Neon Drift", description: "", nonce: NONCE, timestamp: WHEN });
+    expect(Object.keys(body).sort()).toEqual(["description", "name", "nonce", "public_key", "signature", "timestamp"].sort());
+  });
+
+  it("configures an owner-hosted game with its endpoint", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildConfigureDeploymentBody(signer, {
+      chainId: 7,
+      gameId: GAME,
+      hostingModel: "owner_hosted",
+      endpoint: " https://play.example.com ",
+      category: "racing",
+      tokenModel: "none",
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    expect(Object.keys(body).sort()).toEqual(
+      ["category", "endpoint", "hosting_model", "nonce", "public_key", "signature", "timestamp", "token_model"].sort(),
+    );
+    expect(body.endpoint).toBe("https://play.example.com");
+    expect(body.hosting_model).toBe("owner_hosted");
+  });
+
+  it("sends a null endpoint for a game UltraNet hosts, never a stray one", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildConfigureDeploymentBody(signer, {
+      chainId: 7,
+      gameId: GAME,
+      hostingModel: "ultranet_hosted",
+      endpoint: "https://leftover.example.com",
+      category: "puzzle",
+      tokenModel: "none",
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    expect(body.endpoint).toBeNull();
+  });
+
+  it("publishes with a boolean and nothing else", async () => {
+    const { signer } = recordingSigner();
+    const published = await buildPublishGameBody(signer, { chainId: 7, gameId: GAME, published: true, nonce: NONCE, timestamp: WHEN });
+    const withdrawn = await buildPublishGameBody(signer, { chainId: 7, gameId: GAME, published: false, nonce: NONCE, timestamp: WHEN });
+    expect(Object.keys(published).sort()).toEqual(["nonce", "public_key", "published", "signature", "timestamp"].sort());
+    expect(published.published).toBe(true);
+    expect(withdrawn.published).toBe(false);
+  });
+
+  it("signs a different digest for every action, so one proof cannot be replayed as another", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildRegisterGameBody(signer, { chainId: 7, name: "N", description: "", nonce: NONCE, timestamp: WHEN });
+    await buildUpdateGameBody(signer, { chainId: 7, gameId: GAME, name: "N", description: "", nonce: NONCE, timestamp: WHEN });
+    await buildConfigureDeploymentBody(signer, {
+      chainId: 7,
+      gameId: GAME,
+      hostingModel: "ultranet_hosted",
+      endpoint: "",
+      category: "other",
+      tokenModel: "none",
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    await buildPublishGameBody(signer, { chainId: 7, gameId: GAME, published: true, nonce: NONCE, timestamp: WHEN });
+
+    const seen = digests.map((digest) => sha3Hex(digest));
+    expect(new Set(seen).size).toBe(seen.length);
+  });
+
+  it("generates a fresh nonce each time, so two clicks are two proofs", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildRegisterGameBody(signer, { chainId: 7, name: "N", description: "", timestamp: WHEN });
+    await buildRegisterGameBody(signer, { chainId: 7, name: "N", description: "", timestamp: WHEN });
+    expect(sha3Hex(digests[0])).not.toBe(sha3Hex(digests[1]));
+  });
+});
+
+describe("verifier submissions", () => {
+  const vectors = [
+    { name: "beta", input_hash: sha3Hex(new Uint8Array([2])), expected_output_hash: sha3Hex(new Uint8Array(38)), input: "02", expected_output: "00".repeat(38) },
+    { name: "alpha", input_hash: sha3Hex(new Uint8Array([1])), expected_output_hash: sha3Hex(new Uint8Array(38)), input: "01", expected_output: "00".repeat(38) },
+  ];
+
+  it("lists vectors in ascending name order, as the commitment requires", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildVerifierSubmitBody(signer, {
+      gameId: GAME,
+      chainId: 7,
+      version: 1,
+      moduleHash: sha3Hex(new Uint8Array(64)),
+      abiVersion: 1,
+      verifierClass: "replay",
+      inputSchema: "result/v1",
+      outputSchema: "outcome/v1",
+      limits: { fuel: 10_000_000, memoryPages: 16, maxInputBytes: 4096, maxRunMs: 2000 },
+      vectors,
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    expect(body.test_vectors.map((vector) => vector.name)).toEqual(["alpha", "beta"]);
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        "game_id",
+        "chain_id",
+        "version",
+        "module_hash",
+        "abi_version",
+        "verifier_class",
+        "input_schema",
+        "output_schema",
+        "fuel",
+        "memory_pages",
+        "max_input_bytes",
+        "max_run_ms",
+        "test_vectors",
+        "nonce",
+        "timestamp",
+        "public_key",
+        "signature",
+      ].sort(),
+    );
+  });
+
+  it("commits to the same set whatever order it is handed", () => {
+    const commitments = vectors.map((vector) => ({
+      name: vector.name,
+      inputHash: vector.input_hash,
+      expectedOutputHash: vector.expected_output_hash,
+    }));
+    const reversed = [...commitments].reverse();
+    expect(verifierCommitmentHex(commitments)).toBe(verifierCommitmentHex(reversed));
+  });
+
+  it("keeps the body under the service's 2 MiB limit for a realistic submission", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildVerifierSubmitBody(signer, {
+      gameId: GAME,
+      chainId: 7,
+      version: 1,
+      moduleHash: sha3Hex(new Uint8Array(64)),
+      abiVersion: 1,
+      verifierClass: "replay",
+      inputSchema: "result/v1",
+      outputSchema: "outcome/v1",
+      limits: { fuel: 10_000_000, memoryPages: 16, maxInputBytes: 4096, maxRunMs: 2000 },
+      vectors,
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    expect(JSON.stringify(body).length).toBeLessThan(MAX_VERIFIER_SUBMIT_BODY_BYTES);
+  });
+});
+
+describe("the key never travels", () => {
+  it("puts no secret material in any body it builds", async () => {
+    const secret = "secret-material-that-must-never-be-sent";
+    const { signer } = recordingSigner();
+    const bodies = [
+      await buildRegisterGameBody(signer, { chainId: 7, name: "N", description: "", nonce: NONCE, timestamp: WHEN }),
+      await buildUpdateGameBody(signer, { chainId: 7, gameId: GAME, name: "N", description: "", nonce: NONCE, timestamp: WHEN }),
+      await buildConfigureDeploymentBody(signer, {
+        chainId: 7,
+        gameId: GAME,
+        hostingModel: "ultranet_hosted",
+        endpoint: "",
+        category: "other",
+        tokenModel: "none",
+        nonce: NONCE,
+        timestamp: WHEN,
+      }),
+      await buildPublishGameBody(signer, { chainId: 7, gameId: GAME, published: true, nonce: NONCE, timestamp: WHEN }),
+    ];
+    for (const body of bodies) {
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(secret);
+      expect(Object.keys(body)).not.toContain("secret_key");
+      expect(Object.keys(body)).not.toContain("seed");
+      expect(Object.keys(body)).not.toContain("password");
+    }
+  });
+
+  it("asks the wallet for a 32-byte digest and nothing else", async () => {
+    const request = vi.fn(
+      async (_sent: Parameters<UltraWalletProvider["request"]>[0]) => ({
+        public_key: PUBLIC_KEY,
+        signature: SIGNATURE,
+      }),
+    );
+    const provider: UltraWalletProvider = { request };
+    const signer = providerSigner(provider);
+    const signature = await signer(new Uint8Array(32).fill(7));
+
+    expect(signature).toEqual({ publicKey: PUBLIC_KEY, signature: SIGNATURE });
+    const call = request.mock.calls[0][0] as unknown as { method: string; params: Record<string, unknown> };
+    expect(call.method).toBe("ultranet_signGameAdmin");
+    expect(Object.keys(call.params)).toEqual(["digest"]);
+    expect((call.params.digest as number[]).length).toBe(32);
+  });
+
+  it("refuses a wallet that answers in a shape it cannot read", async () => {
+    const provider: UltraWalletProvider = { request: async () => ({ public_key: 1, signature: 2 }) };
+    await expect(providerSigner(provider)(new Uint8Array(32))).rejects.toThrow(/cannot read/);
+  });
+});
+
+describe("clock skew", () => {
+  it("refuses to sign outside the five-minute window the service accepts", () => {
+    expect(proofTimestampProblem(WHEN, WHEN)).toBeNull();
+    expect(proofTimestampProblem(WHEN, WHEN + 301)).toContain("clock");
+    expect(proofTimestampProblem(WHEN, WHEN - 299)).toBeNull();
+  });
+});
+
+describe("nonces", () => {
+  it("are 32 lowercase hex characters, the shape a client this repository ships uses", () => {
+    const nonce = freshNonce();
+    expect(nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(freshNonce()).not.toBe(nonce);
+  });
+});

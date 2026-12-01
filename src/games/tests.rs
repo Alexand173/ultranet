@@ -10218,7 +10218,7 @@ mod verifier_http {
             game_id: game.to_string(),
             chain_id: CHAIN,
             version,
-            module_hash: verifier::sha3(module),
+            module_hash: verifier::sha3(&module),
             abi_version: 1,
             class: verifier::VerifierClass::Replay,
             input_schema: "grid.answer.v1".into(),
@@ -11223,7 +11223,7 @@ mod publication_gate {
             game_id: game.to_string(),
             chain_id: CHAIN,
             version,
-            module_hash: verifier::sha3(module),
+            module_hash: verifier::sha3(&module),
             abi_version: 1,
             class: verifier::VerifierClass::Replay,
             input_schema: "grid.answer.v1".into(),
@@ -11549,7 +11549,7 @@ mod checkpoints {
             game_id: game.to_string(),
             chain_id: CATALOG_CHAIN,
             version: 1,
-            module_hash: verifier::sha3(module),
+            module_hash: verifier::sha3(&module),
             abi_version: 1,
             class: verifier::VerifierClass::Replay,
             input_schema: "grid.answer.v1".into(),
@@ -13200,4 +13200,417 @@ async fn an_answer_published_for_one_address_is_refused_for_another() {
         wins.iter().all(|win| win.reward_units > 0),
         "both legitimate wins were rewarded"
     );
+}
+
+/// The developer portal's twelve steps, driven over HTTP through the real router.
+///
+/// This is the end-to-end acceptance the release gate asks for, in the form this repository can actually run:
+/// a throwaway Dilithium-5 key, a local service with a fake ledger, and the exact JSON bodies the browser builds
+/// (`website/src/lib/games-admin.ts`, pinned to these same digests by its own tests and by
+/// `ultranet-game-dev`'s). Nothing here is signed by the service — every proof is produced by the throwaway key
+/// in this process, and the service only ever verifies.
+///
+/// What it proves, step by step: a session can be obtained and revoked; authority comes from the ledger's owner
+/// and nobody else; a game is registered, configured, given a token model, given a verifier, published and
+/// withdrawn; and the refusals in between are the ones the portal promises to explain.
+mod portal_http {
+    use super::*;
+    use crate::games::{
+        api,
+        catalog,
+        service::AdminProof,
+        verifier::{self, Limits, Submission, VerifierClass},
+    };
+    use actix_web::{
+        body::to_bytes,
+        test::{call_service, init_service, TestRequest},
+        web, App,
+    };
+    use serde_json::{json, Value};
+
+    const CHAIN: u32 = 7;
+
+    fn address(keys: &QuantumKeyPair) -> String {
+        QuantumKeyPair::address_from_public_key(&keys.public_key)
+    }
+
+    /// Make `keys` the ledger's owner of `chain`. The service reads this on every owner action.
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(chain, address(&keys));
+        keys
+    }
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    async fn send(h: &Harness, request: TestRequest) -> (u16, Value) {
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::from(h.service.clone()))
+                .app_data(web::Data::new(api::OperatorToken(None)))
+                .app_data(web::Data::new(super::super::cors::AllowList::new(Vec::new())))
+                .configure(api::configure_routes),
+        )
+        .await;
+        let response = call_service(&app, request.to_request()).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    fn proof(keys: &QuantumKeyPair, digest: &[u8; 32], nonce: String, timestamp: u64) -> AdminProof {
+        AdminProof {
+            nonce,
+            timestamp,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(digest)),
+        }
+    }
+
+    /// The v1 body: registration, rename. Exactly the keys `deny_unknown_fields` declares.
+    fn v1(keys: &QuantumKeyPair, action: &str, chain: u32, game: &str, name: &str, description: &str, status: &str, now: u64) -> Value {
+        let nonce = nonce();
+        let digest = catalog::admin_digest(action, chain, game, name, description, status, &nonce, now);
+        let proof = proof(keys, &digest, nonce, now);
+        match action {
+            "register" => json!({
+                "nonce": proof.nonce,
+                "chain_id": chain,
+                "name": name,
+                "description": description,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            }),
+            "update" => json!({
+                "nonce": proof.nonce,
+                "name": name,
+                "description": description,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            }),
+            _ => json!({
+                "nonce": proof.nonce,
+                "status": status,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            }),
+        }
+    }
+
+    /// The v2 body: the whole configuration, or a publication direction.
+    #[allow(clippy::too_many_arguments)]
+    fn v2(
+        keys: &QuantumKeyPair,
+        action: &str,
+        chain: u32,
+        game: &str,
+        hosting: &str,
+        endpoint: Option<&str>,
+        category: &str,
+        token: &str,
+        published: &str,
+        now: u64,
+    ) -> Value {
+        let nonce = nonce();
+        let digest = catalog::config_digest(
+            action,
+            chain,
+            game,
+            hosting,
+            endpoint.unwrap_or(""),
+            category,
+            token,
+            published,
+            &nonce,
+            now,
+        );
+        let proof = proof(keys, &digest, nonce, now);
+        if action == "configure" {
+            json!({
+                "nonce": proof.nonce,
+                "hosting_model": hosting,
+                "endpoint": endpoint,
+                "category": category,
+                "token_model": token,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            })
+        } else {
+            json!({
+                "nonce": proof.nonce,
+                "published": published == "true",
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            })
+        }
+    }
+
+    /// The twelve steps, in the order the portal presents them.
+    #[tokio::test]
+    async fn all_twelve_steps_run_against_the_real_router_with_a_throwaway_key() {
+        let h = harness(Options { require_player_auth: true, ..Options::default() });
+        let keys = owner_of(&h, CHAIN);
+        let owner = address(&keys);
+        let now = h.service.now();
+
+        // --- Step 1: the wallet session -----------------------------------------------------------
+        let (status, body) = send(&h, TestRequest::post()
+            .uri("/api/games/auth/challenge")
+            .set_json(json!({ "address": owner.clone(), "purpose": "play" }))).await;
+        assert_eq!(status, 200, "{body}");
+        let challenge_id = body["challenge_id"].as_str().expect("a challenge id").to_string();
+        let digest = hex::decode(body["digest"].as_str().expect("a digest")).unwrap();
+        assert_eq!(digest.len(), 32, "the challenge digest is the 32 bytes a wallet signs");
+
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+            "challenge_id": challenge_id,
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode(keys.sign(&digest)),
+        }))).await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["token"].as_str().expect("a session token").to_string();
+        assert_eq!(body["address"], owner, "the session names the wallet that proved it");
+
+        // A live session is accepted where one is required, and its absence is refused.
+        let (status, _) = send(&h, TestRequest::post().uri("/api/games/withdraw")
+            .insert_header(("X-Wallet-Session", token.clone()))
+            .set_json(json!({ "address": owner.clone() }))).await;
+        assert_ne!(status, 401, "a live session must not be answered with auth_required");
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/withdraw")
+            .set_json(json!({ "address": owner.clone() }))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")));
+
+        // Signing out revokes it server-side: the same token is then refused.
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/auth/logout")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
+        assert_eq!((status, body["signed_out"].as_bool()), (200, Some(true)));
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/withdraw")
+            .insert_header(("X-Wallet-Session", token))
+            .set_json(json!({ "address": owner.clone() }))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")));
+
+        // A signature that is not the wallet's is refused in the service's own words.
+        let (_, body) = send(&h, TestRequest::post().uri("/api/games/auth/challenge")
+            .set_json(json!({ "address": owner.clone(), "purpose": "play" }))).await;
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+            "challenge_id": body["challenge_id"].as_str().unwrap(),
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode([0u8; 32]),
+        }))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_failed")));
+
+        // --- Step 2: the chain, and who owns it ---------------------------------------------------
+        let stranger = QuantumKeyPair::generate();
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/catalog")
+            .set_json(v1(&stranger, "register", CHAIN, "", "Borrowed", "", "", now))).await;
+        assert_eq!(status, 403, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("only the current owner"),
+            "the refusal names the authority it used: {body}"
+        );
+
+        // --- Step 3: register --------------------------------------------------------------------
+        let registration = v1(&keys, "register", CHAIN, "", "Neon Drift", "Racing on the AppChain", "", now);
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/catalog")
+            .set_json(registration.clone())).await;
+        assert_eq!(status, 200, "{body}");
+        let game = body["game_id"].as_str().expect("an assigned id").to_string();
+        assert_eq!(game.len(), 32);
+        assert_eq!(body["chain_id"], CHAIN);
+        assert_eq!(body["published_at"], Value::Null, "registered is not published");
+        // The same signed bytes are refused the second time: a proof is spent once.
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/catalog")
+            .set_json(registration)).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("proof_invalid")));
+
+        // --- Step 4: hosting ---------------------------------------------------------------------
+        let deploy = |hosting: &str, endpoint: Option<&str>, category: &str, token: &str| {
+            TestRequest::post()
+                .uri(&format!("/api/games/catalog/{game}/deployment"))
+                .set_json(v2(&keys, "configure", CHAIN, &game, hosting, endpoint, category, token, "", now))
+        };
+        let (status, body) = send(&h, deploy("owner_hosted", Some("https://play.example.com"), "racing", "none")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["hosting_model"], "owner_hosted");
+        assert_eq!(body["endpoint"], "https://play.example.com");
+        // An http endpoint is refused.
+        let (status, body) = send(&h, deploy("owner_hosted", Some("http://play.example.com"), "racing", "none")).await;
+        assert_eq!(status, 400, "{body}");
+
+        // --- Step 5: the contract is served ------------------------------------------------------
+        let (status, body) = send(&h, TestRequest::get().uri("/api/games/status")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["success"], true);
+        let (status, body) = send(&h, TestRequest::get().uri("/api/games/explore")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["games"].as_array().map(Vec::len), Some(0), "nothing is published yet");
+
+        // --- Step 6: an event without its proofs is refused, and records nothing -----------------
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/events").set_json(json!({
+            "game_id": game.clone(),
+            "chain_id": CHAIN,
+            "match_id": "match-001",
+            "kind": "resign",
+            "side": 0,
+            "payload": "00",
+            "state_commitment": "00".repeat(32),
+            "white": owner.clone(),
+            "black": owner.clone(),
+            "nonce": nonce(),
+            "timestamp": now,
+            "proofs": [],
+        }))).await;
+        // The event route refuses at the first gate it can: a match has to be registered by its players before
+        // there is anything to resign from. The refusal is named, not a generic 400.
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (404, Some("unknown_match")),
+            "an event needs a registered match before its proofs matter: {body}"
+        );
+        let (status, body) = send(&h, TestRequest::get()
+            .uri(&format!("/api/games/matches/{game}/match-001"))).await;
+        assert_eq!((status, body["code"].as_str()), (404, Some("unknown_match")));
+
+        // --- Step 7: the token model, and what a declaration does not buy -----------------------
+        let (status, body) = send(&h, deploy("owner_hosted", Some("https://play.example.com"), "racing", "entry")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["token_model"], "entry", "the declaration is recorded");
+        let publish = |published: &str| {
+            TestRequest::post()
+                .uri(&format!("/api/games/catalog/{game}/publish"))
+                .set_json(v2(&keys, "publish", CHAIN, &game, "", None, "", "", published, now))
+        };
+        let (status, body) = send(&h, publish("true")).await;
+        assert_eq!(status, 400, "a ULTRA game cannot be offered without an approved verifier: {body}");
+        assert!(
+            body["message"].as_str().unwrap_or("").to_lowercase().contains("verified result scheme"),
+            "the refusal says why, in a sentence the portal shows unchanged: {body}"
+        );
+
+        // --- Step 8: submit a verifier ----------------------------------------------------------
+        let module = crate::games::testkit::judge_module();
+        let submission = Submission {
+            game_id: game.clone(),
+            chain_id: CHAIN,
+            version: 1,
+            module_hash: verifier::sha3(&module),
+            abi_version: 1,
+            class: VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            limits: Limits {
+                fuel: 5_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: String::new(),
+            vectors: vec![crate::games::testkit::vector("grid.level-1.win", &[1])],
+        };
+        let commitment = verifier::vectors_hash(&submission.vectors);
+        let verifier_nonce = nonce();
+        let verifier_digest = verifier::submit_digest(&verifier::signed_fields(&submission, &commitment, &verifier_nonce, now));
+        let vector_bodies: Vec<Value> = submission.vectors.iter().map(|vector| json!({
+            "name": vector.name,
+            "input_hash": hex::encode(vector.input_hash),
+            "expected_output_hash": hex::encode(vector.expected_output_hash),
+            "input": vector.input.as_deref().map(hex::encode),
+            "expected_output": vector.expected_output.as_deref().map(hex::encode),
+        })).collect();
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/verifiers").set_json(json!({
+            "game_id": submission.game_id,
+            "chain_id": submission.chain_id,
+            "version": submission.version,
+            "module_hash": hex::encode(submission.module_hash),
+            "abi_version": submission.abi_version,
+            "verifier_class": submission.class.as_str(),
+            "input_schema": submission.input_schema,
+            "output_schema": submission.output_schema,
+            "fuel": submission.limits.fuel,
+            "memory_pages": submission.limits.memory_pages,
+            "max_input_bytes": submission.limits.max_input_bytes,
+            "max_run_ms": submission.limits.max_run_ms,
+            "test_vectors": vector_bodies,
+            "nonce": verifier_nonce,
+            "timestamp": now,
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode(keys.sign(&verifier_digest)),
+        }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "submitted", "submitted is not approved");
+        let verifier_id = body["verifier_id"].as_str().expect("a verifier id").to_string();
+        assert_eq!(body["submitted_by"], owner, "the signer is derived, never sent");
+
+        // A body over the 2 MiB route limit is refused with the number the portal shows.
+        let oversized = json!({ "padding": "x".repeat(2_200_000) });
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/verifiers").set_json(oversized)).await;
+        assert_eq!((status, body["code"].as_str()), (413, Some("payload_too_large")));
+
+        // --- Step 9: the vectors and the recorded status ----------------------------------------
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/verifiers/{game}"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["verifiers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["verifiers"][0]["status"], "submitted");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/verifiers/{verifier_id}/public"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["verifier"]["status"], "submitted");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/verifiers/{verifier_id}/test-vectors"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["vectors"][0]["name"], "grid.level-1.win");
+
+        // --- Step 10: anchoring is reported, never triggered ------------------------------------
+        // There is no route that could anchor, and asking for one is a 404 rather than a hidden action.
+        for uri in ["/api/games/anchor", "/api/games/checkpoints", "/api/games/days/grid/anchor"] {
+            let (status, _) = send(&h, TestRequest::post().uri(uri)).await;
+            assert_eq!(status, 404, "{uri} must not exist");
+        }
+
+        // --- Step 11: publish -------------------------------------------------------------------
+        // Approval is an operator's, so this submission alone still does not allow a ULTRA game out.
+        let (status, body) = send(&h, publish("true")).await;
+        assert_eq!(status, 400, "an unapproved verifier does not authorise publication: {body}");
+        // Declaring no ULTRA does, which is the honest path a game can finish alone today.
+        let (status, body) = send(&h, deploy("owner_hosted", Some("https://play.example.com"), "racing", "none")).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = send(&h, publish("true")).await;
+        assert_eq!(status, 200, "{body}");
+        let published_at = body["published_at"].as_u64().expect("publication is a moment");
+        assert_eq!(body["status"], "active");
+
+        // --- Step 12: monitor -------------------------------------------------------------------
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["published_at"].as_u64(), Some(published_at));
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}/history"))).await;
+        assert_eq!(status, 200, "{body}");
+        let actions: Vec<String> = body["history"].as_array().unwrap().iter()
+            .map(|entry| entry["action"].as_str().unwrap_or_default().to_string()).collect();
+        assert!(actions.contains(&"register".to_string()), "{actions:?}");
+        assert!(actions.contains(&"configure".to_string()), "{actions:?}");
+        assert!(actions.contains(&"publish".to_string()), "{actions:?}");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/explore/{game}"))).await;
+        assert_eq!(status, 200, "a published game is offered: {body}");
+        assert_eq!(body["game"]["name"], "Neon Drift");
+
+        // Withdrawing is a fact the public route follows, and the record stays.
+        let (status, body) = send(&h, publish("false")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["published_at"], Value::Null);
+        let (status, _) = send(&h, TestRequest::get().uri(&format!("/api/games/explore/{game}"))).await;
+        assert_eq!(status, 404, "a withdrawn game is not offered");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))).await;
+        assert_eq!(status, 200, "the record outlives the listing: {body}");
+        assert_eq!(body["name"], "Neon Drift");
+    }
+
 }
