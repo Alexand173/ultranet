@@ -36,7 +36,7 @@ that is not the one it looks like.
 | `INSTALL.md` | exact commands: account, directories, binary, config, credentials, unit, proxy route |
 | `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
-| `SECURITY.md` | the ten required verifications, the catalog-enumeration exposure, and the operator-token decision |
+| `SECURITY.md` | the ten required verifications, the catalog closure, the accepted verifier-listing residual (§5.1), and the operator-token decision (§5.2) |
 | `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 72 assertions against a live Caddy 2.8.4 |
 | `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |
 

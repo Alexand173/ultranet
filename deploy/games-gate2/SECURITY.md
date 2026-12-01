@@ -1,10 +1,19 @@
 # Security review — what this deployment changes, and what it must not
 
 **Verdict.** The deployment adds one loopback process behind an existing TLS origin. It introduces no new
-signing, no new secret on the internet, no new authorization path and no change to any AppChain. It does make
-one **pre-existing** read reachable from the internet that was not reachable before: `GET /api/games/catalog*`
-returns unpublished games and registrant addresses to an unauthenticated caller. That is §4, it is not fixed,
-and it needs a decision before activation. Everything else here was verified and passes.
+signing, no new secret on the internet, no new authorization path and no change to any AppChain.
+
+Two **pre-existing** reads become reachable from the internet for the first time, and they are not the same
+kind of thing:
+
+* `GET /api/games/catalog`, `/{game_id}` and `/{game_id}/history` — **closed before activation.** They
+  returned unpublished games, registrant addresses and the entire edit history to an anonymous caller; since
+  2026-12-01 they require a wallet session and answer only for the chains that session's wallet holds (§4).
+* `GET /api/games/verifiers/{game_id}` — **open, and accepted as a recorded residual.** It returns verifier
+  submission metadata for a game whose 32-hex id the caller already knows. It is **not protected**, nothing in
+  this package removes it, and it is accepted for this review (§5.1).
+
+Everything else here was verified and passes.
 
 Nothing in this package was executed against production.
 
@@ -15,7 +24,7 @@ Nothing in this package was executed against production.
 | 1 | No server-side developer private keys | The portal signs in the browser (gate 7, local browser E2E); the service's only keys are its own four (§2). `config.rs:124` lists the owner key under every name it might arrive as, and `check-config` **refuses to start** if one is present. No route accepts a secret and no body field can carry one. | PASS |
 | 2 | No server-side wallet custody | A session is a token whose hash is stored; the wallet's key never leaves the player's device. A withdrawal pays the address the session proved, never one from the body. | PASS |
 | 3 | No production signing, no funds moved | The only transaction this service can sign is a payout from the payout wallet. With `GAMES_GRID_PAYS=false` and `GAMES_CHESS_PAYS=false` no reward is credited, so no payout is ever queued; a withdrawal of a zero balance is refused before signing. | PASS **for this configuration** — see §3 |
-| 4 | No new authorization bypass | No route changed. Owner authority is the ledger's current owner, re-read on every action (`catalog.rs`), not a stored flag. The proxy cannot introduce a bypass: it removes `Authorization` and `Cookie`, which this service never reads, and preserves `X-Wallet-Session` and `X-Games-Operator-Token`, which it does. Verified live, `VALIDATION-RESULTS.md` | PASS |
+| 4 | No new authorization bypass | No route was added and no check was weakened. Owner authority is the ledger's current owner, re-read on every action (`catalog.rs`), not a stored flag. The proxy cannot introduce a bypass: it removes `Authorization` and `Cookie`, which this service never reads, and preserves `X-Wallet-Session` and `X-Games-Operator-Token`, which it does. Verified live, `VALIDATION-RESULTS.md`. **Three read routes did change on 2026-12-01 (Option C, §4), and only to make access narrower:** `GET /api/games/catalog`, `/{game_id}` and `/{game_id}/history` now require a session and the chain's current owner where they previously required nothing; six tests cover it, including the transfer that moves the view with the chain | PASS |
 | 5 | No public access to internal endpoints | `handle /internal/* { respond 404 }` sits before the node catch-all. The service's only internal route is `POST /internal/v1/game/{id}/availability` (`api.rs:487`). Measured: `GET` and `POST` both `404` at the edge, and no stand-in recorded a single `/internal` request | PASS |
 | 6 | No accidental exposure of database files | `games.db` lives in `/var/lib/ultranet-games`: `StateDirectory` with `0700`, `UMask=0077`, the only `ReadWritePaths` entry. No web server serves `/var`, and the example Caddyfile's only `file_server` serves a fixed three-path allowlist on the faucet host | PASS |
 | 7 | No accidental exposure of environment files | `/etc/ultranet-games/games.env` is `root:ultranet-games 0640`, `ReadOnlyPaths`. `/etc/ultranet-games/secrets` is in the unit's `InaccessiblePaths`, so the **service process itself cannot read the encrypted credentials** — systemd decrypts them and bind-mounts the plaintext into `$CREDENTIALS_DIRECTORY` under `/run`, which dies with the unit | PASS |
@@ -67,9 +76,9 @@ session that reaches it.
 
 The assessment below is kept because it is why the fix has this shape.
 
-**What the service does today.** `catalog_list` (`src/games/api.rs:873`) calls `service.catalog_games(
-chain_id)` and returns the rows. There is no session check, no owner check and no rate limit in the service.
-The same is true of `catalog_game` (`:877`) and `catalog_history` (`:881`).
+**What the service did until 2026-12-01.** `catalog_list` (`src/games/api.rs:873` as it was before the fix)
+called `service.catalog_games(chain_id)` and returned the rows. There was no session check, no owner check and
+no rate limit in the service. The same was true of `catalog_game` (`:877`) and `catalog_history` (`:881`).
 
 **What that returns for a game that was never published.** The `CatalogGame` struct (`catalog.rs:204`) carries
 `published_at: None`, but also the registrant's address (`created_by`), the owner's registered `endpoint`, the
@@ -81,11 +90,11 @@ The narrower `PublicGame` type (`catalog.rs:245`) exists precisely so the public
 registrant, the adapter reference or the policy reference — and `/api/games/explore` uses it. The catalog
 routes contradict the intent that type encodes.
 
-**Would this deployment expose it?** Yes, and it would do so *newly*: before this deployment `/api/games/*`
-returns `404` at the origin, so nobody outside can reach it however permissive the handler is. Publishing the
-route publishes the handler.
+**Would this deployment have exposed it?** Yes, and *newly*: before this deployment `/api/games/*` returns
+`404` at the origin, so nobody outside could reach it however permissive the handler was. Publishing the route
+publishes the handler — which is why the handler was changed first.
 
-**Impact.** A developer who registered a game and had not published it would have its draft name, description,
+**Impact.** A developer who registered a game and had not published it had its draft name, description,
 endpoint URL and their own wallet address enumerable by anyone, and by id its whole edit history. That is
 information disclosure: no keys, no balances, no session, and nothing that moves money. It matters most to an
 owner whose registered endpoint is a staging host they assumed nobody knew about — the platform already probes
@@ -104,7 +113,61 @@ that endpoint, but it does not publish it for unpublished games.
 because neither removes the exposure, and B would have taken the portal's owner view away to hide a fault in it.
 The alternatives stay here so that a future reader does not re-open them as if they were new.
 
-## 5. The operator token — recommended unset, and why
+## 5. What is open on purpose
+
+Nothing in this section is a fix. Each item is either an exposure this package knowingly leaves open or a
+switch it knowingly leaves closed, recorded so that a later reader inherits the decision instead of
+rediscovering it.
+
+### 5.1 `GET /api/games/verifiers/{game_id}` — accepted residual risk, recorded 2026-12-01
+
+**Accepted for this Gate 2 review. Not fixed, not gated, and not to be described as protected.**
+
+**What it does today** (`api.rs:398` → `service.verifier_listing` → `verifier.rs:893`):
+
+* **No authentication of any kind.** No wallet session, no operator token, no ownership check. The handler
+  does not read `X-Wallet-Session` and does not ask the ledger anything.
+* **It answers for any game whose 32-hex id the caller supplies**, published or still a draft, and returns
+  every verifier version submitted for it: `verifier_id`, `game_id`, `chain_id`, `version`,
+  `verifier_class`, `status`, `module_hash`, `test_vectors_hash`, `abi_version`, `input_schema`,
+  `output_schema`, **`submitted_by`** (the submitting owner's wallet address), `approved_at` and
+  `revoked_at`.
+* **An unknown or malformed id returns an empty list**, `200 {"success":true,"game_id":"…","verifiers":[]}`
+  — `verifier.rs:894` answers `Ok(Vec::new())` before it reads the database, and an id that matches no row
+  returns no row. The route therefore does not confirm that an id exists; it discloses only what it finds
+  under an id the caller already had.
+* **The id is not an authorization mechanism**, and must not be treated as one. It is 32 hex characters with
+  no secret in it — it appears in the owner's own portal URLs and in audit rows. A route whose only gate is
+  "you already knew the id" is unauthenticated, whatever the id looks like.
+* **What it does not return:** the module bytes (an operator approves those from disk), the fuel, memory and
+  input limits, the run-time ceiling, or the test vectors themselves (those are read by `verifier_id`, one
+  route further on).
+
+**Why this is not §4.** §4 was an *authorization* defect: the owner catalog answered for chains the caller did
+not hold, so anyone could enumerate every draft on every chain and read its history. This is *metadata
+exposure under an id the caller must already know*: it reveals that a game has a verifier submission, and what
+that submission hashes, to somebody who already knew which game to ask about. There is no enumeration here, no
+history, no registered endpoint and no list of anybody's games.
+
+**What is accepted, precisely.** The exposure above, for the current Gate 2 review, on this configuration. The
+route stays reachable through `/api/games/*`: `deploy/caddy/api.ultranetwork.cc.games.example` has no method
+or path exclusion for it, so publishing the games route publishes this one with it. It is accepted because it
+discloses hashes, schema names and a submitter address rather than keys, balances or sessions; because a
+catalog game's id is 16 bytes from `OsRng` at registration (`service.rs:1063`) and cannot be derived from an
+owner's address or a game's name; and because gating it is a contract change that belongs with the resubmission
+flow that reads it, not in a deployment window.
+
+Two exceptions to that id argument, recorded so nobody relies on it more broadly: the built-in games have
+**fixed ids in the source** (`GRID_REGISTRY_ID` at `identity.rs:54`, `CHESS_REGISTRY_ID` at `:68`), so this route
+is simply readable for them — and it discloses nothing there that a player cannot already see on the public
+pages. The unguessability argument is about catalog drafts, and it holds only as long as the id is not
+published anywhere else.
+
+**What is not accepted, and must not be inferred from this entry.** That the route is protected, that the risk
+has been eliminated, or that §4's closure covered it. It is still open. If the contract changes, or if a game
+id becomes enumerable through some other route, this decision has to be made again rather than inherited.
+
+### 5.2 The operator token — recommended unset, and why
 
 `GAMES_OPERATOR_TOKEN` gates approving and revoking a verifier. When it is **unset**, the handlers answer `404`
 and the routes effectively do not exist (`api.rs:511`; `OperatorToken(None)` is the fail-closed state). The
@@ -155,3 +218,7 @@ Ordered by what would bite first. Each is something this package cannot settle b
 12. **`/api/games` without a trailing slash** does not match `/api/games/*` and falls through to the node,
     which answers `404`. No client uses it. Recorded so it is not later mistaken for a broken route — and so
     that nobody "fixes" it with `/api/games*`, which would capture `/api/gamesfoo` and every lookalike path.
+13. **One read stays open by decision** (§5.1): `GET /api/games/verifiers/{game_id}` is unauthenticated and
+    returns verifier submission metadata for a game whose 32-hex id is already known. It is not a prerequisite
+    and it does not block the window; it is listed here so that closing §4 is not read as "every read is now
+    closed".

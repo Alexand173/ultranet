@@ -188,7 +188,12 @@ async function routingChecks() {
     { method: "GET", path: "/api/games/status", upstream: "games", note: "status is the games service" },
     { method: "GET", path: "/api/games/explore", upstream: "games", note: "the public catalog" },
     { method: "GET", path: "/api/games/explore/0123456789abcdef0123456789abcdef", upstream: "games", note: "one published game" },
-    { method: "GET", path: "/api/games/catalog?chain_id=1", upstream: "games", note: "the owner view (see SECURITY.md)" },
+    {
+      method: "GET",
+      path: "/api/games/catalog?chain_id=1",
+      upstream: "games",
+      note: "the owner view — routing only: the stand-in is an echo, and the real service answers 401 without a session (SECURITY.md §4)",
+    },
     { method: "GET", path: "/api/games/g/abc123", upstream: "records", note: "a third-party game is the Records service" },
     { method: "GET", path: "/api/games/registry/games", upstream: "records", note: "the registry is the Records service" },
     { method: "GET", path: "/api/records?game=x", upstream: "records", note: "the generic records API" },

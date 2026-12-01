@@ -219,3 +219,23 @@ and answer only for the chains that session's wallet holds **now** on the L1 led
 The public catalog is `/api/games/explore`, unchanged: published and active only, `PublicGame`, no registrant.
 A `200` with an empty `games` array from `/catalog` now means "this wallet holds no game on that chain" — which
 is only ever said to a signed-in caller.
+
+### 10.1 One verifier read is knowingly open, and it is not a finding
+
+`GET /api/games/verifiers/{game_id}` is unauthenticated by decision (`SECURITY.md` §5.1). Expect it to answer
+as below; do not record either answer as a regression of this window, as something §10 closed, or as something
+this checklist failed to catch.
+
+```bash
+# An id nobody registered: 200 and an empty list. The route does not confirm that an id exists.
+curl -si $BASE/api/games/verifiers/00000000000000000000000000000000 | head -1
+#   200 {"success":true,"game_id":"0000…","verifiers":[]}
+
+# A game that has a verifier submission: 200, and its versions — module hash, schemas, submitter address.
+curl -si $BASE/api/games/verifiers/<a real 32-hex game id> | head -1
+#   200 {"success":true,"game_id":"…","verifiers":[{"verifier_id":"…","submitted_by":"…"}]}
+```
+
+Both answers are the accepted state on this deployment. The route is reachable because the games handler has
+no method or path exclusion for it, so publishing `/api/games/*` publishes this one too. Changing that is a
+contract change that belongs with the resubmission flow, not a line in this checklist.

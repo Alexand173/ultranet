@@ -85,7 +85,7 @@ Read out of `caddy adapt`, not out of the comments:
 | PASS | GET /api/games/status → games | answered by games (200) — status is the games service |
 | PASS | GET /api/games/explore → games | answered by games (200) — the public catalog |
 | PASS | GET /api/games/explore/0123456789abcdef0123456789abcdef → games | answered by games (200) — one published game |
-| PASS | GET /api/games/catalog?chain_id=1 → games | answered by games (200) — the owner view (see SECURITY.md) |
+| PASS | GET /api/games/catalog?chain_id=1 → games | answered by games (200) — the owner view — routing only: the stand-in is an echo, and the real service answers 401 without a session (SECURITY.md §4) |
 | PASS | GET /api/games/g/abc123 → records | answered by records (200) — a third-party game is the Records service |
 | PASS | GET /api/games/registry/games → records | answered by records (200) — the registry is the Records service |
 | PASS | GET /api/records?game=x → records | answered by records (200) — the generic records API |
