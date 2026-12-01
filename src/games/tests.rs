@@ -7273,6 +7273,49 @@ mod platform_catalog_http {
         json!({"nonce": nonce, "timestamp": now, "public_key": hex::encode(&keys.public_key), "signature": hex::encode(keys.sign(&digest))})
     }
 
+    /// A live wallet session for `keys`, obtained the way the portal does: challenge, sign, verify.
+    async fn session(h: &Harness, keys: &QuantumKeyPair) -> String {
+        let address = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        let (status, challenge) = call(
+            h,
+            TestRequest::post()
+                .uri("/api/games/auth/challenge")
+                .set_json(json!({ "address": address, "purpose": "play" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{challenge}");
+        let digest = hex::decode(challenge["digest"].as_str().expect("a digest")).unwrap();
+        let (status, verified) = call(
+            h,
+            TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+                "challenge_id": challenge["challenge_id"].as_str().expect("a challenge id"),
+                "public_key": hex::encode(&keys.public_key),
+                "signature": hex::encode(keys.sign(&digest)),
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "{verified}");
+        verified["token"].as_str().expect("a session token").to_string()
+    }
+
+    /// Register one game on `chain` and return its id. The chain's owner must already be on the fake ledger.
+    async fn register_game(h: &Harness, keys: &QuantumKeyPair, chain: u32, name: &str, now: u64) -> String {
+        let mut register = body(keys, "register", chain, "", name, "", now);
+        register["chain_id"] = json!(chain);
+        register["name"] = json!(name);
+        let (status, created) = call(h, TestRequest::post().uri("/api/games/catalog").set_json(register)).await;
+        assert_eq!(status, 200, "{created}");
+        created["game_id"].as_str().expect("a game id").to_string()
+    }
+
+    fn ledger_names_owner(h: &Harness, chain: u32, keys: &QuantumKeyPair) {
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(chain, QuantumKeyPair::address_from_public_key(&keys.public_key));
+    }
+
     #[actix_web::test]
     async fn a_game_is_registered_listed_renamed_disabled_and_audited_over_http() {
         let h = harness(Options::default());
@@ -7289,11 +7332,16 @@ mod platform_catalog_http {
         let id = created["game_id"].as_str().unwrap().to_string();
         assert_eq!((created["chain_id"].as_u64(), created["status"].as_str(), created["created_by"].as_str()), (Some(4), Some("active"), Some(owner.as_str())));
 
-        let (status, listed) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")).await;
+        // The owner view is a session read: the token is the wallet, and it is presented on every request.
+        let token = session(&h, &keys).await;
+        let (status, listed) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(1)));
-        let (status, other_chain) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=5")).await;
+        let (status, other_chain) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=5")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!((status, other_chain["games"].as_array().map(Vec::len)), (200, Some(0)));
-        let (status, one) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))).await;
+        let (status, one) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!((status, one["name"].as_str()), (200, Some("Skyline")));
 
         let mut update = body(&keys, "update", 4, &id, "Skyline II", "", now);
@@ -7305,7 +7353,8 @@ mod platform_catalog_http {
         let (status, disabled) = call(&h, TestRequest::post().uri(&format!("/api/games/catalog/{id}/status")).set_json(disable)).await;
         assert_eq!((status, disabled["status"].as_str()), (200, Some("disabled")));
 
-        let (status, history) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}/history"))).await;
+        let (status, history) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}/history"))
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!(status, 200);
         let actions: Vec<_> = history["history"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
         assert_eq!(actions, ["register", "update", "status"]);
@@ -7340,9 +7389,15 @@ mod platform_catalog_http {
         unknown["name"] = json!("Nowhere");
         let (status, missing) = call(&h, TestRequest::post().uri("/api/games/catalog").set_json(unknown)).await;
         assert_eq!((status, missing["code"].as_str()), (404, Some("not_found")));
+        // An id is judged for a caller the service can identify. An anonymous caller is refused before its id
+        // is looked at, so it cannot learn which ids exist, or even which of its guesses were well formed.
+        let token = session(&h, &owner_keys).await;
         for uri in ["/api/games/catalog/not-an-id", &format!("/api/games/catalog/{}", "00".repeat(16))] {
-            let (status, _) = call(&h, TestRequest::get().uri(uri)).await;
-            assert_eq!(status, 404, "{uri}");
+            let (status, body) = call(&h, TestRequest::get().uri(uri)).await;
+            assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{uri} without a session");
+            let (status, body) = call(&h, TestRequest::get().uri(uri)
+                .insert_header(("X-Wallet-Session", token.clone()))).await;
+            assert_eq!(status, 404, "{uri} with a session: {body}");
         }
         assert!(h.service.catalog_games(None).unwrap().is_empty());
     }
@@ -7430,6 +7485,241 @@ mod platform_catalog_http {
         call(&h, TestRequest::post().uri("/api/games/catalog").set_json(second)).await;
         let (_, listed) = call(&h, TestRequest::get().uri("/api/games/explore")).await;
         assert_eq!(listed["games"].as_array().map(Vec::len), Some(1), "registering does not publish");
+    }
+
+    // --- the owner's catalog: a session, and the ledger's current owner ---------------------------------
+    //
+    // Option C. The public catalog is `/api/games/explore`, which is unchanged and still returns published
+    // games only. These routes are the owner's own view, so the tests below are about two things: who a
+    // request is (the session, never a parameter) and what that wallet may see (the chain's owner *now*).
+
+    /// The owner view is not a public read: no session, no catalogue, and the refusal says which.
+    #[actix_web::test]
+    async fn the_owner_catalog_refuses_an_anonymous_caller() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+
+        for uri in [
+            "/api/games/catalog?chain_id=4".to_string(),
+            format!("/api/games/catalog/{id}"),
+            format!("/api/games/catalog/{id}/history"),
+        ] {
+            let (status, body) = call(&h, TestRequest::get().uri(&uri)).await;
+            assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{uri}: {body}");
+            // A refusal must not carry the catalogue it refused: a body with the rows beside a 401 would hide
+            // the hole behind a status code.
+            assert!(body.get("games").is_none(), "{uri}: {body}");
+            assert!(body.get("history").is_none(), "{uri}: {body}");
+            assert!(body.get("created_by").is_none(), "{uri}: {body}");
+        }
+    }
+
+    /// An owner sees their drafts. Publishing decides what players see, not what the owner sees.
+    #[actix_web::test]
+    async fn the_owner_sees_the_unpublished_games_of_a_chain_they_hold() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+        let token = session(&h, &keys).await;
+
+        let (status, listed) = call(
+            &h,
+            TestRequest::get()
+                .uri("/api/games/catalog?chain_id=4")
+                .insert_header(("X-Wallet-Session", token.clone())),
+        )
+        .await;
+        assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(1)), "{listed}");
+        let draft = &listed["games"][0];
+        assert_eq!(draft["game_id"].as_str(), Some(id.as_str()));
+        assert!(draft["published_at"].is_null(), "the game is registered and not published: {draft}");
+        // The owner view is where the registrant belongs. The public view is where it does not.
+        let owner = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        assert_eq!(draft["created_by"].as_str(), Some(owner.as_str()));
+
+        let (status, one) = call(
+            &h,
+            TestRequest::get()
+                .uri(&format!("/api/games/catalog/{id}"))
+                .insert_header(("X-Wallet-Session", token.clone())),
+        )
+        .await;
+        assert_eq!((status, one["name"].as_str()), (200, Some("Skyline")));
+        let (status, trail) = call(
+            &h,
+            TestRequest::get()
+                .uri(&format!("/api/games/catalog/{id}/history"))
+                .insert_header(("X-Wallet-Session", token)),
+        )
+        .await;
+        assert_eq!(status, 200, "{trail}");
+        assert!(!trail["history"].as_array().unwrap().is_empty(), "the registration is in the trail");
+
+        // The same game is still absent from the published surface, which is the reason for two views.
+        let (status, public) = call(&h, TestRequest::get().uri("/api/games/explore")).await;
+        assert_eq!((status, public["games"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    /// Another wallet gets an empty list and a 404 that confirms nothing, and a forged parameter changes none
+    /// of it: the wallet comes from the session, and the chain comes from the ledger.
+    #[actix_web::test]
+    async fn another_wallet_cannot_list_read_or_audit_a_draft_and_is_not_told_it_exists() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+
+        // A second wallet that holds a chain of its own: the rule is ownership, not a blanket refusal.
+        let stranger_keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 5, &stranger_keys);
+        register_game(&h, &stranger_keys, 5, "Elsewhere", now).await;
+        let stranger = session(&h, &stranger_keys).await;
+
+        let (status, listed) = call(
+            &h,
+            TestRequest::get()
+                .uri("/api/games/catalog?chain_id=4")
+                .insert_header(("X-Wallet-Session", stranger.clone())),
+        )
+        .await;
+        assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(0)), "{listed}");
+
+        // A parameter naming the real owner is not read at all.
+        let owner = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        let forged = format!("/api/games/catalog?chain_id=4&owner={owner}&address={owner}&created_by={owner}");
+        let (status, still_empty) = call(
+            &h,
+            TestRequest::get()
+                .uri(&forged)
+                .insert_header(("X-Wallet-Session", stranger.clone())),
+        )
+        .await;
+        assert_eq!((status, still_empty["games"].as_array().map(Vec::len)), (200, Some(0)), "{still_empty}");
+
+        // By id: 404, with nothing of the record in the body. A 403 would confirm the id exists.
+        for uri in [format!("/api/games/catalog/{id}"), format!("/api/games/catalog/{id}?chain_id=4")] {
+            let (status, body) = call(
+                &h,
+                TestRequest::get()
+                    .uri(&uri)
+                    .insert_header(("X-Wallet-Session", stranger.clone())),
+            )
+            .await;
+            assert_eq!(status, 404, "{uri}: {body}");
+            assert!(body.get("name").is_none(), "{uri}: {body}");
+            assert!(body.get("created_by").is_none(), "{uri}: {body}");
+            assert!(body.get("game_id").is_none(), "{uri}: {body}");
+        }
+        let (status, body) = call(
+            &h,
+            TestRequest::get()
+                .uri(&format!("/api/games/catalog/{id}/history"))
+                .insert_header(("X-Wallet-Session", stranger.clone())),
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+        assert!(body.get("history").is_none(), "{body}");
+
+        // And the stranger's own draft is visible to the stranger, so the refusals above are about ownership.
+        let (status, own) = call(
+            &h,
+            TestRequest::get()
+                .uri("/api/games/catalog?chain_id=5")
+                .insert_header(("X-Wallet-Session", stranger)),
+        )
+        .await;
+        assert_eq!((status, own["games"].as_array().map(Vec::len)), (200, Some(1)), "{own}");
+    }
+
+    /// The session is re-read on every request: a revocation bites on the next one and an expiry needs no
+    /// cache to be cleared.
+    #[actix_web::test]
+    async fn the_owner_catalog_refuses_a_session_that_expired_or_was_signed_out() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+        let uri = format!("/api/games/catalog/{id}");
+
+        let live = session(&h, &keys).await;
+        let (status, body) = call(&h, TestRequest::get().uri(&uri)
+            .insert_header(("X-Wallet-Session", live.clone()))).await;
+        assert_eq!(status, 200, "the session works before it is revoked: {body}");
+        call(&h, TestRequest::post().uri("/api/games/auth/logout")
+            .insert_header(("X-Wallet-Session", live.clone()))).await;
+        let (status, body) = call(&h, TestRequest::get().uri(&uri)
+            .insert_header(("X-Wallet-Session", live))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{body}");
+
+        let expiring = session(&h, &keys).await;
+        h.advance(crate::games::auth::AuthConfig::default().session_ttl_seconds + 1);
+        let (status, body) = call(&h, TestRequest::get().uri(&uri)
+            .insert_header(("X-Wallet-Session", expiring))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{body}");
+    }
+
+    /// A ledger that cannot be read is a 503, never a short list that reads as "your games are gone".
+    #[actix_web::test]
+    async fn an_unreadable_ledger_is_reported_rather_than_an_empty_catalog() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+        let token = session(&h, &keys).await;
+
+        h.chain.down.store(true, Ordering::SeqCst);
+        let (status, body) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
+        assert_eq!((status, body["code"].as_str()), (503, Some("chain_unavailable")), "{body}");
+        assert!(body.get("games").is_none(), "a 503 must not carry an empty catalogue: {body}");
+
+        let (status, body) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", token))).await;
+        assert_eq!((status, body["code"].as_str()), (503, Some("chain_unavailable")), "{body}");
+    }
+
+    /// Ownership is the ledger's, not the record's: handing the chain over hands over the owner view, and the
+    /// former owner loses it on the next request with no change to any row.
+    #[actix_web::test]
+    async fn a_chain_handed_to_another_wallet_takes_the_owner_catalog_with_it() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+
+        let successor_keys = QuantumKeyPair::generate();
+        let successor = session(&h, &successor_keys).await;
+        let former = session(&h, &keys).await;
+
+        let (status, before) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", successor.clone()))).await;
+        assert_eq!((status, before["games"].as_array().map(Vec::len)), (200, Some(0)), "{before}");
+
+        // The ledger now names the successor. Nothing in the games database changed.
+        ledger_names_owner(&h, 4, &successor_keys);
+
+        let (status, after) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", successor.clone()))).await;
+        assert_eq!((status, after["games"].as_array().map(Vec::len)), (200, Some(1)), "{after}");
+        let (status, body) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", successor))).await;
+        assert_eq!(status, 200, "the new owner reads the draft: {body}");
+
+        let (status, gone) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", former.clone()))).await;
+        assert_eq!((status, gone["games"].as_array().map(Vec::len)), (200, Some(0)), "{gone}");
+        let (status, body) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", former))).await;
+        assert_eq!(status, 404, "the former owner is told nothing about a chain they no longer hold: {body}");
     }
 
     /// The browser boundary, against the real routes: what an allowlisted origin may read, what it may not,
@@ -13588,10 +13878,26 @@ mod portal_http {
         assert_eq!(body["status"], "active");
 
         // --- Step 12: monitor -------------------------------------------------------------------
-        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))).await;
+        // The monitor reads the owner's own view, which is a session read. This is a fresh session: the one
+        // obtained in step 1 was revoked on purpose, and the revocation is still in force.
+        let monitor_token = {
+            let (_, challenge) = send(&h, TestRequest::post().uri("/api/games/auth/challenge")
+                .set_json(json!({ "address": owner.clone(), "purpose": "play" }))).await;
+            let digest = hex::decode(challenge["digest"].as_str().expect("a digest")).unwrap();
+            let (status, verified) = send(&h, TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+                "challenge_id": challenge["challenge_id"].as_str().expect("a challenge id"),
+                "public_key": hex::encode(&keys.public_key),
+                "signature": hex::encode(keys.sign(&digest)),
+            }))).await;
+            assert_eq!(status, 200, "{verified}");
+            verified["token"].as_str().expect("a session token").to_string()
+        };
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))
+            .insert_header(("X-Wallet-Session", monitor_token.clone()))).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["published_at"].as_u64(), Some(published_at));
-        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}/history"))).await;
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}/history"))
+            .insert_header(("X-Wallet-Session", monitor_token.clone()))).await;
         assert_eq!(status, 200, "{body}");
         let actions: Vec<String> = body["history"].as_array().unwrap().iter()
             .map(|entry| entry["action"].as_str().unwrap_or_default().to_string()).collect();
@@ -13608,7 +13914,8 @@ mod portal_http {
         assert_eq!(body["published_at"], Value::Null);
         let (status, _) = send(&h, TestRequest::get().uri(&format!("/api/games/explore/{game}"))).await;
         assert_eq!(status, 404, "a withdrawn game is not offered");
-        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))).await;
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))
+            .insert_header(("X-Wallet-Session", monitor_token))).await;
         assert_eq!(status, 200, "the record outlives the listing: {body}");
         assert_eq!(body["name"], "Neon Drift");
     }

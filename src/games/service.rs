@@ -1317,6 +1317,90 @@ impl GamesService {
         Ok(self.store.catalog_history(game_id)?)
     }
 
+    // --- the owner's own view of the catalog ------------------------------------------------------
+    //
+    // These are the read half of the rule `authorize_digest` enforces for every signed change: the AppChain's
+    // *current* owner, read from the ledger on this request, is the only authority. `created_by` is recorded
+    // history and authorises nothing, and a `chain_id` in the query filters rows rather than proving anything
+    // about them. The wallet comes from the session and never from the request.
+
+    /// Games `owner` may manage: those whose AppChain the ledger names `owner` as holding right now.
+    ///
+    /// One ledger read per distinct chain, not per game, and the row set comes from the database directly, so a
+    /// wallet with games on several chains costs one call per chain. A ledger that cannot be read is an error
+    /// rather than a shorter list: a silently short catalog would read as "my games were deleted".
+    pub async fn catalog_games_owned_by(
+        &self,
+        owner: &str,
+        chain_id: Option<u32>,
+    ) -> Result<Vec<CatalogGame>, GamesError> {
+        let games = self.store.catalog_games(chain_id)?;
+        if games.is_empty() {
+            return Ok(games);
+        }
+        let mut resolved: HashMap<u32, Option<String>> = HashMap::new();
+        let mut owned = Vec::new();
+        for game in games {
+            let chain_owner = match resolved.get(&game.chain_id) {
+                Some(known) => known.clone(),
+                None => {
+                    let owner_now = self
+                        .chain
+                        .chain_owner(game.chain_id)
+                        .await
+                        .map_err(|_| GamesError::ChainUnavailable)?;
+                    resolved.insert(game.chain_id, owner_now.clone());
+                    owner_now
+                }
+            };
+            if chain_owner.is_some_and(|address| address.eq_ignore_ascii_case(owner)) {
+                owned.push(game);
+            }
+        }
+        Ok(owned)
+    }
+
+    /// One game, if `owner` holds the chain it belongs to.
+    ///
+    /// A game on another wallet's chain is `NotFound`, not `Forbidden`: a 403 would confirm that the id exists,
+    /// and the published surface already answers "cannot be played" with "no such game".
+    pub async fn catalog_game_owned_by(
+        &self,
+        owner: &str,
+        game_id: &str,
+    ) -> Result<CatalogGame, GamesError> {
+        let game = self.known_game(game_id)?;
+        self.require_chain_owner(game.chain_id, owner).await?;
+        Ok(game)
+    }
+
+    /// The audit trail of one game, under the same rule as the record itself.
+    pub async fn catalog_history_owned_by(
+        &self,
+        owner: &str,
+        game_id: &str,
+    ) -> Result<Vec<AuditEntry>, GamesError> {
+        let game = self.known_game(game_id)?;
+        self.require_chain_owner(game.chain_id, owner).await?;
+        Ok(self.store.catalog_history(game_id)?)
+    }
+
+    /// Whether the ledger names `owner` as the holder of `chain_id` now. The one question an owner-only read
+    /// asks, so the answer cannot drift between the record, its history and the list.
+    async fn require_chain_owner(&self, chain_id: u32, owner: &str) -> Result<(), GamesError> {
+        let chain_owner = self
+            .chain
+            .chain_owner(chain_id)
+            .await
+            .map_err(|_| GamesError::ChainUnavailable)?;
+        match chain_owner {
+            Some(address) if address.eq_ignore_ascii_case(owner) => Ok(()),
+            // A chain the ledger does not list cannot be owned by anyone, so it is not distinguished from a
+            // game that is not there.
+            _ => Err(GamesError::NotFound("no such game".into())),
+        }
+    }
+
     // --- owner-hosted availability ----------------------------------------------------------
 
     /// The verifier for one game's availability reports, or `None` when there is no such route: no master
@@ -1580,6 +1664,18 @@ impl GamesService {
             .session_for(&auth::token_hash(token), self.now())?
             .filter(|session| session.purpose == auth::PURPOSE_PLAY)
             .map(|session| session.address))
+    }
+
+    /// The wallet a session token proves, for a read that belongs to a chain's owner alone.
+    ///
+    /// A caller with no live session gets `AuthRequired` rather than an empty answer, because "you are not
+    /// signed in" and "you own nothing" are different facts: a catalog that conflated them would make a locked
+    /// wallet look like an empty account, and the page would say a game had been deleted.
+    pub fn require_session_address(&self, token: Option<&str>) -> Result<String, GamesError> {
+        let Some(token) = token else {
+            return Err(GamesError::AuthRequired);
+        };
+        self.session_address(token)?.ok_or(GamesError::AuthRequired)
     }
 
     /// Whether a request that acts for `claimed_address` may proceed. A token, when one is sent, must be a

@@ -870,20 +870,66 @@ async fn catalog_register(service: web::Data<GamesService>, body: web::Json<Regi
     )
 }
 
-async fn catalog_list(service: web::Data<GamesService>, query: web::Query<CatalogQuery>) -> HttpResponse {
-    respond(service.catalog_games(query.chain_id).map(|games| json!({ "games": games })))
+/// The owner a request is reading as: the wallet its session proves, or the refusal to send back.
+///
+/// There is no fallback and no parameter. A catalog read that took an address from the caller would be a read
+/// anyone could perform for anyone, so the address comes from `require_session_address` and from nowhere else;
+/// a `chain_id` in the query filters the rows and proves nothing about them.
+fn owner_of(service: &GamesService, request: &HttpRequest) -> Result<String, GamesError> {
+    service.require_session_address(session_token(request).as_deref())
 }
 
-async fn catalog_game(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
-    respond(game_id_or_404(id.into_inner()).and_then(|id| service.catalog_game(&id)))
-}
-
-async fn catalog_history(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+/// The chain's games, for its current owner — unpublished ones included, strangers' chains excluded.
+async fn catalog_list(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    query: web::Query<CatalogQuery>,
+) -> HttpResponse {
+    let owner = match owner_of(service.as_ref(), &request) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(&error),
+    };
     respond(
-        game_id_or_404(id.into_inner())
-            .and_then(|id| service.catalog_history(&id))
-            .map(|entries| json!({ "history": entries })),
+        service
+            .catalog_games_owned_by(&owner, query.chain_id)
+            .await
+            .map(|games| json!({ "games": games })),
     )
+}
+
+async fn catalog_game(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
+    let owner = match owner_of(service.as_ref(), &request) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(&error),
+    };
+    match game_id_or_404(id.into_inner()) {
+        Ok(id) => respond(service.catalog_game_owned_by(&owner, &id).await),
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn catalog_history(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
+    let owner = match owner_of(service.as_ref(), &request) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(&error),
+    };
+    match game_id_or_404(id.into_inner()) {
+        Ok(id) => respond(
+            service
+                .catalog_history_owned_by(&owner, &id)
+                .await
+                .map(|entries| json!({ "history": entries })),
+        ),
+        Err(error) => error_response(&error),
+    }
 }
 
 async fn catalog_update(
