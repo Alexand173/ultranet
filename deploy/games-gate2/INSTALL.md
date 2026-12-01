@@ -102,6 +102,9 @@ cargo build --release --locked --bin ultranet-faucet
 ./target/release/ultranet-faucet keygen --output games-payout-signer.json   # prints the address
 ```
 
+**Generate, do not fund.** `PAYOUT WALLET STATUS: DISABLED` (`WINDOW-REQUEST.md` §9.3 C): the address is
+required for the service to start, a balance is not, and none is authorized. Both `_PAYS` switches stay `false`.
+
 Put the printed address in `GAMES_PAYOUT_ADDRESS`. **Never** run `keygen` over `sovereign_keys.json`, the
 validator key or the faucet's signer: this wallet's nonce sequence is what every payout spends, so a transfer
 from anywhere else breaks it.

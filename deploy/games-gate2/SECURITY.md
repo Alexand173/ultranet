@@ -53,8 +53,9 @@ Two switches, both `false` in `games.env.proposed`, and the payout wallet's bala
   That is a deliberate one-line change with its own approval, not part of installing the service.
 * `GAMES_CHESS_PAYS=false` — and this one is the reviewed position, not a cautious default: chess results are
   reported by the phone and nothing on the server proves one (P1). Wins are still recorded and anchored.
-* The payout wallet can be left at **zero balance**. Then even a mistaken `true` pays nothing until someone
-  funds it — a second, independent brake that costs nothing to apply during the first window.
+* The payout wallet is **`DISABLED`** and stays at **zero balance** — decided, not a default
+  (`WINDOW-REQUEST.md` §9.3 C). Then even a mistaken `true` pays nothing until someone funds it, and funding is
+  a separate approval that the window does not contain.
 
 The kill switch exists and needs no key: `ultranet-games disable --accepting --paying --reason "…"`
 (`ROLLBACK.md` §3).

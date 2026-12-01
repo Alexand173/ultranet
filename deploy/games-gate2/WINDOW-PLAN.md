@@ -70,9 +70,11 @@ storefront and Gate 2 keeps the storefront row partial.
 ### 3. Credentials and the payout wallet
 
 Verify the four exist and that systemd — not root, not the operator's shell — can read them, without printing
-secret material: names and status only. The payout wallet stays at **zero balance** unless a separate decision
-funds it. That is the reviewed position, not caution: with `GAMES_GRID_PAYS=false` and `GAMES_CHESS_PAYS=false`
-no payout is queued, and a zero balance is a second brake that costs nothing (`SECURITY.md` §3).
+secret material: names and status only. The payout wallet is **`DISABLED`** and stays at **zero balance** —
+decided, not a cautious default (`WINDOW-REQUEST.md` §9.3 C). Funding it, or turning payouts on, is a separate
+approval this window does not contain. With `GAMES_GRID_PAYS=false` and `GAMES_CHESS_PAYS=false` no payout is
+queued, and the zero balance is a second brake (`SECURITY.md` §3). `DISABLED` blocks none of the technical
+work: the address is generated, the service starts, and every non-financial check still runs.
 
 ### 4. Ledger access and AppChain dependencies
 

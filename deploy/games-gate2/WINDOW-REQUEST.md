@@ -43,20 +43,24 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 
 | Precondition | Status |
 |---|---|
-| Operator and maintenance window approved | **open** — §9 A |
-| Production host and actual Caddy unit/configuration paths identified | **open** — §9 B; neither is in the repository (`SECURITY.md` §6 item 7) |
-| Production binary and checksum verified | **open** — §9 E; produced at build time, `INSTALL.md` §1 |
+| Operator and maintenance window approved | **open** — §9.1 A |
+| Production host and actual Caddy unit/configuration paths identified | **open** — §9.2 B; neither is in the repository (`SECURITY.md` §6 item 7) |
+| Production binary and checksum verified | **open** — §9.5 E; produced at build time, `INSTALL.md` §1 |
 | All four credentials available through the documented systemd mechanism | **open** — mechanism verified from the unit; the files are host-side, and this is satisfied inside Phase B rather than before it |
-| Payout wallet configuration has an explicit owner decision | **open** — §9 C; zero balance is the proposal, not a decision (`SECURITY.md` §3) |
+| Payout wallet configuration has an explicit owner decision | **met** — `PAYOUT WALLET STATUS: DISABLED` (§9.3 C): unfunded, payouts off |
 | Canonical storefront origin confirmed as `https://dashboard.ultranetwork.cc` | **confirmed 2026-12-01** |
 | Apex redirect: approved implementation and verification procedure | **procedure ready** (`VALIDATE.md` §6.2); **implementation absent** — measured 2026-12-01, the apex answers `200` with the application and no `location` header |
-| Cloudflare rate-limit values and scope approved | **open** — §9 D; no `/api/games/*` rule exists and no values are written down (`SECURITY.md` §6 item 8) |
+| Cloudflare rate-limit values and scope approved | **open** — §9.4 D; no `/api/games/*` rule exists and no values are written down (`SECURITY.md` §6 item 8) |
 | Ledger availability and startup prerequisites understood | **yes** — `VALIDATE.md` §4, `SECURITY.md` §6 item 5 |
 | Rollback access and instructions available | **yes** — `ROLLBACK.md` §1.1–§1.4, rehearsed in Phase D |
 
-Ten preconditions: **three met**, **one half-met** (the apex redirect has a check and no implementation), **six
-open**. Of the six, five are specified in §9 and one — credential availability — is satisfied inside Phase B;
-that is why §9 covers five and not six.
+Ten preconditions: **four met** (canonical origin, payout wallet, ledger, rollback), **one half-met** (the apex
+redirect has a check and no implementation), **five open** (operator and window, Caddy unit and config, binary
+checksum, credential availability, Cloudflare limits).
+
+§9 sets out each precondition that needed an owner or a host: A, B, D and E are still open there, and C is now
+**decided** (`DISABLED`). The fifth open item, credential availability, is not in §9 because it is satisfied
+inside Phase B rather than before the window.
 
 No production secret may be printed or copied into this request.
 
@@ -65,7 +69,7 @@ No production secret may be printed or copied into this request.
 ### Phase A — Pre-deployment snapshot
 
 Record host, time, operator and approved window. Record current service versions and states, the actual Caddy
-configuration path and active unit (§9 B lists the exact read-only facts), and current public API responses.
+configuration path and active unit (§9.2 B lists the exact read-only facts), and current public API responses.
 Preserve the existing configuration for rollback.
 
 ### Phase B — Install Games service
@@ -115,7 +119,7 @@ verified; sensitive information appears in logs; or any critical validation fail
 This request does not authorize: AppChain ownership changes; Records-owner signing for another AppChain; wallet
 funding or money movement; reward-payout activation; entry-payment activation; changes to token economics; or
 unapproved Cloudflare or Caddy changes outside the window. Wallet funding requires a separate explicit
-decision (§9 C).
+decision (§9.3 C), and none is being sought.
 
 It also preserves, and does not reopen, the decisions already recorded in this package:
 
@@ -244,20 +248,27 @@ cannot solve is indistinguishable from an outage. Do not set one global action f
 **Nothing in this section authorizes a Cloudflare change.** Configuring these rules is Phase E work under an
 approved window, and only for the values the owner has already approved.
 
-## 9. The five outstanding preconditions
+## 9. The preconditions that needed an owner or a host
 
-Each of these is either a named owner's decision or a host fact that cannot be read from this repository.
-None is satisfied by this document.
+Each of these is either a named owner's decision or a host fact that could not be read from this repository.
+One of the five is now decided (C); the other four are still open, and this document satisfies none of them.
 
 | # | Item | Owner | Required evidence | Completion criteria | Current |
 |---|---|---|---|---|---|
 | A | Operator, window, reference | change manager + approving manager | a named operator and a dated authorization | a written approval naming operator, start and end (UTC), and a change reference | **open** |
 | B | Caddy unit and configuration | infrastructure / proxy owner | read-only host facts (§9.1) | the actual configuration file to be changed is identified, checksummed, and its site block shown | **open** |
-| C | Payout wallet | treasury / owner | a written decision and, if funded, a separate approval | the option is chosen and recorded; funding is authorized separately or not at all | **open** |
+| C | Payout wallet | treasury / owner | a written decision and, if funded, a separate approval | the decision is recorded as `DISABLED`; funding would need a separate approval and none is requested here | **decided — `DISABLED`** |
 | D | Cloudflare limits | security / network owner | approved values; configured rules; tests | §8.5 items 1–6 | **open** |
 | E | Binary checksum | release builder | a build record and a host read-back | the approved artifact's SHA-256 equals the installed binary's | **open** |
 
 ### 9.1 A — operator, window and reference
+
+**What is missing, exactly:** a named operator, a dated window with a start and an end in UTC, and a change
+reference. Nothing in this repository supplies any of the three. The only maintenance window recorded anywhere
+is the 2026-11-15 chain reset (`docs/runbooks/chain-reset-2026-11-15.md`, 02:00–03:00 UTC), which is a
+different operation and must not be reused here; the "operator identity" preserved in that runbook's
+attestation is a validator address, not a person. **No approval for this window exists**, so this document does
+not describe one as approved.
 
 | Field | Value |
 |---|---|
@@ -287,25 +298,32 @@ is a reviewed shape, and the production unit name and config path are explicitly
 Completion requires host evidence naming the file that will be changed. **Do not edit or reload Caddy in this
 phase**, and do not treat the example in this repository as the file you are about to change.
 
-### 9.3 C — the payout wallet decision
+### 9.3 C — the payout wallet: DISABLED
 
-Choose one. Documenting a choice here **does not authorize** funding, transfer, payouts, or activation of
-rewards; it records what the window is allowed to assume.
+**PAYOUT WALLET STATUS: DISABLED** — decided, and recorded with the same wording in §10.
 
-* [ ] **Wallet remains unfunded / zero balance** — the position this package assumes (`SECURITY.md` §3). Even a
-      mistaken `GAMES_GRID_PAYS=true` then pays nothing.
-* [ ] **Wallet is funded** — requires a separately approved address and amount, by a separate decision that is
-      not this request.
+* The payout wallet remains **unfunded**; no balance is to be sent to it.
+* **No funding and no transfer is authorized**, by this request or by this decision.
+* Game reward payouts remain **disabled**.
+* Entry payments and reward activation remain **disabled**.
+* `GAMES_GRID_PAYS=false` and `GAMES_CHESS_PAYS=false` stay unchanged.
+* Re-enabling the wallet, funding it, or activating payouts requires a **separate explicit approval**, which
+  this request does not contain and does not ask for.
+
+**What `DISABLED` does not do:** it does not prevent installation, service startup, ledger reads, loopback or
+public API validation, CORS checks, authentication checks, or the rollback rehearsal. The wallet's *address* is
+required for the service to start — `GAMES_PAYOUT_ADDRESS` must match the key (`INSTALL.md` §5.1) — and an
+address is generated at install. A *balance* is required for none of it, and none is authorized.
 
 | Field | Value |
 |---|---|
-| Selected option | `NOT PROVIDED` |
-| Wallet address | `NOT PROVIDED` |
-| Approved amount | `NOT PROVIDED` |
-| Approval reference | `NOT PROVIDED` |
-| Funding transaction evidence | `NOT PROVIDED` — recorded only if separately authorized and executed |
+| Payout wallet status | **`DISABLED`** |
+| Wallet address | `NOT PROVIDED` — generated at install into `GAMES_PAYOUT_ADDRESS`; deliberately not copied here |
+| Balance | zero — no funding authorized |
+| Funding approval reference | `NOT PROVIDED` — none exists, and none is requested |
+| Funding transaction evidence | `NOT PROVIDED` — nothing was executed |
 
-`GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false` in either case (`SECURITY.md` §3).
+`GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false` (`SECURITY.md` §3).
 
 ### 9.4 D — Cloudflare limits
 
@@ -341,11 +359,15 @@ Nothing here may be inferred from an empty field. Each line is `PENDING` until a
 | Approved operator | `NOT PROVIDED` |
 | Maintenance window (start / end, UTC) | `NOT PROVIDED` |
 | Change reference | `NOT PROVIDED` |
-| Payout wallet decision | `PENDING` — unfunded, or funded under a separate approval |
-| Wallet address and amount (if funded) | `NOT PROVIDED` |
+| Payout wallet decision | **`PAYOUT WALLET STATUS: DISABLED`** — unfunded, payouts off, no transfer authorized |
+| Wallet address and amount (if funded) | `NOT APPLICABLE` — no funding is authorized; the address is generated at install |
 | Cloudflare limits approved | `PENDING` — §8 awaits values, keys and actions |
 | Requested decision on this request | `PENDING` — **APPROVE / REJECT / REQUEST CHANGES** |
 | Final production decision | PENDING |
+
+**Still missing from this block, and needed before the window can be granted:** a named operator, the window's
+start and end in UTC, and a change reference (§9.1 A). Everything else here is either decided — the wallet is
+`DISABLED` — or waiting on an approval that is not this one (the Cloudflare values, §8).
 
 ## Repository review of this request (2026-12-01)
 
@@ -369,8 +391,10 @@ or between the document and what the repository can show.
    is how an unreviewed number becomes a control. §8 names the fields and the two choices that are not
    numbers — counting characteristic and action — because those decide whether the limit protects anything or
    just breaks game clients.
-5. **"Five preconditions" and "six open" both appear, and both are right.** §9 details the five that need an
-   owner decision or a host read; the sixth, credential availability, is satisfied inside Phase B. The §3 table
-   and this section count the same ten items.
+5. **The counts were recounted when the wallet decision landed.** The window now has four met preconditions
+   (canonical origin, wallet, ledger, rollback), one half-met (the apex redirect) and five open. §9 documents
+   the five that needed an owner or a host: C is decided, four remain. Credential availability is the fifth
+   open item and is satisfied inside Phase B, not before it. The §3 table and this section count the same ten
+   items.
 
 Requested decision: **APPROVE / REJECT / REQUEST CHANGES**

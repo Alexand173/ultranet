@@ -73,8 +73,8 @@ maintenance window is for. `VALIDATE.md` says how.
 ## Before Gate 2 can be PASS
 
 **Before anything below: the window has to be granted.** `WINDOW-REQUEST.md` is the request; its operator,
-window and approval-reference fields are still empty, and of its ten preconditions three are met, one is
-half-met (the apex redirect has a check and no implementation) and six are open.
+window and approval-reference fields are still empty, and of its ten preconditions four are met, one is
+half-met (the apex redirect has a check and no implementation) and five are open.
 
 1. ~~Review and accept `SECURITY.md` §4~~ — **closed** by Option C on 2026-12-01: the owner catalog is
    session-gated and owner-scoped, and `VALIDATE.md` §7 and §10 now check the closed behaviour.
@@ -83,8 +83,9 @@ half-met (the apex redirect has a check and no implementation) and six are open.
    origin. **The redirect is not implemented** (measured 2026-12-01: the apex answers `200`, no `location`), and
    it belongs to the dashboard site's block, not to this service — `VALIDATE.md` §6.2 is its check. Until it
    lands, the apex is not a supported storefront; adding it to the allowlist instead would reopen the decision.
-3. Generate and fund the payout wallet (§2.1 of `INSTALL.md`) — or install with payouts off and a zero
-   balance, which is what this proposal assumes.
+3. ~~Decide the payout wallet~~ — **decided: `PAYOUT WALLET STATUS: DISABLED`** (`WINDOW-REQUEST.md` §9.3 C).
+   Generate the address (§5.1 of `INSTALL.md`) because the service will not start without one that matches its
+   key — and send nothing to it. Unfunded, payouts off, no transfer authorized.
 4. Decide the edge rate limits for `/api/games/*` and write them into the Cloudflare policy. There is no such
    rule today — `CLOUDFLARE_RULES.md` covers the faucet and the node, and the runbook's rate-limit section
    carries no values (`SECURITY.md` §6 item 8). The blank proposal is `WINDOW-REQUEST.md` §8; the test sequence

@@ -33,7 +33,7 @@ package has ever been run against a production host.
 | Dedicated system user | Correct ownership and permissions | `[fill in]` | `[command output]` |
 | Environment file | All required variables present; secrets not printed | `[fill in]` | `[redacted validation]` |
 | Four required credentials | All four exist and are readable by the service | `[fill in]` | `[credential names/status only]` |
-| Payout wallet | Configured according to approved zero-balance/funding decision | `[fill in]` | `[redacted evidence]` |
+| Payout wallet | `PAYOUT WALLET STATUS: DISABLED` — the printed address matches `GAMES_PAYOUT_ADDRESS`, and the balance is zero; nothing was funded | `[fill in]` | `[redacted: the address and a zero balance; no key material]` |
 | Ledger access | Service can read the production ledger before listening | `[fill in]` | `[startup log]` |
 | AppChain ownership | Required owner/chain relationships verified | `[fill in]` | `[ledger evidence]` |
 | Service startup | Active; no restart loop or StartLimitBurst exhaustion | `[fill in]` | `[systemctl status/log]` |
