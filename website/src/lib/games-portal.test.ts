@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  mergePortalQuery,
   hasConfiguration,
   latestVerifier,
   normalizeAuditEntry,
@@ -67,6 +68,7 @@ function facts(overrides: Partial<PortalFacts> = {}): PortalFacts {
     configured: false,
     verifier: null,
     published: false,
+    catalogUnreadable: false,
     ...overrides,
   };
 }
@@ -236,6 +238,15 @@ describe("verifier versions", () => {
     expect(approvalIsNotVectorSuccess("unknown")).toContain("nothing is claimed");
   });
 
+  it("reads the class from either shape the service uses", () => {
+    // A submission's reply is the `Verifier` struct, whose field is `class`; the public listing is
+    // `verifier_view`, whose field is `verifier_class`. Reading one made a just-submitted verifier display its
+    // class as "unknown" until the page was reloaded — found in the browser, pinned here.
+    expect(normalizeVerifierVersion({ verifier_id: "v", class: "replay" })?.verifierClass).toBe("replay");
+    expect(normalizeVerifierVersion({ verifier_id: "v", verifier_class: "event_state" })?.verifierClass).toBe("event_state");
+    expect(normalizeVerifierVersion({ verifier_id: "v" })?.verifierClass).toBe("unknown");
+  });
+
   it("drops a version row with no id", () => {
     expect(normalizeVerifierVersion({ version: 1 })).toBeNull();
     expect(normalizeVerifierVersion({ verifier_id: "v", status: "strange" })?.status).toBe("unknown");
@@ -341,9 +352,44 @@ describe("step status is derived, never remembered", () => {
     expect(nextActionableStep(states)).toBe("verifier");
   });
 
+  it("never calls a failed read an absent game", () => {
+    // The browser rehearsal found the page telling a developer to "register the game first" when the service had
+    // simply not answered — a claim about their game made out of a failed request.
+    const states = stepStates(facts({ catalogUnreadable: true }));
+    expect(states.monitor.reason).toContain("could not be read");
+    expect(states.monitor.reason).not.toContain("Register the game first");
+    expect(states.game.reason).toContain("could not be read");
+    // A step that is not blocked by the missing record keeps its own reason.
+    expect(states.wallet.reason).not.toContain("could not be read");
+  });
+
   it("reports an expired session as a failure that has to be re-proved", () => {
     const states = stepStates(facts({ sessionLive: false, sessionExpired: true }));
     expect(states.wallet.status).toBe("failed");
     expect(states.wallet.reason).toContain("re-proved");
+  });
+});
+
+describe("the portal's query string", () => {
+  it("keeps the keys an update does not mention", () => {
+    // The bug this pins: selecting a chain wrote `chain`, then adopting the new game rebuilt the string from a
+    // stale render snapshot and dropped `chain`, so a reload came back with a game and no chain.
+    expect(mergePortalQuery("step=chain&chain=1", { game: "abc" })).toBe("step=chain&chain=1&game=abc");
+  });
+
+  it("replaces a key it does mention, and deletes the ones given null", () => {
+    expect(mergePortalQuery("?step=game&chain=1&game=abc", { step: "publish", game: null })).toBe("step=publish&chain=1");
+  });
+
+  it("clearing the game leaves its chain", () => {
+    // Selecting a chain writes `chain` and clears `game` in two updates; the second nearly shipped as
+    // "delete chain as well", which is exactly the state a reload cannot recover from.
+    const afterChain = mergePortalQuery("step=chain", { chain: "1", game: null });
+    const afterClear = mergePortalQuery(afterChain, { game: null });
+    expect(afterClear).toBe("step=chain&chain=1");
+  });
+
+  it("starts clean from an empty search string", () => {
+    expect(mergePortalQuery("", { step: "wallet" })).toBe("step=wallet");
   });
 });

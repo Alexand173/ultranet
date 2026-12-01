@@ -27,6 +27,9 @@ export default function MonitorStep() {
   const game = portal.game;
   const [listing, setListing] = useState<PublicListing>({ state: "loading" });
   const [refreshing, setRefreshing] = useState(false);
+  // A re-read must re-read *everything* on this step, including the public route; otherwise the button retries
+  // half the page and leaves the rest showing a moment that has passed.
+  const [reloadCount, setReloadCount] = useState(0);
 
   useEffect(() => {
     if (!game) {
@@ -53,24 +56,40 @@ export default function MonitorStep() {
         });
       });
     return () => controller.abort();
-  }, [game]);
-
-  if (!game) {
-    return (
-      <EmptyState title="No game to monitor">
-        Register a game in step 3 and its state will appear here, read from the catalog rather than remembered.
-      </EmptyState>
-    );
-  }
+  }, [game, reloadCount]);
 
   const refresh = async () => {
     setRefreshing(true);
     try {
       await portal.reload();
+      setReloadCount((count) => count + 1);
     } finally {
       setRefreshing(false);
     }
   };
+
+  if (!game) {
+    // A failed read is not an absence. Saying "no game to monitor" here would tell a developer to register a
+    // game they may already have — which is exactly what the browser rehearsal caught.
+    return portal.catalogError ? (
+      <div className="space-y-6">
+        <div role="alert" className="border border-amber-300/40 bg-amber-300/[0.08] px-4 py-3">
+          <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-amber-300">The catalog could not be read</p>
+          <p className="mt-1 text-sm leading-6 text-platinum/85">
+            {portal.catalogError} Whether a game exists here is unknown until the service answers; nothing has been
+            changed by the failure.
+          </p>
+        </div>
+        <Button variant="ghost" busy={refreshing} onClick={() => void refresh()}>
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Re-read
+        </Button>
+      </div>
+    ) : (
+      <EmptyState title="No game to monitor">
+        Register a game in step 3 and its state will appear here, read from the catalog rather than remembered.
+      </EmptyState>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -82,6 +101,16 @@ export default function MonitorStep() {
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Re-read
         </Button>
       </div>
+
+      {portal.catalogError && (
+        <div role="alert" className="border border-amber-300/40 bg-amber-300/[0.08] px-4 py-3">
+          <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-amber-300">Could not re-read the catalog</p>
+          <p className="mt-1 text-sm leading-6 text-platinum/85">
+            {portal.catalogError} What is shown below is the last successful read and may be out of date. Nothing
+            has been changed by the failure.
+          </p>
+        </div>
+      )}
 
       <Panel title="Game state" eyebrow="Step 12">
         <KeyValue

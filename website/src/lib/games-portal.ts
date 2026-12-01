@@ -133,7 +133,10 @@ export function normalizeVerifierVersion(value: unknown): VerifierVersionRecord 
     gameId: readText(value.game_id),
     chainId: readInteger(value.chain_id),
     version: readInteger(value.version) ?? 0,
-    verifierClass: readText(value.verifier_class) || "unknown",
+    // Two shapes, one field: a submission's reply is the `Verifier` struct (`class`), while the public
+    // listing is `verifier_view` (`verifier_class`). Reading only one of them made a just-submitted verifier
+    // display its class as "unknown" until the page was reloaded.
+    verifierClass: readText(value.verifier_class) || readText(value.class) || "unknown",
     status: readVerifierStatus(value.status),
     moduleHash: readText(value.module_hash),
     testVectorsHash: readText(value.test_vectors_hash),
@@ -275,4 +278,20 @@ export async function submitVerifier(body: unknown, signal?: AbortSignal): Promi
   const verifier = normalizeVerifierVersion(payload);
   if (!verifier) throw new GamesApiError("The submission was accepted but the reply cannot be read.", 502, "unreadable_response");
   return verifier;
+}
+
+/**
+ * The portal's query string after `updates`, keeping every key it did not touch.
+ *
+ * Extracted because the shell got this wrong once in a way only a browser showed: two updates in one tick each
+ * rebuilt the string from the render's snapshot, so selecting a chain and then adopting a game left the chain
+ * out of the URL — and a reload then came back with a game but no chain.
+ */
+export function mergePortalQuery(current: string, updates: Record<string, string | null>): string {
+  const next = new URLSearchParams(current.replace(/^\?/, ""));
+  for (const [key, value] of Object.entries(updates)) {
+    if (value === null) next.delete(key);
+    else next.set(key, value);
+  }
+  return next.toString();
 }

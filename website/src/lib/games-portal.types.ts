@@ -212,6 +212,12 @@ export interface PortalFacts {
   configured: boolean;
   verifier: VerifierVersionRecord | null;
   published: boolean;
+  /**
+   * The catalog could not be read. Without this the model cannot tell "this game does not exist" from "nobody
+   * asked the service" — and it said the first, which is a statement about the developer's game made out of a
+   * failed request.
+   */
+  catalogUnreadable: boolean;
 }
 
 /**
@@ -222,6 +228,7 @@ export interface PortalFacts {
  */
 export function stepStates(facts: PortalFacts): Record<PortalStepId, StepState> {
   const states = {} as Record<PortalStepId, StepState>;
+  const unreadable = "The catalog could not be read, so this step's state is unknown. Re-read it when the service answers.";
 
   states.wallet = facts.sessionExpired
     ? { status: "failed", reason: "The session ended. Sign in again: the key is re-proved, not extended." }
@@ -283,6 +290,15 @@ export function stepStates(facts: PortalFacts): Record<PortalStepId, StepState> 
   states.monitor = !facts.game
     ? { status: "blocked", reason: "Register the game first." }
     : { status: "complete", reason: "Read from the catalog, the audit trail and the public listing." };
+
+  if (facts.catalogUnreadable) {
+    for (const id of ["game", "hosting", "token", "verifier", "tests", "publish", "monitor"] as const) {
+      // A step waiting on a record we never read is blocked by the read, not "pending" on the developer.
+      if (states[id].status === "blocked" || states[id].status === "pending") {
+        states[id] = { status: "blocked", reason: unreadable };
+      }
+    }
+  }
 
   return states;
 }

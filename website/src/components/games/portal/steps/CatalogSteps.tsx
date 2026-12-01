@@ -117,6 +117,18 @@ function GameStep() {
     );
   }
 
+  // The page already knows the ledger names someone else. Offering the form anyway would be offering a button
+  // whose only possible outcome is a 403 — the stranger wallet saw exactly that in the browser rehearsal.
+  if (portal.ownsChain === false) {
+    return (
+      <Callout tone="warning" title="A different key owns this chain">
+        The ledger names another address as the owner of AppChain #{portal.chain.id}, so this wallet cannot
+        register or edit its games. Every change is checked against the ledger, and the service refuses one signed
+        by anyone else.
+      </Callout>
+    );
+  }
+
   const register = () =>
     submit.run(async () => {
       if (!portal.signer) throw new Error("Unlock the browser wallet to sign the registration.");

@@ -86,7 +86,7 @@ export function PortalProvider({
   initialChainId: number | null;
   initialGameId: string | null;
   onChainSelected: (chainId: number | null) => void;
-  onGameSelected: (gameId: string | null) => void;
+  onGameSelected: (gameId: string | null, chainId?: number | null) => void;
 }) {
   const { walletAddress, sessionState, localProvider } = useWalletSession();
 
@@ -252,10 +252,11 @@ export function PortalProvider({
       setChainId(next);
       setGameId(null);
       setGame(null);
+      // One event, one URL write. `onChainSelected` already records that the game is gone; asking twice made the
+      // second write rebuild the query from a URL the first replace had not yet applied, and drop the chain.
       onChainSelected(next);
-      onGameSelected(null);
     },
-    [onChainSelected, onGameSelected],
+    [onChainSelected],
   );
 
   const selectGame = useCallback(
@@ -278,7 +279,8 @@ export function PortalProvider({
         return known ? rows.map((row) => (row.gameId === next.gameId ? next : row)) : [...rows, next];
       });
       setGameId(next.gameId);
-      onGameSelected(next.gameId);
+      if (next.chainId !== null) setChainId(next.chainId);
+      onGameSelected(next.gameId, next.chainId);
       // The audit trail is what tells step 4 from step 7, so the record, the trail and the verifier versions are
       // re-read together rather than assumed to have grown. Bumping the token is what makes that happen; nothing
       // here records that the write "worked".

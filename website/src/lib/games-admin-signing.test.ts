@@ -237,12 +237,12 @@ describe("the key never travels", () => {
   });
 
   it("asks the wallet for a 32-byte digest and nothing else", async () => {
-    const request = vi.fn(
-      async (_sent: Parameters<UltraWalletProvider["request"]>[0]) => ({
-        public_key: PUBLIC_KEY,
-        signature: SIGNATURE,
-      }),
-    );
+    // The parameter is typed only so the mock matches the provider's signature; the body ignores it, and the
+    // assertion below reads what was sent from the mock's own call log.
+    const request = vi.fn(async (sent: Parameters<UltraWalletProvider["request"]>[0]) => {
+      void sent;
+      return { public_key: PUBLIC_KEY, signature: SIGNATURE };
+    });
     const provider: UltraWalletProvider = { request };
     const signer = providerSigner(provider);
     const signature = await signer(new Uint8Array(32).fill(7));

@@ -196,7 +196,7 @@ function EventsStep() {
 
 const AVAILABILITY_TEXT: Record<string, string> = {
   "not-implemented":
-    "This node reports anchoring as not implemented. No day root is being written to L1 for this chain, and nothing on this page can start it.",
+    "Anchoring is not available for this chain: the node offers no anchoring mechanism here, so no day root is being written to L1, and nothing on this page can start it.",
   "test-only":
     "This node reports anchoring as test-only: it runs against test infrastructure, not the production ledger.",
   production:

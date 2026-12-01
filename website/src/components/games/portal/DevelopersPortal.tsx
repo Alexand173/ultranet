@@ -11,6 +11,7 @@ import CatalogSteps from "@/components/games/portal/steps/CatalogSteps";
 import ReferenceSteps from "@/components/games/portal/steps/ReferenceSteps";
 import VerifierSteps from "@/components/games/portal/steps/VerifierSteps";
 import MonitorStep from "@/components/games/portal/steps/MonitorStep";
+import { mergePortalQuery } from "@/lib/games-portal";
 import {
   ACTION_STEP_COUNT,
   completedActionCount,
@@ -54,12 +55,10 @@ export default function DevelopersPortal() {
 
   const replaceParams = useCallback(
     (updates: Record<string, string | null>) => {
-      const next = new URLSearchParams(searchParams.toString());
-      for (const [key, value] of Object.entries(updates)) {
-        if (value === null) next.delete(key);
-        else next.set(key, value);
-      }
-      const query = next.toString();
+      // The URL is the source of truth, read at the moment of writing: two updates in one tick must build on
+      // each other, not both on the snapshot this render captured.
+      const current = typeof window === "undefined" ? searchParams.toString() : window.location.search;
+      const query = mergePortalQuery(current, updates);
       router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
     },
     [pathname, router, searchParams],
@@ -71,7 +70,14 @@ export default function DevelopersPortal() {
   );
 
   const onGameSelected = useCallback(
-    (gameId: string | null) => replaceParams({ game: gameId }),
+    // A game belongs to one chain, so when a game is adopted its chain is written with it: a deep link to a game
+    // is not a link to a game whose chain the page has forgotten. Clearing the game (no `chainId` argument)
+    // leaves the chain alone — selecting a chain clears its game, and that must not clear the chain too.
+    (gameId: string | null, chainId?: number | null) => {
+      const updates: Record<string, string | null> = { game: gameId };
+      if (chainId !== undefined) updates.chain = chainId === null ? null : String(chainId);
+      replaceParams(updates);
+    },
     [replaceParams],
   );
 
@@ -106,8 +112,18 @@ function PortalBody({ step, onSelectStep }: { step: PortalStepId; onSelectStep: 
       configured: portal.configured,
       verifier: portal.verifier,
       published: portal.game !== null && portal.game.publishedAt !== null,
+      catalogUnreadable: portal.catalogError !== null && portal.game === null,
     }),
-    [portal.chainId, portal.configured, portal.game, portal.ownsChain, portal.phase, portal.verifier, portal.walletAddress],
+    [
+      portal.catalogError,
+      portal.chainId,
+      portal.configured,
+      portal.game,
+      portal.ownsChain,
+      portal.phase,
+      portal.verifier,
+      portal.walletAddress,
+    ],
   );
 
   const states = useMemo(() => stepStates(facts), [facts]);
