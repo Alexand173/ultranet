@@ -163,6 +163,17 @@ Both files were validated with `caddy validate --adapter caddyfile` (Caddy 2.8.4
 compiled route order was read out of `caddy adapt`. Run the same validation on the host before reloading:
 the installed Caddy version is what decides how the site block is read.
 
+**The body caps were wrong until 2026-12-01**, and that validation would not have caught it: it exercised
+`GET` and `OPTIONS`, not the large `POST`s. The `/api/games/*` handler capped bodies at 16 KB, while the
+service accepts 32 KiB on shared routes, 48 KiB on `POST /api/games/events` and 2 162 688 bytes on
+`POST /api/games/verifiers` — so the edge would have answered `413` to a registration or a verifier submission
+that the service would have accepted, without the service ever seeing the request. The general handler now
+caps 64 KB and `POST /api/games/verifiers` has its own 3 MB handler above it. Re-validate with
+`deploy/games-gate2/validate.mjs`, which measures every cap through a running Caddy instead of reasoning about
+it, and read `deploy/games-gate2/README.md` before the install: it also records that `GAMES_CORS_ORIGINS` is
+required when the site and the API are on different origins, and that `GET /api/games/catalog*` is an
+unauthenticated read of unpublished games.
+
 ### 3.1 The website and cross-origin reads
 
 The catalog page (`/games`) is a browser client, so how it reaches `/api/games/explore` decides whether it

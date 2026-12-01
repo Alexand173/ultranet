@@ -1,0 +1,78 @@
+# Gate 2 — deploying the Games Reward Service behind the reverse proxy
+
+**Status: PREPARED, NOT EXECUTED. Gate 2 is not PASS.** Nothing in this directory has been run against a
+production host. Every command below is for an authorized operator to run later, in a maintenance window,
+after review.
+
+Website gate 2 asks only one question: does `https://api.ultranetwork.cc/api/games/*` reach a running
+games service? Today it returns `404` — `/api/*` falls through to the node, because there is no
+`ultranet-games` unit and no `/api/games/*` handler. This package is what closes that gap.
+
+## What already existed, and what this task changed
+
+The unit, the environment template and the proxy handlers were already in `deploy/` from earlier work. This
+task did not rewrite them; it **tested them against the implementation** and fixed what was wrong. Three
+things were wrong, and one was a defect that would have broken the portal on the first real registration.
+
+| # | Finding | Where | Severity |
+|---|---|---|---|
+| 1 | **The games handler capped request bodies at 16 KB.** The service accepts 32 KiB on shared routes, **48 KiB** on `POST /api/games/events`, and **2 162 688 bytes** on `POST /api/games/verifiers`. A 16 KB edge cap answers `413` to requests the service would have accepted — and it answers them *before the service sees them*, so there is no log line where a developer would look. | `deploy/caddy/api.ultranetwork.cc.games.example`, `deploy/Caddyfile.example` | **Deployment-blocking.** Portal steps 3 (registration, ~15 KB of public key and signature), the events route and steps 8–9 (verifier submission) would fail. |
+| 2 | **The storefront's catalog read is cross-origin, and `GAMES_CORS_ORIGINS` was not part of the deployment.** The site is published at `https://dashboard.ultranetwork.cc` (`deploy/README.md`) and reads the API at `https://api.ultranetwork.cc` (`deploy/website.env.example`, `website/src/lib/links.ts`). Without the allowlist entry the server answers `200` and the **browser** discards it: the storefront keeps saying "Catalog unavailable" after the deployment, and nothing on the host looks wrong. | `games.env.proposed` §4 | **Blocking for the storefront**, not for the API. |
+| 3 | **The unit required four credentials and the service treats two as optional.** The two optional ones are now documented as required-at-start instead, after checking what systemd actually supports (it supports no such thing — see `VALIDATE.md` §2). | `deploy/ultranet-games.service` comment | Operational: an installer must create two extra files. |
+
+Finding 1 is why this package exists. Findings 2 and 3 are the kind of gap that survives a review of the
+files because nothing in the files contradicts them.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `README.md` | this |
+| `../ultranet-games.service` | the unit to install (one source of truth; the changed comment is the review diff) |
+| `../caddy/api.ultranetwork.cc.games.example` | the production-shaped site block, corrected and validated |
+| `games.env.proposed` | the values to install, with the decision points called out |
+| `INSTALL.md` | exact commands: account, directories, binary, config, credentials, unit, proxy route |
+| `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
+| `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
+| `SECURITY.md` | the ten required verifications, the catalog-enumeration exposure, and the operator-token decision |
+| `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 69 assertions against a live Caddy 2.8.4 |
+| `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |
+
+## How the validation was done
+
+`node deploy/games-gate2/validate.mjs` (with `CADDY_BIN` pointing at a Caddy 2.8.4 binary — the version
+recorded on the host in `games-service.md` §3) rewrites only the site address and the three upstream ports of
+`deploy/caddy/api.ultranetwork.cc.games.example`, then runs a real Caddy in front of three echo stand-ins and
+makes real requests. It fails rather than tests something else if a token it needs to rewrite has gone.
+
+What that proved, on 2026-12-01, Caddy 2.8.4:
+
+* the compiled order is `@records → verifier submission → /api/games/* → /internal/* → node catch-all`
+  (read out of `caddy adapt`, not out of the comments);
+* `/api/games/*` keeps its prefix, its query string, its method and its body, and `OPTIONS` reaches the
+  service (the CORS preflight needs that);
+* `X-Wallet-Session` and `X-Games-Operator-Token` arrive; `Authorization`, `Cookie` and `CF-Connecting-IP` do
+  not; `Authorization` **is** preserved on the Records routes, where a game's API key travels;
+* `4xx` statuses and the JSON error bodies pass through unchanged;
+* `/internal/*` is `404` at the edge for both `GET` and `POST`, and no stand-in recorded a single request;
+* the body caps hold exactly where the service's own limits say they should — 49 152 bytes to `/events`
+  accepted, 2 162 688 to `/verifiers` accepted whole, 65 537 to `/status` refused with `413`, 3 MB + 1 to
+  `/verifiers` refused;
+* all 35 variables in `games.env.example` are read by the implementation (two of them through
+  `format!("GAMES_{prefix}_…")`), and the four credential names the unit loads are the four names the code
+  looks for.
+
+**What it did not prove, and cannot:** that the binary runs as this unit on that host. That is what the
+maintenance window is for. `VALIDATE.md` says how.
+
+## Before Gate 2 can be PASS
+
+1. Review and accept `SECURITY.md` §4 — the unauthenticated catalog enumeration. It is a decision, not a bug
+   this package can fix without changing the API contract.
+2. Decide the storefront origin for `GAMES_CORS_ORIGINS` (§4 of `games.env.proposed`).
+3. Generate and fund the payout wallet (§2.1 of `INSTALL.md`) — or install with payouts off and a zero
+   balance, which is what this proposal assumes.
+4. Run the maintenance window: `INSTALL.md`, then `VALIDATE.md`, then update the gate row with what the host
+   actually answered.
+
+Until step 4 has happened and its output is in the gate table, Gate 2 stays **NOT PASS**.

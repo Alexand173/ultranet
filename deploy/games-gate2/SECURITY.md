@@ -1,0 +1,141 @@
+# Security review — what this deployment changes, and what it must not
+
+**Verdict.** The deployment adds one loopback process behind an existing TLS origin. It introduces no new
+signing, no new secret on the internet, no new authorization path and no change to any AppChain. It does make
+one **pre-existing** read reachable from the internet that was not reachable before: `GET /api/games/catalog*`
+returns unpublished games and registrant addresses to an unauthenticated caller. That is §4, it is not fixed,
+and it needs a decision before activation. Everything else here was verified and passes.
+
+Nothing in this package was executed against production.
+
+## 1. The ten required verifications
+
+| # | Requirement | Evidence | Status |
+|---|---|---|---|
+| 1 | No server-side developer private keys | The portal signs in the browser (gate 7, local browser E2E); the service's only keys are its own four (§2). `config.rs:124` lists the owner key under every name it might arrive as, and `check-config` **refuses to start** if one is present. No route accepts a secret and no body field can carry one. | PASS |
+| 2 | No server-side wallet custody | A session is a token whose hash is stored; the wallet's key never leaves the player's device. A withdrawal pays the address the session proved, never one from the body. | PASS |
+| 3 | No production signing, no funds moved | The only transaction this service can sign is a payout from the payout wallet. With `GAMES_GRID_PAYS=false` and `GAMES_CHESS_PAYS=false` no reward is credited, so no payout is ever queued; a withdrawal of a zero balance is refused before signing. | PASS **for this configuration** — see §3 |
+| 4 | No new authorization bypass | No route changed. Owner authority is the ledger's current owner, re-read on every action (`catalog.rs`), not a stored flag. The proxy cannot introduce a bypass: it removes `Authorization` and `Cookie`, which this service never reads, and preserves `X-Wallet-Session` and `X-Games-Operator-Token`, which it does. Verified live, `VALIDATION-RESULTS.md` | PASS |
+| 5 | No public access to internal endpoints | `handle /internal/* { respond 404 }` sits before the node catch-all. The service's only internal route is `POST /internal/v1/game/{id}/availability` (`api.rs:487`). Measured: `GET` and `POST` both `404` at the edge, and no stand-in recorded a single `/internal` request | PASS |
+| 6 | No accidental exposure of database files | `games.db` lives in `/var/lib/ultranet-games`: `StateDirectory` with `0700`, `UMask=0077`, the only `ReadWritePaths` entry. No web server serves `/var`, and the example Caddyfile's only `file_server` serves a fixed three-path allowlist on the faucet host | PASS |
+| 7 | No accidental exposure of environment files | `/etc/ultranet-games/games.env` is `root:ultranet-games 0640`, `ReadOnlyPaths`. `/etc/ultranet-games/secrets` is in the unit's `InaccessiblePaths`, so the **service process itself cannot read the encrypted credentials** — systemd decrypts them and bind-mounts the plaintext into `$CREDENTIALS_DIRECTORY` under `/run`, which dies with the unit | PASS |
+| 8 | No unrestricted service binding | `GAMES_BIND=127.0.0.1:8095`, and the code's own default is the same address (`config.rs:332`). The proxy targets loopback only. The service parses whatever address it is given, so the control is the check in `VALIDATE.md` §5 (`ss -ltnp`), not the line in the file | PASS |
+| 9 | No weakening of authentication or owner-signature verification | Digests, domains, byte order and the nonce/digest uniqueness constraint are untouched (`games-admin.ts` transcribes `catalog.rs` and `verifier.rs` byte for byte). An owner signature is verified by deriving the address from the public key and comparing it with the ledger's owner at that moment; a replay is refused by a UNIQUE constraint on the digest | PASS |
+| 10 | No change to AppChain ownership, IDs, fees or economics | The deployment creates no transaction, writes no chain state, and reads the ledger only. Anchoring is off (§`games.env.proposed`), payouts are off. Chain IDs `1` (Grid) and `3` (Chess) are configured, not chosen here | PASS |
+
+## 2. The four credentials, and what each one can actually do
+
+| Credential | What it is | What a holder can do | Held by this unit |
+|---|---|---|---|
+| `games-payout-signer.json` | The payout wallet's Dilithium key, its own address | Pay out what the service's books say it owes. With payouts off, nothing is queued. It cannot anchor, mint or move another wallet's funds | yes |
+| `games-abuse.key` | 32+ random bytes | Key the privacy digests of client addresses. No chain power, no funds | yes |
+| `games-probe-master.key` | Master for per-game availability keys | Sign availability reports for a game whose id it knows. No funds, no chain power | yes |
+| `games-records-peer.key` | Shared secret with the Records Service | Ask that service to anchor, within **its** allowance; that service still enforces chains, per-day caps and a distinct-roots limit, and the anchor is its owner key's transaction | yes (unused here) |
+
+**The chain owner's key is not among them, and the service refuses to start if it appears.** That is what
+keeps payouts and anchoring separate: this process can pay, and cannot anchor.
+
+## 3. What could move value, and what is holding it shut
+
+Two switches, both `false` in `games.env.proposed`, and the payout wallet's balance.
+
+* `GAMES_GRID_PAYS=false` — Grid rewards are recorded and not paid. Flipping it to `true` and restarting makes
+  the service pay 10 base units per rewarded Grid win, at most 3 per address per day, from the payout wallet.
+  That is a deliberate one-line change with its own approval, not part of installing the service.
+* `GAMES_CHESS_PAYS=false` — and this one is the reviewed position, not a cautious default: chess results are
+  reported by the phone and nothing on the server proves one (P1). Wins are still recorded and anchored.
+* The payout wallet can be left at **zero balance**. Then even a mistaken `true` pays nothing until someone
+  funds it — a second, independent brake that costs nothing to apply during the first window.
+
+The kill switch exists and needs no key: `ultranet-games disable --accepting --paying --reason "…"`
+(`ROLLBACK.md` §3).
+
+## 4. `GET /api/games/catalog` — recorded, not fixed, and it needs a decision
+
+**What the service does today.** `catalog_list` (`src/games/api.rs:873`) calls `service.catalog_games(
+chain_id)` and returns the rows. There is no session check, no owner check and no rate limit in the service.
+The same is true of `catalog_game` (`:877`) and `catalog_history` (`:881`).
+
+**What that returns for a game that was never published.** The `CatalogGame` struct (`catalog.rs:204`) carries
+`published_at: None`, but also the registrant's address (`created_by`), the owner's registered `endpoint`, the
+operator-facing `endpoint_detail` reason code, `adapter_ref`, `reward_policy_ref`, `status`, and both
+timestamps. The history route additionally returns every audit entry for that id: the actor, the action, and
+the `chain_owner` the ledger showed at that moment.
+
+The narrower `PublicGame` type (`catalog.rs:245`) exists precisely so the public surface does not carry the
+registrant, the adapter reference or the policy reference — and `/api/games/explore` uses it. The catalog
+routes contradict the intent that type encodes.
+
+**Would this deployment expose it?** Yes, and it would do so *newly*: before this deployment `/api/games/*`
+returns `404` at the origin, so nobody outside can reach it however permissive the handler is. Publishing the
+route publishes the handler.
+
+**Impact.** A developer who registered a game and had not published it would have its draft name, description,
+endpoint URL and their own wallet address enumerable by anyone, and by id its whole edit history. That is
+information disclosure: no keys, no balances, no session, and nothing that moves money. It matters most to an
+owner whose registered endpoint is a staging host they assumed nobody knew about — the platform already probes
+that endpoint, but it does not publish it for unpublished games.
+
+**Options, and what each costs.**
+
+| | Option | Consequence |
+|---|---|---|
+| A | **Accept it for the first deployment**, with this section as the record. Recommended for the window, because it moves no money and the portal is public anyway | The exposure is permanent only until the service contract changes; it must be re-decided, not forgotten |
+| B | 404 the list at the edge: `@catalog_list { method GET; path /api/games/catalog }` → `respond 404` | **Breaks the Developer Portal's owner view** (step 3 lists the chain's games) that gate 7 verified, and any catalog tooling. Hides only the *list*: `/catalog/{id}` and `/history` stay open |
+| C | **Service change:** require a wallet session for the catalog routes, or move the draft view to an authenticated `/api/games/catalog/mine` | The durable fix, and the one that keeps the portal working. It is a contract change and belongs in its own task — this task is explicitly barred from unrelated API changes |
+| D | A Cloudflare rate limit or WAF rule on `GET /api/games/catalog` | Reduces enumeration speed. Does not remove the exposure, and must not be mistaken for a fix |
+
+**Recommendation:** A for the window, then C as a scheduled change, with the decision written into the gate
+row. Do not describe this as fixed, and do not "fix" it at the edge unless the portal's owner view is being
+given up knowingly.
+
+## 5. The operator token — recommended unset, and why
+
+`GAMES_OPERATOR_TOKEN` gates approving and revoking a verifier. When it is **unset**, the handlers answer `404`
+and the routes effectively do not exist (`api.rs:511`; `OperatorToken(None)` is the fail-closed state). The
+proposal leaves it unset.
+
+If it were set, `/api/games/verifiers/{game_id}/approve` would be reachable from the internet through
+`/api/games/*`, with that token as the only gate — an operator credential in front of the public, rather than
+on the host. It is also the wrong tool for the job: an approval carries a module of up to 516 KiB, above the
+general body cap, and `ultranet-games verifier-approve --module <path>` on the host does it by reading the
+bytes from disk and recording the operator's address. The CLI refuses an approver who is also the submitter.
+
+## 6. Unresolved prerequisites and risks
+
+Ordered by what would bite first. Each is something this package cannot settle by writing files.
+
+1. **The catalog enumeration decision (§4).** Blocks calling the deployment reviewed, not the installation.
+2. **The CORS origin.** A wrong or missing value is silent: the API answers `200`, the browser discards it, and
+   the storefront says "Catalog unavailable". `VALIDATE.md` §6.1 is the check.
+3. **The payout wallet.** Generated, address matching the key, an offline encrypted copy taken before the
+   plaintext is shredded — and, per §3, left unfunded during the first window.
+4. **All four credentials must exist before the first start.** There is no supported way to mark one optional
+   while keeping this file layout (`VALIDATE.md` §2). Two of them are for features that are off.
+5. **`serve` reads the ledger before it listens.** If `/api/appchain/ledger/1` or `/3` does not answer, the
+   service retries for ~30 s and then refuses to start. On a cold boot where the node needs longer, it can
+   burn `StartLimitBurst=3` in five minutes and enter `failed`; the fix is `systemctl reset-failed` and a start
+   once the node is ready. If this proves annoying in practice, widen `StartLimitIntervalSec` on this unit
+   rather than removing the check — the check is what stops the service running against chains it cannot
+   serve.
+6. **Anchoring cannot work yet.** An anchor is the owner key's L1 transaction, and on the live ledger AppChains
+   #1 and #3 belong to an address that is not the Records Service's owner key (`records.env`). Pointing
+   `GAMES_RECORDS_URL` at it today would retry a refusal every ten minutes. Days are still closed and recorded;
+   this is the handover item in `docs/runbooks/games-go-live-checklist.md`, not a fault of this deployment.
+7. **The production Caddy unit and config path are not in the repository.** Only a staging unit is
+   (`deploy/caddy-staging.service`). Read the real ones from the host (`INSTALL.md` preconditions) — do not
+   assume `caddy.service` or `/etc/caddy/Caddyfile`.
+8. **Edge rate limits.** The service has caps, not a login. `docs/runbooks/games-service.md` §3 lists the
+   suggested per-client limits and `deploy/CLOUDFLARE_RULES.md` holds the policy; applying them is part of
+   opening the route, and is not in this package's files.
+9. **Egress.** Probing owner-hosted endpoints is the only outbound traffic this service originates. If the
+   host's egress policy blocks it, probes record `unavailable` and nothing else breaks — but a published game
+   would be shown as unreachable, which is a false statement about someone's game.
+10. **`TasksMax=64`.** In line with its sibling, and `actix` starts one worker per core. 24 workers on the
+    build host were well inside it; check `TasksCurrent` after the first start (`VALIDATE.md` §5) before
+    trusting it on a host with more cores.
+11. **No independent security review.** Platform gate 10 remains open; this document is the author's review of
+    their own work, which is exactly the shortcoming that gate exists for.
+12. **`/api/games` without a trailing slash** does not match `/api/games/*` and falls through to the node,
+    which answers `404`. No client uses it. Recorded so it is not later mistaken for a broken route — and so
+    that nobody "fixes" it with `/api/games*`, which would capture `/api/gamesfoo` and every lookalike path.

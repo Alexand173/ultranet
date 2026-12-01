@@ -53,9 +53,41 @@ api.example.com {
     # blanket `header Access-Control-Allow-Origin` here, and never `*`. This service answers the preflight
     # itself (`OPTIONS` → 204 with `GET, OPTIONS`), so OPTIONS must be proxied, which it is by default; do
     # not add `@get method GET` to this handler or the preflight will 405.
+    #
+    # A verifier submission is the one game route whose body is legitimately large: 2 MiB of test vectors
+    # plus 64 KiB of JSON (2 162 688 bytes, `api::MAX_VERIFIER_SUBMIT_BODY_BYTES`). Give it its own handler,
+    # before this one, or the general cap answers 413 to a submission the service would have accepted.
+    @games_verifier_submit {
+        method POST
+        path /api/games/verifiers
+    }
+    handle @games_verifier_submit {
+        request_body {
+            max_size 3MB
+        }
+        reverse_proxy 127.0.0.1:8095 {
+            import cloudflare-trusted-proxy
+            header_up -Authorization
+            header_up -Cookie
+            header_up -CF-Connecting-IP
+            header_up -Forwarded
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 20s
+            }
+        }
+    }
+
+    # The general games cap is 64 KiB: the service's largest shared-route body is 48 KiB
+    # (`api::MAX_EVENT_BODY_BYTES`, a signed draw), and its own shared limit is 32 KiB, so nothing the service
+    # would accept is refused here. Operator approval of a verifier carries a module of up to 2 × 256 KiB +
+    # 4 KiB and is done with `ultranet-games verifier-approve --module` on the host, not through this route.
     handle /api/games/* {
         request_body {
-            max_size 16KB
+            max_size 64KB
         }
         reverse_proxy 127.0.0.1:8095 {
             import cloudflare-trusted-proxy
