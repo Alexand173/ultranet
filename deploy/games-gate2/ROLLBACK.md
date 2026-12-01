@@ -43,8 +43,22 @@ exactly where they were.
 
 ### 1.3 Restore the proxy file
 
+**The source is the canonical copy and nothing else:** `/root/gate2-backup/Caddyfile.<the timestamp taken in
+INSTALL.md §6>`. The `/etc/caddy/Caddyfile.pre-<timestamp>` copy taken in the same step is a secondary
+convenience copy, not an equal authority — it is not restored from, and it is not promoted to canon.
+
 ```bash
-sudo cp -a /root/gate2-backup/Caddyfile.<the timestamp taken in INSTALL.md §6> /etc/caddy/Caddyfile
+CANONICAL=/root/gate2-backup/Caddyfile.<timestamp>
+sudo test -f "$CANONICAL"
+sudo sha256sum "$CANONICAL"        # must equal the pre-change baseline recorded in WINDOW-EVIDENCE.md
+```
+
+If the canonical copy is missing, unreadable, or hashes to something else, **stop**. That is an operator-review
+situation, not a reason to reach for the secondary copy: a rollback from an unverified file is a second change
+made under pressure. Record what was found before doing anything else.
+
+```bash
+sudo cp -a "$CANONICAL" /etc/caddy/Caddyfile
 sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo systemctl reload caddy
 ```
@@ -73,6 +87,9 @@ sudo cp -a /root/gate2-backup/Caddyfile.<timestamp> /etc/caddy/Caddyfile
 sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo systemctl reload caddy
 ```
+
+Same rule as §1.3: the canonical `/root/gate2-backup` copy is the only source, and a missing or mismatched one is
+a stop for operator review rather than a reason to use `/etc/caddy/Caddyfile.pre-<timestamp>`.
 
 The service keeps running on `127.0.0.1:8095`, unreachable from outside, still recording and still closing
 days. This is the right move when the proxy route is suspect but the service is healthy: it keeps the day

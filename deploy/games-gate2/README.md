@@ -37,7 +37,7 @@ that is not the one it looks like.
 | `TRANSFER.md` | the ordered runbook for the first eleven steps — account, `/opt`, transfer, staged and installed hashes, proxy backup — with the STOP gates, and a stop before anything starts |
 | `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
-| `WINDOW-REQUEST.md` | the approval request itself: purpose, scope, preconditions with their current status, phases, rollback triggers, boundaries — **DRAFT, unapproved** |
+| `WINDOW-REQUEST.md` | the approval request itself: purpose, scope, preconditions with their current status, phases, rollback triggers, boundaries — **DRAFT, unapproved**. §11 is the operator-ready template: approval, what the window acts on, the verification to record, in-scope and excluded work, rollback readiness, escalation and sign-off — **an unfilled field is not an approval** |
 | `WINDOW-PLAN.md` | the sequence for the window: what may begin when, what proves a step finished, what makes us stop |
 | `WINDOW-EVIDENCE.md` | the blank form the host's answers go into; the gate row is updated from it, not from this package |
 | `SECURITY.md` | the ten required verifications, the catalog closure, the accepted verifier-listing residual (§5.1), and the operator-token decision (§5.2) |

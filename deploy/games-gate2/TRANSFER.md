@@ -51,19 +51,31 @@ in neither is listed as unresolved at the end rather than invented.
 | Configuration directory | `/etc/ultranet-games` and `/etc/ultranet-games/secrets`, `root:ultranet-games 0750` | `INSTALL.md` §3 |
 | Caddyfile | `/etc/caddy/Caddyfile` | Phase A, measured 2026-12-01 |
 | Caddyfile baseline hash | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` | Phase A, `WINDOW-EVIDENCE.md` row 4 |
-| Backup ROLLBACK restores from | `/root/gate2-backup/Caddyfile.<timestamp>` | `INSTALL.md` §6; `ROLLBACK.md` §1.3, §2 |
+| **Canonical** rollback backup | `/root/gate2-backup/Caddyfile.<timestamp>` — the only source `ROLLBACK.md` restores from | `INSTALL.md` §6; `ROLLBACK.md` §1.3, §2 |
+| **Secondary** operational copy | `/etc/caddy/Caddyfile.pre-<timestamp>` — a convenience copy, **not** an equal authority | the host's existing `Caddyfile.pre-*` convention |
 
 **Correction 1 — the binary is not owned by the service user.** A draft of this transfer installed it with
 `-o ultranet-games -g ultranet-games`. Both `INSTALL.md` §3 and `ROLLBACK.md` §4 install it `root:root 0755`, and
 that is what this runbook uses: the service runs as `ultranet-games` and only *executes* the file, so there is no
 reason for it to own it, and a service-owned binary is one that the service's own process could replace.
 
-**Correction 2 — the proxy backup had two different homes.** `INSTALL.md` §6 writes
-`/root/gate2-backup/Caddyfile.<timestamp>` and `ROLLBACK.md` restores from exactly that path; a draft of this
-transfer wrote `/etc/caddy/Caddyfile.pre-<timestamp>`, which is the convention the host already follows (three
-copies: `Caddyfile.pre-faucet.*`, `Caddyfile.pre-origin-lockdown.*`). Writing only the second would leave the
-rollback procedure pointing at a file that does not exist. **Step 10 therefore writes both**, from the same
-verified source, and verifies both.
+**Correction 2 — one canonical backup, one secondary copy, and no silent fallback.** `INSTALL.md` §6 writes
+`/root/gate2-backup/Caddyfile.<timestamp>`, and `ROLLBACK.md` restores from exactly that path. A draft of this
+transfer wrote only `/etc/caddy/Caddyfile.pre-<timestamp>`, which is the convention the host already follows
+(three copies: `Caddyfile.pre-faucet.*`, `Caddyfile.pre-origin-lockdown.*`) — leaving the rollback procedure
+pointing at a file that would not exist. The policy adopted here, and applied across `INSTALL.md`,
+`TRANSFER.md` and `ROLLBACK.md`:
+
+| Copy | Path | Authority |
+|---|---|---|
+| **Canonical** | `/root/gate2-backup/Caddyfile.<timestamp>` | **the authoritative rollback source**; `ROLLBACK.md` restores only from this |
+| **Secondary** | `/etc/caddy/Caddyfile.pre-<timestamp>` | a convenience copy next to the file it copies. It is **not** an equal authority |
+
+Both are created from the same verified pre-change source, in the same step, and both must be byte-identical to
+it and to each other (`cmp`), hash-identical (`sha256sum`), and carry the same owner, group and mode as the
+source. If the canonical copy is missing, unreadable or fails its check, the rollback is **stopped for operator
+review** — the secondary copy is never silently promoted to canon. It exists so a person looking at
+`/etc/caddy` can see what the file was, not so a procedure can continue without its evidence.
 
 ## The order
 
@@ -176,7 +188,9 @@ ssh "$HOST" 'sudo stat -c "path=%n size=%s owner=%U:%G mode=%a" /opt/ultranet-ga
 
 ### 10. Dated Caddyfile backup — only after the baseline hash is confirmed
 
-Production write. Run it **before** any future edit to `/etc/caddy/Caddyfile`, never after.
+Production write, **inside the approved window only**, run **before** any future edit to
+`/etc/caddy/Caddyfile` and never after. The canonical copy is created and fully verified *before* the secondary
+one exists, so a failure at the canonical step leaves no second copy to be mistaken for it.
 
 ```bash
 ssh "$HOST" 'sudo bash -s' <<'REMOTE'
@@ -184,36 +198,53 @@ set -euo pipefail
 CADDY="/etc/caddy/Caddyfile"
 BASELINE="52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-ROLLBACK_COPY="/root/gate2-backup/Caddyfile.${STAMP}"
-LOCAL_COPY="${CADDY}.pre-${STAMP}"
+CANONICAL="/root/gate2-backup/Caddyfile.${STAMP}"
+SECONDARY="${CADDY}.pre-${STAMP}"
+
+# 1. The file must be the file Phase A measured. Fatal, and first.
 test -f "$CADDY"
 CURRENT="$(sha256sum "$CADDY" | awk '{print $1}')"
 printf 'current=%s\nexpected_baseline=%s\n' "$CURRENT" "$BASELINE"
 test "$CURRENT" = "$BASELINE"
+
+# 2. Canonical copy, verified on its own before the secondary is created.
 install -d -m 0700 /root/gate2-backup
-test ! -e "$ROLLBACK_COPY"
-test ! -e "$LOCAL_COPY"
-cp -a "$CADDY" "$ROLLBACK_COPY"
-cp -a "$CADDY" "$LOCAL_COPY"
-cmp -s "$CADDY" "$ROLLBACK_COPY"
-cmp -s "$CADDY" "$LOCAL_COPY"
-sha256sum "$CADDY" "$ROLLBACK_COPY" "$LOCAL_COPY"
-stat -c 'path=%n owner=%U:%G mode=%a size=%s' "$ROLLBACK_COPY" "$LOCAL_COPY"
-printf 'CADDY_BACKUP_ROLLBACK=%s\nCADDY_BACKUP_LOCAL=%s\n' "$ROLLBACK_COPY" "$LOCAL_COPY"
+test ! -e "$CANONICAL"
+cp -a "$CADDY" "$CANONICAL"
+cmp -s "$CADDY" "$CANONICAL"
+test "$(sha256sum "$CANONICAL" | awk '{print $1}')" = "$BASELINE"
+
+# 3. Secondary copy, same source, verified against both the source and the canonical copy.
+test ! -e "$SECONDARY"
+cp -a "$CADDY" "$SECONDARY"
+cmp -s "$CADDY" "$SECONDARY"
+cmp -s "$CANONICAL" "$SECONDARY"
+test "$(sha256sum "$SECONDARY" | awk '{print $1}')" = "$BASELINE"
+
+sha256sum "$CADDY" "$CANONICAL" "$SECONDARY"
+stat -c 'path=%n owner=%U:%G mode=%a size=%s' "$CADDY" "$CANONICAL" "$SECONDARY"
+printf 'CADDY_BACKUP_CANONICAL=%s\nCADDY_BACKUP_SECONDARY=%s\n' "$CANONICAL" "$SECONDARY"
 REMOTE
 ```
 
-The baseline check is first and it is fatal: if the file on the host is not the file Phase A measured, the
-window is looking at a configuration someone changed outside this process, and a backup of *that* would preserve
-the wrong thing. **STOP** and reconcile rather than copying.
+The baseline check is first and it is fatal: if the file on the host is not the file Phase A measured, the window
+is looking at a configuration someone changed outside this process, and a backup of *that* would preserve the
+wrong thing. **STOP** and reconcile rather than copying.
 
-If `cmp` fails after a copy, the state is "backup written but unverified" — the copy exists and is harmless, but
-it must not be relied on. Record it as such rather than deleting it, so the next person can see what happened.
+If a `cmp` fails after a copy, the state is "backup written but unverified" — the file exists and is harmless, but
+it must not be relied on. Record it as such rather than deleting it, so the next person can see what happened. A
+failed canonical verification is a **stop**, not a prompt to continue with the secondary.
 
 ### 11. Verify the backup and record it
 
-Both copies must hash to the baseline, and their `stat` output must show the same owner, group and mode as the
-source. Record in `WINDOW-EVIDENCE.md`: both paths, the timestamp, the metadata, and the baseline hash they match.
+| Copy | What must hold |
+|---|---|
+| **Canonical** — `/root/gate2-backup/Caddyfile.<stamp>` | `cmp` against the source passes, `sha256sum` equals the baseline, and `stat` shows the source's owner, group and mode |
+| **Secondary** — `/etc/caddy/Caddyfile.pre-<stamp>` | the same three checks, plus `cmp` against the canonical copy |
+
+Record in `WINDOW-EVIDENCE.md`: both paths, the timestamp, the metadata, and the baseline hash both match. The
+canonical path is what `ROLLBACK.md` §1.3 and §2 restore from; if it is missing or invalid at rollback time, the
+rollback stops for operator review and does **not** fall back to the secondary copy.
 
 ### 12. STOP here
 

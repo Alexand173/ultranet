@@ -391,6 +391,106 @@ Nothing here may be inferred from an empty field. Each line is `PENDING` until a
 start and end in UTC, and a change reference (§9.1 A). Everything else here is either decided — the wallet is
 `DISABLED` — or waiting on an approval that is not this one (the Cloudflare values, §8).
 
+## 11. Operator request template — fill it in, do not infer it
+
+**An unfilled field is not an approval.** A blank line here means "no answer yet", never "agreed". Nor is a chat
+message, a verbal go-ahead, an approval of a different document, or the existence of this package. Nothing on the
+production host may be touched while any field below reads `NOT PROVIDED` — no SSH, no `scp`, no `useradd`, no
+`install`, no backup, no service action, no Caddy change.
+
+### 11.1 The approval itself
+
+| Field | Value |
+|---|---|
+| Change / ticket reference | `NOT PROVIDED` |
+| Named operator (the person who will run the commands) | `NOT PROVIDED` |
+| Approving owner (the person authorizing the change) | `NOT PROVIDED` |
+| Maintenance window start (UTC, `YYYY-MM-DDThh:mm:ssZ`) | `NOT PROVIDED` |
+| Maintenance window end (UTC, `YYYY-MM-DDThh:mm:ssZ`) | `NOT PROVIDED` |
+| Window explicitly approved — `YES` / `NO` | `NOT PROVIDED` |
+| Approval recorded where (ticket, mail, signed note) | `NOT PROVIDED` |
+
+Only a `YES` in the sixth row, with the other six filled and the window current, permits §11.2 to run.
+
+### 11.2 What the window will act on
+
+| Field | Value |
+|---|---|
+| Production host | `ubuntu-4gb-nbg1-2`, reached as `production-faucet` |
+| Target service / unit | `ultranet-games` — **not installed yet** |
+| Artifact on the build host | `/home/valerian/.kombai/artifacts/games-gate2/ultranet-games-41339e9-cold-20261201` |
+| Source revision of the artifact | `41339e9` (cold build; `WINDOW-EVIDENCE.md`, Phase B) |
+| Expected SHA-256 | `3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1` |
+| Artifact size | 19 082 416 bytes, x86-64 ELF, needs `GLIBC_2.34` (host has 2.39 — COMPATIBLE) |
+| Service account | `ultranet-games` — **does not exist yet**; created and verified in `TRANSFER.md` steps 1–2, and `id` recorded |
+| Install directory | `/opt/ultranet-games` — **existence and ownership not yet verified on the host** (`TRANSFER.md` step 3) |
+| Caddyfile | `/etc/caddy/Caddyfile`; **baseline hash `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`** (Phase A, 2026-12-01) |
+| Canonical rollback backup | `/root/gate2-backup/Caddyfile.<stamp>` — created in the window, **the authoritative rollback source** |
+| Secondary operational copy | `/etc/caddy/Caddyfile.pre-<stamp>` — **not** an equal authority; never restored from, never a fallback |
+
+Two rows are deliberately marked *not yet verified*: they are host facts, and filling them from expectation is the
+mistake this template exists to prevent.
+
+### 11.3 Verification to be recorded before the window continues
+
+| Check | Command that produces it | Result |
+|---|---|---|
+| Staged copy matches the artifact | `sha256sum /tmp/ultranet-games-41339e9-cold-20261201` on the host | `NOT PROVIDED` |
+| Installed binary matches the staged copy | `sudo sha256sum /opt/ultranet-games/ultranet-games`, then `sudo cmp -s` against the staged file | `NOT PROVIDED` |
+| Caddyfile still at the baseline | `sha256sum /etc/caddy/Caddyfile` before any backup | `NOT PROVIDED` |
+| Canonical backup verified | `cmp` vs source, `sha256sum` vs baseline, `stat` owner/group/mode | `NOT PROVIDED` |
+| Secondary copy verified | the same three, plus `cmp` against the canonical copy | `NOT PROVIDED` |
+
+A mismatch in any row stops the window. It is not a prompt to install the file that is already there.
+
+### 11.4 What this approval covers
+
+| In scope, once §11.1 is `YES` | Order |
+|---|---|
+| Check, create and verify the service account and `/opt/ultranet-games` | `TRANSFER.md` 1–5 |
+| Transfer the binary to `/tmp` and verify the staged hash | `TRANSFER.md` 6–7 |
+| Install `root:root 0755` and verify the installed hash and bytes | `TRANSFER.md` 8–9 |
+| Create and verify the canonical and secondary Caddyfile backups | `TRANSFER.md` 10–11 |
+| Record the results in `WINDOW-EVIDENCE.md` | `TRANSFER.md` 12 |
+
+### 11.5 What this approval does **not** authorize, under any circumstance
+
+Approving the transfer, the installation, or the backups **does not** authorize any of the following. Each needs
+its own explicit approval, recorded separately, and none is implied by this one:
+
+* starting, stopping or restarting `ultranet-games`, or loading/enabling the unit;
+* editing `/etc/caddy/Caddyfile` in any way;
+* `caddy validate`, `caddy adapt`, `systemctl reload caddy`, or any Caddy restart;
+* any Cloudflare rule, rate limit or DNS change;
+* payments, payouts, wallet funding, entry payments, or any ledger or database operation;
+* credential creation, `systemd-creds encrypt`, or `shred` of any plaintext key;
+* exposing any public route.
+
+`GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false`, `GAMES_OPERATOR_TOKEN` stays unset, and the payout wallet
+stays `DISABLED` and unfunded (§9.3 C).
+
+### 11.6 Before the window: rollback readiness
+
+| Check | State |
+|---|---|
+| Canonical backup path understood and writable (`/root/gate2-backup`, `0700`) | `NOT PROVIDED` — created in the window itself |
+| `ROLLBACK.md` §1.3 procedure read by the operator | `NOT PROVIDED` |
+| Rule understood: a missing or mismatched canonical backup stops the rollback for operator review; the secondary copy is never a silent fallback | `NOT PROVIDED` |
+| Known rollback target state: `/api/games/*` answers `404`, and every other origin behaves as before | `ROLLBACK.md` §1.4 |
+| Database, credentials and journals preserved through any rollback | `ROLLBACK.md`, opening section |
+
+### 11.7 Stop conditions, escalation and sign-off
+
+| Field | Value |
+|---|---|
+| Stop conditions | Every STOP in `TRANSFER.md` (§0 gates, steps 2, 5, 7, 9, 10), plus: hash mismatch anywhere, an unexpected owner/mode on an existing directory, a Caddyfile that is not at the baseline, an account that exists when it should not, or any request to proceed past a failed check |
+| Escalation contact (who is woken, and how) | `NOT PROVIDED` — **a name and a reachable channel are required before the window opens** |
+| Operator declaration | `NOT PROVIDED` — "I ran these steps in this window and recorded the results as written" |
+| Operator signature / name | `NOT PROVIDED` |
+| Sign-off timestamp (UTC) | `NOT PROVIDED` |
+
+Nothing in §11 is filled by this document. It is a form, not a decision.
+
 ## Repository review of this request (2026-12-01)
 
 Five corrections to the draft as received. Each is a contradiction between two sentences of the same document,

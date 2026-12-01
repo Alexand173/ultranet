@@ -186,11 +186,18 @@ sudo cp -a /etc/caddy/Caddyfile /etc/caddy/Caddyfile.pre-$STAMP
 sudo sha256sum /etc/caddy/Caddyfile /root/gate2-backup/Caddyfile.$STAMP /etc/caddy/Caddyfile.pre-$STAMP
 ```
 
-`ROLLBACK.md` restores exactly `/root/gate2-backup/Caddyfile.$STAMP`. Without it there is no rollback, only a
-rewrite. The second copy, `/etc/caddy/Caddyfile.pre-$STAMP`, follows the host's own habit — it already keeps three
-`Caddyfile.pre-*` files — and is the path an operator looking at `/etc/caddy` will find. Both come from the same
-verified source and both must hash to the baseline; `TRANSFER.md` step 10 does this in one script with the
-baseline check as a fatal gate.
+Two copies, two different jobs:
+
+| Copy | Path | Authority |
+|---|---|---|
+| **Canonical** | `/root/gate2-backup/Caddyfile.$STAMP` | **the authoritative rollback source.** `ROLLBACK.md` §1.3 and §2 restore from this file and from nothing else. Without it there is no rollback, only a rewrite |
+| **Secondary** | `/etc/caddy/Caddyfile.pre-$STAMP` | a convenience copy beside the file it copies, following the host's own habit (three `Caddyfile.pre-*` files already exist). **Not** an equal authority |
+
+Both come from the same verified source, and both must pass `cmp` against it, `sha256sum` against the baseline,
+and a `stat` comparison of owner, group and mode; the secondary must also `cmp` against the canonical copy.
+`TRANSFER.md` step 10 runs this in one script with the baseline check as a fatal first gate and the canonical copy
+verified before the secondary is created. If the canonical copy is missing or fails its check at rollback time,
+**stop for operator review** — never promote the secondary copy to canon by falling back to it silently.
 
 ## 7. The unit
 
