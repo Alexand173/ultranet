@@ -161,7 +161,9 @@ login**, so put these limits at the edge (the Records Service's own limits are i
 
 Both files were validated with `caddy validate --adapter caddyfile` (Caddy 2.8.4) on 2026-11-28, and the
 compiled route order was read out of `caddy adapt`. Run the same validation on the host before reloading:
-the installed Caddy version is what decides how the site block is read.
+the installed Caddy version is what decides how the site block is read. **The host runs 2.6.2**, not 2.8.4
+(measured 2026-12-01, `deploy/games-gate2/WINDOW-EVIDENCE.md`); the reviewed games configuration validates and
+compiles under it, with the three body caps intact — so the version difference is recorded, not outstanding.
 
 **The body caps were wrong until 2026-12-01**, and that validation would not have caught it: it exercised
 `GET` and `OPTIONS`, not the large `POST`s. The `/api/games/*` handler capped bodies at 16 KB, while the

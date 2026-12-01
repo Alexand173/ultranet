@@ -8,7 +8,8 @@ except §3.4 and §9, which are the two deliberate steps of the window.
 
 ```bash
 cd ~/UltraNet_Linux
-# Caddy 2.8.4 — the version recorded on the host in docs/runbooks/games-service.md §3
+# Caddy 2.8.4 — the harness version. The host runs 2.6.2 (measured 2026-12-01, WINDOW-EVIDENCE.md),
+# and the reviewed configuration validates and compiles under it too.
 CADDY_BIN=/path/to/caddy node deploy/games-gate2/validate.mjs
 ```
 

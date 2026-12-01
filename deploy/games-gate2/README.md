@@ -45,8 +45,9 @@ that is not the one it looks like.
 
 ## How the validation was done
 
-`node deploy/games-gate2/validate.mjs` (with `CADDY_BIN` pointing at a Caddy 2.8.4 binary — the version
-recorded on the host in `games-service.md` §3) rewrites only the site address and the three upstream ports of
+`node deploy/games-gate2/validate.mjs` (with `CADDY_BIN` pointing at a Caddy binary — 2.8.4 was used, while the
+host runs **2.6.2**, measured 2026-12-01; the reviewed configuration validates and compiles under it as well,
+`WINDOW-EVIDENCE.md`) rewrites only the site address and the three upstream ports of
 `deploy/caddy/api.ultranetwork.cc.games.example`, then runs a real Caddy in front of three echo stand-ins and
 makes real requests. It fails rather than tests something else if a token it needs to rewrite has gone.
 
@@ -86,11 +87,12 @@ half-met (the apex redirect has a check and no implementation) and five are open
 3. ~~Decide the payout wallet~~ — **decided: `PAYOUT WALLET STATUS: DISABLED`** (`WINDOW-REQUEST.md` §9.3 C).
    Generate the address (§5.1 of `INSTALL.md`) because the service will not start without one that matches its
    key — and send nothing to it. Unfunded, payouts off, no transfer authorized.
-4. Decide the edge rate limits for `/api/games/*` and write them into the Cloudflare policy. There is no such
-   rule today — `CLOUDFLARE_RULES.md` covers the faucet and the node, and the runbook's rate-limit section
-   carries no values (`SECURITY.md` §6 item 8). The blank proposal is `WINDOW-REQUEST.md` §8; the test sequence
-   is `VALIDATE.md` §11. The service has caps, not a login, and opening the route without a limit is a choice
-   that should be made out loud rather than by omission.
+4. Decide the edge rate limits for `/api/games/*` and write them into the Cloudflare policy. `CLOUDFLARE_RULES.md`
+   has no `/api/games/*` rule, and the runbook's suggestions (`docs/runbooks/games-service.md` §3) are for an
+   older surface — the write pair it names no longer exists, and neither `/explore` nor `/catalog*` is in its
+   read group (`SECURITY.md` §6 item 8). The blank proposal is `WINDOW-REQUEST.md` §8; the test sequence is
+   `VALIDATE.md` §11. The service has caps, not a login, and opening the route without a limit is a choice that
+   should be made out loud rather than by omission.
 5. Run the maintenance window in the order `WINDOW-PLAN.md` sets — `INSTALL.md`, a rollback rehearsal, the
    edge, then `VALIDATE.md` — recording every answer and its evidence in `WINDOW-EVIDENCE.md`. Then update the
    gate row with what the host actually answered, not with what this package expects.

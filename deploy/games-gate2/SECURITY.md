@@ -211,15 +211,21 @@ Ordered by what would bite first. Each is something this package cannot settle b
 7. **The production Caddy unit and config path are not in the repository.** Only a staging unit is
    (`deploy/caddy-staging.service`). Read the real ones from the host (`INSTALL.md` preconditions) — do not
    assume `caddy.service` or `/etc/caddy/Caddyfile`.
-8. **Edge rate limits — the numbers do not exist yet.** The service has caps, not a login. Earlier revisions
-   of this item said `docs/runbooks/games-service.md` §3 lists the suggested per-client limits and
-   `deploy/CLOUDFLARE_RULES.md` holds the policy; checked on 2026-12-01, neither is true. §3 is titled "The
-   reverse proxy and the rate limits" but carries only the CORS arrangement, and `CLOUDFLARE_RULES.md` covers
-   the faucet, the WAF, the cache and the node — it has no `/api/games/*` section at all. So this is not a
-   policy waiting to be applied but a decision still to be taken: choosing the per-client limits is the
-   owner's, writing them into the edge policy is the window's, and a limit invented in this package would be
-   a number nobody reviewed. The blank proposal is `WINDOW-REQUEST.md` §8 and the test sequence is
-   `VALIDATE.md` §11.
+8. **Edge rate limits — written for an older surface, and not for these routes.** The service has caps, not a
+   login. `docs/runbooks/games-service.md` §3 *does* carry suggested per-client limits, and an earlier revision
+   of this item was wrong to say otherwise (it read only the CORS subsection below the table). What the table
+   actually offers, checked against `src/games/api.rs` on 2026-12-01: `POST` results at `30 / minute` naming
+   `/api/games/grid/answers` and `/api/games/chess/results` — **neither of which exists in the current API**,
+   the write route is now `POST /api/games/events`; `POST /api/games/withdraw` at `6 / minute`; and a read
+   group at `120 / minute` covering `status`, `grid/day`, `days/*`, `wallet/*` and `payouts/*`, all of which
+   still exist. `deploy/CLOUDFLARE_RULES.md` has no `/api/games/*` section at all, so none of those values has
+   ever been configured.
+
+   The three groups this window proposes — `/explore*`, `/events`, `/catalog*` — have **no** value anywhere:
+   `/explore` is not in the read group, and `/events` inherited a route whose suggestion is now orphaned.
+   Choosing those is the owner's, writing them into the edge is the window's, and a limit invented in this
+   package would be a number nobody reviewed. The blank proposal is `WINDOW-REQUEST.md` §8 and the test
+   sequence is `VALIDATE.md` §11.
 9. **Egress.** Probing owner-hosted endpoints is the only outbound traffic this service originates. If the
    host's egress policy blocks it, probes record `unavailable` and nothing else breaks — but a published game
    would be shown as unreachable, which is a false statement about someone's game.

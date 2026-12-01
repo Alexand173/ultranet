@@ -50,7 +50,7 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 | Payout wallet configuration has an explicit owner decision | **met** — `PAYOUT WALLET STATUS: DISABLED` (§9.3 C): unfunded, payouts off |
 | Canonical storefront origin confirmed as `https://dashboard.ultranetwork.cc` | **confirmed 2026-12-01** |
 | Apex redirect: approved implementation and verification procedure | **procedure ready** (`VALIDATE.md` §6.2); **implementation absent** — measured 2026-12-01, the apex answers `200` with the application and no `location` header |
-| Cloudflare rate-limit values and scope approved | **open** — §9.4 D; no `/api/games/*` rule exists and no values are written down (`SECURITY.md` §6 item 8) |
+| Cloudflare rate-limit values and scope approved | **open** — §9.4 D; no `/api/games/*` rule exists, and the runbook's suggestions cover an older surface than these three groups (`SECURITY.md` §6 item 8) |
 | Ledger availability and startup prerequisites understood | **yes** — `VALIDATE.md` §4, `SECURITY.md` §6 item 5 |
 | Rollback access and instructions available | **yes** — `ROLLBACK.md` §1.1–§1.4, rehearsed in Phase D |
 
@@ -331,6 +331,13 @@ The path-specific proposal in §8 requires owner approval before any rule can be
 approved numeric thresholds and periods, approved counting keys and actions, rules configured in the correct
 zone, rule identifiers recorded, positive and negative tests, and evidence captured (§8.5). **No Cloudflare
 changes are authorized by this task.**
+
+The runbook already suggests limits (`docs/runbooks/games-service.md` §3), and they are a starting point for part
+of this and no point at all for the rest: `POST /api/games/withdraw` at `6 / minute` and a read group at
+`120 / minute` cover routes that still exist, while the `30 / minute` write suggestion names
+`/api/games/grid/answers` and `/api/games/chess/results` — neither of which is in the current API. So the owner
+is choosing values for `/explore*`, `/events` and `/catalog*` with one orphaned precedent, not filling in a
+blank form.
 
 ### 9.5 E — binary checksum
 
