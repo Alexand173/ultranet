@@ -70,14 +70,21 @@ export default function MonitorStep() {
 
   if (!game) {
     // A failed read is not an absence. Saying "no game to monitor" here would tell a developer to register a
-    // game they may already have — which is exactly what the browser rehearsal caught.
-    return portal.catalogError ? (
+    // game they may already have — which is exactly what the browser rehearsal caught. A missing session is the
+    // same mistake in a different coat: the owner's catalog cannot be read without one, so its silence proves
+    // nothing about whether a game exists.
+    const cannotTell =
+      portal.catalogError ??
+      (portal.catalogUnauthenticated
+        ? "The owner's catalog is read with the wallet session from step 1, and there is no live one. Sign in and it will be read."
+        : null);
+    return cannotTell ? (
       <div className="space-y-6">
         <div role="alert" className="border border-amber-300/40 bg-amber-300/[0.08] px-4 py-3">
           <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-amber-300">The catalog could not be read</p>
           <p className="mt-1 text-sm leading-6 text-platinum/85">
-            {portal.catalogError} Whether a game exists here is unknown until the service answers; nothing has been
-            changed by the failure.
+            {cannotTell} Whether a game exists here is unknown until the service answers; nothing has been changed
+            by the failure.
           </p>
         </div>
         <Button variant="ghost" busy={refreshing} onClick={() => void refresh()}>

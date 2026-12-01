@@ -20,7 +20,7 @@ import {
   verifyGamesChallenge,
   type GamesSession,
 } from "@/lib/games-session";
-import { isGamesApiError } from "@/lib/games-transport";
+import { isGamesApiError, isSessionExpired } from "@/lib/games-transport";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 
 /**
@@ -66,6 +66,11 @@ export interface PortalContextValue {
   versions: VerifierVersionRecord[];
   catalogLoading: boolean;
   catalogError: string | null;
+  /**
+   * The owner's catalog is read with the wallet session, and there is no live one. No games are shown, and no
+   * step may say a game does not exist: "nobody has told this page who you are" is not "you have nothing".
+   */
+  catalogUnauthenticated: boolean;
   reload: () => Promise<void>;
   adoptGame: (game: CatalogGameRecord) => void;
   adoptVerifier: (verifier: VerifierVersionRecord) => void;
@@ -107,6 +112,7 @@ export function PortalProvider({
   const [versions, setVersions] = useState<VerifierVersionRecord[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogUnauthenticated, setCatalogUnauthenticated] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
 
   const signer = useMemo<GameAdminSigner | null>(
@@ -174,6 +180,20 @@ export function PortalProvider({
     }
   }, [session]);
 
+  /**
+   * The service refused the session: it expired or was revoked, and the page must stop pretending otherwise.
+   *
+   * Dropping it here is what makes the catalog effects re-run without a token, where they say they cannot tell
+   * rather than asking a question whose answer they would have to dress up. The service is the authority on
+   * whether a session is live — this only reacts to its answer.
+   */
+  const endSession = useCallback((message: string) => {
+    setSession(null);
+    setPhase("signed-out");
+    setSessionError(message);
+    setCatalogUnauthenticated(true);
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     setChainsLoading(true);
@@ -193,14 +213,29 @@ export function PortalProvider({
 
   // Chain games and the selected game's record, audit trail and verifier versions, all re-read together so a
   // step can never show a record from one moment beside an audit trail from another.
+  //
+  // Both of these are the owner's view of the catalog, so both carry the wallet session. With no session the
+  // page does not ask at all: the service would answer `401` and the page would have to turn that into words,
+  // and the wrong words are "no games yet".
+  const sessionToken = session?.token ?? null;
+
   useEffect(() => {
     if (chainId === null) {
       setGames([]);
+      setCatalogUnauthenticated(false);
+      return;
+    }
+    if (!sessionToken) {
+      setGames([]);
+      setCatalogError(null);
+      setCatalogUnauthenticated(true);
+      setCatalogLoading(false);
       return;
     }
     const controller = new AbortController();
     setCatalogLoading(true);
-    fetchChainGames(chainId, controller.signal)
+    setCatalogUnauthenticated(false);
+    fetchChainGames(chainId, { sessionToken, signal: controller.signal })
       .then((rows) => {
         if (controller.signal.aborted) return;
         setGames(rows);
@@ -208,13 +243,20 @@ export function PortalProvider({
       })
       .catch((error) => {
         if (controller.signal.aborted) return;
+        // A read that failed is not an absence: the rows are cleared so nothing from an earlier moment is
+        // shown beside the refusal, and the reason is the one the service gave.
+        setGames([]);
+        if (isSessionExpired(error)) {
+          endSession("The wallet session ended. Sign in again to see your games.");
+          return;
+        }
         setCatalogError(error instanceof Error ? error.message : "The catalog could not be read.");
       })
       .finally(() => {
         if (!controller.signal.aborted) setCatalogLoading(false);
       });
     return () => controller.abort();
-  }, [chainId, reloadToken]);
+  }, [chainId, reloadToken, sessionToken, endSession]);
 
   useEffect(() => {
     if (!gameId) {
@@ -223,11 +265,20 @@ export function PortalProvider({
       setVersions([]);
       return;
     }
+    if (!sessionToken) {
+      setGame(null);
+      setHistory([]);
+      setVersions([]);
+      setCatalogUnauthenticated(true);
+      setCatalogLoading(false);
+      return;
+    }
     const controller = new AbortController();
     setCatalogLoading(true);
+    setCatalogUnauthenticated(false);
     Promise.all([
-      fetchCatalogGame(gameId, controller.signal),
-      fetchGameHistory(gameId, controller.signal),
+      fetchCatalogGame(gameId, { sessionToken, signal: controller.signal }),
+      fetchGameHistory(gameId, { sessionToken, signal: controller.signal }),
       fetchVerifierVersions(gameId, controller.signal),
     ])
       .then(([record, trail, verifierVersions]) => {
@@ -239,13 +290,20 @@ export function PortalProvider({
       })
       .catch((error) => {
         if (controller.signal.aborted) return;
+        setGame(null);
+        setHistory([]);
+        setVersions([]);
+        if (isSessionExpired(error)) {
+          endSession("The wallet session ended. Sign in again to see your games.");
+          return;
+        }
         setCatalogError(error instanceof Error ? error.message : "The game could not be read.");
       })
       .finally(() => {
         if (!controller.signal.aborted) setCatalogLoading(false);
       });
     return () => controller.abort();
-  }, [gameId, reloadToken]);
+  }, [gameId, reloadToken, sessionToken, endSession]);
 
   const selectChain = useCallback(
     (next: number | null) => {
@@ -346,6 +404,7 @@ export function PortalProvider({
       versions,
       catalogLoading,
       catalogError,
+      catalogUnauthenticated,
       reload,
       adoptGame,
       adoptVerifier,
@@ -355,6 +414,7 @@ export function PortalProvider({
       adoptVerifier,
       catalogError,
       catalogLoading,
+      catalogUnauthenticated,
       chain,
       chainId,
       chains,

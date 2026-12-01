@@ -99,8 +99,15 @@ async function call(
   }
 }
 
-export function gamesGet(path: string, signal?: AbortSignal): Promise<unknown> {
-  return call("GET", path, undefined, GAMES_READ_TIMEOUT_MS, null, signal);
+/**
+ * A read. `sessionToken` is sent in `X-Wallet-Session` when given, exactly as `gamesPost` does — the owner's
+ * catalog routes need it, and the published ones ignore it.
+ */
+export function gamesGet(
+  path: string,
+  options?: { sessionToken?: string | null; signal?: AbortSignal },
+): Promise<unknown> {
+  return call("GET", path, undefined, GAMES_READ_TIMEOUT_MS, options?.sessionToken ?? null, options?.signal);
 }
 
 export function gamesPost(path: string, body: unknown, options?: { sessionToken?: string | null; signal?: AbortSignal }): Promise<unknown> {

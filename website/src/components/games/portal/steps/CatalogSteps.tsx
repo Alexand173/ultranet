@@ -99,6 +99,20 @@ function NotSignedIn() {
   );
 }
 
+/**
+ * The owner's catalog is a session read. Without a session the page cannot tell "you have no games" from "nobody
+ * has told it who you are", so it says the second thing instead of the first.
+ */
+function CatalogNeedsSession() {
+  return (
+    <Callout tone="warning" title="Sign in to see your games">
+      The catalog this page edits is the owner&rsquo;s own view, read with the wallet session from step 1. Without
+      it the service refuses the read, so whether this chain has a game is unknown — not empty. Nothing has been
+      changed.
+    </Callout>
+  );
+}
+
 function GameStep() {
   const portal = usePortal();
   const submit = useSubmit();
@@ -116,6 +130,8 @@ function GameStep() {
       </Callout>
     );
   }
+
+  if (portal.catalogUnauthenticated) return <CatalogNeedsSession />;
 
   // The page already knows the ledger names someone else. Offering the form anyway would be offering a button
   // whose only possible outcome is a 403 — the stranger wallet saw exactly that in the browser rehearsal.
@@ -292,7 +308,7 @@ function HostingStep() {
   const endpointIssue = hosting === "owner_hosted" ? endpointProblem(endpoint) : null;
   const categoryIssue = categoryProblem(category);
 
-  if (!game) return <NoGameYet />;
+  if (!game) return portal.catalogUnauthenticated ? <CatalogNeedsSession /> : <NoGameYet />;
 
   const configure = () =>
     submit.run(async () => {
@@ -436,7 +452,7 @@ function TokenStep() {
     game && game.tokenModel !== "unknown" ? game.tokenModel : "none",
   );
 
-  if (!game) return <NoGameYet />;
+  if (!game) return portal.catalogUnauthenticated ? <CatalogNeedsSession /> : <NoGameYet />;
 
   if (!portal.configured) {
     return (
@@ -536,7 +552,7 @@ function PublishStep() {
   const submit = useSubmit();
   const game = portal.game;
 
-  if (!game) return <NoGameYet />;
+  if (!game) return portal.catalogUnauthenticated ? <CatalogNeedsSession /> : <NoGameYet />;
 
   const prerequisites = [
     { label: "Hosting and genre configured", ok: portal.configured },

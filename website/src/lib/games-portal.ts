@@ -171,18 +171,36 @@ function rows<T>(payload: unknown, key: string, normalize: (value: unknown) => T
 
 // --- reads ----------------------------------------------------------------------------------------
 
-/** Every game on one AppChain, including the unpublished ones only its owner can see. */
-export async function fetchChainGames(chainId: number, signal?: AbortSignal): Promise<CatalogGameRecord[]> {
-  const payload = await gamesGet(`/api/games/catalog?chain_id=${encodeURIComponent(String(chainId))}`, signal);
+/**
+ * What an owner read needs: the wallet session that proves who is asking, and a way to abort.
+ *
+ * `sessionToken` is required rather than optional because these routes answer `401` without one. Making it
+ * optional would let a caller omit it and read the refusal as "you own nothing" — the exact conflation this
+ * type exists to prevent.
+ */
+export interface OwnerReadOptions {
+  sessionToken: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Every game on one AppChain, including the unpublished ones only its owner can see.
+ *
+ * "Its owner" is the chain's *current* L1 owner, decided by the service against the ledger on every request:
+ * a wallet that does not hold the chain gets an empty list, and one that no longer holds it loses the games
+ * with the chain.
+ */
+export async function fetchChainGames(chainId: number, options: OwnerReadOptions): Promise<CatalogGameRecord[]> {
+  const payload = await gamesGet(`/api/games/catalog?chain_id=${encodeURIComponent(String(chainId))}`, options);
   return rows(payload, "games", normalizeCatalogGame, "catalog");
 }
 
-/** One game by id, published or not. A 404 here means no such game, not an unpublished one. */
-export async function fetchCatalogGame(gameId: string, signal?: AbortSignal): Promise<CatalogGameRecord> {
+/** One game by id, published or not. A 404 here means no such game, or one on a chain this wallet does not hold. */
+export async function fetchCatalogGame(gameId: string, options: OwnerReadOptions): Promise<CatalogGameRecord> {
   if (!GAME_ID_PATTERN.test(gameId)) {
     throw new GamesApiError("That is not a game id.", 404, "not_found");
   }
-  const payload = await gamesGet(`/api/games/catalog/${gameId}`, signal);
+  const payload = await gamesGet(`/api/games/catalog/${gameId}`, options);
   if (!isRecord(payload)) throw new GamesApiError("The games service returned an unexpected body.", 502, "unreadable_response");
   const game = normalizeCatalogGame(payload);
   if (!game) throw new GamesApiError("The games service returned a game that cannot be shown.", 502, "unreadable_response");
@@ -195,18 +213,18 @@ export async function fetchCatalogGame(gameId: string, signal?: AbortSignal): Pr
  * This is also how the portal knows a game was configured. `hosting_model` and `category` have defaults, so the
  * record alone cannot distinguish "chose the default" from "never chose"; the audit row can.
  */
-export async function fetchGameHistory(gameId: string, signal?: AbortSignal): Promise<AuditEntryRecord[]> {
-  const payload = await gamesGet(`/api/games/catalog/${gameId}/history`, signal);
+export async function fetchGameHistory(gameId: string, options: OwnerReadOptions): Promise<AuditEntryRecord[]> {
+  const payload = await gamesGet(`/api/games/catalog/${gameId}/history`, options);
   return rows(payload, "history", normalizeAuditEntry, "history");
 }
 
 export async function fetchVerifierVersions(gameId: string, signal?: AbortSignal): Promise<VerifierVersionRecord[]> {
-  const payload = await gamesGet(`/api/games/verifiers/${encodeURIComponent(gameId)}`, signal);
+  const payload = await gamesGet(`/api/games/verifiers/${encodeURIComponent(gameId)}`, { signal });
   return rows(payload, "verifiers", normalizeVerifierVersion, "verifier");
 }
 
 export async function fetchVerifierVersion(verifierId: string, signal?: AbortSignal): Promise<VerifierVersionRecord> {
-  const payload = await gamesGet(`/api/games/verifiers/${encodeURIComponent(verifierId)}/public`, signal);
+  const payload = await gamesGet(`/api/games/verifiers/${encodeURIComponent(verifierId)}/public`, { signal });
   if (!isRecord(payload)) throw new GamesApiError("The games service returned an unexpected body.", 502, "unreadable_response");
   const verifier = normalizeVerifierVersion(payload.verifier);
   if (!verifier) throw new GamesApiError("The games service returned a verifier that cannot be shown.", 502, "unreadable_response");
@@ -219,7 +237,7 @@ export async function fetchVerifierVersion(verifierId: string, signal?: AbortSig
  */
 export async function fetchVerifierVectors(verifierId: string, signal?: AbortSignal): Promise<TestVectorRecord[]> {
   try {
-    const payload = await gamesGet(`/api/games/verifiers/${encodeURIComponent(verifierId)}/test-vectors`, signal);
+    const payload = await gamesGet(`/api/games/verifiers/${encodeURIComponent(verifierId)}/test-vectors`, { signal });
     return rows(payload, "vectors", normalizeTestVector, "vectors");
   } catch (error) {
     if (error instanceof GamesApiError && error.status === 404) return [];
