@@ -36,6 +36,8 @@ that is not the one it looks like.
 | `INSTALL.md` | exact commands: account, directories, binary, config, credentials, unit, proxy route |
 | `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
+| `WINDOW-PLAN.md` | the sequence for the window: what may begin when, what proves a step finished, what makes us stop |
+| `WINDOW-EVIDENCE.md` | the blank form the host's answers go into; the gate row is updated from it, not from this package |
 | `SECURITY.md` | the ten required verifications, the catalog closure, the accepted verifier-listing residual (§5.1), and the operator-token decision (§5.2) |
 | `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 72 assertions against a live Caddy 2.8.4 |
 | `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |
@@ -74,7 +76,8 @@ maintenance window is for. `VALIDATE.md` says how.
 2. Decide the storefront origin for `GAMES_CORS_ORIGINS` (§4 of `games.env.proposed`).
 3. Generate and fund the payout wallet (§2.1 of `INSTALL.md`) — or install with payouts off and a zero
    balance, which is what this proposal assumes.
-4. Run the maintenance window: `INSTALL.md`, then `VALIDATE.md`, then update the gate row with what the host
-   actually answered.
+4. Run the maintenance window in the order `WINDOW-PLAN.md` sets — `INSTALL.md`, a rollback rehearsal, the
+   edge, then `VALIDATE.md` — recording every answer and its evidence in `WINDOW-EVIDENCE.md`. Then update the
+   gate row with what the host actually answered, not with what this package expects.
 
 Until step 4 has happened and its output is in the gate table, Gate 2 stays **NOT PASS**.
