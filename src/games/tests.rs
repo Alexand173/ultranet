@@ -10339,6 +10339,82 @@ mod verifier_http {
         assert_eq!(promoted.game_id, game.game_id);
     }
 
+    /// The two reads the plan names beside the listing: one version by the id a submission returned, and the
+    /// vectors an approval executed. Both are public, both are narrow, and neither serves module bytes.
+    #[actix_web::test]
+    async fn a_version_can_be_read_by_id_with_its_vectors_and_never_its_module() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        let (status, body) = approve(&h, Some(OPERATOR), &id, module()).await;
+        assert_eq!(status, 200, "{body}");
+
+        let (status, body) = send(
+            &h,
+            None,
+            TestRequest::get().uri(&format!("/api/games/verifiers/{id}/public")),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let view = parsed(&body)["verifier"].clone();
+        let module_hash = hex::encode(verifier::sha3(module()));
+        assert_eq!(view["verifier_id"].as_str(), Some(id.as_str()));
+        assert_eq!(view["status"].as_str(), Some("approved"));
+        assert_eq!(view["module_hash"].as_str(), Some(module_hash.as_str()));
+        assert_eq!(view["game_id"].as_str(), Some(game.game_id.as_str()));
+        // The property the listing already keeps, restated for the route that answers by id.
+        assert!(!body.contains("module-bytes-canary-never-public"), "{body}");
+        assert!(!body.to_lowercase().contains("wasmi"), "{body}");
+        assert!(!body.contains(OPERATOR), "{body}");
+
+        let (status, body) = send(
+            &h,
+            None,
+            TestRequest::get().uri(&format!("/api/games/verifiers/{id}/test-vectors")),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        // Every field of the vector that approval executed, so an independent implementation can reproduce it.
+        let expected = &vectors()[0];
+        let published = &parsed(&body)["vectors"][0];
+        assert_eq!(published["name"].as_str(), Some(expected.name.as_str()));
+        assert_eq!(
+            published["input_hash"].as_str(),
+            Some(hex::encode(expected.input_hash).as_str())
+        );
+        assert_eq!(
+            published["expected_output_hash"].as_str(),
+            Some(hex::encode(expected.expected_output_hash).as_str())
+        );
+        assert_eq!(
+            published["input"].as_str(),
+            expected.input.as_deref().map(hex::encode).as_deref()
+        );
+        assert_eq!(
+            published["expected_output"].as_str(),
+            expected.expected_output.as_deref().map(hex::encode).as_deref()
+        );
+        assert!(!body.contains("module-bytes-canary-never-public"), "{body}");
+    }
+
+    /// An id nobody submitted is a `404` with a reason, not an empty object a client could read as "no
+    /// objection". The same for a version that published nothing.
+    #[actix_web::test]
+    async fn reading_an_unknown_version_is_a_not_found() {
+        let h = harness(Options::default());
+        let missing = "0".repeat(64);
+        for path in ["public", "test-vectors"] {
+            let (status, body) = send(
+                &h,
+                None,
+                TestRequest::get().uri(&format!("/api/games/verifiers/{missing}/{path}")),
+            )
+            .await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
+    }
+
     /// A module that hashes correctly, loads correctly and answers one number differently. Everything the
     /// registry checked before the gate existed passes, so this is the case only execution can refuse — and it
     /// must be a `400` with a reason, never a `500`, never a runtime's own error text, never module bytes.

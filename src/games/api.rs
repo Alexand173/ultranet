@@ -372,33 +372,79 @@ async fn verifier_revoke(
 /// Every version submitted for one game. Public and deliberately narrow: a hash, a class, a status, the
 /// versions, when it was decided and who submitted it — never module bytes, never a token, never the
 /// operator's derived identity (a hash of the token is still a hash of a secret), never a private note.
+/// The one public shape of a verifier version, used by both public reads so they cannot drift apart.
+///
+/// A hash, a class, a status, the versions and when it was decided. Never module bytes, never a token, and
+/// never the operator's derived identity — a hash of a secret is still a hash of a secret.
+fn verifier_view(verifier: &super::verifier::Verifier) -> serde_json::Value {
+    serde_json::json!({
+        "verifier_id": verifier.verifier_id,
+        "game_id": verifier.game_id,
+        "chain_id": verifier.chain_id,
+        "version": verifier.version,
+        "verifier_class": verifier.class.as_str(),
+        "status": verifier.status.as_str(),
+        "module_hash": hex::encode(verifier.module_hash),
+        "test_vectors_hash": hex::encode(verifier.test_vectors_hash),
+        "abi_version": verifier.abi_version,
+        "input_schema": verifier.input_schema,
+        "output_schema": verifier.output_schema,
+        "submitted_by": verifier.submitted_by,
+        "approved_at": verifier.approved_at,
+        "revoked_at": verifier.revoked_at,
+    })
+}
+
 async fn verifier_listing(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
     let game_id = id.into_inner();
     match service.verifier_listing(&game_id) {
         Ok(versions) => {
-            let payload: Vec<serde_json::Value> = versions
-                .into_iter()
-                .map(|verifier| {
-                    serde_json::json!({
-                        "verifier_id": verifier.verifier_id,
-                        "game_id": verifier.game_id,
-                        "chain_id": verifier.chain_id,
-                        "version": verifier.version,
-                        "verifier_class": verifier.class.as_str(),
-                        "status": verifier.status.as_str(),
-                        "module_hash": hex::encode(verifier.module_hash),
-                        "test_vectors_hash": hex::encode(verifier.test_vectors_hash),
-                        "abi_version": verifier.abi_version,
-                        "input_schema": verifier.input_schema,
-                        "output_schema": verifier.output_schema,
-                        "submitted_by": verifier.submitted_by,
-                        "approved_at": verifier.approved_at,
-                        "revoked_at": verifier.revoked_at,
-                    })
-                })
-                .collect();
+            let payload: Vec<serde_json::Value> =
+                versions.iter().map(verifier_view).collect();
             respond(Ok(serde_json::json!({ "success": true, "game_id": game_id, "verifiers": payload })))
         }
+        Err(error) => error_response(&error),
+    }
+}
+
+/// One version by the id a submission returned, for a client that holds the id rather than the game.
+async fn verifier_public(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+    let verifier_id = id.into_inner();
+    match service.verifier(&verifier_id) {
+        Ok(Some(verifier)) => respond(Ok(serde_json::json!({
+            "success": true,
+            "verifier": verifier_view(&verifier),
+        }))),
+        Ok(None) => error_response(&GamesError::NotFound("no such verifier".into())),
+        Err(error) => error_response(&error),
+    }
+}
+
+/// The published test vectors of one version: exactly what an approval executed.
+///
+/// These are the module's public expectations — an independent implementation is meant to reproduce them —
+/// so the bytes are served. The module itself is not: a vector describes what a judge answers, and the
+/// judge's bytes are the thing the registry exists to keep out of reach.
+async fn verifier_vectors(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+    let verifier_id = id.into_inner();
+    match service.verifier_vectors(&verifier_id) {
+        Ok(vectors) if vectors.is_empty() => {
+            error_response(&GamesError::NotFound("that verifier published no test vectors".into()))
+        }
+        Ok(vectors) => respond(Ok(serde_json::json!({
+            "success": true,
+            "verifier_id": verifier_id,
+            "vectors": vectors
+                .iter()
+                .map(|vector| serde_json::json!({
+                    "name": vector.name,
+                    "input_hash": hex::encode(vector.input_hash),
+                    "expected_output_hash": hex::encode(vector.expected_output_hash),
+                    "input": vector.input.as_deref().map(hex::encode),
+                    "expected_output": vector.expected_output.as_deref().map(hex::encode),
+                }))
+                .collect::<Vec<_>>(),
+        }))),
         Err(error) => error_response(&error),
     }
 }
@@ -421,6 +467,11 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         // unpublished view above is never reachable from a player's request by a typo.
         .route("/api/games/verifiers", web::post().to(verifier_submit))
         .route("/api/games/verifiers/{game_id}", web::get().to(verifier_listing))
+        .route("/api/games/verifiers/{verifier_id}/public", web::get().to(verifier_public))
+        .route(
+            "/api/games/verifiers/{verifier_id}/test-vectors",
+            web::get().to(verifier_vectors),
+        )
         .route("/api/games/verifiers/{game_id}/approve", web::post().to(verifier_approve))
         .route("/api/games/verifiers/{game_id}/revoke", web::post().to(verifier_revoke))
         .route("/api/games/explore", web::get().to(explore_list))

@@ -1464,6 +1464,16 @@ impl GamesService {
         self.store.verifier_versions(game_id).map_err(map_verifier_error)
     }
 
+    /// One verifier version by its id, for a client that holds the id rather than the game.
+    pub fn verifier(&self, verifier_id: &str) -> Result<Option<verifier::Verifier>, GamesError> {
+        self.store.verifier(verifier_id).map_err(map_verifier_error)
+    }
+
+    /// The published test vectors of one version: exactly what an approval executed.
+    pub fn verifier_vectors(&self, verifier_id: &str) -> Result<Vec<verifier::TestVector>, GamesError> {
+        self.store.verifier_vectors(verifier_id).map_err(map_verifier_error)
+    }
+
     pub(super) fn chain(&self) -> &Arc<dyn GamesChain> {
         &self.chain
     }
