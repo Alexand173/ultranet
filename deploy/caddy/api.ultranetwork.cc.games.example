@@ -28,6 +28,11 @@
 #   /api/games/verifiers 2 MiB + 64 KiB
 # deploy/games-gate2/validate.mjs measures each of these through a running Caddy.
 #
+# Every cap is written as a byte count, not `32KB`, because Caddy's `KB` is 1000 bytes while the services'
+# limits are KiB: `max_size 32KB` refused a 32 768-byte body that the Records service accepts (measured —
+# deploy/games-gate2/VALIDATION-RESULTS.md). A bare integer is unambiguous. 32768 = 32 KiB, 65536 = 64 KiB,
+# 3145728 = 3 MiB.
+#
 # What this deliberately does NOT do:
 #   * no `header Access-Control-Allow-Origin` here — the Games service owns that decision (GAMES_CORS_ORIGINS),
 #     and a blanket header at the edge would make a wildcard real;
@@ -45,7 +50,7 @@ api.ultranetwork.cc {
 	@records path /api/games/g /api/games/g/* /api/games/registry/* /api/records /api/records/* /api/apps /api/apps/*
 	handle @records {
 		request_body {
-			max_size 32KB
+			max_size 32768
 		}
 		reverse_proxy 127.0.0.1:8096 {
 			import cloudflare-trusted-proxy
@@ -76,7 +81,7 @@ api.ultranetwork.cc {
 	}
 	handle @games_verifier_submit {
 		request_body {
-			max_size 3MB
+			max_size 3145728
 		}
 		reverse_proxy 127.0.0.1:8095 {
 			import cloudflare-trusted-proxy
@@ -103,7 +108,7 @@ api.ultranetwork.cc {
 	# own shared limit is 32 KiB, so this edge cap never refuses anything the service would have accepted.
 	handle /api/games/* {
 		request_body {
-			max_size 64KB
+			max_size 65536
 		}
 		reverse_proxy 127.0.0.1:8095 {
 			import cloudflare-trusted-proxy

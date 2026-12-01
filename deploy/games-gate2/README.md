@@ -19,9 +19,11 @@ things were wrong, and one was a defect that would have broken the portal on the
 | 1 | **The games handler capped request bodies at 16 KB.** The service accepts 32 KiB on shared routes, **48 KiB** on `POST /api/games/events`, and **2 162 688 bytes** on `POST /api/games/verifiers`. A 16 KB edge cap answers `413` to requests the service would have accepted — and it answers them *before the service sees them*, so there is no log line where a developer would look. | `deploy/caddy/api.ultranetwork.cc.games.example`, `deploy/Caddyfile.example` | **Deployment-blocking.** Portal steps 3 (registration, ~15 KB of public key and signature), the events route and steps 8–9 (verifier submission) would fail. |
 | 2 | **The storefront's catalog read is cross-origin, and `GAMES_CORS_ORIGINS` was not part of the deployment.** The site is published at `https://dashboard.ultranetwork.cc` (`deploy/README.md`) and reads the API at `https://api.ultranetwork.cc` (`deploy/website.env.example`, `website/src/lib/links.ts`). Without the allowlist entry the server answers `200` and the **browser** discards it: the storefront keeps saying "Catalog unavailable" after the deployment, and nothing on the host looks wrong. | `games.env.proposed` §4 | **Blocking for the storefront**, not for the API. |
 | 3 | **The unit required four credentials and the service treats two as optional.** The two optional ones are now documented as required-at-start instead, after checking what systemd actually supports (it supports no such thing — see `VALIDATE.md` §2). | `deploy/ultranet-games.service` comment | Operational: an installer must create two extra files. |
+| 4 | **Caddy reads `KB` as 1000 bytes, so every cap written in round units was smaller than the number it named.** The Records handler's `max_size 32KB` refused a 32 768-byte body that the Records service accepts — a 768-byte dead zone on every Records route, found by sending exactly the service's limit through the edge on 2026-12-01. All caps are byte counts now. | `deploy/caddy/api.ultranetwork.cc.games.example`, `deploy/Caddyfile.example` | Small, and it would have surfaced as an unexplained `413` on a borderline body with nothing in the service's log. |
 
-Finding 1 is why this package exists. Findings 2 and 3 are the kind of gap that survives a review of the
-files because nothing in the files contradicts them.
+Finding 1 is why this package exists. Findings 2–4 are the kind of gap that survives a review of the files
+because nothing in the files contradicts them — a wrong number, a hidden origin requirement, and a directive
+that is not the one it looks like.
 
 ## Files
 
@@ -35,7 +37,7 @@ files because nothing in the files contradicts them.
 | `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
 | `SECURITY.md` | the ten required verifications, the catalog-enumeration exposure, and the operator-token decision |
-| `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 69 assertions against a live Caddy 2.8.4 |
+| `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 72 assertions against a live Caddy 2.8.4 |
 | `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |
 
 ## How the validation was done
@@ -56,8 +58,8 @@ What that proved, on 2026-12-01, Caddy 2.8.4:
 * `4xx` statuses and the JSON error bodies pass through unchanged;
 * `/internal/*` is `404` at the edge for both `GET` and `POST`, and no stand-in recorded a single request;
 * the body caps hold exactly where the service's own limits say they should — 49 152 bytes to `/events`
-  accepted, 2 162 688 to `/verifiers` accepted whole, 65 537 to `/status` refused with `413`, 3 MB + 1 to
-  `/verifiers` refused;
+  accepted, 2 162 688 to `/verifiers` accepted whole, 65 537 to `/status` refused with `413`, 3 145 729 to
+  `/verifiers` refused, and 32 768 to the Records service accepted — which `max_size 32KB` used to refuse;
 * all 35 variables in `games.env.example` are read by the implementation (two of them through
   `format!("GAMES_{prefix}_…")`), and the four credential names the unit loads are the four names the code
   looks for.

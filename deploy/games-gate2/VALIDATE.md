@@ -12,9 +12,9 @@ cd ~/UltraNet_Linux
 CADDY_BIN=/path/to/caddy node deploy/games-gate2/validate.mjs
 ```
 
-Exit `0` and `69/69 passed`. It rewrites only the site address and the three upstream ports of
+Exit `0` and `72/72 passed`. It rewrites only the site address and the three upstream ports of
 `deploy/caddy/api.ultranetwork.cc.games.example`, runs that file in a real Caddy in front of three echo
-stand-ins, and asserts 69 things — the route matrix, the prefix, the headers, the status/body passthrough and
+stand-ins, and asserts 72 things — the route matrix, the prefix, the headers, the status/body passthrough and
 the body caps. `VALIDATION-RESULTS.md` is its output and is the evidence to quote; re-run it rather than
 editing it.
 

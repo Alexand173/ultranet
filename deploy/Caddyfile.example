@@ -24,7 +24,8 @@ api.example.com {
     @records path /api/games/g /api/games/g/* /api/games/registry/* /api/records /api/records/* /api/apps /api/apps/*
     handle @records {
         request_body {
-            max_size 32KB
+            # A byte count, not 32KB: Caddy reads KB as 1000, and this service's own limit is 32 KiB.
+            max_size 32768
         }
         reverse_proxy 127.0.0.1:8096 {
             import cloudflare-trusted-proxy
@@ -63,7 +64,7 @@ api.example.com {
     }
     handle @games_verifier_submit {
         request_body {
-            max_size 3MB
+            max_size 3145728
         }
         reverse_proxy 127.0.0.1:8095 {
             import cloudflare-trusted-proxy
@@ -87,7 +88,7 @@ api.example.com {
     # 4 KiB and is done with `ultranet-games verifier-approve --module` on the host, not through this route.
     handle /api/games/* {
         request_body {
-            max_size 64KB
+            max_size 65536
         }
         reverse_proxy 127.0.0.1:8095 {
             import cloudflare-trusted-proxy

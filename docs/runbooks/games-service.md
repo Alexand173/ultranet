@@ -168,7 +168,9 @@ the installed Caddy version is what decides how the site block is read.
 service accepts 32 KiB on shared routes, 48 KiB on `POST /api/games/events` and 2 162 688 bytes on
 `POST /api/games/verifiers` — so the edge would have answered `413` to a registration or a verifier submission
 that the service would have accepted, without the service ever seeing the request. The general handler now
-caps 64 KB and `POST /api/games/verifiers` has its own 3 MB handler above it. Re-validate with
+caps 65 536 bytes and `POST /api/games/verifiers` has its own 3 145 728-byte handler above it. Every cap is
+written as a byte count on purpose: Caddy reads `KB` as 1000 bytes and these limits are KiB, so `max_size 32KB`
+on the Records handler sat one byte below that service's own limit instead of at it. Re-validate with
 `deploy/games-gate2/validate.mjs`, which measures every cap through a running Caddy instead of reasoning about
 it, and read `deploy/games-gate2/README.md` before the install: it also records that `GAMES_CORS_ORIGINS` is
 required when the site and the API are on different origins, and that `GET /api/games/catalog*` is an

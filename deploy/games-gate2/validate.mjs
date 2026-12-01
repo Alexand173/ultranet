@@ -307,6 +307,30 @@ async function bodyCapChecks() {
   await attempt("/api/games/verifiers", SERVICE_LIMITS.verifierSubmit, 200, "exactly the service's own verifier ceiling");
   await attempt("/api/games/status", 64 * 1024 + 1, 413, "above the general cap");
   await attempt("/api/games/verifiers", 3 * 1024 * 1024 + 1, 413, "above the verifier cap");
+
+  // Whether `KB` in a Caddy size means 1000 or 1024 decides whether a cap equal to a service limit is really
+  // equal to it. The Records handler is unchanged at 32KB and the Records service's own shared limit is
+  // 32 768 bytes, so a 32 768-byte body is the exact question: accepted means the cap read 1024, refused
+  // means the cap read 1000 and the edge would answer 413 to a body the service accepts.
+  const recordsEdge = await call("POST", "/api/records", {
+    headers: { "content-type": "application/json" },
+    body: big(SERVICE_LIMITS.shared),
+  });
+  rows.push({
+    path: "/api/records",
+    bytes: SERVICE_LIMITS.shared,
+    expected: 200,
+    status: recordsEdge.status,
+    forwarded: recordsEdge.json?.bytes ?? 0,
+    note: "the Records service's own shared limit, exactly",
+  });
+  check(
+    "the records cap accepts the body the Records service accepts",
+    recordsEdge.status === 200,
+    recordsEdge.status === 200
+      ? "32 768 accepted — `KB` reads as 1024 in this Caddy"
+      : `${recordsEdge.status} at 32 768: the cap is smaller than the service's own limit`,
+  );
   return rows;
 }
 
@@ -401,13 +425,20 @@ function configChecks() {
   ]) {
     check(
       `${file} caps the verifier route above the service's 2 162 688-byte ceiling`,
-      /@games_verifier_submit \{[\s\S]{0,80}?max_size 3MB/.test(text),
-      "3MB, in its own handler before the general one",
+      /@games_verifier_submit \{[\s\S]{0,240}?max_size 3145728/.test(text),
+      "3 145 728 bytes, in its own handler before the general one",
     );
     check(
       `${file} caps the general games route above the service's 48 KiB body`,
-      /handle \/api\/games\/\* \{[\s\S]{0,80}?max_size 64KB/.test(text),
-      "64KB",
+      /handle \/api\/games\/\* \{[\s\S]{0,240}?max_size 65536/.test(text),
+      "65 536 bytes",
+    );
+    // Caddy's `KB` is 1000 bytes and the services' limits are KiB, so a cap written in a human unit is
+    // smaller than the number it names — measured, not assumed (VALIDATION-RESULTS.md).
+    check(
+      `${file} caps the records route at the Records service's own 32 768 bytes`,
+      /handle @records \{[\s\S]{0,240}?max_size 32768/.test(text),
+      "32 768 bytes, not `32KB`",
     );
     // The faucet site block uses 16 KB legitimately (a claim form), so this is scoped to the games handler.
     check(
