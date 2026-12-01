@@ -50,7 +50,22 @@ Two switches, both `false` in `games.env.proposed`, and the payout wallet's bala
 The kill switch exists and needs no key: `ultranet-games disable --accepting --paying --reason "…"`
 (`ROLLBACK.md` §3).
 
-## 4. `GET /api/games/catalog` — recorded, not fixed, and it needs a decision
+## 4. `GET /api/games/catalog` — closed on 2026-12-01 by Option C
+
+**Resolved.** The three owner routes now require a wallet session and answer only for the chains that session's
+wallet holds on the L1 ledger at the moment of the request: `401` without a live session, `404` for another
+wallet's game or its history, `503` when the ledger cannot be read. The wallet comes from the session and never
+from a parameter. The public catalog is `/api/games/explore`, unchanged. Tests:
+`the_owner_catalog_refuses_an_anonymous_caller`, `the_owner_sees_the_unpublished_games_of_a_chain_they_hold`,
+`another_wallet_cannot_list_read_or_audit_a_draft_and_is_not_told_it_exists`,
+`the_owner_catalog_refuses_a_session_that_expired_or_was_signed_out`,
+`an_unreadable_ledger_is_reported_rather_than_an_empty_catalog`,
+`a_chain_handed_to_another_wallet_takes_the_owner_catalog_with_it`.
+**What remains true:** a session proves a wallet, not an intention — the ledger decides which chains that wallet
+may see, so a chain handed over takes its owner view with it; and the draft view is exactly as private as the
+session that reaches it.
+
+The assessment below is kept because it is why the fix has this shape.
 
 **What the service does today.** `catalog_list` (`src/games/api.rs:873`) calls `service.catalog_games(
 chain_id)` and returns the rows. There is no session check, no owner check and no rate limit in the service.
@@ -85,9 +100,9 @@ that endpoint, but it does not publish it for unpublished games.
 | C | **Service change:** require a wallet session for the catalog routes, or move the draft view to an authenticated `/api/games/catalog/mine` | The durable fix, and the one that keeps the portal working. It is a contract change and belongs in its own task — this task is explicitly barred from unrelated API changes |
 | D | A Cloudflare rate limit or WAF rule on `GET /api/games/catalog` | Reduces enumeration speed. Does not remove the exposure, and must not be mistaken for a fix |
 
-**Recommendation:** A for the window, then C as a scheduled change, with the decision written into the gate
-row. Do not describe this as fixed, and do not "fix" it at the edge unless the portal's owner view is being
-given up knowingly.
+**Decision taken:** C, implemented on 2026-12-01 (commit recorded in the gate row). A and D were rejected
+because neither removes the exposure, and B would have taken the portal's owner view away to hide a fault in it.
+The alternatives stay here so that a future reader does not re-open them as if they were new.
 
 ## 5. The operator token — recommended unset, and why
 
@@ -105,7 +120,8 @@ bytes from disk and recording the operator's address. The CLI refuses an approve
 
 Ordered by what would bite first. Each is something this package cannot settle by writing files.
 
-1. **The catalog enumeration decision (§4).** Blocks calling the deployment reviewed, not the installation.
+1. ~~The catalog enumeration decision (§4).~~ **Closed** by Option C on 2026-12-01; the deployment may now be
+   called reviewed once the window's checks in `VALIDATE.md` §7 and §10 pass on the host.
 2. **The CORS origin.** A wrong or missing value is silent: the API answers `200`, the browser discards it, and
    the storefront says "Catalog unavailable". `VALIDATE.md` §6.1 is the check.
 3. **The payout wallet.** Generated, address matching the key, an offline encrypted copy taken before the

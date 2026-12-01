@@ -163,12 +163,16 @@ curl -s -X POST $BASE/api/games/auth/challenge -H 'content-type: application/jso
      -d '{"address":"<a real 64-hex address>","purpose":"play"}' | head -c 200
 #   challenge_id, expires_at, digest
 
-# And an Authorization header buys nothing on these routes — the proxy strips it, and the service reads
-# X-Wallet-Session, X-Games-Operator-Token and nothing else.
-curl -si $BASE/api/games/catalog -H 'Authorization: Bearer anything' | head -1    # 200: it is an unauthenticated read
+# The owner's catalog is a session read. Nothing else opens it, and Authorization is not a session.
+curl -si $BASE/api/games/catalog | head -1                                      # 401, code "auth_required"
+curl -si $BASE/api/games/catalog -H 'Authorization: Bearer anything' | head -1  # 401: the proxy strips it anyway
+curl -si "$BASE/api/games/catalog?chain_id=1" -H "X-Wallet-Session: $TOKEN" | head -1
+#   200, and only the games of chains that wallet holds now; 503 chain_unavailable if the ledger cannot be read
+curl -si "$BASE/api/games/catalog?chain_id=1&owner=<another owner's address>" -H "X-Wallet-Session: $TOKEN" | head -1
+#   200 and unchanged: an owner parameter is not read, because the wallet comes from the session alone
 ```
 
-The last line is not a pass — it is finding 3, recorded in `SECURITY.md` §4.
+Where `$TOKEN` is the session from the challenge/verify above.
 
 ## 8. Internal endpoints stay inaccessible
 
@@ -197,10 +201,21 @@ curl -fsS https://faucet.ultranetwork.cc/api/faucet/status | head -c 120; echo
 The Records path deserves one more: `GET /api/games/g/<something>` must still reach `127.0.0.1:8096`, not
 `8095`. The compiled order in §3.3 is the proof; this is the observation.
 
-## 10. What will be true and must not be called a fault
+## 10. The owner's catalog is closed, and this is what closed looks like
 
-`GET /api/games/catalog` returns every registered game on a chain, including unpublished ones, to an
-unauthenticated caller. That is the current service contract (`src/games/api.rs:873` →
-`catalog.catalog_games`, no session, no owner check), it is exposed by this deployment exactly as it was
-before, and it is recorded in `SECURITY.md` §4 with the impact and the decision it needs. Do not treat its
-`200` here as a regression of this window, and do not treat it as fixed.
+Until 2026-12-01 `GET /api/games/catalog` returned every registered game on a chain, unpublished ones
+included, to an unauthenticated caller. It no longer does. The three owner routes now require a wallet session
+and answer only for the chains that session's wallet holds **now** on the L1 ledger:
+
+| Request | Answer | Checked by |
+|---|---|---|
+| no session, an expired one, or a revoked one | `401 auth_required` | `the_owner_catalog_refuses_an_anonymous_caller`, `..._a_session_that_expired_or_was_signed_out` |
+| the wallet holds the chain | `200`, drafts included | `the_owner_sees_the_unpublished_games_of_a_chain_they_hold` |
+| the wallet does not hold the chain | `200` with a shorter list; `404` for one game or its history | `another_wallet_cannot_list_read_or_audit_a_draft_and_is_not_told_it_exists` |
+| an `owner`/`address` parameter naming someone else | no effect at all | the same test |
+| the ledger cannot be read | `503 chain_unavailable`, never an empty list | `an_unreadable_ledger_is_reported_rather_than_an_empty_catalog` |
+| the chain changed hands on L1 | the new owner reads it, the former owner does not | `a_chain_handed_to_another_wallet_takes_the_owner_catalog_with_it` |
+
+The public catalog is `/api/games/explore`, unchanged: published and active only, `PublicGame`, no registrant.
+A `200` with an empty `games` array from `/catalog` now means "this wallet holds no game on that chain" — which
+is only ever said to a signed-in caller.

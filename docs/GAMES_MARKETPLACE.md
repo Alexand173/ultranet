@@ -138,8 +138,22 @@ them is true of production**, and the page correctly renders "Catalog unavailabl
 Until then the page is not lying: an unavailable catalog is shown as unavailable, with the reason and a
 retry, and no game is invented to fill it.
 
-The ownership view — `GET /api/games/catalog` — still lists unpublished and disabled games, because an owner
-must be able to see their own drafts.
+The ownership view — `GET /api/games/catalog`, `/{game_id}` and `/{game_id}/history` — lists unpublished and
+disabled games, because an owner must be able to see their own drafts. It is **not public**, and it never was
+meant to be: it carries the registrant's address and the internal adapter and policy references, so it requires
+a wallet session (`X-Wallet-Session`) and answers only for the chains that wallet holds **now**, according to
+the L1 ledger — the same authority a signed change is checked against.
+
+| Request | Answer |
+|---|---|
+| no session, an expired session, a revoked session | `401 auth_required` |
+| the wallet holds the chain | `200`, drafts and disabled games included |
+| the wallet does not hold the chain | `200` with a shorter list; `404` for one game or its history, so a stranger is not told an id exists |
+| the ledger cannot be read | `503 chain_unavailable`, never an empty catalog |
+
+The wallet is resolved from the session and never from a request parameter, and `chain_id` filters rows
+without proving anything about them. When a chain changes hands on L1, its owner view moves with it and the
+former owner loses it on their next request.
 
 ### Economics travel with the data
 

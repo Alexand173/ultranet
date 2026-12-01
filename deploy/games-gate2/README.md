@@ -69,8 +69,8 @@ maintenance window is for. `VALIDATE.md` says how.
 
 ## Before Gate 2 can be PASS
 
-1. Review and accept `SECURITY.md` §4 — the unauthenticated catalog enumeration. It is a decision, not a bug
-   this package can fix without changing the API contract.
+1. ~~Review and accept `SECURITY.md` §4~~ — **closed** by Option C on 2026-12-01: the owner catalog is
+   session-gated and owner-scoped, and `VALIDATE.md` §7 and §10 now check the closed behaviour.
 2. Decide the storefront origin for `GAMES_CORS_ORIGINS` (§4 of `games.env.proposed`).
 3. Generate and fund the payout wallet (§2.1 of `INSTALL.md`) — or install with payouts off and a zero
    balance, which is what this proposal assumes.

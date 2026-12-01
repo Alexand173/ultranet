@@ -173,8 +173,8 @@ written as a byte count on purpose: Caddy reads `KB` as 1000 bytes and these lim
 on the Records handler sat one byte below that service's own limit instead of at it. Re-validate with
 `deploy/games-gate2/validate.mjs`, which measures every cap through a running Caddy instead of reasoning about
 it, and read `deploy/games-gate2/README.md` before the install: it also records that `GAMES_CORS_ORIGINS` is
-required when the site and the API are on different origins, and that `GET /api/games/catalog*` is an
-unauthenticated read of unpublished games.
+required when the site and the API are on different origins, and that the owner's catalog GETs need a wallet
+session since Option C closed the unauthenticated read of unpublished games (2026-12-01).
 
 ### 3.1 The website and cross-origin reads
 
@@ -276,6 +276,15 @@ GET  /api/games/catalog[?chain_id=N]          GET /api/games/catalog/{game_id}  
 POST /api/games/catalog/{game_id}/update      {name, description?, nonce, timestamp, public_key, signature}
 POST /api/games/catalog/{game_id}/status      {status: "active"|"disabled", nonce, timestamp, public_key, signature}
 ```
+
+**The three GETs are the owner's view, not a public one.** They carry unpublished and disabled games, the
+registrant's address and the internal adapter and policy references, so each needs a live wallet session in
+`X-Wallet-Session` and answers only for the chains that wallet holds *now* on the ledger: `401` without a
+session, `200` with the caller's own games, `404` for another wallet's game or its history (so a stranger is
+not told an id exists), and `503 chain_unavailable` when the ledger cannot be read — never an empty list,
+which would read as "your games are gone". The wallet is taken from the session and never from a parameter.
+Handing a chain to another wallet on L1 moves this view with it. Players read `/api/games/explore`, which is
+published-only and unchanged.
 
 **Who may change a game: the chain's current L1 owner, read from the ledger on every action.** The owner signs a
 digest (layout in the header of `src/games/catalog.rs`) with the wallet key; the service derives the address from
