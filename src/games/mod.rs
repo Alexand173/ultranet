@@ -9,6 +9,7 @@ pub mod adapters;
 pub mod anchor;
 pub mod api;
 pub mod auth;
+pub mod authority;
 pub mod catalog;
 pub mod checkpoint;
 pub mod chain;
