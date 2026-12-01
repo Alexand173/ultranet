@@ -8232,6 +8232,220 @@ mod reward_pools {
         (game, credit, payout)
     }
 
+    // --- Stage 3: the evidence-backed reservation, end to end --------------------------------
+    //
+    // These use the same catalog-game fixture as every other pool test (`ready` registers the game, funds the
+    // pool with a confirmed transfer and approves a policy), the same approved-adapter verdict, and the real
+    // `reserve_reward_for_evidence` path. Nothing is mocked; the only thing written directly is the evidence row
+    // itself, because `record_win` is keyed to the built-in games' rules and a catalog game has no entry there.
+
+    /// A real evidence row for a catalog game, bound through the production `record_verification` path.
+    fn evidence_for(h: &Harness, game_id: &str, address: &str, item: &str) -> u64 {
+        let store = h.service.store();
+        let now = h.service.now();
+        let evidence_id = {
+            let guard = store.lock().unwrap();
+            guard
+                .execute(
+                    "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome, created_at)
+                     VALUES (?1, ?2, '2026-11-16', ?3, 5, '{\"puzzle\":\"p1\"}', 1, 0, 'recorded', ?4)",
+                    rusqlite::params![game_id, address, item, now as i64],
+                )
+                .unwrap();
+            guard.last_insert_rowid() as u64
+        };
+        let verifier_id = hex::encode([0x5au8; 16]);
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .execute(
+                    "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                     VALUES (?1, ?2, 7, 1, ?3, 1, 'replay', 'grid.input', 'grid.output', 1000, 2, 4096, 50,
+                             'approved', ?4, ?5, ?6, ?7, ?8, ?8)",
+                    rusqlite::params![
+                        verifier_id,
+                        game_id,
+                        ADAPTER.as_slice(),
+                        "b".repeat(64),
+                        "c".repeat(64),
+                        (now - 100) as i64,
+                        [0u8; 32].as_slice(),
+                        now as i64,
+                    ],
+                )
+                .unwrap();
+        }
+        store
+            .record_verification(&crate::games::evidence::VerificationRecord {
+                evidence_id,
+                game_id: game_id.to_string(),
+                chain_id: 7,
+                verifier_id,
+                verifier_version: 1,
+                module_hash: ADAPTER,
+                abi_version: 1,
+                verified: true,
+                sufficient: true,
+                input: b"the exact bytes the module was fed".to_vec(),
+                output: vec![1u8, 0, 7, 0, 0, 0, 9, 9],
+                fuel_used: 10,
+                verified_at: now,
+            })
+            .unwrap();
+        evidence_id
+    }
+
+    fn payout_evidence(h: &Harness, payout_id: &str) -> Option<u64> {
+        let guard = h.service.store().lock().unwrap();
+        let value: Option<i64> = guard
+            .query_row(
+                "SELECT evidence_id FROM game_pool_payouts WHERE payout_id = ?1",
+                rusqlite::params![payout_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        value.map(|value| value as u64)
+    }
+
+    #[tokio::test]
+    async fn evidence_backed_reservation_creates_one_credit_and_one_payout_with_the_same_link() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+
+        let credit = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .unwrap();
+
+        // One credit, one payout, and the payout is the credit's.
+        assert_eq!(credit.amount_units, 100, "the amount is the approved policy's, not a caller's");
+        let credits: i64 = h
+            .service
+            .store()
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 1);
+        let payouts = h.service.store().pool_payouts_for(&game.game_id).unwrap();
+        assert_eq!(payouts.len(), 1);
+        let payout = &payouts[0];
+        assert_eq!(payout.ref_id, credit.credit_id);
+        assert_eq!(payout.to_address, player(1));
+        assert_eq!(payout.state, "queued");
+        assert_eq!(payout.amount_units, credit.amount_units);
+
+        // The same immutable link on both halves, and it is the evidence that justified it.
+        assert_eq!(h.service.store().credit_evidence(&credit.credit_id).unwrap(), Some(evidence_id));
+        assert_eq!(payout_evidence(&h, &payout.payout_id), Some(evidence_id));
+
+        // Accounting: the reward is reserved, the fee is held from the same pool, and the books close.
+        let pool = h.service.pool(&game.game_id).unwrap();
+        let fee = crate::games::rules::payout_fee(credit.amount_units);
+        assert_eq!(pool.reserved, credit.amount_units);
+        assert_eq!(payout.fee_reserved, fee);
+        assert_eq!(pool.paid, 0);
+        assert!(h.service.store().pool_audit().unwrap().is_empty(), "the pool does not reconcile");
+    }
+
+    #[tokio::test]
+    async fn a_second_reservation_for_the_same_evidence_is_refused_and_moves_no_money() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let first = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .unwrap();
+        let before = h.service.pool(&game.game_id).unwrap();
+        let payouts_before = h.service.store().pool_payouts_for(&game.game_id).unwrap().len();
+
+        // A different result id, because the refusal must come from the evidence link, not from result-id reuse.
+        assert!(
+            h.service
+                .reserve_reward_for_evidence(&game.game_id, "result-2", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+                .is_err(),
+            "a second obligation was created against one evidence"
+        );
+
+        assert_eq!(h.service.store().pool_payouts_for(&game.game_id).unwrap().len(), payouts_before);
+        let credits: i64 = h
+            .service
+            .store()
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 1);
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before, "the refused attempt moved money");
+        assert_eq!(h.service.store().credit_evidence(&first.credit_id).unwrap(), Some(evidence_id));
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_cannot_cover_the_reward_creates_nothing() {
+        let h = harness(Options::default());
+        // The pool is funded and approved, then emptied by its owner: the policy is valid, the money is gone.
+        let (_, _, game) = ready_unfunded(&h, 7).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let before = h.service.pool(&game.game_id).unwrap();
+
+        let refused = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER));
+        assert!(refused.is_err(), "an unfunded pool authorised a reward");
+
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before);
+        let guard = h.service.store().lock().unwrap();
+        for table in ["game_pool_credits", "game_pool_payouts"] {
+            let rows: i64 = guard
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table} kept a row after a refused reservation");
+        }
+    }
+
+    /// The fee is held inside the same transaction as the reservation, so a pool that can cover the reward but not
+    /// the fee must leave no credit behind.
+    #[tokio::test]
+    async fn a_fee_the_pool_cannot_cover_rolls_the_whole_reservation_back() {
+        let h = harness(Options::default());
+        // Exactly the reward, and not one unit for the network fee.
+        let (_, _, game) = ready(&h, 7, 100, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let before = h.service.pool(&game.game_id).unwrap();
+        assert!(crate::games::rules::payout_fee(100) > 0, "this test needs a non-zero fee");
+
+        let refused = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER));
+        assert!(refused.is_err(), "a fee that could not be held was still reserved");
+
+        let after = h.service.pool(&game.game_id).unwrap();
+        assert_eq!(after, before, "the rolled-back reservation changed the pool");
+        assert_eq!((after.reserved, after.paid, after.withdrawn), (0, 0, 0));
+        let guard = h.service.store().lock().unwrap();
+        for table in ["game_pool_credits", "game_pool_payouts"] {
+            let rows: i64 = guard
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table} kept a row after the fee hold failed");
+        }
+        // The link was not consumed by the failed attempt: no credit anywhere names this evidence, so a later
+        // reservation (once the pool can cover the fee) is not blocked by a ghost obligation.
+        let linked: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM game_pool_credits WHERE evidence_id = ?1",
+                rusqlite::params![evidence_id as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 0, "a rolled-back reservation left an obligation behind");
+    }
+
     fn confirm_on_node(h: &Harness, payout: &crate::games::pool_payouts::PoolPayout) {
         let hash = payout.tx_hash.clone().expect("signed");
         h.node.statuses.lock().unwrap().insert(hash, "confirmed".into());
