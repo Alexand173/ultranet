@@ -66,7 +66,7 @@ evidence by itself.
 | Loopback API | `VALIDATE.md` §5 (`ss -ltnp` and the local health calls) |
 | Caddy configuration | `VALIDATE.md` §3.1–§3.3 — **the installed file on the host, not the example in this repo** |
 | Reverse proxy | `VALIDATE.md` §3.4 then §6 |
-| CORS | `VALIDATE.md` §6.1 — both halves: the approved origin works and an unapproved one does not |
+| CORS | `VALIDATE.md` §6.1 — both halves: the approved origin works and an unapproved one does not — and §6.2, which is what makes a single-origin allowlist safe |
 | Authentication | `VALIDATE.md` §7, and §10 for the owner catalog's three answers |
 | Public explore | `VALIDATE.md` §6; the visibility rule is `SECURITY.md` §4's last paragraph |
 | Rate limiting | nothing yet — no `/api/games/*` rule exists in `deploy/CLOUDFLARE_RULES.md`, and the limits are an owner decision (`SECURITY.md` §6 item 8). This row is answered by the Cloudflare rule once one is written, never by a number chosen during the window |

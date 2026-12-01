@@ -141,6 +141,10 @@ curl -sI  $BASE/api/games/explore                       | head -1     # 200 for 
 from this document — the two are the same only if the window installed it that way (`systemctl show
 ultranet-games -p Environment`, or `games.env`). `OTHER` is any origin that is not in that list.
 
+The apex `https://ultranetwork.cc` is deliberately **not** in that list: the storefront decision is that
+`https://dashboard.ultranetwork.cc` is canonical and the apex redirects to it. §6.2 is what makes that safe,
+and it must pass before §6.1 means anything for a visitor who typed the apex.
+
 ```bash
 ORIGIN=https://dashboard.ultranetwork.cc        # the value GAMES_CORS_ORIGINS actually holds on the host
 OTHER=https://not-approved.example              # not in the list; must never be granted anything
@@ -226,6 +230,38 @@ a wildcard real.
 production** — not from this document, not from `validate.mjs` (which tests the harness's stand-ins), and not
 from a local browser run. The evidence that counts is the output above, from the host, recorded in
 `WINDOW-EVIDENCE.md`.
+
+### 6.2 The apex redirects, and is therefore not a CORS origin
+
+The storefront decision is one canonical origin with the other redirected permanently. That is what allows
+§6.1 to list a single origin: without the redirect, a visitor on the apex is a visitor on an origin the service
+was never told about.
+
+```bash
+APEX=https://ultranetwork.cc
+CANONICAL=https://dashboard.ultranetwork.cc
+for path in / /games /learn; do curl -sI "$APEX$path" | head -1; done
+#   308 on every path (301 if the site block chose it); never 200
+curl -sI $APEX/games | grep -i '^location'
+#   location: https://dashboard.ultranetwork.cc/games — the path is preserved, not dropped to the root
+curl -sI $APEX/games/developers | grep -i '^location'
+#   location: https://dashboard.ultranetwork.cc/games/developers
+curl -si -H "Origin: $APEX" $BASE/api/games/explore | grep -i '^access-control'
+#   no output — the apex is not an allowed origin, and after the redirect no browser should be on it
+```
+
+**Measured 2026-12-01, this check does not pass:** `https://ultranetwork.cc/` answers `200` with the
+application and no `location` header, so the redirect is not deployed yet. It is a change to the site block on
+the dashboard host — not to `/api/games/*` and not to the environment file — so it needs its own approval like
+any other public routing change.
+
+Two ways to read that failure, and only one of them is open:
+
+* **redirect absent (today)** — the window can still install and validate the service and the API route; the
+  storefront stays reachable on the canonical origin only, and the apex is not a supported storefront until
+  the redirect lands;
+* **"fixing" it by adding the apex to `GAMES_CORS_ORIGINS`** — that contradicts the decision the owner just
+  took and reopens the question it closed. Do not.
 
 ## 7. Authentication is still required, and unchanged
 

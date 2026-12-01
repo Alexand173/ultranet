@@ -10,6 +10,7 @@ finished, and what makes us stop.
 | | |
 |---|---|
 | Artifacts | Prepared and internally consistent; `validate.mjs` passes 72/72 against Caddy 2.8.4 |
+| Approval | requested in `WINDOW-REQUEST.md` — **DRAFT**, operator, window and reference unassigned |
 | Security posture | Owner catalog closed (Option C); verifier listing recorded as accepted residual (`SECURITY.md` §5.1) |
 | Production origin | `https://api.ultranetwork.cc/api/games/*` answers **404** — no unit, nothing on 8095, no proxy route |
 | Gate 2 row | **PARTIAL**, and it stays PARTIAL until a host fills `WINDOW-EVIDENCE.md` |
@@ -59,11 +60,12 @@ entry the API answers `200` and the browser discards the body, which reads as a 
 missing configuration. Set the **exact approved origin and nothing else**, verify the preflight and a real
 browser request, and verify that an unapproved origin is refused (`VALIDATE.md` §6.1).
 
-The value is not this window's to choose. The proposal carries `https://dashboard.ultranetwork.cc`, the origin
-`deploy/README.md` records; the apex `https://ultranetwork.cc` answers the same application (measured
-2026-12-01), so the owner either makes one origin canonical and redirects the other, or approves both entries.
-That decision belongs in the approval, not in the window: writing it here would be inventing a value at the
-one moment nobody is thinking about origins.
+The value is not this window's to choose, and it no longer is: the owner decided on 2026-12-01 that
+`https://dashboard.ultranetwork.cc` is canonical and the apex redirects to it permanently, so the allowlist
+carries one origin. What the window must not do is treat that as done — the **redirect is not implemented**
+(measured 2026-12-01: the apex answers `200` with the application), and it belongs to the dashboard site's
+block, not to `/api/games/*`. Run `VALIDATE.md` §6.2 for it; until it passes, the apex is not a supported
+storefront and Gate 2 keeps the storefront row partial.
 
 ### 3. Credentials and the payout wallet
 
