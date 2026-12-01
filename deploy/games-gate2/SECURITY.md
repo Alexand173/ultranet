@@ -207,9 +207,14 @@ Ordered by what would bite first. Each is something this package cannot settle b
 7. **The production Caddy unit and config path are not in the repository.** Only a staging unit is
    (`deploy/caddy-staging.service`). Read the real ones from the host (`INSTALL.md` preconditions) — do not
    assume `caddy.service` or `/etc/caddy/Caddyfile`.
-8. **Edge rate limits.** The service has caps, not a login. `docs/runbooks/games-service.md` §3 lists the
-   suggested per-client limits and `deploy/CLOUDFLARE_RULES.md` holds the policy; applying them is part of
-   opening the route, and is not in this package's files.
+8. **Edge rate limits — the numbers do not exist yet.** The service has caps, not a login. Earlier revisions
+   of this item said `docs/runbooks/games-service.md` §3 lists the suggested per-client limits and
+   `deploy/CLOUDFLARE_RULES.md` holds the policy; checked on 2026-12-01, neither is true. §3 is titled "The
+   reverse proxy and the rate limits" but carries only the CORS arrangement, and `CLOUDFLARE_RULES.md` covers
+   the faucet, the WAF, the cache and the node — it has no `/api/games/*` section at all. So this is not a
+   policy waiting to be applied but a decision still to be taken: choosing the per-client limits is the
+   owner's, writing them into the edge policy is the window's, and a limit invented in this package would be
+   a number nobody reviewed.
 9. **Egress.** Probing owner-hosted endpoints is the only outbound traffic this service originates. If the
    host's egress policy blocks it, probes record `unavailable` and nothing else breaks — but a published game
    would be shown as unreachable, which is a false statement about someone's game.

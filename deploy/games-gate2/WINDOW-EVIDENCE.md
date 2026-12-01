@@ -69,7 +69,7 @@ evidence by itself.
 | CORS | `VALIDATE.md` §6.1 — both halves: the approved origin works and an unapproved one does not |
 | Authentication | `VALIDATE.md` §7, and §10 for the owner catalog's three answers |
 | Public explore | `VALIDATE.md` §6; the visibility rule is `SECURITY.md` §4's last paragraph |
-| Rate limiting | `deploy/CLOUDFLARE_RULES.md`; the suggested per-client limits are `docs/runbooks/games-service.md` §3 |
+| Rate limiting | nothing yet — no `/api/games/*` rule exists in `deploy/CLOUDFLARE_RULES.md`, and the limits are an owner decision (`SECURITY.md` §6 item 8). This row is answered by the Cloudflare rule once one is written, never by a number chosen during the window |
 | Logs | `VALIDATE.md` §4 and §5 journals; the exposure it is checking for is `SECURITY.md` §1 rows 6–7 |
 | Rollback readiness | `ROLLBACK.md` §1.1–§1.4, rehearsed before the route is opened — not after |
 

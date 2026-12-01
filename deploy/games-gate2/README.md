@@ -79,8 +79,12 @@ maintenance window is for. `VALIDATE.md` says how.
    approves both entries. This is a decision, not a detail: a wrong value is silence, not an error.
 3. Generate and fund the payout wallet (§2.1 of `INSTALL.md`) — or install with payouts off and a zero
    balance, which is what this proposal assumes.
-4. Run the maintenance window in the order `WINDOW-PLAN.md` sets — `INSTALL.md`, a rollback rehearsal, the
+4. Decide the edge rate limits for `/api/games/*` and write them into the Cloudflare policy. There is no such
+   rule today — `CLOUDFLARE_RULES.md` covers the faucet and the node, and the runbook's rate-limit section
+   carries no values (`SECURITY.md` §6 item 8). The service has caps, not a login, and opening the route
+   without a limit is a choice that should be made out loud rather than by omission.
+5. Run the maintenance window in the order `WINDOW-PLAN.md` sets — `INSTALL.md`, a rollback rehearsal, the
    edge, then `VALIDATE.md` — recording every answer and its evidence in `WINDOW-EVIDENCE.md`. Then update the
    gate row with what the host actually answered, not with what this package expects.
 
-Until step 4 has happened and its output is in the gate table, Gate 2 stays **NOT PASS**.
+Until step 5 has happened and its output is in the gate table, Gate 2 stays **NOT PASS**.

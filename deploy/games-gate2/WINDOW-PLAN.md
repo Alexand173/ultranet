@@ -88,8 +88,9 @@ ones the ledger actually has. Two things are explicitly **not** this window's bu
 Determine the production Caddy unit and the real config path on the host — they are not in this repository, and
 assuming `caddy.service` or `/etc/caddy/Caddyfile` is how a fragment lands in the wrong place
 (`SECURITY.md` §6 item 7). Validate **the installed file**, not the example from this repo, then add the games
-routes as the reviewed diff. Apply the edge rate limits; they are policy, not code, and the service has caps
-rather than a login. Then test the public surface: routes, authentication, CORS, error bodies, and the two
+routes as the reviewed diff. The edge rate limits are policy, not code — and the numbers have not been chosen
+(`SECURITY.md` §6 item 8: `CLOUDFLARE_RULES.md` has no `/api/games/*` rule and the runbook's rate-limit section
+carries no values). Decide them before the window; a limit set during the window is a limit nobody reviewed. Then test the public surface: routes, authentication, CORS, error bodies, and the two
 reads whose behaviour is now specific — the owner catalog (§10) and the verifier listing (§10.1, expected to
 answer and not to be reported as a finding).
 
