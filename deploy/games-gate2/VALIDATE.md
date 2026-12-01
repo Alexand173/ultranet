@@ -163,6 +163,8 @@ curl -si -H "Origin: $ORIGIN" $BASE/api/games/explore | grep -i '^access-control
 #   vary: Origin
 curl -si -H "Origin: $ORIGIN" $BASE/api/games/explore | grep -ci 'access-control-allow-credentials'
 #   0 — this service has no cookie session, so credentials are never allowed and must not be offered
+curl -si -H "Origin: $ORIGIN" $BASE/api/games/explore | grep -c 'access-control-allow-origin: \*'
+#   0 — never a wildcard, in any header, on any route
 ```
 
 **3. An origin that is not on the list gets no header.** The body still comes back `200`; the browser is what
@@ -192,6 +194,12 @@ curl -si -X OPTIONS -H "Origin: $OTHER" -H 'Access-Control-Request-Method: GET' 
 curl -si -X OPTIONS -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: POST' $BASE/api/games/explore | head -1
 #   403, body code "cors_method_not_allowed" — the catalog is readable cross-origin, and only readable
 ```
+
+**A wildcard is not a configuration this service can run.** `GAMES_CORS_ORIGINS=*` stops it at startup:
+`cors::parse_origins` refuses the value by name, and `everything_that_would_widen_the_allowlist_is_refused_by_name`
+in `src/games/cors.rs` is the test that says so (all nine CORS tests pass locally). So a wildcard seen in a
+response header never came from this service — it came from a header someone added at the edge, which is the
+thing the note at the end of this section is asking you not to do.
 
 **5. Only the three public reads carry the header.** The owner view is not cross-origin readable, and adding
 the allowlist must not have made it so:

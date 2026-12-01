@@ -196,9 +196,11 @@ Insert into `/etc/caddy/Caddyfile`, inside the `api.ultranetwork.cc` site block:
    is.
 
 Copy them from `deploy/caddy/api.ultranetwork.cc.games.example`, which is the whole site in the intended
-order with the reasoning in its header. Do not retype `max_size`: the verifier route needs `3MB` and the
-general handler `64KB`, and a 16 KB cap here answers `413` to registrations and verifier submissions the
-service would have accepted.
+order with the reasoning in its header. Do not retype `max_size` — copy the handler. If you write it by hand,
+the values are **bare byte counts**: `3145728` on the verifier route, `65536` on the general one, `32768` on
+the Records route. Writing them as `3MB` or `64KB` is the defect this package fixed, because Caddy reads those
+units as 1000: `32KB` is 32 000 bytes and refused a 32 768-byte body the Records service accepts. A 16 KB cap
+here answers `413` to registrations and verifier submissions the service would have accepted.
 
 ```bash
 sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile      # reads, does not apply

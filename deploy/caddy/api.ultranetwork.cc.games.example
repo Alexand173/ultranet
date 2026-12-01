@@ -74,7 +74,7 @@ api.ultranetwork.cc {
 	# would have accepted, and the developer would see a failure the service never saw.
 	# The operator routes (`…/approve`, `…/revoke`) carry a module of up to 2 × 256 KiB + 4 KiB and are
 	# deliberately left under the general cap: an operator approves with `ultranet-games verifier-approve
-	# --module` on the host, which reads the bytes from disk. See deploy/games-gate2/SECURITY.md §5.
+	# --module` on the host, which reads the bytes from disk. See deploy/games-gate2/SECURITY.md §5.2.
 	@games_verifier_submit {
 		method POST
 		path /api/games/verifiers
