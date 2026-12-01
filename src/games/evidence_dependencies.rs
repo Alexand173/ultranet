@@ -96,6 +96,28 @@ pub const CLASSIFIED_REFERENCES: &[ClassifiedReference] = &[
         },
     },
     ClassifiedReference {
+        table: "game_pool_credits",
+        column: "evidence_id",
+        kind: ReferenceKind::Blocks {
+            check: CHECK_PAYOUT_DEPENDENCY,
+            query: "SELECT 1 FROM game_pool_credits c WHERE c.evidence_id = ?1 \
+                    AND (c.state = 'reserved' \
+                         OR EXISTS (SELECT 1 FROM game_pool_payouts p WHERE p.kind = 'reward' \
+                                    AND p.ref_id = c.credit_id \
+                                    AND p.state IN ('queued','signed','submitted')))",
+        },
+    },
+    ClassifiedReference {
+        table: "game_pool_payouts",
+        column: "evidence_id",
+        kind: ReferenceKind::Provenance {
+            why: "The payout's own copy of the link, written by copying its credit's and never by a caller. It is \
+                  provenance rather than a second dependency on purpose: the credit is the obligation, and check \
+                  12 evaluates it there. Classifying the payout as blocking too would report one dependency \
+                  twice and make the operator's list read like two.",
+        },
+    },
+    ClassifiedReference {
         table: "evidence",
         column: "evidence_id",
         kind: ReferenceKind::Provenance {
@@ -272,10 +294,12 @@ mod tests {
     }
 
     #[test]
-    fn no_payout_reference_exists_today_so_check_12_claims_none() {
-        // The approved policy is "no link ⇒ no dependency". Here that is a measurement, not an assumption.
+    fn the_money_side_reference_is_the_one_check_12_covers() {
+        // Stage 3 added the link, so the approved policy is no longer "no link ⇒ no dependency": it is now
+        // "every link that exists is covered". The count is asserted rather than assumed, so a second money-side
+        // reference cannot arrive unnoticed.
         let store = store();
-        let blocking = store
+        let blocking: Vec<String> = store
             .evidence_references()
             .unwrap()
             .into_iter()
@@ -285,12 +309,12 @@ mod tests {
                     Some(ReferenceKind::Blocks { check, .. }) if check == CHECK_PAYOUT_DEPENDENCY
                 )
             })
-            .count();
-        assert_eq!(
-            blocking, 0,
-            "a money-side reference to evidence exists and check 12 must cover it"
-        );
-        assert_eq!(payout_dependency_queries().count(), 0);
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        assert_eq!(blocking, vec!["game_pool_credits.evidence_id".to_string()]);
+        assert_eq!(payout_dependency_queries().count(), 1);
+        let query = payout_dependency_queries().next().unwrap();
+        assert!(matches!(query.kind, ReferenceKind::Blocks { query, .. } if query.contains("game_pool_payouts")));
     }
 
     #[test]

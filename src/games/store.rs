@@ -26,7 +26,7 @@ use thiserror::Error;
 /// are bound to; 16 adds the per-player Grid boards a v2 day is played on, and the version and aggregate
 /// columns that let a day say which derivation it was opened under; 17 adds the index the board retention
 /// pass deletes by. No step deletes a row: pruning is the service's job, on the service's clock.
-pub(crate) const SCHEMA_VERSION: i64 = 19;
+pub(crate) const SCHEMA_VERSION: i64 = 21;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1672,7 +1672,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 18] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 20] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1691,6 +1691,8 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (17, upgrade_to_grid_boards_retention),
         (18, upgrade_to_evidence_binding),
         (19, upgrade_to_verified_state),
+        (20, upgrade_to_pool_evidence_link),
+        (21, upgrade_to_entry_charges),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -2014,8 +2016,23 @@ fn upgrade_to_verified_state(connection: &Connection) -> Result<(), StoreError> 
     upgrade_step(connection, super::evidence::VERIFIED_STATE_SCHEMA, 19)
 }
 
+/// Step 20: the immutable link from a reward obligation to the evidence that justified it.
+///
+/// Additive and re-runnable: two nullable columns and the indexes over them. Nothing is backfilled — a credit or
+/// payout written before this step predates the link, and a fabricated `evidence_id` would be worse than the
+/// absence it replaces.
+fn upgrade_to_pool_evidence_link(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 20, super::pools::upgrade_evidence_link)
+}
+
+/// Step 21: entry charges. A table of its own so entry money can never be mistaken for prize money: nothing in
+/// this table is read by, or written to, the reward pools.
+fn upgrade_to_entry_charges(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::entry_payments::ENTRY_CHARGES_SCHEMA, 21)
+}
+
 /// Add a column only when the table does not already have it, so a step can run twice.
-fn add_column_if_missing(
+pub(super) fn add_column_if_missing(
     connection: &Connection,
     table: &str,
     column: &str,

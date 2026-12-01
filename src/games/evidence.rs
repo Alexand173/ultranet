@@ -31,7 +31,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha3::{Digest, Sha3_256};
 
 use super::checkpoint::EligibleEvidence;
-use super::evidence_dependencies::{self, classification};
+use super::evidence_dependencies::{self, classification, ReferenceKind};
 use super::fence::fence_bump;
 use super::store::{to_i64, to_u64, GamesStore, StoreError};
 
@@ -1111,6 +1111,17 @@ fn evaluate_in(connection: &Connection, evidence_id: u64, now: u64) -> Result<De
 
     // 9. Nothing on the money side still points at this row, and the anti-replay key is not already occupied.
     for (table, column) in evidence_dependencies::discover(connection)? {
+        if let Some(ReferenceKind::Blocks { query, .. }) = classification(&table, &column) {
+            // The manifest names the statement that decides this reference, so the guard runs that statement
+            // rather than a copy of it: one query, one meaning.
+            let present: Option<i64> = connection
+                .query_row(query, params![to_i64(evidence_id)?], |row| row.get(0))
+                .optional()?;
+            if present.is_some() {
+                reasons.push(DeletionReason::PayoutDependency(format!("{table}.{column}")));
+            }
+            continue;
+        }
         if classification(&table, &column).is_some() {
             continue;
         }
@@ -1193,6 +1204,135 @@ pub fn all_codes() -> BTreeSet<&'static str> {
     .iter()
     .map(DeletionReason::code)
     .collect()
+}
+
+/// What a reward reservation is allowed to rely on, once the evidence has been checked.
+///
+/// Deliberately narrow: the module hash is what the reward must be bound to, and nothing here is a claim about
+/// whether the player was human — only that an approved module judged this exact transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewardEvidence {
+    pub evidence_id: u64,
+    /// The internal game name from the evidence row (`grid`, `chess`, or a catalog id).
+    pub game: String,
+    /// The normalised address the result belongs to.
+    pub address: String,
+    pub chain_id: u32,
+    pub module_hash: [u8; 32],
+    pub verified_at: u64,
+}
+
+impl GamesStore {
+    /// Is this evidence allowed to authorise a reward?
+    ///
+    /// Answers with the same stable codes the deletion guard uses, because they are the same facts: a missing
+    /// binding, a refusal, a verifier whose approval window did not cover the moment it judged, a transcript
+    /// that no longer matches, a row that changed after it was judged. Reusing the codes keeps "why can this not
+    /// be deleted" and "why can this not be paid" from drifting into two vocabularies for one property.
+    ///
+    /// `registry_game` is the registry identity the reward is being reserved under; the evidence row stores the
+    /// internal name, so the two are reconciled through the single resolver rather than compared as strings.
+    pub fn reward_evidence(
+        &self,
+        evidence_id: u64,
+        registry_game: &str,
+        player: &str,
+        _now: u64,
+    ) -> Result<RewardEvidence, EvidenceError> {
+        let connection = self.lock()?;
+        let Some(live) = live_row(&connection, evidence_id)? else {
+            return Err(EvidenceError::Blocked(vec![DeletionReason::EvidenceNotFound]));
+        };
+        let mut reasons = Vec::new();
+        // 1-2. It belongs to this game and to this recipient. The registry identity is resolved, never assumed
+        // from the spelling of either side.
+        if super::identity::registry_game_id(&live.game) != Some(registry_game) {
+            reasons.push(DeletionReason::VerifierMismatch(format!(
+                "the evidence belongs to game {} and the reward is for {registry_game}",
+                live.game
+            )));
+        }
+        if live.address != player {
+            reasons.push(DeletionReason::VerifierMismatch(
+                "the evidence belongs to another address".into(),
+            ));
+        }
+        let Some(binding) = current_binding(&connection, evidence_id)? else {
+            reasons.push(DeletionReason::VerificationMissing);
+            return Err(EvidenceError::Blocked(reasons));
+        };
+        // 3-5. The verification succeeded, the transcript is whole, and the module that judged it is the one the
+        // binding names and the registry still carries, inside the window it was approved for.
+        if !binding.verified {
+            reasons.push(DeletionReason::VerificationRejected);
+        }
+        if !binding.sufficient {
+            reasons.push(DeletionReason::SufficiencyNotRecorded);
+        }
+        if binding.input.is_empty() || binding.output.is_empty() {
+            reasons.push(DeletionReason::TranscriptMissing);
+        } else if input_hash(&binding.input) != binding.input_hash
+            || output_hash(&binding.output) != binding.output_hash
+            || transcript_ref(&binding.module_hash, &binding.input, &binding.output) != binding.verification_ref
+        {
+            reasons.push(DeletionReason::TranscriptMismatch);
+        }
+        if leaf_for_row(evidence_id, &live)? != binding.evidence_leaf {
+            reasons.push(DeletionReason::LeafMismatch);
+        }
+        let registry: Option<(Vec<u8>, Option<i64>, Option<i64>)> = connection
+            .query_row(
+                "SELECT module_hash, approved_at, revoked_at FROM verifier_registry
+                 WHERE verifier_id = ?1 AND version = ?2",
+                params![binding.verifier_id, binding.verifier_version],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        match registry {
+            None => reasons.push(DeletionReason::VerifierMismatch(format!(
+                "the registry has no version {} of verifier {}",
+                binding.verifier_version, binding.verifier_id
+            ))),
+            Some((hash, approved_at, revoked_at)) => {
+                if hash.as_slice() != binding.module_hash {
+                    reasons.push(DeletionReason::VerifierMismatch(
+                        "the registry's module hash is not the hash in the binding".into(),
+                    ));
+                }
+                let approved_at = approved_at.map(to_u64).transpose()?;
+                let revoked_at = revoked_at.map(to_u64).transpose()?;
+                match approved_at {
+                    None => reasons.push(DeletionReason::VerificationOutsideApprovalWindow(
+                        "the verifier was never approved".into(),
+                    )),
+                    Some(approved) if binding.verified_at < approved => reasons.push(
+                        DeletionReason::VerificationOutsideApprovalWindow(format!(
+                            "verified at {} but approved at {approved}",
+                            binding.verified_at
+                        )),
+                    ),
+                    Some(_) => {
+                        if revoked_at.is_some_and(|revoked| binding.verified_at >= revoked) {
+                            reasons.push(DeletionReason::VerificationOutsideApprovalWindow(
+                                "the verification happened after the revocation".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !reasons.is_empty() {
+            return Err(EvidenceError::Blocked(reasons));
+        }
+        Ok(RewardEvidence {
+            evidence_id,
+            game: live.game,
+            address: live.address,
+            chain_id: binding.chain_id,
+            module_hash: binding.module_hash,
+            verified_at: binding.verified_at,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1641,6 +1781,105 @@ mod tests {
         }
     }
 
+    // --- reward authorisation ---------------------------------------------------------------
+
+    #[test]
+    fn verified_evidence_authorises_a_reward_once_per_result() {
+        let store = store();
+        let id = ready(&store);
+        let evidence = store.reward_evidence(id, GAME, ADDRESS, NOW).unwrap();
+        assert_eq!(evidence.evidence_id, id);
+        assert_eq!(evidence.module_hash, HASH);
+        assert_eq!(evidence.chain_id, 1);
+        // Reading it does not consume it: consumption is the credit's unique index, not a flag flipped here.
+        assert!(store.reward_evidence(id, GAME, ADDRESS, NOW).is_ok());
+    }
+
+    #[test]
+    fn evidence_belonging_to_another_recipient_or_game_authorises_nothing() {
+        let store = store();
+        let id = ready(&store);
+        let other = "3b8ef38ada262f3290bbab6a89b9ae436921f13a8900493af925dde29487ee3c";
+        assert!(matches!(
+            store.reward_evidence(id, GAME, other, NOW),
+            Err(EvidenceError::Blocked(_))
+        ));
+        // The registry identity of a different game. Chess has an identity but no approved verifier.
+        assert!(matches!(
+            store.reward_evidence(id, crate::games::identity::CHESS_REGISTRY_ID, ADDRESS, NOW),
+            Err(EvidenceError::Blocked(_))
+        ));
+        // An internal name is not a registry identity, and is never accepted as one.
+        assert!(matches!(
+            store.reward_evidence(id, "grid", ADDRESS, NOW),
+            Err(EvidenceError::Blocked(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_or_out_of_window_verification_authorises_nothing() {
+        let store = store();
+        let id = win(&store, "1", true);
+        approve(&store, HASH);
+        store
+            .record_verification(&VerificationRecord {
+                evidence_id: id,
+                game_id: GAME.to_string(),
+                chain_id: 1,
+                verifier_id: VERIFIER.to_string(),
+                verifier_version: 1,
+                module_hash: HASH,
+                abi_version: 1,
+                verified: false,
+                sufficient: true,
+                input: INPUT.to_vec(),
+                output: OUTPUT.to_vec(),
+                fuel_used: 42,
+                verified_at: NOW,
+            })
+            .unwrap();
+        let codes = |error: EvidenceError| match error {
+            EvidenceError::Blocked(reasons) => reasons.iter().map(|reason| reason.code()).collect::<Vec<_>>(),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(codes(store.reward_evidence(id, GAME, ADDRESS, NOW).unwrap_err())
+            .contains(&"verification_rejected"));
+
+        // A verification timestamped before the approval is a contradiction, not a reward.
+        store
+            .record_verification(&VerificationRecord {
+                evidence_id: id,
+                game_id: GAME.to_string(),
+                chain_id: 1,
+                verifier_id: VERIFIER.to_string(),
+                verifier_version: 1,
+                module_hash: HASH,
+                abi_version: 1,
+                verified: true,
+                sufficient: true,
+                input: INPUT.to_vec(),
+                output: OUTPUT.to_vec(),
+                fuel_used: 42,
+                verified_at: NOW - 10_000,
+            })
+            .unwrap();
+        // The newest version is the one that speaks, and it is the one out of window.
+        assert!(codes(store.reward_evidence(id, GAME, ADDRESS, NOW).unwrap_err())
+            .contains(&"verification_outside_approval_window"));
+    }
+
+    #[test]
+    fn a_reward_without_a_binding_authorises_nothing() {
+        let store = store();
+        let id = win(&store, "1", true);
+        assert!(matches!(
+            store.reward_evidence(id, GAME, ADDRESS, NOW),
+            Err(EvidenceError::Blocked(reasons)) if reasons == vec![DeletionReason::VerificationMissing]
+        ));
+        // And a row that does not exist at all is a refusal, never an empty success.
+        assert!(store.reward_evidence(9_999, GAME, ADDRESS, NOW).is_err());
+    }
+
     // --- deletion ---------------------------------------------------------------------------
 
     #[test]
@@ -1917,7 +2156,7 @@ mod tests {
         let version: String = connection
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, "19");
+        assert_eq!(version, "21");
     }
 
     #[test]
@@ -2022,7 +2261,7 @@ mod tests {
         }
 
         let store = GamesStore::open(&fixture.path).unwrap();
-        assert_eq!(schema_version(&store), "19");
+        assert_eq!(schema_version(&store), "21");
         // The data that was already there is still there, and still coherent.
         let connection = store.lock().unwrap();
         let wins: i64 = connection
@@ -2069,14 +2308,14 @@ mod tests {
             set_schema_version(&store, "17");
         }
         let store = GamesStore::open(&fixture.path).unwrap();
-        assert_eq!(schema_version(&store), "19");
+        assert_eq!(schema_version(&store), "21");
         {
             // Marker at 18: reopening runs 19 alone over an existing table.
             set_schema_version(&store, "18");
         }
         drop(store);
         let store = GamesStore::open(&fixture.path).unwrap();
-        assert_eq!(schema_version(&store), "19");
+        assert_eq!(schema_version(&store), "21");
         {
             let connection = store.lock().unwrap();
             let tables: i64 = connection
@@ -2101,13 +2340,13 @@ mod tests {
         let fixture = Fixture::new("newer");
         {
             let store = GamesStore::open(&fixture.path).unwrap();
-            set_schema_version(&store, "20");
+            set_schema_version(&store, "22");
         }
         let error = match GamesStore::open(&fixture.path) {
             Ok(_) => panic!("a database from a newer build was opened"),
             Err(error) => error.to_string(),
         };
         assert!(error.contains("not understood by this build"), "{error}");
-        assert!(error.contains("19"), "{error}");
+        assert!(error.contains("21"), "{error}");
     }
 }

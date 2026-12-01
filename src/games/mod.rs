@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod chain;
 pub mod cors;
+pub mod entry_payments;
 pub mod event;
 pub mod evidence;
 pub mod evidence_dependencies;
