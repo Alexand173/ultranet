@@ -11761,6 +11761,33 @@ mod checkpoints {
         assert!(h.anchorer.calls.lock().unwrap().is_empty());
     }
 
+    /// The other trigger, positively: evidence below the threshold, the interval elapsed, one checkpoint.
+    ///
+    /// Paired with the test below, this is what makes "first wins" mean something — without it, a service that
+    /// only ever fired on the threshold would pass every other test in this module.
+    #[tokio::test]
+    async fn an_elapsed_interval_seals_evidence_that_never_reached_the_threshold() {
+        let h = harness(Options::default());
+        // Ten more than the threshold needs; two wins arrive, then time passes.
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD + 10, INTERVAL);
+        wins(&h, 2).await;
+        let ids = win_ids(&h, GAME_GRID);
+        assert!(
+            (ids.len() as u64) < THRESHOLD + 10,
+            "below the threshold is the case this test exists for"
+        );
+        // Below the threshold and inside the interval: nothing yet.
+        assert!(checkpoints(&h, GAME_GRID).is_empty());
+
+        h.advance(INTERVAL + 1);
+        let report = h.service.run_checkpoint_pass().await.unwrap();
+        assert_eq!(report.built, vec![(GAME_GRID.to_string(), 1)], "the interval alone sealed it");
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.evidence_count, ids.len() as u64);
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id), ids);
+    }
+
+    /// The same clock with nothing to seal: an elapsed interval alone is not a checkpoint.
     #[tokio::test]
     async fn an_interval_alone_builds_nothing_without_evidence() {
         let h = harness(Options::default());
