@@ -73,7 +73,8 @@ maintenance window is for. `VALIDATE.md` says how.
 ## Before Gate 2 can be PASS
 
 **Before anything below: the window has to be granted.** `WINDOW-REQUEST.md` is the request; its operator,
-window and approval-reference fields are still empty, and six of its eleven preconditions are open.
+window and approval-reference fields are still empty, and of its ten preconditions three are met, one is
+half-met (the apex redirect has a check and no implementation) and six are open.
 
 1. ~~Review and accept `SECURITY.md` §4~~ — **closed** by Option C on 2026-12-01: the owner catalog is
    session-gated and owner-scoped, and `VALIDATE.md` §7 and §10 now check the closed behaviour.
