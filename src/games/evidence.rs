@@ -1261,6 +1261,13 @@ impl GamesStore {
             reasons.push(DeletionReason::VerificationMissing);
             return Err(EvidenceError::Blocked(reasons));
         };
+        // A binding that names no chain is not evidence about a chain. It is refused here rather than allowed to
+        // reach a comparison whose other side could then be made to match it.
+        if binding.chain_id == 0 {
+            reasons.push(DeletionReason::VerifierMismatch(
+                "the evidence binding names no AppChain".into(),
+            ));
+        }
         // 3-5. The verification succeeded, the transcript is whole, and the module that judged it is the one the
         // binding names and the registry still carries, inside the window it was approved for.
         if !binding.verified {

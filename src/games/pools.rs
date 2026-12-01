@@ -163,6 +163,10 @@ pub enum PoolError {
     AlreadyClaimed,
     #[error("rewards are paused until the payout wallet's balance has been checked")]
     Frozen,
+    /// The result was verified on a different AppChain from the one the catalog game belongs to. Two
+    /// authoritative numbers were read from the database and they disagree; neither is a caller's to choose.
+    #[error("the result was verified on AppChain {evidence} but the game is registered on AppChain {game}")]
+    ChainMismatch { game: u32, evidence: u32 },
     #[error("a result with that id is already credited to someone else or for another amount")]
     Conflict,
     #[error("this result's reward was given back and can never be credited again")]
@@ -478,6 +482,26 @@ pub(super) fn reserve_in(
             }
         }
         let (status, scheme, adapter_ref) = require_game(tx, game_id)?;
+        // The AppChain is decided by two database rows, and both are read here — inside the write transaction
+        // that is about to reserve money — so the answer cannot be stale and neither number is a caller's.
+        // A result verified on one chain must never fund a game registered on another.
+        if let Some(evidence) = evidence {
+            let registered: i64 = tx.query_row(
+                "SELECT chain_id FROM platform_games WHERE game_id = ?1",
+                params![game_id],
+                |row| row.get(0),
+            )?;
+            let registered = u32::try_from(registered).map_err(|_| PoolError::ChainMismatch {
+                game: 0,
+                evidence: evidence.chain_id,
+            })?;
+            if registered == 0 || registered != evidence.chain_id {
+                return Err(PoolError::ChainMismatch {
+                    game: registered,
+                    evidence: evidence.chain_id,
+                });
+            }
+        }
         let module_hex = hex::encode(validated.module_hash);
         if status != catalog::STATUS_ACTIVE || scheme != SCHEME_VERIFIED_ADAPTER || adapter_ref.as_deref() != Some(module_hex.as_str()) {
             return Err(PoolError::NotVerified);
@@ -968,6 +992,9 @@ impl From<PoolError> for GamesError {
             PoolError::NotFound(message) => GamesError::NotFound(message),
             PoolError::Invalid(message) => GamesError::Invalid(message),
             PoolError::NotVerified => GamesError::Forbidden("only a result verified by the game's approved adapter can earn a reward".into()),
+            PoolError::ChainMismatch { game, evidence } => GamesError::Forbidden(format!(
+                "the result was verified on AppChain {evidence} but the game is registered on AppChain {game}"
+            )),
             PoolError::NoActivePolicy => GamesError::Forbidden("the game has no approved, active reward policy".into()),
             PoolError::NotEligible => GamesError::Forbidden("the reward policy does not pay for this outcome".into()),
             PoolError::LimitReached => GamesError::GameLimit,

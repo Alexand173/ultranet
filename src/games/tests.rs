@@ -8240,7 +8240,7 @@ mod reward_pools {
     // itself, because `record_win` is keyed to the built-in games' rules and a catalog game has no entry there.
 
     /// A real evidence row for a catalog game, bound through the production `record_verification` path.
-    fn evidence_for(h: &Harness, game_id: &str, address: &str, item: &str) -> u64 {
+    fn evidence_for(h: &Harness, game_id: &str, address: &str, item: &str, chain: u32) -> u64 {
         let store = h.service.store();
         let now = h.service.now();
         let evidence_id = {
@@ -8263,7 +8263,7 @@ mod reward_pools {
                      (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
                       input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
                       submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
-                     VALUES (?1, ?2, 7, 1, ?3, 1, 'replay', 'grid.input', 'grid.output', 1000, 2, 4096, 50,
+                     VALUES (?1, ?2, ?9, 1, ?3, 1, 'replay', 'grid.input', 'grid.output', 1000, 2, 4096, 50,
                              'approved', ?4, ?5, ?6, ?7, ?8, ?8)",
                     rusqlite::params![
                         verifier_id,
@@ -8274,6 +8274,10 @@ mod reward_pools {
                         (now - 100) as i64,
                         [0u8; 32].as_slice(),
                         now as i64,
+                        // The registry refuses a chain of 0 (`CHECK (chain_id > 0)`), so a binding that names no
+                        // chain can only be written by a corrupted or hand-edited record. That is the case the
+                        // guard has to refuse, so the fixture writes the binding directly.
+                        chain.max(1) as i64,
                     ],
                 )
                 .unwrap();
@@ -8282,7 +8286,7 @@ mod reward_pools {
             .record_verification(&crate::games::evidence::VerificationRecord {
                 evidence_id,
                 game_id: game_id.to_string(),
-                chain_id: 7,
+                chain_id: chain,
                 verifier_id,
                 verifier_version: 1,
                 module_hash: ADAPTER,
@@ -8314,7 +8318,7 @@ mod reward_pools {
     async fn evidence_backed_reservation_creates_one_credit_and_one_payout_with_the_same_link() {
         let h = harness(Options::default());
         let (_, _, game) = ready(&h, 7, 1_000, 100).await;
-        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
 
         let credit = h
             .service
@@ -8356,7 +8360,7 @@ mod reward_pools {
     async fn a_second_reservation_for_the_same_evidence_is_refused_and_moves_no_money() {
         let h = harness(Options::default());
         let (_, _, game) = ready(&h, 7, 1_000, 100).await;
-        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
         let first = h
             .service
             .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
@@ -8385,12 +8389,79 @@ mod reward_pools {
         assert_eq!(h.service.store().credit_evidence(&first.credit_id).unwrap(), Some(evidence_id));
     }
 
+    /// The defect this covers: an evidence binding carries the AppChain it was verified on, and the catalog game
+    /// carries the one it is registered on. Nothing compared them, so a result from Chain B could fund a game on
+    /// Chain A. Both numbers are now read from the database inside the write transaction.
+    #[tokio::test]
+    async fn evidence_verified_on_another_chain_cannot_authorise_a_reward() {
+        let h = harness(Options::default());
+        // The game is registered on chain 7 by `ready`; the result is verified on chain 8.
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 8);
+        let before = h.service.pool(&game.game_id).unwrap();
+
+        let refused = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER));
+        assert!(matches!(refused, Err(GamesError::Forbidden(_))), "a cross-chain result authorised a reward: {refused:?}");
+
+        // No credit, no payout, no fee hold, and the pool is exactly as it was.
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before);
+        assert_eq!((before.reserved, before.paid, before.withdrawn), (0, 0, 0));
+        assert!(h.service.store().pool_payouts_for(&game.game_id).unwrap().is_empty());
+        let guard = h.service.store().lock().unwrap();
+        let credits: i64 = guard
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 0);
+        let linked: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM game_pool_credits WHERE evidence_id = ?1",
+                rusqlite::params![evidence_id as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 0, "a refused cross-chain attempt consumed the evidence");
+    }
+
+    /// A binding that names no chain is refused before any transaction is opened, because there is nothing a
+    /// comparison could honestly be made against.
+    #[tokio::test]
+    async fn evidence_with_no_appchain_authorises_nothing() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 0);
+        let before = h.service.pool(&game.game_id).unwrap();
+        assert!(h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .is_err());
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_reward_for_a_game_that_does_not_exist_is_refused() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
+        let unknown = "f".repeat(32);
+        assert!(h
+            .service
+            .reserve_reward_for_evidence(&unknown, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .is_err());
+        let guard = h.service.store().lock().unwrap();
+        let credits: i64 = guard
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 0);
+    }
+
     #[tokio::test]
     async fn a_pool_that_cannot_cover_the_reward_creates_nothing() {
         let h = harness(Options::default());
         // The pool is funded and approved, then emptied by its owner: the policy is valid, the money is gone.
         let (_, _, game) = ready_unfunded(&h, 7).await;
-        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
         let before = h.service.pool(&game.game_id).unwrap();
 
         let refused = h
@@ -8415,7 +8486,7 @@ mod reward_pools {
         let h = harness(Options::default());
         // Exactly the reward, and not one unit for the network fee.
         let (_, _, game) = ready(&h, 7, 100, 100).await;
-        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1");
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
         let before = h.service.pool(&game.game_id).unwrap();
         assert!(crate::games::rules::payout_fee(100) > 0, "this test needs a non-zero fee");
 
