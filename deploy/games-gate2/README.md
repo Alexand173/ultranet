@@ -34,6 +34,7 @@ that is not the one it looks like.
 | `../caddy/api.ultranetwork.cc.games.example` | the production-shaped site block, corrected and validated |
 | `games.env.proposed` | the values to install, with the decision points called out — the `GAMES_CORS_ORIGINS` block is the one still open |
 | `INSTALL.md` | exact commands: account, directories, binary, config, credentials, unit, proxy route |
+| `TRANSFER.md` | the ordered runbook for the first eleven steps — account, `/opt`, transfer, staged and installed hashes, proxy backup — with the STOP gates, and a stop before anything starts |
 | `VALIDATE.md` | exact commands and the expected output for each check, including the two that must never pass silently |
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
 | `WINDOW-REQUEST.md` | the approval request itself: purpose, scope, preconditions with their current status, phases, rollback triggers, boundaries — **DRAFT, unapproved** |

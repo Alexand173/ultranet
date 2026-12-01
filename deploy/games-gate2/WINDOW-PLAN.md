@@ -17,6 +17,7 @@ finished, and what makes us stop.
 | Approval | requested in `WINDOW-REQUEST.md` — **DRAFT**, operator, window and reference unassigned |
 | Security posture | Owner catalog closed (Option C); verifier listing recorded as accepted residual (`SECURITY.md` §5.1) |
 | Production origin | `https://api.ultranetwork.cc/api/games/*` answers **404** — no unit, nothing on 8095, no proxy route, and **0 `/api/games` matchers** in the adapted production config (Phase A row 7) |
+| Service account | **Does not exist yet** — `INSTALL.md` §2 has never run. Created and verified inside the window, before the binary is installed (`TRANSFER.md` steps 1–5) |
 | Phases | **A complete** (read-only); **B build complete**; B install, C, D, E, F **not started** |
 | Gate 2 row | **PARTIAL / NOT EXECUTED**, and it stays PARTIAL until a host fills `WINDOW-EVIDENCE.md` |
 
@@ -33,7 +34,8 @@ Each step's "may begin when" is a real gate; skipping one is how a window turns 
 |---|---|---|---|
 | 0 | Snapshot | Window approved, operator named | Services, versions and the proxy file are recorded (`INSTALL.md` §6, `ROLLBACK.md` §1.1). **The read-only half was done in Phase A on 2026-12-01**; the fresh `Caddyfile` copy is still owed, because taking it is a write |
 | 0a | **Loader check** | Step 0 recorded | **Met read-only on 2026-12-01**: host `ldd --version` answers **2.39**, `GLIBC_2.34` is exported (213 symbols), and `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1` all resolve — **COMPATIBLE** against an ELF that needs 2.34. Re-run it in the window anyway: the first `ExecStart` is what actually proves the loader accepts this binary, and a below-2.34 answer still means **build on the host** rather than installing a library |
-| 1 | Install the service | Steps 0 and 0a recorded | Binary in place, unit loaded, loopback answering (`INSTALL.md` §1–§8, `VALIDATE.md` §4–§5) |
+| 1 | Account, directories, binary, proxy backup | Steps 0 and 0a recorded | The eleven steps of `TRANSFER.md` complete: account and `/opt/ultranet-games` exist and verified, staged hash matches, installed binary hashes to `3553058842…0103c1` and `cmp` agrees, Caddyfile backed up twice from the verified baseline. **The service is still not started and the proxy is still untouched** |
+| 1b | Install the unit and start the service | Step 1 complete | Binary in place, unit loaded, loopback answering (`INSTALL.md` §7–§8, `VALIDATE.md` §4–§5) |
 | 2 | Rollback rehearsal | Service running on loopback | A full rollback has been performed once and the origin is back to `404` (`ROLLBACK.md` §1) |
 | 3 | Edge: CORS and route | Rollback rehearsed | Approved origin works, an unapproved one does not, public routes reach the service (`VALIDATE.md` §3, §6) |
 | 4 | Auth, catalog and safety checks | Public routes answering | `VALIDATE.md` §7, §8, §10 pass; rate limits applied |

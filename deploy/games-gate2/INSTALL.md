@@ -11,6 +11,10 @@ REV=3298a91                     # or the revision reviewed with this package
 cd ~/UltraNet_Linux && git fetch --tags && git checkout --detach "$REV"
 ```
 
+**Order matters, and it has its own runbook.** The account, directories, binary and proxy backup are steps 1–11
+of `TRANSFER.md`, which checks what exists before creating it, verifies the staged and installed hashes, and stops
+before anything starts. This file is the full deployment; `TRANSFER.md` is the part that must not be improvised.
+
 ## Preconditions — check these before touching anything
 
 ```bash
@@ -44,15 +48,34 @@ not a hang.
 
 ## 2. Service account
 
+**Check before creating.** The account does not exist on a first installation, and it must not be created twice:
+
+```bash
+getent passwd ultranet-games; getent group ultranet-games   # expect nothing on a first install
+```
+
 ```bash
 sudo useradd --system --home-dir /var/lib/ultranet-games --shell /usr/sbin/nologin ultranet-games
 id ultranet-games
 ```
 
+The unit names `Group=ultranet-games`, so the group must exist afterwards; if `getent group` is empty once the
+user exists, create it and point the user at it (`sudo groupadd --system ultranet-games &&
+sudo usermod -g ultranet-games ultranet-games`) rather than letting the unit start with a group it cannot resolve.
+The UID and GID are chosen by `useradd` and are not pinned by this package — record them, because a later restore
+that recreates the account with different numbers has to reset ownership by hand.
+
 No shell, no password, no groups beyond its own. It owns no key that can move value except the payout wallet,
 which can only pay what the service's own books say it owes.
 
 ## 3. Directories and binary
+
+`/opt` itself must exist before the first `install -d` — if it does not, that is a host to inspect, not a
+directory to create blind. Check it, and check whether the install directory is already there:
+
+```bash
+ls -ld /opt /opt/ultranet-games; df -h /opt      # the binary is 19 082 416 bytes; a full /opt truncates it
+```
 
 ```bash
 sudo install -d -o ultranet-games -g ultranet-games -m 0700 /var/lib/ultranet-games
@@ -61,6 +84,10 @@ sudo install -d -o root -g root -m 0755 /opt/ultranet-games
 sudo install -o root -g root -m 0755 target/release/ultranet-games /opt/ultranet-games/ultranet-games
 sha256sum /opt/ultranet-games/ultranet-games    # must equal the build-host hash
 ```
+
+The binary is installed **`root:root 0755`, not owned by the service user** — the service executes it and has no
+reason to replace it, and `ROLLBACK.md` §4 installs it the same way. `install` copies, so keep the staged file
+until `cmp -s` has compared the two, as `TRANSFER.md` steps 8–9 do.
 
 `/opt/ultranet-games` holds the binary and nothing else. The database and everything writable live in
 `/var/lib/ultranet-games`; the unit makes the rest of the filesystem read-only.
@@ -143,13 +170,27 @@ sudo shred --remove games-payout-signer.json games-abuse.key games-probe-master.
 
 ## 6. Back up the proxy configuration before editing it
 
+**Confirm the baseline first.** The host's file must still hash to the value Phase A measured, or the window is
+looking at a configuration someone changed outside this process — and a backup of that would preserve the wrong
+thing:
+
 ```bash
-sudo install -d -m 0700 /root/gate2-backup
-sudo cp -a /etc/caddy/Caddyfile /root/gate2-backup/Caddyfile.$(date -u +%Y%m%dT%H%M%SZ)
-ls -l /root/gate2-backup/
+sha256sum /etc/caddy/Caddyfile   # expected 52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf
 ```
 
-`ROLLBACK.md` restores exactly this file. Without it there is no rollback, only a rewrite.
+```bash
+sudo install -d -m 0700 /root/gate2-backup
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+sudo cp -a /etc/caddy/Caddyfile /root/gate2-backup/Caddyfile.$STAMP
+sudo cp -a /etc/caddy/Caddyfile /etc/caddy/Caddyfile.pre-$STAMP
+sudo sha256sum /etc/caddy/Caddyfile /root/gate2-backup/Caddyfile.$STAMP /etc/caddy/Caddyfile.pre-$STAMP
+```
+
+`ROLLBACK.md` restores exactly `/root/gate2-backup/Caddyfile.$STAMP`. Without it there is no rollback, only a
+rewrite. The second copy, `/etc/caddy/Caddyfile.pre-$STAMP`, follows the host's own habit — it already keeps three
+`Caddyfile.pre-*` files — and is the path an operator looking at `/etc/caddy` will find. Both come from the same
+verified source and both must hash to the baseline; `TRANSFER.md` step 10 does this in one script with the
+baseline check as a fatal gate.
 
 ## 7. The unit
 

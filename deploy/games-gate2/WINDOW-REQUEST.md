@@ -47,6 +47,7 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 | Production host and actual Caddy unit/configuration paths identified | **met 2026-12-01** — §9.2 B, collected read-only in Phase A: `caddy.service`, `/etc/caddy/Caddyfile`, sha256 `52111a8c…`, no includes |
 | Production binary and checksum verified | **half-met 2026-12-01** — §9.5 E; the artifact is built and checksummed on the build host (`WINDOW-EVIDENCE.md`, Phase B), the host read-back has not happened |
 | All four credentials available through the documented systemd mechanism | **open** — mechanism verified from the unit; the files are host-side, and this is satisfied inside Phase B rather than before it |
+| Dedicated service account and `/opt/ultranet-games` verified | **open** — neither exists yet; both are created and verified inside the window by `TRANSFER.md` steps 1–5, **before** the binary is installed, because `install -o ultranet-games` has no owner to write as until then |
 | Payout wallet configuration has an explicit owner decision | **met** — `PAYOUT WALLET STATUS: DISABLED` (§9.3 C): unfunded, payouts off |
 | Canonical storefront origin confirmed as `https://dashboard.ultranetwork.cc` | **confirmed 2026-12-01** |
 | Apex redirect: approved implementation and verification procedure | **procedure ready** (`VALIDATE.md` §6.2); **implementation absent** — measured 2026-12-01, the apex answers `200` with the application and no `location` header |
@@ -54,10 +55,10 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 | Ledger availability and startup prerequisites understood | **yes** — `VALIDATE.md` §4, `SECURITY.md` §6 item 5 |
 | Rollback access and instructions available | **yes** — `ROLLBACK.md` §1.1–§1.4, rehearsed in Phase D |
 
-Ten preconditions: **five met** (canonical origin, payout wallet, ledger, rollback, Caddy unit and configuration
-identified), **two half-met** (the apex redirect has a check and no implementation; the binary is built and
-checksummed but has never been on the host), **three open** (operator and window, credential availability,
-Cloudflare limits).
+Eleven preconditions: **five met** (canonical origin, payout wallet, ledger, rollback, Caddy unit and
+configuration identified), **two half-met** (the apex redirect has a check and no implementation; the binary is
+built and checksummed but has never been on the host), **four open** (operator and window, credential
+availability, service account and install directory, Cloudflare limits).
 
 §9 sets out each precondition that needed an owner or a host: B is now satisfied by Phase A's read-only facts, C
 is **decided** (`DISABLED`), and A, D and E remain — E's build half is done, and what is missing there is the
@@ -76,9 +77,15 @@ Preserve the existing configuration for rollback.
 
 ### Phase B — Install Games service
 
-Install the verified binary and the dedicated systemd unit. Verify service user, permissions and state
-directory. Install the approved environment configuration. Verify all four credentials without displaying
-their contents. Confirm loopback binding on the configured port. Confirm ledger access before public exposure.
+**The account and directories come first, and they are the part that has bitten a draft of this procedure.**
+`TRANSFER.md` is the ordered runbook: check whether `ultranet-games` and `/opt/ultranet-games` exist, create them,
+verify ownership and mode, transfer to a staging path, verify the staged SHA-256, install `root:root 0755`, then
+read the installed hash back and `cmp` it against the staged copy — and back up `/etc/caddy/Caddyfile` only after
+confirming it still hashes to the Phase A baseline. It stops there.
+
+What remains, in this order: install the unit, install the approved environment configuration, verify all four
+credentials without displaying their contents, start the service, confirm loopback binding on the configured
+port, and confirm ledger access before public exposure.
 
 ### Phase C — Local service validation
 
@@ -410,6 +417,9 @@ or between the document and what the repository can show.
    (canonical origin, wallet, ledger, rollback), one half-met (the apex redirect) and five open. §9 documents
    the five that needed an owner or a host: C is decided, four remain. Credential availability is the fifth
    open item and is satisfied inside Phase B, not before it. The §3 table and this section count the same ten
-   items.
+   items. **Superseded on 2026-12-01 by measurement and by one item this review missed:** §3 now counts eleven
+   — B is met by Phase A, E is half-met by the cold build, and the dedicated service account together with
+   `/opt/ultranet-games` is an open item of its own, because the binary cannot be installed as a user that does
+   not exist yet (`TRANSFER.md`).
 
 Requested decision: **APPROVE / REJECT / REQUEST CHANGES**
