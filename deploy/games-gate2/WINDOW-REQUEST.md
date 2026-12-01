@@ -44,8 +44,8 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 | Precondition | Status |
 |---|---|
 | Operator and maintenance window approved | **open** — §9.1 A |
-| Production host and actual Caddy unit/configuration paths identified | **open** — §9.2 B; neither is in the repository (`SECURITY.md` §6 item 7) |
-| Production binary and checksum verified | **open** — §9.5 E; produced at build time, `INSTALL.md` §1 |
+| Production host and actual Caddy unit/configuration paths identified | **met 2026-12-01** — §9.2 B, collected read-only in Phase A: `caddy.service`, `/etc/caddy/Caddyfile`, sha256 `52111a8c…`, no includes |
+| Production binary and checksum verified | **half-met 2026-12-01** — §9.5 E; the artifact is built and checksummed on the build host (`WINDOW-EVIDENCE.md`, Phase B), the host read-back has not happened |
 | All four credentials available through the documented systemd mechanism | **open** — mechanism verified from the unit; the files are host-side, and this is satisfied inside Phase B rather than before it |
 | Payout wallet configuration has an explicit owner decision | **met** — `PAYOUT WALLET STATUS: DISABLED` (§9.3 C): unfunded, payouts off |
 | Canonical storefront origin confirmed as `https://dashboard.ultranetwork.cc` | **confirmed 2026-12-01** |
@@ -54,13 +54,15 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 | Ledger availability and startup prerequisites understood | **yes** — `VALIDATE.md` §4, `SECURITY.md` §6 item 5 |
 | Rollback access and instructions available | **yes** — `ROLLBACK.md` §1.1–§1.4, rehearsed in Phase D |
 
-Ten preconditions: **four met** (canonical origin, payout wallet, ledger, rollback), **one half-met** (the apex
-redirect has a check and no implementation), **five open** (operator and window, Caddy unit and config, binary
-checksum, credential availability, Cloudflare limits).
+Ten preconditions: **five met** (canonical origin, payout wallet, ledger, rollback, Caddy unit and configuration
+identified), **two half-met** (the apex redirect has a check and no implementation; the binary is built and
+checksummed but has never been on the host), **three open** (operator and window, credential availability,
+Cloudflare limits).
 
-§9 sets out each precondition that needed an owner or a host: A, B, D and E are still open there, and C is now
-**decided** (`DISABLED`). The fifth open item, credential availability, is not in §9 because it is satisfied
-inside Phase B rather than before the window.
+§9 sets out each precondition that needed an owner or a host: B is now satisfied by Phase A's read-only facts, C
+is **decided** (`DISABLED`), and A, D and E remain — E's build half is done, and what is missing there is the
+host read-back. The third open item, credential availability, is not in §9 because it is satisfied inside Phase B
+rather than before the window.
 
 No production secret may be printed or copied into this request.
 
@@ -251,15 +253,16 @@ approved window, and only for the values the owner has already approved.
 ## 9. The preconditions that needed an owner or a host
 
 Each of these is either a named owner's decision or a host fact that could not be read from this repository.
-One of the five is now decided (C); the other four are still open, and this document satisfies none of them.
+Two of the five are now satisfied by evidence — B by Phase A's read-only inspection, C by a decision — and A, D
+and E are still open.
 
 | # | Item | Owner | Required evidence | Completion criteria | Current |
 |---|---|---|---|---|---|
 | A | Operator, window, reference | change manager + approving manager | a named operator and a dated authorization | a written approval naming operator, start and end (UTC), and a change reference | **open** |
-| B | Caddy unit and configuration | infrastructure / proxy owner | read-only host facts (§9.1) | the actual configuration file to be changed is identified, checksummed, and its site block shown | **open** |
+| B | Caddy unit and configuration | infrastructure / proxy owner | read-only host facts (§9.2) | the actual configuration file to be changed is identified, checksummed, and its site block shown | **met — Phase A, 2026-12-01** |
 | C | Payout wallet | treasury / owner | a written decision and, if funded, a separate approval | the decision is recorded as `DISABLED`; funding would need a separate approval and none is requested here | **decided — `DISABLED`** |
 | D | Cloudflare limits | security / network owner | approved values; configured rules; tests | §8.5 items 1–6 | **open** |
-| E | Binary checksum | release builder | a build record and a host read-back | the approved artifact's SHA-256 equals the installed binary's | **open** |
+| E | Binary checksum | release builder | a build record and a host read-back | the approved artifact's SHA-256 equals the installed binary's | **open — build record done 2026-12-01, host read-back pending** |
 
 ### 9.1 A — operator, window and reference
 
@@ -288,15 +291,19 @@ is a reviewed shape, and the production unit name and config path are explicitly
 
 | Fact | How (read-only) | Recorded |
 |---|---|---|
-| Actual systemd unit name and status | `systemctl list-units --type=service \| grep -i caddy`, `systemctl status <unit> --no-pager` | `NOT PROVIDED` |
-| `ExecStart` and the configuration path it names | `systemctl show <unit> -p ExecStart -p FragmentPath` | `NOT PROVIDED` |
-| Included / imported Caddy files | read the file named above; list every `import` and any `include` | `NOT PROVIDED` |
-| Active configuration and the relevant site block | `caddy adapt --config <path> --adapter caddyfile` (reads, does not apply — `VALIDATE.md` §3.3) | `NOT PROVIDED` |
-| Current configuration checksum | `sha256sum <path>` | `NOT PROVIDED` |
+| Actual systemd unit name and status | `systemctl list-units --type=service \| grep -i caddy`, `systemctl status <unit> --no-pager` | **`caddy.service`**, `loaded active running`; `caddy-staging` is `not-found`; fragment `/usr/lib/systemd/system/caddy.service` |
+| `ExecStart` and the configuration path it names | `systemctl show <unit> -p ExecStart -p FragmentPath` | `/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile`; reload `/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force` |
+| Included / imported Caddy files | read the file named above; list every `import` and any `include` | **none.** One snippet `(cloudflare-trusted-proxy)` defined at line 5 and imported three times inside the api and faucet handlers |
+| Active configuration and the relevant site block | `caddy adapt --config <path> --adapter caddyfile` (reads, does not apply — `VALIDATE.md` §3.3) | adapt exit 0; `api.ultranetwork.cc` → `127.0.0.1:8081`, `www.ultranetwork.cc, ultranetwork.cc` → `127.0.0.1:3000`, `dashboard.ultranetwork.cc` → `127.0.0.1:3000`, `faucet.ultranetwork.cc` → `127.0.0.1:8090`; **zero `/api/games` matchers** |
+| Current configuration checksum | `sha256sum <path>` | `/etc/caddy/Caddyfile`, 3214 bytes, 108 lines, sha256 **`52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`** |
 | Existing apex and dashboard host behaviour | `curl -sI https://ultranetwork.cc/ \| head -1`, same for the dashboard host (`VALIDATE.md` §6.2) | measured 2026-12-01: apex `200`, no `location` |
 
-Completion requires host evidence naming the file that will be changed. **Do not edit or reload Caddy in this
-phase**, and do not treat the example in this repository as the file you are about to change.
+Completion requires host evidence naming the file that will be changed. **Collected 2026-12-01 (Phase A,
+`WINDOW-EVIDENCE.md` rows 1–10)**: the file to change is **`/etc/caddy/Caddyfile`**, and the host runs **Caddy
+2.6.2**, not the 2.8.4 the harness used. The reviewed Games block was piped through the host's own binary —
+`validate` exit 0 and `adapt` compiling the three body caps — so the file can be validated before it is edited.
+**Do not edit or reload Caddy in this phase**, and do not treat the example in this repository as the file you are
+about to change.
 
 ### 9.3 C — the payout wallet: DISABLED
 
@@ -341,15 +348,16 @@ blank form.
 
 ### 9.5 E — binary checksum
 
-The final checksum cannot exist until the release binary is built: the build is roughly an hour and the C++
-phase logs nothing (`INSTALL.md` §1), so it is a scheduled step, not a form to fill in now.
+The build record now exists; what is still missing is the **host** half of this precondition. The build is roughly
+an hour when cold and the C++ phase logs nothing (`INSTALL.md` §1), which is why it was run as a scheduled step
+before the window rather than inside it.
 
 | Field | Value |
 |---|---|
-| Build identifier / commit | `NOT PROVIDED` |
-| Artifact filename and path | `target/release/ultranet-games` — repo-known; the absolute path is the build host's |
-| SHA-256 | `NOT PROVIDED` — produced by `sha256sum` at build time |
-| Build environment | `NOT PROVIDED` — builder host, toolchain, and `--locked` per `INSTALL.md` §1 |
+| Build identifier / commit | `45094dc0ed85b7b6e8e012e203e7fc640fec4871` — branch `feat/games-marketplace`, working tree clean at build start |
+| Artifact filename and path | `target/release/ultranet-games` → `/home/valerian/UltraNet_Linux/target/release/ultranet-games`; **19 082 416 bytes**, built `2026-12-01T18:27:14Z` |
+| SHA-256 | **`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`** — `sha256sum` at build time, read twice |
+| Build environment | build host `DESKTOP-8261KCF` (WSL2, Ubuntu 26.04, x86-64, 24 vCPU); `cargo 1.97.0` / `rustc 1.97.0` pinned by `rust-toolchain.toml`; `cargo build --release --locked --bin ultranet-games`, exit 0, `Cargo.lock` unchanged |
 | Host-installed binary path | `/opt/ultranet-games/ultranet-games` — repo-known (`INSTALL.md` §3) |
 | Host-observed SHA-256 | `NOT PROVIDED` |
 | Match result and evidence | `PENDING` |

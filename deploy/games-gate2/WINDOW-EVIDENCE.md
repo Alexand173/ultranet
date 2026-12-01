@@ -15,12 +15,13 @@ Three rules govern every row:
    The decision is made from the host's answers below.
 
 Execution status: ☐ NOT STARTED  ☑ **IN PROGRESS**  ☐ COMPLETED  — **Phase A (read-only host inspection) was
-executed on 2026-12-01**; no other phase has started. Nothing has been installed, changed or reloaded, and the
-window itself is not approved.
+executed on 2026-12-01**, and **the build half of Phase B was executed the same day**: the release artifact
+exists and is checksummed below. Nothing has been installed, changed or reloaded — the binary has never been on
+the production host — and the window itself is not approved.
 
 | Field | Value |
 |---|---|
-| Date and time | Phase A: **2026-12-01T18:14:59Z – 2026-12-01T18:18:31Z** |
+| Date and time | Phase A: **2026-12-01T18:14:59Z – 2026-12-01T18:18:31Z**; Phase B (build only): **2026-12-01T18:26:53Z – 2026-12-01T18:27:14Z** |
 | Operator | `NOT PROVIDED` — no named human operator; Phase A was executed by the assistant session at the engineer's instruction (§9.1 A of `WINDOW-REQUEST.md` is still open) |
 | Host | **`ubuntu-4gb-nbg1-2`**, root, reached over the `production-faucet` SSH alias — no secret material recorded |
 | Approved maintenance window | `NOT PROVIDED` — Phase A is read-only and ran before any approval |
@@ -30,7 +31,7 @@ window itself is not approved.
 | Check | Expected result | Actual result | Evidence |
 |---|---|---|---|
 | Pre-deployment snapshot | Existing services and configuration recorded | **PASS** — host `ubuntu-4gb-nbg1-2`; `ultranet`, `ultranet-records`, `ultranet-faucet` all `active`; Caddy unit and config identified; config sha256 recorded; current public responses recorded. A fresh rollback **copy was not taken** (that is a write) — three pre-existing copies exist | Phase A, rows 1–6 and 10 |
-| Games binary | Correct version and SHA-256 | **NOT PERFORMED** — Phase B; no binary is installed yet | — |
+| Games binary | Correct version and SHA-256 | **PARTIAL — built and checksummed, not installed.** The artifact exists: `target/release/ultranet-games`, **19 082 416 bytes**, SHA-256 **`3553058842…0103c1`**, built from `45094dc` at `2026-12-01T18:27:14Z` (Phase B below). The row completes only when `sha256sum /opt/ultranet-games/ultranet-games` on the production host returns the same value — that read-back has **not** happened | Phase B, rows 1–8 |
 | Dedicated system user | Correct ownership and permissions | **NOT PERFORMED** — Phase B; the account does not exist yet | — |
 | Environment file | All required variables present; secrets not printed | **NOT PERFORMED** — Phase B | — |
 | Four required credentials | All four exist and are readable by the service | **NOT PERFORMED** — Phase B | — |
@@ -56,7 +57,7 @@ evidence by itself.
 | Check | Procedure that produces it |
 |---|---|
 | Pre-deployment snapshot | `INSTALL.md` §6 (proxy configuration backed up before editing), `ROLLBACK.md` §1.1 |
-| Games binary | `INSTALL.md` §1 — built on the build host; the SHA-256 recorded there is the one compared here |
+| Games binary | `INSTALL.md` §1 — built on the build host; the SHA-256 recorded there is the one compared here. The build half is done (Phase B); the comparison is `sha256sum /opt/ultranet-games/ultranet-games` in `INSTALL.md` §3, after `install` copies exactly that `target/release/ultranet-games` |
 | Dedicated system user | `INSTALL.md` §2, §3 |
 | Environment file | `INSTALL.md` §4; the variable inventory is the one `validate.mjs` asserts |
 | Four required credentials | `INSTALL.md` §5 to §5.3; `VALIDATE.md` §2 for why none of them is optional |
@@ -119,6 +120,52 @@ and no later command used a file redirection.
 | Rollback preparation | The procedure applies unchanged, and the host already keeps three dated copies, so the pattern is proven. A fresh copy is required before the edit; no rehearsal has been run |
 | Further host inspection? | Not for Caddy. Still required: binary, environment and credentials (Phase B), and the ledger (Phase C) |
 
+## Phase B — build executed 2026-12-01. Nothing installed.
+
+**Build host.** The workstation `DESKTOP-8261KCF` — WSL2, kernel `6.6.87.2-microsoft-standard-WSL2`, 24 vCPU,
+Ubuntu 26.04 LTS, glibc 2.43. This is the "build host, not the production host" of `INSTALL.md` §1. The
+production host was not contacted in this phase.
+
+**Source.** `/home/valerian/UltraNet_Linux`, branch `feat/games-marketplace`, HEAD
+`45094dc0ed85b7b6e8e012e203e7fc640fec4871`, working tree clean at build start (0 modified paths). The compiler
+is the pinned one: `rust-toolchain.toml` channel `1.97.0`, `cargo 1.97.0 (c980f4866 2026-06-30)`,
+`rustc 1.97.0 (2d8144b78 2026-07-07)`.
+
+| # | Field | Value |
+|---|---|---|
+| 1 | Build command | `cargo build --release --locked --bin ultranet-games` — as written in `INSTALL.md` §1 and `docs/runbooks/games-service-deployment.md` §2 |
+| 2 | Build host identifier | `DESKTOP-8261KCF` (WSL2, Ubuntu 26.04, x86-64, 24 vCPU), Rust 1.97.0 pinned |
+| 3 | Build result | **exit 0**, `Finished \`release\` profile [optimized] target(s) in 21.01s`. Start `2026-12-01T18:26:53Z`, end `2026-12-01T18:27:14Z`. Log kept at `/tmp/kombai-1000/eb4d59/phase-b-build.log` (sha256 `2579918b…c7ca`, 413 bytes) |
+| 4 | Binary path | `target/release/ultranet-games` — resolves to `/home/valerian/UltraNet_Linux/target/release/ultranet-games`; no symlink, and no `CARGO_TARGET_DIR` override or `.cargo/config.toml` `target-dir` — so the documented relative path is the file that exists |
+| 5 | Binary size | **19 082 416 bytes** (18.2 MiB); `ELF 64-bit LSB pie executable, x86-64`, dynamically linked, not stripped, `BuildID[sha1]=b2c3790c7a375c553a327c6b7a7714199e7c756f` |
+| 6 | SHA-256 | **`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`** — read twice, identical |
+| 7 | Artifact mtime (UTC) | `2026-12-01T18:27:14Z` — the same second the build finished; nothing has touched it since |
+| 8 | Self-identification | `./target/release/ultranet-games --help` answers `use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, close-day, backup, verifier-list, verifier-approve, verifier-revoke, checkpoint-policy, checkpoint-list, checkpoint-build or checkpoint-resolve` — this is the Games service binary, not another `src/bin` target |
+
+**Is this the file that would be installed?** `INSTALL.md` §3 runs
+`install -o root -g root -m 0755 target/release/ultranet-games /opt/ultranet-games/ultranet-games`, and
+`docs/runbooks/games-service-deployment.md` §2 copies the same path with `scp` and compares
+`sha256sum /tmp/ultranet-games` against the hash recorded at build time. The path in row 4 is therefore the exact
+input of the install step, byte for byte. Two things bound that claim, and both are stated rather than implied:
+
+* **The build was incremental, not cold.** The target directory was warm from earlier runs, so cargo recompiled
+  only the `UltraNet` crate (package version 3.0.0) and relinked (`21.01s`); the dependency graph was built by earlier invocations on this
+  host. Re-running the same command immediately afterwards printed
+  `Finished \`release\` profile [optimized] target(s) in 0.25s` with **no recompilation at all** — cargo's own
+  statement that the artifact matches the current sources, the pinned compiler and `Cargo.lock`. The ~1 hour in
+  `INSTALL.md` §1 is the cold figure; it was not paid here, and no clean build has been performed.
+* **`--locked` was honoured.** `Cargo.lock` is unchanged (`git diff --quiet Cargo.lock`) and the tree is still
+  clean after the build, so the artifact comes from committed sources at `45094dc`, not from a modified tree. The
+  hardlink count of 2 is cargo's own link from `target/release/deps/ultranet_games-…`: same inode, same bytes.
+
+**One precondition this build exposes, for the install step.** The artifact needs **`GLIBC_2.34`** at most
+(`objdump -T` shows `GLIBC_2.32`, `2.33`, `2.34`; build host is on glibc 2.43, Ubuntu 26.04), and it links
+`libssl.so.3`, `libcrypto.so.3`, `libgcc_s.so.1`, `libz.so.1`, `libzstd.so.1`. Nothing has been measured on the
+production host about either, because that is a host read this phase did not perform. It belongs at the first
+step of the install: `ldd --version` on the host must be **2.34 or later** (Ubuntu 22.04 or later) and the three
+sonames must resolve, or the binary fails to start for a reason that looks nothing like its real cause. If the
+host is older, the answer is to build on the host, not to force the artifact.
+
 ## Final gate decision
 
 - [ ] **PASS** — all required production checks passed.
@@ -127,7 +174,7 @@ and no later command used a file redirection.
 
 | Field | Value |
 |---|---|
-| Outstanding blockers (as of Phase A, 2026-12-01) | named operator + window + change reference; binary built and checksummed; four credentials installed; Cloudflare values for the three groups; **apex permanent redirect not implemented (Phase A row 13)**. The decision below is not taken until the later phases have run |
+| Outstanding blockers (as of Phase B build, 2026-12-01) | named operator + window + change reference; **binary built but not installed** — no host read-back of `3553058842…0103c1` yet; four credentials not installed; Cloudflare values for the three groups; **apex permanent redirect not implemented (Phase A row 13)**; host glibc ≥ 2.34 unmeasured. The decision below is not taken until the later phases have run |
 | Rollback performed | `YES / NO` |
 | Production configuration changed | `YES / NO` |
 | Final approval for public activation | `PENDING / APPROVED / NOT APPROVED` |
