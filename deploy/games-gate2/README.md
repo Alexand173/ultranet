@@ -87,8 +87,9 @@ half-met (the apex redirect has a check and no implementation) and six are open.
    balance, which is what this proposal assumes.
 4. Decide the edge rate limits for `/api/games/*` and write them into the Cloudflare policy. There is no such
    rule today — `CLOUDFLARE_RULES.md` covers the faucet and the node, and the runbook's rate-limit section
-   carries no values (`SECURITY.md` §6 item 8). The service has caps, not a login, and opening the route
-   without a limit is a choice that should be made out loud rather than by omission.
+   carries no values (`SECURITY.md` §6 item 8). The blank proposal is `WINDOW-REQUEST.md` §8; the test sequence
+   is `VALIDATE.md` §11. The service has caps, not a login, and opening the route without a limit is a choice
+   that should be made out loud rather than by omission.
 5. Run the maintenance window in the order `WINDOW-PLAN.md` sets — `INSTALL.md`, a rollback rehearsal, the
    edge, then `VALIDATE.md` — recording every answer and its evidence in `WINDOW-EVIDENCE.md`. Then update the
    gate row with what the host actually answered, not with what this package expects.

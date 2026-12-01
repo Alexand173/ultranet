@@ -1,7 +1,7 @@
 # Maintenance window request — Games service, production
 
 **Status: DRAFT — awaiting approval.** Nothing in this request has been executed. The window may not begin
-until the fields at the bottom are filled and the preconditions in §3 hold.
+until the decision block in §10 is filled and the preconditions in §3 hold.
 
 | | |
 |---|---|
@@ -10,6 +10,7 @@ until the fields at the bottom are filled and the preconditions in §3 hold.
 | API host | `api.ultranetwork.cc` |
 | Canonical storefront | `https://dashboard.ultranetwork.cc` — **decided 2026-12-01** |
 | Apex | `https://ultranetwork.cc` → permanent redirect to the canonical storefront — **decided, not implemented** |
+| Approval | **PENDING** — operator, window and reference not provided (§10) |
 | Final production decision | PENDING |
 
 ## 1. Purpose
@@ -30,7 +31,8 @@ activation have not occurred.
 6. Rollback rehearsal before public exposure.
 7. Production Caddy configuration and Games API routing.
 8. Canonical storefront CORS validation.
-9. Cloudflare rate-limit configuration — **only once the values are approved** (§3 and the note below).
+9. Cloudflare rate-limit configuration — **only once the values are approved** (§8, and the note in the
+   review at the end of this document).
 10. Public endpoint and authentication validation.
 11. Completion of `WINDOW-EVIDENCE.md`.
 12. Final Gate 2 decision.
@@ -41,16 +43,20 @@ The window must not begin until each of these holds. Status is the reviewer's, a
 
 | Precondition | Status |
 |---|---|
-| Operator and maintenance window approved | **open** — the fields at the bottom are empty |
-| Production host and actual Caddy unit/configuration paths identified | **open** — neither is in the repository (`SECURITY.md` §6 item 7) |
-| Production binary and checksum verified | **open** — produced at build time, `INSTALL.md` §1 |
-| All four credentials available through the documented systemd mechanism | **open** — mechanism verified from the unit; the files are host-side |
-| Payout wallet configuration has an explicit owner decision | **open** — zero balance is the proposal, not a decision (`SECURITY.md` §3) |
+| Operator and maintenance window approved | **open** — §9 A |
+| Production host and actual Caddy unit/configuration paths identified | **open** — §9 B; neither is in the repository (`SECURITY.md` §6 item 7) |
+| Production binary and checksum verified | **open** — §9 E; produced at build time, `INSTALL.md` §1 |
+| All four credentials available through the documented systemd mechanism | **open** — mechanism verified from the unit; the files are host-side, and this is satisfied inside Phase B rather than before it |
+| Payout wallet configuration has an explicit owner decision | **open** — §9 C; zero balance is the proposal, not a decision (`SECURITY.md` §3) |
 | Canonical storefront origin confirmed as `https://dashboard.ultranetwork.cc` | **confirmed 2026-12-01** |
 | Apex redirect: approved implementation and verification procedure | **procedure ready** (`VALIDATE.md` §6.2); **implementation absent** — measured 2026-12-01, the apex answers `200` with the application and no `location` header |
-| Cloudflare rate-limit values and scope approved | **open** — no `/api/games/*` rule exists and no values are written down (`SECURITY.md` §6 item 8) |
+| Cloudflare rate-limit values and scope approved | **open** — §9 D; no `/api/games/*` rule exists and no values are written down (`SECURITY.md` §6 item 8) |
 | Ledger availability and startup prerequisites understood | **yes** — `VALIDATE.md` §4, `SECURITY.md` §6 item 5 |
 | Rollback access and instructions available | **yes** — `ROLLBACK.md` §1.1–§1.4, rehearsed in Phase D |
+
+Ten preconditions: **three met**, **one half-met** (the apex redirect has a check and no implementation), **six
+open**. Of the six, five are specified in §9 and one — credential availability — is satisfied inside Phase B;
+that is why §9 covers five and not six.
 
 No production secret may be printed or copied into this request.
 
@@ -59,8 +65,8 @@ No production secret may be printed or copied into this request.
 ### Phase A — Pre-deployment snapshot
 
 Record host, time, operator and approved window. Record current service versions and states, the actual Caddy
-configuration path and active unit, and current public API responses. Preserve the existing configuration for
-rollback.
+configuration path and active unit (§9 B lists the exact read-only facts), and current public API responses.
+Preserve the existing configuration for rollback.
 
 ### Phase B — Install Games service
 
@@ -86,9 +92,9 @@ If the rollback fails, stop the window. Do not proceed to public exposure.
 ### Phase E — Public routing and edge configuration
 
 Apply the approved Games route to the actual production Caddy configuration, validate it, and reload using the
-approved procedure. Configure only the Cloudflare rate-limit rules that were approved before the window.
-Verify that the canonical dashboard origin is accepted and that unapproved origins are rejected, and verify
-the apex-to-dashboard permanent redirect (`VALIDATE.md` §6.2). No wildcard CORS, under any circumstance.
+approved procedure. Configure only the Cloudflare rate-limit rules that were approved before the window (§8).
+Verify that the canonical dashboard origin is accepted and that unapproved origins are rejected, and verify the
+apex-to-dashboard permanent redirect (`VALIDATE.md` §6.2). No wildcard CORS, under any circumstance.
 
 ### Phase F — Production validation
 
@@ -109,14 +115,16 @@ verified; sensitive information appears in logs; or any critical validation fail
 This request does not authorize: AppChain ownership changes; Records-owner signing for another AppChain; wallet
 funding or money movement; reward-payout activation; entry-payment activation; changes to token economics; or
 unapproved Cloudflare or Caddy changes outside the window. Wallet funding requires a separate explicit
-decision.
+decision (§9 C).
 
 It also preserves, and does not reopen, the decisions already recorded in this package:
 
 * `GAMES_OPERATOR_TOKEN` stays **unset**, so the operator routes remain fail-closed (`SECURITY.md` §5.2);
 * anchoring stays off — `GAMES_RECORDS_URL` unset, chains #1 and #3 are not reassigned (`SECURITY.md` §6);
 * `GET /api/games/verifiers/{game_id}` stays an **accepted residual risk**, unmodified (`SECURITY.md` §5.1);
-* Option C owner-catalog authorization stays exactly as implemented.
+* Option C owner-catalog authorization stays exactly as implemented;
+* the CORS allowlist stays **single-origin** — `https://dashboard.ultranetwork.cc` only. The apex is never
+  added to it, whatever the redirect does or fails to do (`VALIDATE.md` §6.2).
 
 ## 7. Completion criteria
 
@@ -126,31 +134,243 @@ succeeded; `WINDOW-EVIDENCE.md` contains actual host results; and no critical bl
 
 **Not PASS while any precondition in §3 is open**, however successful the parts that did run.
 
-## Repository review of this request (2026-12-01)
+## 8. Cloudflare rate-limit proposal
 
-Three corrections to the draft as received. Each is a contradiction between two sentences of the same
-document, or between the document and what the repository can show.
+This is a **proposal with no numbers in it**. Nothing here is configured, and nothing here is approved. The
+numbers are the owner's to set, because a limit chosen while writing a document is a limit nobody reviewed.
 
-1. **Cloudflare: scope item 9 vs precondition and completion criteria.** Item 9 reads "once separately
-   approved", which suggests the window may proceed without it, while §3 requires the values approved before
-   the window and §7 requires the edge controls verified before PASS. Resolved here in favour of the
-   stricter reading: values are approved before the window, or the window runs with the rate-limiting row
-   recorded as not verified and Gate 2 stays PARTIAL. Neither a limit invented in the window nor a silent
-   omission is acceptable.
-2. **The apex redirect is a precondition the package cannot satisfy.** The verification procedure now exists
-   (`VALIDATE.md` §6.2); the implementation does not, and it is not in this repository: the apex is served by
-   the dashboard site's block, not by `/api/games/*`. Until it redirects, the canonical-only allowlist is
-   correct but the apex is not a supported storefront. This is an external dependency with an owner, not a
-   step of this window — and it must not be "fixed" by adding the apex to `GAMES_CORS_ORIGINS`.
-3. **Approval boundaries did not name the decisions they must preserve.** §6 now lists them: operator token
-   unset, anchoring off, verifier listing accepted, Option C in place. A window that silently changed one of
-   those would be out of scope without saying so.
+### 8.1 What is being limited, and what must not be
 
-Requested decision: **APPROVE / REJECT / REQUEST CHANGES**
+| API path | Purpose | Proposed policy |
+|---|---|---|
+| `GET /api/games/explore*` | Public game discovery and catalog browsing | Rate limit public reads |
+| `POST /api/games/events` | Game event submission | Separate, stricter write limit |
+| `POST /api/games/catalog*` | Catalog-related write operations | Separate write limit; preserve authentication and owner authorization |
+
+Rate limits are an **addition at the edge**. They never replace, relax or compensate for the service's own
+controls: the 32 KiB shared / 48 KiB events / 2 MiB verifier body caps, the per-player, per-day, per-owner and
+registration limits inside the service, session authentication, and Option C's ledger-owner authorization all
+stay exactly as they are. A limit that causes any check to be skipped is a defect, not a configuration.
+
+Two facts about the service shape these rules and must not be discovered during the window:
+
+* **The service already answers `429`** for its own limits, with a machine-readable code in the body
+  (`player_daily_limit`, `owner_game_limit`, `registration_limit`, `game_daily_limit`, `payout_daily_cap`,
+  `auth_rate_limited`, `CatalogFull`). An edge `429` is a *different* answer: it never reaches the service, so
+  there is no journal line for it, and its body is Cloudflare's. Verification must tell the two apart by body
+  and by the service's absence from the journal — not by the status code, which they share.
+* **`POST /api/games/events` is called by game clients, not pages.** A managed challenge is a page a browser
+  solves; a game SDK and the CLI cannot solve one, so a challenge there would look like an outage to every
+  non-browser caller. That is why the action is a per-group decision and not one global choice.
+
+### 8.2 The four states, and why the distinction matters
+
+| State | Meaning |
+|---|---|
+| **Proposed** | written in this document, awaiting owner approval. Cannot be counted as a control |
+| **Approved** | the owner has named the numbers, period, key and action. Not yet configured |
+| **Configured** | present in the Cloudflare zone, with a recorded rule identifier. Not yet verified |
+| **Verified** | tested against production, positive and negative, evidence in `WINDOW-EVIDENCE.md` |
+
+Gate 2's rate-limiting evidence stays **PARTIAL** unless the row reaches *Verified*. Proposed, approved and
+configured are all honest intermediate states; only verified is evidence.
+
+### 8.3 The proposal, field by field
+
+Each value below is `NOT PROVIDED` on purpose. Fill the approved ones; leave the rest visible.
+
+**Group 1 — `GET /api/games/explore*` (public reads)**
 
 | Field | Value |
 |---|---|
-| Approved operator | `[name]` |
-| Approved window (UTC) | `[date and time]` |
-| Approval reference | `[reference]` |
+| Requests allowed per period | `NOT PROVIDED — owner` |
+| Period / window duration | `NOT PROVIDED — owner` |
+| Counting characteristic | `PENDING` — see 8.4 before choosing |
+| Action when exceeded | `PENDING` — challenge or block, see 8.4 |
+| Response status and expected behaviour | `PENDING` — an edge `429` with a Cloudflare body, no journal line in the service |
+| Approved exemptions / trusted traffic | `NOT PROVIDED` |
+| Cloudflare rule identifier | `NOT PROVIDED — set only when configured` |
+| Verification procedure and evidence location | `VALIDATE.md` §11 + `WINDOW-EVIDENCE.md` row "Rate limiting"; positive under-limit run, negative over-limit run |
+
+**Group 2 — `POST /api/games/events` (game event submission)**
+
+| Field | Value |
+|---|---|
+| Requests allowed per period | `NOT PROVIDED — owner` |
+| Period / window duration | `NOT PROVIDED — owner` |
+| Counting characteristic | `PENDING` — see 8.4 |
+| Action when exceeded | `PENDING` — a challenge is unusable for a game client (8.1) |
+| Response status and expected behaviour | `PENDING` |
+| Approved exemptions / trusted traffic | `NOT PROVIDED` |
+| Cloudflare rule identifier | `NOT PROVIDED` |
+| Verification procedure and evidence location | `WINDOW-EVIDENCE.md` row "Rate limiting"; the negative test must show the submission refused at the edge and absent from the service journal |
+
+**Group 3 — `POST /api/games/catalog*` (catalog writes)**
+
+| Field | Value |
+|---|---|
+| Requests allowed per period | `NOT PROVIDED — owner` |
+| Period / window duration | `NOT PROVIDED — owner` |
+| Counting characteristic | `PENDING` — see 8.4; a rate limit must never become the thing that distinguishes owners |
+| Action when exceeded | `PENDING` |
+| Response status and expected behaviour | `PENDING` — and authentication must answer `401` before any limit is reached, in every test |
+| Approved exemptions / trusted traffic | `NOT PROVIDED` |
+| Cloudflare rule identifier | `NOT PROVIDED` |
+| Verification procedure and evidence location | `VALIDATE.md` §7 and §10 with the rule configured: anonymous `401`, owner `200`, stranger `404` must all still be observable |
+
+### 8.4 Two choices that are not numbers, and must be decided on purpose
+
+**Counting characteristic.** Cloudflare counts what it can see. Behind this origin, a browser and a game client
+both arrive from an IP; the wallet session travels in `X-Wallet-Session`, but counting on a credential is a
+different proposition from counting on a client and needs an explicit decision plus confirmation that the
+zone's plan supports the chosen characteristic at all. Per-IP counting is the default candidate and is coarse:
+shared NAT, mobile carriers and campus networks will hit a per-IP limit before the individuals behind it do.
+Register it as `PENDING` rather than assuming either answer.
+
+**Action.** A *managed challenge* is appropriate only where the caller is a browser — the storefront reading
+`/explore`. A *block* (edge `429`/`403`) is the honest action for machine callers, because a challenge they
+cannot solve is indistinguishable from an outage. Do not set one global action for all three groups.
+
+### 8.5 What completion of this item requires
+
+1. Approved numeric thresholds and periods, per group.
+2. Approved counting keys and actions, per group.
+3. Rules configured in the correct Cloudflare zone — named, with the zone recorded.
+4. Rule identifiers recorded here and in `WINDOW-EVIDENCE.md`.
+5. Positive and negative tests: under the limit the request succeeds; over it the configured action happens,
+   and the service behaves as documented either way.
+6. Evidence captured, with the test time and the rule identifier it exercised.
+
+**Nothing in this section authorizes a Cloudflare change.** Configuring these rules is Phase E work under an
+approved window, and only for the values the owner has already approved.
+
+## 9. The five outstanding preconditions
+
+Each of these is either a named owner's decision or a host fact that cannot be read from this repository.
+None is satisfied by this document.
+
+| # | Item | Owner | Required evidence | Completion criteria | Current |
+|---|---|---|---|---|---|
+| A | Operator, window, reference | change manager + approving manager | a named operator and a dated authorization | a written approval naming operator, start and end (UTC), and a change reference | **open** |
+| B | Caddy unit and configuration | infrastructure / proxy owner | read-only host facts (§9.1) | the actual configuration file to be changed is identified, checksummed, and its site block shown | **open** |
+| C | Payout wallet | treasury / owner | a written decision and, if funded, a separate approval | the option is chosen and recorded; funding is authorized separately or not at all | **open** |
+| D | Cloudflare limits | security / network owner | approved values; configured rules; tests | §8.5 items 1–6 | **open** |
+| E | Binary checksum | release builder | a build record and a host read-back | the approved artifact's SHA-256 equals the installed binary's | **open** |
+
+### 9.1 A — operator, window and reference
+
+| Field | Value |
+|---|---|
+| Named operator | `NOT PROVIDED` |
+| Approved maintenance date | `NOT PROVIDED` |
+| Start time (UTC) | `NOT PROVIDED` |
+| End time (UTC) | `NOT PROVIDED` |
+| Timezone | UTC |
+| Change / ticket / reference ID | `NOT PROVIDED` |
+| Explicit approval status | `PENDING` |
+
+### 9.2 B — the read-only facts to collect in Phase A
+
+Repository examples are **not** proof of the host configuration. `deploy/caddy/api.ultranetwork.cc.games.example`
+is a reviewed shape, and the production unit name and config path are explicitly not in this repository
+(`SECURITY.md` §6 item 7). Collect, read-only, before changing anything:
+
+| Fact | How (read-only) | Recorded |
+|---|---|---|
+| Actual systemd unit name and status | `systemctl list-units --type=service \| grep -i caddy`, `systemctl status <unit> --no-pager` | `NOT PROVIDED` |
+| `ExecStart` and the configuration path it names | `systemctl show <unit> -p ExecStart -p FragmentPath` | `NOT PROVIDED` |
+| Included / imported Caddy files | read the file named above; list every `import` and any `include` | `NOT PROVIDED` |
+| Active configuration and the relevant site block | `caddy adapt --config <path> --adapter caddyfile` (reads, does not apply — `VALIDATE.md` §3.3) | `NOT PROVIDED` |
+| Current configuration checksum | `sha256sum <path>` | `NOT PROVIDED` |
+| Existing apex and dashboard host behaviour | `curl -sI https://ultranetwork.cc/ \| head -1`, same for the dashboard host (`VALIDATE.md` §6.2) | measured 2026-12-01: apex `200`, no `location` |
+
+Completion requires host evidence naming the file that will be changed. **Do not edit or reload Caddy in this
+phase**, and do not treat the example in this repository as the file you are about to change.
+
+### 9.3 C — the payout wallet decision
+
+Choose one. Documenting a choice here **does not authorize** funding, transfer, payouts, or activation of
+rewards; it records what the window is allowed to assume.
+
+* [ ] **Wallet remains unfunded / zero balance** — the position this package assumes (`SECURITY.md` §3). Even a
+      mistaken `GAMES_GRID_PAYS=true` then pays nothing.
+* [ ] **Wallet is funded** — requires a separately approved address and amount, by a separate decision that is
+      not this request.
+
+| Field | Value |
+|---|---|
+| Selected option | `NOT PROVIDED` |
+| Wallet address | `NOT PROVIDED` |
+| Approved amount | `NOT PROVIDED` |
+| Approval reference | `NOT PROVIDED` |
+| Funding transaction evidence | `NOT PROVIDED` — recorded only if separately authorized and executed |
+
+`GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false` in either case (`SECURITY.md` §3).
+
+### 9.4 D — Cloudflare limits
+
+The path-specific proposal in §8 requires owner approval before any rule can be configured. Completion requires
+approved numeric thresholds and periods, approved counting keys and actions, rules configured in the correct
+zone, rule identifiers recorded, positive and negative tests, and evidence captured (§8.5). **No Cloudflare
+changes are authorized by this task.**
+
+### 9.5 E — binary checksum
+
+The final checksum cannot exist until the release binary is built: the build is roughly an hour and the C++
+phase logs nothing (`INSTALL.md` §1), so it is a scheduled step, not a form to fill in now.
+
+| Field | Value |
+|---|---|
+| Build identifier / commit | `NOT PROVIDED` |
+| Artifact filename and path | `target/release/ultranet-games` — repo-known; the absolute path is the build host's |
+| SHA-256 | `NOT PROVIDED` — produced by `sha256sum` at build time |
+| Build environment | `NOT PROVIDED` — builder host, toolchain, and `--locked` per `INSTALL.md` §1 |
+| Host-installed binary path | `/opt/ultranet-games/ultranet-games` — repo-known (`INSTALL.md` §3) |
+| Host-observed SHA-256 | `NOT PROVIDED` |
+| Match result and evidence | `PENDING` |
+
+Completion requires a checksum match between the approved artifact and the installed binary, recorded from the
+host. No checksum may be written from expectation.
+
+## 10. Owner decision block
+
+Nothing here may be inferred from an empty field. Each line is `PENDING` until an owner writes it down.
+
+| Decision | Value |
+|---|---|
+| Approved operator | `NOT PROVIDED` |
+| Maintenance window (start / end, UTC) | `NOT PROVIDED` |
+| Change reference | `NOT PROVIDED` |
+| Payout wallet decision | `PENDING` — unfunded, or funded under a separate approval |
+| Wallet address and amount (if funded) | `NOT PROVIDED` |
+| Cloudflare limits approved | `PENDING` — §8 awaits values, keys and actions |
+| Requested decision on this request | `PENDING` — **APPROVE / REJECT / REQUEST CHANGES** |
 | Final production decision | PENDING |
+
+## Repository review of this request (2026-12-01)
+
+Five corrections to the draft as received. Each is a contradiction between two sentences of the same document,
+or between the document and what the repository can show.
+
+1. **Cloudflare: scope item 9 vs precondition and completion criteria.** Item 9 read "once separately
+   approved", which suggested the window might proceed without it, while §3 requires the values approved
+   before the window and §7 requires the edge controls verified before PASS. Resolved towards the stricter
+   reading: values are approved before the window, or the window runs with the rate-limiting row recorded as
+   not verified and Gate 2 stays PARTIAL. Neither a limit invented in the window nor a silent omission is
+   acceptable.
+2. **The apex redirect is a precondition the package cannot satisfy.** The verification procedure exists
+   (`VALIDATE.md` §6.2); the implementation does not, and it is not in this repository: the apex is served by
+   the dashboard site's block, not by `/api/games/*`. Until it redirects, the canonical-only allowlist is
+   correct but the apex is not a supported storefront. It must not be "fixed" by adding the apex to
+   `GAMES_CORS_ORIGINS`.
+3. **Approval boundaries did not name the decisions they must preserve.** §6 now lists them: operator token
+   unset, anchoring off, verifier listing accepted, Option C in place, single-origin allowlist.
+4. **The rate-limit proposal carries no numbers, deliberately.** Writing plausible thresholds into a request
+   is how an unreviewed number becomes a control. §8 names the fields and the two choices that are not
+   numbers — counting characteristic and action — because those decide whether the limit protects anything or
+   just breaks game clients.
+5. **"Five preconditions" and "six open" both appear, and both are right.** §9 details the five that need an
+   owner decision or a host read; the sixth, credential availability, is satisfied inside Phase B. The §3 table
+   and this section count the same ten items.
+
+Requested decision: **APPROVE / REJECT / REQUEST CHANGES**

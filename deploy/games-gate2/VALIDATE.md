@@ -351,3 +351,33 @@ curl -si $BASE/api/games/verifiers/<a real 32-hex game id> | head -1
 Both answers are the accepted state on this deployment. The route is reachable because the games handler has
 no method or path exclusion for it, so publishing `/api/games/*` publishes this one too. Changing that is a
 contract change that belongs with the resubmission flow, not a line in this checklist.
+
+## 11. Edge rate limits — only after the values are approved
+
+`WINDOW-REQUEST.md` §8 proposes the three path groups and deliberately carries no numbers. Until the owner
+approves thresholds, periods, counting keys and actions, there is nothing here worth running: a test against
+guessed values proves nothing about the rules that will exist.
+
+With approved values in hand, in this order:
+
+1. **Record the rule before testing it.** Zone, rule identifier, the expression it matches and the approved
+   values, into `WINDOW-EVIDENCE.md`. A test whose rule identifier is unknown is an anecdote.
+2. **Positive test, under the limit.** The approved count minus one, inside the approved period, from one
+   client: each succeeds with the status the API documents.
+3. **Negative test, over it.** The next request in the same period: the approved action happens — challenge or
+   block — and the response comes from the edge, not from the service.
+4. **Tell the two `429`s apart.** The service already answers `429` for its own limits
+   (`player_daily_limit`, `owner_game_limit`, `registration_limit`, `game_daily_limit`, `payout_daily_cap`,
+   `auth_rate_limited`, `CatalogFull`) with `{"success":false,"code":"…"}`. An edge refusal carries no such code
+   and leaves **no journal line** in `ultranet-games`. Read the body and `journalctl -u ultranet-games` together;
+   the status code alone cannot distinguish them.
+5. **Authentication still answers first.** With the rule in place, §7 and §10 must still hold — anonymous `401`,
+   owner `200`, stranger `404`. A limit that changes any of those is a defect, not a configuration.
+6. **Each rule stays in its group.** An `/explore` or `/events` limit must not apply to `/api/games/catalog*`,
+   and the reverse.
+
+Evidence: the rule identifier, the approved values, and both test outputs.
+
+A rate limit is an addition at the edge. The body caps (32 KiB shared, 48 KiB events, 2 MiB + 64 KiB
+verifiers), the service's own per-player and per-owner limits, session authentication and Option C's
+ledger-owner authorization all stay exactly as they are.

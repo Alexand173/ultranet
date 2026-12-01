@@ -217,7 +217,8 @@ Ordered by what would bite first. Each is something this package cannot settle b
    the faucet, the WAF, the cache and the node — it has no `/api/games/*` section at all. So this is not a
    policy waiting to be applied but a decision still to be taken: choosing the per-client limits is the
    owner's, writing them into the edge policy is the window's, and a limit invented in this package would be
-   a number nobody reviewed.
+   a number nobody reviewed. The blank proposal is `WINDOW-REQUEST.md` §8 and the test sequence is
+   `VALIDATE.md` §11.
 9. **Egress.** Probing owner-hosted endpoints is the only outbound traffic this service originates. If the
    host's egress policy blocks it, probes record `unavailable` and nothing else breaks — but a published game
    would be shown as unreachable, which is a false statement about someone's game.
