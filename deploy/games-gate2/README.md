@@ -4,7 +4,8 @@
 manager holds it as `loaded` / `disabled` / `inactive`; nothing is running, and no credential, environment file or
 proxy route exists yet. Apart from Step 1 — recorded in `WINDOW-EVIDENCE.md` — every command below is for an
 authorized operator to run later, in a maintenance window, after review. Steps 2–5 each need their own approval;
-the next one is drafted in `STEP2-CREDENTIALS.md` and `STEP2-APPROVAL-REQUEST.md`.
+the next one is drafted in `STEP2-CREDENTIALS.md` and `STEP2-APPROVAL-REQUEST.md`, and the record it will produce
+is the blank form `STEP2-EVIDENCE.md`.
 
 Website gate 2 asks only one question: does `https://api.ultranetwork.cc/api/games/*` reach a running
 games service? Today it returns `404` — `/api/*` falls through to the node, because the reverse proxy has no
@@ -45,6 +46,7 @@ that is not the one it looks like.
 | `WINDOW-EVIDENCE.md` | the evidence record the host's answers go into — Phase A, Phase B, the account correction and **Step 1**, each dated and quoted — with the remaining form fields still blank; the gate row is updated from it, not from this package |
 | `STEP2-CREDENTIALS.md` | the Step 2 runbook: the four required credentials and `games.env` — authoritative sources, secret handling that never prints, owner/group/mode, preflight that fails closed, verification, rollback limited to what it creates, and the explicit stop before any start — **prepared, not executed** |
 | `STEP2-APPROVAL-REQUEST.md` | the approval request for Step 2: exact files, operations, verification, rollback, exclusions, and the decisions still open. **An unfilled field is not an approval** |
+| `STEP2-EVIDENCE.md` | the execution evidence form for the separately approved Step 2 window: identity, the ten preflight checks, the four credentials (ciphertext hashes only, never contents), the environment file with its CORS and payout checks, the option-A transient `check-config`, cleanup, and the final result with both signatures — **blank; `NOT RUN` is not a pass** |
 | `SECURITY.md` | the ten required verifications, the catalog closure, the accepted verifier-listing residual (§5.1), and the operator-token decision (§5.2) |
 | `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 72 assertions against a live Caddy 2.8.4 |
 | `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |

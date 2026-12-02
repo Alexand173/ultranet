@@ -63,20 +63,32 @@ owners and no way to tell which one used it.
 5. **Shred before the step ends**, with `shred --remove`, and verify the file is gone. A plaintext that outlives
    the window is a plaintext outside the approval.
 6. **No plaintext leaves the host.** The offline copy of the payout signer (`INSTALL.md` §5.3) is the owner's
-   decision, not an automatic step — see §9.
-7. **The journal is not a secret channel.** `check-config` reports credential *presence and shape*, never values
-   (`src/bin/ultranet-games.rs` `check_config`), which is what makes its output safe to paste into evidence.
+   decision, not an automatic step — see §11.
+7. **The journal is not a secret channel.** `check-config` prints configuration values and the rules in force, and
+   reports credentials as *loaded* or *present* — never a value (`src/bin/ultranet-games.rs` `check_config`), which
+   is what makes its output safe to paste into evidence. What it reads is **narrower than "all four"**: the payout
+   signer (with the address comparison), the abuse key (for its minimum length), foreign-credential refusal, and —
+   only when `GAMES_RECORDS_URL` is set — the peer secret. It never reads `games-probe-master.key`.
 
 ## 3. The payout wallet
 
 ```bash
 sudo install -d -m 0700 /root/games-staging && cd /root/games-staging
-sudo /opt/ultranet-games/ultranet-games --help >/dev/null 2>&1 || true
-sudo /home/<operator>/ultranet-faucet keygen --output games-payout-signer.json     # prints the address
+sudo <the ultranet-faucet binary, per the decision below> keygen --output games-payout-signer.json   # prints the address
 ```
 
-Build `ultranet-faucet` from the **same revision** as the installed binary (`INSTALL.md` §5.1); a key is only as
-trustworthy as the binary that made it, and this one signs money.
+The generator must be `ultranet-faucet` **built from the same revision as the installed games binary**
+(`INSTALL.md` §5.1); a key is only as trustworthy as the binary that made it, and this one signs money. There are
+two ways to satisfy that, and **the owner chooses one before the window**:
+
+* build it on the build host with `cargo build --release --locked --bin ultranet-faucet`, transfer **the binary**
+  to this host, and record its sha256 — the binary is not a secret; the key it produces is;
+* use a faucet binary already on this host **only after** confirming its revision matches. A faucet service does run
+  on this host, but its binary's revision is **not verified here**, and `INSTALL.md` §1 builds on the build host —
+  so this is a check to make, not an assumption to make.
+
+**Not an option:** generating the key on another machine. That would put the payout key on a second host, and this
+step's rule is that no plaintext leaves this one.
 
 The printed address is the only value from this step that goes into `games.env`. Record it in the evidence file
 and in `GAMES_PAYOUT_ADDRESS`. **Generate, do not fund:** `PAYOUT WALLET STATUS: DISABLED`
@@ -140,8 +152,31 @@ sudo chmod 0640 /etc/ultranet-games/secrets/*.cred
 The `--name=` value must equal the credential id, because `LoadCredentialEncrypted=ID:PATH` verifies the embedded
 name against the id and refuses a mismatch. That binding is a check, not decoration.
 
-`--with-key=host` requires the host key that `systemd-creds setup` creates. **This step does not run `setup`** — if
-the host key is absent, stop and ask (see §9), because enabling encryption at rest is its own change.
+`--with-key=host` requires the host key that `systemd-creds setup` creates. **This step does not run `setup`.**
+That key has been observed present, so its existence is no longer an open question — but enabling encryption at rest
+is still not something this step does.
+
+### 6.1 The host credential key — observed 2026-12-02
+
+Verified **read-only** on `ubuntu-4gb-nbg1-2`, as `root`, using existence, file-type and readability tests plus one
+metadata listing (`ls -ld`). **No contents were read, copied, hashed or changed**, and no `systemd-creds` command of
+any kind was run — not `setup`, not `encrypt`, not `decrypt`.
+
+| Field | Observed |
+|---|---|
+| Path | `/var/lib/systemd/credential.secret` |
+| Exists | **yes** |
+| Regular file | **yes** |
+| Owner : group | `root:root` |
+| Mode | **`0400`** (`-r--------`) |
+| Size | **4112 bytes** |
+| Readable by the operator (`root`) | yes — and by nobody else, which is the intended state |
+| Observed on | `2026-12-02`, `ubuntu-4gb-nbg1-2` |
+
+**What this satisfies, and what it does not.** It satisfies the *existence* precondition — preflight check 8 below and
+the decision table in §11 — and nothing else. It is not an approval, it authorises nothing, and it executed nothing:
+the change reference, operator, approver and window remain `NOT PROVIDED`. Mode `0400 root:root` is correct, because
+systemd — not the service — is what decrypts with this key; a service-readable host key would be the defect.
 
 ## 7. Preflight — read-only, and it fails closed
 
@@ -156,7 +191,7 @@ Run before §3, all read-only:
 | 5 | `games.env` absent | `test ! -e /etc/ultranet-games/games.env` | STOP 36 — never overwrite an existing environment file |
 | 6 | No credential installed | `/etc/ultranet-games/secrets/*.cred` matches nothing | STOP 37 — same rule |
 | 7 | No foreign credential present | none of the chain owner's key or its passphrase appears in `/etc/ultranet-games/secrets` | STOP 38 — `check-config` refuses these by design (`src/games/config.rs:123`) |
-| 8 | Host credential key present | `test -f /var/lib/systemd/credential.secret` | STOP 39 — `systemd-creds setup` has not run; ask, do not run it |
+| 8 | Host credential key present | `test -f /var/lib/systemd/credential.secret` | STOP 39 — `systemd-creds setup` has not run; ask, do not run it. **Observed present on 2026-12-02** (`root:root 0400`, 4112 bytes, §6.1) — re-read it in the window rather than relying on this row |
 | 9 | Disk space | room under `/etc` for ~10 KB and under `/root` for the staging copy | STOP 40 |
 | 10 | Staging path free | `/root/games-staging` does not exist, or is empty and root-owned `0700` | STOP 41 |
 
@@ -194,6 +229,12 @@ A STOP at any of these leaves the host exactly as it was: nothing has been creat
   `EnvironmentFile=`, running only `/opt/ultranet-games/ultranet-games check-config`;
 * `systemd-run` creates that unit for the duration of one command: it starts no service, binds no socket, enables
   nothing, and leaves no unit behind afterwards;
+* **what it proves:** that all four sources exist and decrypt — a unit whose `LoadCredentialEncrypted=` source
+  cannot be read or decrypted fails *before* `check-config` runs — that the payout address matches the key, that
+  the abuse key is at least 32 bytes, that no foreign credential is present, and that `GAMES_CORS_ORIGINS` parses;
+* **what it does not prove:** that `games-probe-master.key` is well-formed (`check-config` never reads it), nor the
+  peer secret (`GAMES_RECORDS_URL` is unset, so anchoring is off and that file is never opened). For those two,
+  "systemd loaded it" is the whole of the evidence, and the form records it as such;
 * **it has not been executed or validated yet.** It is unexercised on this host and this document does not claim it
   works. It must be run inside the approved window and one of two outcomes recorded: the output of `check-config`
   — which prints the rules in force and the CORS origin, and never a secret — or the failure and its reason.
@@ -246,7 +287,7 @@ the service reads them correctly is the journal of Step 3, not this step's outpu
 |---|---|---|
 | `GAMES_PAYOUT_ADDRESS` | generated in the window by §3; it cannot be known in advance and must not be invented. The decision is that the wallet stays **unfunded** | **empty**, to be filled from `keygen` output |
 | `GAMES_CORS_ORIGINS` | one canonical origin, and the apex still serves the app rather than redirecting it | **confirmed 2026-12-02: exactly `https://dashboard.ultranetwork.cc`** |
-| `systemd-creds setup` | enabling encryption at rest is a host-level change outside this step | **unknown whether the host key exists** — preflight check 8 |
+| `systemd-creds setup` | enabling encryption at rest is a host-level change outside this step | **not needed by this step** — the host key was observed present on 2026-12-02 (`root:root 0400`, 4112 bytes, §6.1); `setup` is still not run |
 | The transient `check-config` unit | a technique not yet exercised on this host; it is the chosen way to prove the address/key match and the CORS parse before a start | **selected 2026-12-02 (option A) — still to be executed and validated** |
 | Offline copy of the payout signer | it is the key to the wallet's balance; where an encrypted offline copy lives, and whether one is made, is the owner's | **not in scope** |
 | `/etc/ultranet-games` existence | a host fact, read in preflight, never assumed | **unknown** |
