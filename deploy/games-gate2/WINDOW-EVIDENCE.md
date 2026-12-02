@@ -15,26 +15,26 @@ Three rules govern every row:
    The decision is made from the host's answers below.
 
 Execution status: ☐ NOT STARTED  ☑ **IN PROGRESS**  ☐ COMPLETED  — **Phase A (read-only host inspection) was
-executed on 2026-12-01**, and **the build half of Phase B was executed the same day**, twice: once against a warm
-target directory and once from an isolated empty one. The second build reproduced the first byte for byte, and the
-production host was then read read-only and assessed **COMPATIBLE** against that artifact. Nothing has been
-installed, changed or reloaded — the binary has never been on the production host — and the window itself is not
-approved.
+executed on 2026-12-01**; the **build half of Phase B** ran the same day, twice, and the second (cold) build
+reproduced the first byte for byte. **The installation half of Phase B ran on 2026-12-02** inside an
+owner-approved window: account, directory verification, transfer, install, read-back and both Caddyfile backups.
+What has **not** happened, by design: no unit installed, no credentials created, no service start, no Caddy edit
+or reload. Gate 2 is **PARTIAL** — installed and backed up, unvalidated.
 
 | Field | Value |
 |---|---|
-| Date and time | Phase A: **2026-12-01T18:14:59Z – 2026-12-01T18:18:31Z**; Phase B warm build: **18:26:53Z – 18:27:14Z**; Phase B cold rebuild: **18:39:47Z – 18:42:04Z**; host compatibility read: **18:40:26Z – 18:42:50Z** |
-| Operator | `NOT PROVIDED` — no named human operator; Phase A was executed by the assistant session at the engineer's instruction (§9.1 A of `WINDOW-REQUEST.md` is still open) |
+| Date and time | Phase A: **2026-12-01T18:14:59Z – 18:18:31Z**; Phase B builds: **18:26:53Z – 18:27:14Z** and **18:39:47Z – 18:42:04Z**; host compatibility read: **2026-12-01T18:40:26Z – 18:42:50Z**; **Phase B installation: 2026-12-02T14:03:18Z – 14:24:46Z** |
+| Operator | Phase A: not a named human. **Phase B installation: executed by the assistant session under the owner's explicit authorization (change `ULTRANET-GAMES-GATE2-2026-12-02`)** |
 | Host | **`ubuntu-4gb-nbg1-2`**, root, reached over the `production-faucet` SSH alias — no secret material recorded |
-| Approved maintenance window | `NOT PROVIDED` — Phase A is read-only and ran before any approval |
+| Approved maintenance window | **`2026-12-02T14:00:00Z – 2026-12-02T16:00:00Z`** (change `ULTRANET-GAMES-GATE2-2026-12-02`); every command re-checked `date -u +%s` against it on the host and the script exited `40` outside it |
 
 ## The checks
 
 | Check | Expected result | Actual result | Evidence |
 |---|---|---|---|
 | Pre-deployment snapshot | Existing services and configuration recorded | **PASS** — host `ubuntu-4gb-nbg1-2`; `ultranet`, `ultranet-records`, `ultranet-faucet` all `active`; Caddy unit and config identified; config sha256 recorded; current public responses recorded. A fresh rollback **copy was not taken** (that is a write) — three pre-existing copies exist | Phase A, rows 1–6 and 10 |
-| Games binary | Correct version and SHA-256 | **PARTIAL — built cold, checksummed, host-compatible, not installed.** `target/release/ultranet-games`, **19 082 416 bytes**, SHA-256 **`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`**, from HEAD `41339e9` in an **isolated empty target dir** (619 crates compiled, 137 s, no compiler cache), preserved at `/home/valerian/.kombai/artifacts/games-gate2/ultranet-games-41339e9-cold-20261201`. Host assessed **COMPATIBLE** (glibc 2.39 ≥ the 2.34 the ELF needs; all sonames resolve). The row completes only when `sha256sum /opt/ultranet-games/ultranet-games` on the production host returns that hash — that read-back has **not** happened | Phase B rows 1–8; Phase B cold rows 1–13; compatibility table |
-| Dedicated system user | Correct ownership and permissions | **NOT PERFORMED** — Phase B; the account does not exist yet | — |
+| Games binary | Correct version and SHA-256 | **PASS — installed and read back on the host.** `/opt/ultranet-games/ultranet-games`, **19 082 416 bytes**, `root:root`, mode `0755`, SHA-256 **`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`** — identical to the cold-build artifact, to the staged copy, and to the local file. `cmp -s` staged-vs-installed **exit 0**. Staged copy removed afterwards (14:24:46Z); the installed file still hashed to the same value then | Phase B installation, rows 4–9 and 11 |
+| Dedicated system user | Correct ownership and permissions | **PASS** — `ultranet-games` created 14:07:06Z; **UID 993, GID 984**, shell `/usr/sbin/nologin`, home field `/home/ultranet-games` (see the deviation note). `/opt/ultranet-games` is `root:root 0755` — and **already existed** before the window, so the directory step created nothing | Phase B installation, rows 1–3 |
 | Environment file | All required variables present; secrets not printed | **NOT PERFORMED** — Phase B | — |
 | Four required credentials | All four exist and are readable by the service | **NOT PERFORMED** — Phase B | — |
 | Payout wallet | `PAYOUT WALLET STATUS: DISABLED` — the printed address matches `GAMES_PAYOUT_ADDRESS`, and the balance is zero; nothing was funded | **NOT PERFORMED** — Phase B; the address is generated at install. The decision is recorded (`WINDOW-REQUEST.md` §9.3 C) | — |
@@ -49,7 +49,7 @@ approved.
 | Public explore | Published/active visibility rules preserved | **NOT PERFORMED** — Phase F; the route answers `404` today (Phase A, rows 11–12) | — |
 | Rate limiting | Required edge limits verified | **NOT PERFORMED** — Phase E; no `/api/games/*` rule exists | — |
 | Logs | No credentials, tokens, or private keys exposed | **NOT PERFORMED** — Phase F | — |
-| Rollback readiness | Documented rollback path available and verified | **NOT PERFORMED** — Phase D; the procedure exists and the host already keeps three dated copies, but the rehearsal has not run | — |
+| Rollback readiness | Documented rollback path available and verified | **PARTIAL** — the **canonical and secondary Caddyfile backups exist and are verified** against the baseline (Phase B installation, rows 10–13), which is the part this window authorized. The rehearsal itself has **not** run, and nothing is public yet, so there is nothing to roll back | Phase B installation, rows 10–13 |
 
 ## Where each check is performed
 
@@ -234,6 +234,59 @@ first `ExecStart` and Phase C. That is why the `Games binary` row above stays **
 host's own `sha256sum /opt/ultranet-games/ultranet-games` returns
 `3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`.
 
+## Phase B installation — executed 2026-12-02, window 14:00Z–16:00Z
+
+Change `ULTRANET-GAMES-GATE2-2026-12-02`, owner-approved, scope limited to eight items. Every command re-checked
+the window on the host (`date -u +%s` against `1796220000..1796227200`) and the hostname, and each script exited
+non-zero rather than proceeding when a guard failed.
+
+| # | UTC | Action | Result |
+|---|---|---|---|
+| 1 | 14:03:18 | `getent passwd` / `getent group` / `id` | neither existed — `passwd_exit=2`, `group_exit=2`, `id: no such user` |
+| 2 | 14:07:06 | `sudo -n useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ultranet-games` | `useradd_exit=0`; `ultranet-games:x:993:984::/home/ultranet-games:/usr/sbin/nologin`; `ultranet-games:x:984:`; `id` → `uid=993 gid=984` |
+| 3 | 14:15:30 | `/opt` and `/opt/ultranet-games` checked, then `install -d -o root -g root -m 0755` | **the directory already existed** — `root:root 0755`, dated Nov 21, `entry_count=0`; `install_d_exit=0` was a no-op |
+| 3b | 14:15:52 | destination and staging path pre-check | `destination free: /opt/ultranet-games/ultranet-games does not exist`; `staging free: /tmp/ultranet-games-41339e9-cold-20261201 does not exist` |
+| 4 | 14:17:42 | local artifact preflight | hash match, `size=19082416 bytes`, ELF x86-64, `BuildID b2c3790c…` |
+| 5 | 14:21:14 | `scp -p` to `/tmp/ultranet-games-41339e9-cold-20261201` | `scp_exit=0`; staged `sha256sum` = `3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1`; `size=19082416 owner=root:root mode=644` |
+| 6 | 14:21:34 | `sudo -n install -o root -g root -m 0755` staged → `/opt/ultranet-games/ultranet-games` | `install_exit=0`; installed hash identical; `cmp_exit=0`; `path=/opt/ultranet-games/ultranet-games size=19082416 owner=root:root mode=755`; `elf_magic=7f454c46` |
+| 7 | 14:21:59 | Caddyfile baseline check, then the **canonical** backup | `current=52111a8c…` = `baseline=52111a8c…`; `mkdir_exit=0`; `cp_canon_exit=0`; `cmp_canon_vs_source=0`; canonical hash = baseline — **verified before the secondary existed** |
+| 8 | 14:21:59 | **secondary** copy, verified against source **and** canonical | `cp_sec_exit=0`; `cmp_sec_vs_source=0`; `cmp_sec_vs_canon=0`; secondary hash = baseline |
+| 9 | 14:22:24 | final sweep | account, directory, installed binary, `cmp`, backups, and the negative checks below |
+| 10 | 14:24:46 | staged copy removed after five preconditions | `rm_exit=0`; `staged file no longer exists`; installed hash re-read and unchanged |
+
+**Backups, as recorded:**
+
+```
+52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf  /etc/caddy/Caddyfile
+52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf  /root/gate2-backup/Caddyfile.20261202T142159Z
+52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf  /etc/caddy/Caddyfile.pre-20261202T142159Z
+path=/etc/caddy/Caddyfile               owner=root:root mode=644 size=3214
+path=/root/gate2-backup/…142159Z        owner=root:root mode=644 size=3214
+path=/etc/caddy/Caddyfile.pre-…142159Z  owner=root:root mode=644 size=3214
+dir=/root/gate2-backup owner=root:root mode=700
+```
+
+**Negative checks — the things this window was not allowed to do, confirmed not done at 14:22:24Z:**
+
+| Check | Observed |
+|---|---|
+| Service started? | `systemctl is-active ultranet-games` → `inactive` (`exit 4`); **no unit file** at `/etc/systemd/system/ultranet-games.service` |
+| Anything listening? | `ss -ltnp \| grep -c 8095` → **0** |
+| Caddy touched? | `systemctl is-active caddy` → `active`, `NRestarts=0`, `ActiveEnterTimestamp 2026-11-15 06:49:01 UTC` — not reloaded; `Caddyfile` mtime still `2026-10-31 13:38:53` |
+| Credentials or env created? | `/etc/ultranet-games` exists (dated Nov 21) but `/etc/ultranet-games/games.env` → **No such file or directory** |
+| Cloudflare, wallet, ledger, database | not touched — no command in this window addressed any of them |
+
+**One deviation, recorded rather than smoothed over.** The authorized `useradd` command used
+`--user-group --no-create-home` and omitted `--home-dir`, so the passwd home field is `/home/ultranet-games` while
+`INSTALL.md` §2 documents `--home-dir /var/lib/ultranet-games`. No home directory was created either way, and the
+unit uses `WorkingDirectory=/opt/ultranet-games`, `StateDirectory=` and `ProtectHome=true`, so this is a cosmetic
+difference between a doc and a host field — but it is a difference, and reconciling it (a `usermod -d`, or a docs
+change) is a separate approval this window did not include.
+
+**Evidence that does not exist.** The host has no `file` binary (`bash: file: command not found`), so the ELF type
+was evidenced by `od -An -tx1 -N4` returning `7f454c46` plus byte-identity with the locally inspected artifact —
+not by `file`. No `file` output is claimed.
+
 ## Final gate decision
 
 - [ ] **PASS** — all required production checks passed.
@@ -242,7 +295,7 @@ host's own `sha256sum /opt/ultranet-games/ultranet-games` returns
 
 | Field | Value |
 |---|---|
-| Outstanding blockers (as of the cold build and the compatibility read, 2026-12-01) | named operator + window + change reference; **binary built cold and host-compatible but not installed** — no host read-back of `3553058842…0103c1` yet; four credentials not installed; Cloudflare values for the three groups; **apex permanent redirect not implemented (Phase A row 13)**. Closed since the warm build: the glibc question — host is 2.39 and the ELF needs 2.34, **COMPATIBLE**, with all four sonames resolving. The decision below is not taken until the later phases have run |
+| Outstanding blockers (as of the installation window, 2026-12-02) | **no systemd unit installed**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account, and the verified rollback backups. Nothing has been started, so nothing has been validated |
 | Rollback performed | `YES / NO` |
 | Production configuration changed | `YES / NO` |
 | Final approval for public activation | `PENDING / APPROVED / NOT APPROVED` |
