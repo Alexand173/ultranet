@@ -1,7 +1,7 @@
 # Step 3 — start the service and verify it runs
 
-**Status: PROPOSED — NOT APPROVED — NOT EXECUTED.** The service has never started. Step 2 is done and recorded in
-`STEP2-EVIDENCE.md` (commit `1604714`).
+**Status: PENDING APPROVAL — NOT EXECUTED.** Proposed 2026-12-02. The service has never started. Step 2 is done and
+recorded in `STEP2-EVIDENCE.md` (commit `1604714`).
 
 Step 2 proved the files are correct; it could not prove the binary runs. This step is the first `ExecStart`, the
 first socket, and the first write to the state directory — which is why it needs its own approval rather than
@@ -15,9 +15,9 @@ The operator's running order, with the tick-boxes and the stop gates in the sequ
 | Field | Value |
 |---|---|
 | Change reference (Step 3's own) | `NOT PROVIDED` |
-| Named platform approver | `NOT PROVIDED` |
-| Named production operator | `NOT PROVIDED` |
-| Approved window `[UTC start, UTC end)` | `NOT PROVIDED` |
+| Platform Owner / Approver | Vladan Jotov |
+| Production Operator | Vladan Jotov |
+| Approved execution window `[UTC start, UTC end)` | `NOT PROVIDED` |
 
 Step 2's reference (`ULTRANET-GAMES-GATE2-STEP2-2026-12-02`) **does not carry over**: it authorised files, and this
 authorises a running process and a database.
@@ -64,14 +64,45 @@ The service's bind address and database path are **not guesses**: `check-config`
 
 ## 3. Execution procedure
 
+### 3.0 The 20-second deadline, and the order that follows a failure
+
+This applies to Step 1 and is a hard stop condition, not a suggestion to wait longer.
+
+* Start the 20-second clock **immediately before** invoking `systemctl start ultranet-games`, using the **host**
+  clock. Record the exit status and the timestamp immediately.
+* Reached `active (running)` **within 20 s** → proceed to Step 2.
+* Still `activating` at **T+20 s** → STOP. **Do not extend the timeout and do not issue another start.**
+* Startup failed earlier than that → capture the failure state and the relevant journal immediately.
+* Still activating close to the deadline → a short diagnostic snapshot may be taken **before** T+20 where
+  practicable. **Collecting it must never extend the deadline.**
+* At T+20 while still activating → stop the service with the documented reversal.
+* Any other failure → capture the minimum relevant diagnostic evidence **before** stopping, provided that does not
+  leave a scope violation or an unsafe process running.
+* A bind on an unapproved interface such as `0.0.0.0` → capture the socket evidence and **stop immediately**. Do not
+  leave it running for extended analysis.
+* After stopping, verify `systemctl is-active ultranet-games` reports `inactive`.
+* **Never** delete the database or other generated state as part of the rollback.
+* **Do not retry the start in the same window** after a failed attempt.
+
+Ordering after any failure, without exception:
+
+1. Capture the timestamp and the immediate failure state.
+2. Capture the relevant journal, and the socket evidence where applicable.
+3. Stop the service.
+4. Verify the `inactive` state.
+5. Preserve the database and all evidence.
+
 ### Step 1 — start
+
+Record the host-clock timestamp immediately before the command, then run:
 
 ```
 systemctl start ultranet-games
 ```
 
-Expected: exit 0; the unit reaches `active (running)`.
-STOP: non-zero exit; `failed`; or still `activating` after ~20 s.
+Expected: exit 0; the unit reaches `active (running)` within **20 s** of the timestamp.
+STOP: non-zero exit; `failed`; or still `activating` at T+20 s — per §3.0, the deadline is not negotiable and the
+reversal follows.
 
 ### Step 2 — systemd state
 
@@ -119,11 +150,14 @@ STOP if there is no listener, a different process owns the port, or the bind is 
 
 ## 4. Failure handling
 
-1. Record the failure and its timestamp.
-2. If the service is running, run the documented reversal: `systemctl stop ultranet-games`.
-3. Verify it is `inactive`.
-4. Preserve the database and all evidence.
-5. Do not delete the database and do not attempt an improvised repair.
+1. Capture the timestamp and the immediate failure state.
+2. Capture the relevant journal, and the socket evidence where applicable.
+3. If the service is running, run the documented reversal: `systemctl stop ultranet-games`, recording its exit status.
+4. Verify `systemctl is-active ultranet-games` reports `inactive`.
+5. Preserve the database and all evidence.
+
+Do not delete the database or any generated state, and do not attempt an improvised repair or a second start inside
+the same window. A failed start that left a database behind is still the record of that attempt.
 
 ## 5. Explicit exclusions
 

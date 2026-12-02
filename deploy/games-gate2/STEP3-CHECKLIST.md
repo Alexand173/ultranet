@@ -50,12 +50,18 @@ Repository state, verified when this checklist was recorded: Step 2 evidence com
 
 ### 1. Start
 
-- [ ] Record exact host UTC timestamp immediately before the command.
+- [ ] Start the 20-second clock: record the exact host UTC timestamp **immediately before** the command.
 - [ ] Run `systemctl start ultranet-games`.
-- [ ] Record command exit status.
-- [ ] Confirm the unit reaches `active (running)`.
+- [ ] Record the exit status and the completion timestamp immediately.
+- [ ] Confirm the unit reaches `active (running)` **within 20 s of the start timestamp**.
+- [ ] If still `activating` close to the deadline, take a short diagnostic snapshot before T+20 — without letting it
+      move the deadline.
 
-**STOP on non-zero exit, failed state, or activation exceeding approximately 20 seconds.**
+**STOP on non-zero exit, `failed`, or still `activating` at T+20 s.** The deadline is hard: do not extend it, and do
+not issue another start. Reversal per §D.
+
+**Unapproved interface:** if the socket evidence shows a bind on `0.0.0.0` or any interface other than
+`127.0.0.1`, capture that evidence and stop immediately — do not leave it running for analysis.
 
 ### 2. Verify systemd
 
@@ -103,15 +109,20 @@ unapproved interface.**
 
 ## D. Failure handling
 
-If any execution check fails:
+If any execution check fails, do these **in this order**:
 
-- [ ] Preserve the failure output and timestamp first.
-- [ ] Capture the relevant journal before stopping, where possible.
-- [ ] Execute the documented reversal: `systemctl stop ultranet-games`.
-- [ ] Confirm `systemctl is-active ultranet-games` returns `inactive`.
-- [ ] Preserve the database and all evidence.
-- [ ] Do not delete the database.
-- [ ] Do not improvise repairs or repeat the start attempt.
+1. - [ ] Capture the timestamp and the immediate failure state.
+2. - [ ] Capture the relevant journal, and the socket evidence where applicable.
+3. - [ ] Run the documented reversal: `systemctl stop ultranet-games`, recording its exit status.
+4. - [ ] Confirm `systemctl is-active ultranet-games` returns `inactive`.
+5. - [ ] Preserve the database and all evidence.
+
+Rules that do not bend under time pressure:
+
+- [ ] Diagnostic capture must not extend the 20-second deadline of §C.1.
+- [ ] Do not delete the database or any generated state.
+- [ ] Do not improvise repairs, and do not retry the start in the same window.
+- [ ] A bind on an unapproved interface is stopped immediately, not analysed in place.
 
 ## E. Final evidence
 
