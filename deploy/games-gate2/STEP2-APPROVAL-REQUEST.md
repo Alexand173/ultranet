@@ -1,7 +1,8 @@
 # Approval request — Gate 2, Step 2: credentials and the environment file
 
-**APPROVED 2026-12-02 for `[19:00Z, 20:00Z)` — NOT EXECUTED. Approval is not execution: nothing below runs
-outside that window. An unfilled field is still not an approval.**
+**EXECUTED 2026-12-02 inside `[19:00Z, 20:00Z)` — first host action 19:01:11Z, last 19:04:44Z (host clock).
+Result PASS, recorded in `STEP2-EVIDENCE.md` (commit `1604714`). Approval was not execution: the window ran the
+scope below, and nothing outside it. An unfilled field is still not an approval.**
 
 **What Gate 2 deploys.** The `ultranet-games` **platform service**: one process, one database, one catalog and
 results API serving **every** game. It is not a game. Deploying it does not deploy, activate, launch or enable any
