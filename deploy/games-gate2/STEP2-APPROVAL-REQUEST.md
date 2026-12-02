@@ -157,8 +157,40 @@ any Caddy or Cloudflare change. No `daemon-reload` is run — no unit file chang
 | `deploy/games-gate2/games.env.proposed` | `d2fdb7844b6ac6ae422e7724b6ff47eadfacf9bec88c2fc1e999bcb8062524b6` | the reviewed template; the installed file differs only in `GAMES_PAYOUT_ADDRESS` and the confirmation of `GAMES_CORS_ORIGINS` |
 | The four `.cred` files | **not knowable in advance** | generated in the window; their ciphertext hashes are recorded after creation |
 | `GAMES_PAYOUT_ADDRESS` | **not knowable in advance** | produced by `keygen` in the window; it must never be invented or copied |
-| `ultranet-faucet`, built at the approved revision | **`NOT PROVIDED`** until built | `FAUCET_SHA256` is recorded from the build; the host's installed binary is **measured** in the window and never assumed (§8.1) |
+| `ultranet-faucet` reference build (§7.1) | `c5b9d4abb0f18a94ba6704dc6943d3b3f79b68802b90545acb0c843d87274a62` | built from `7ce8b5b` on `feat/games-marketplace` with rustc/cargo 1.97.0, `--locked`, exit 0, 14,622,256 bytes. **The production binary has not been checked against it**; the host is measured in the window and never assumed (§8.1) |
 | Host credential key | **observed 2026-12-02** — `root:root 0400`, 4112 bytes | metadata only; not a hash of a secret (§4.1) |
+
+### 7.1 The `ultranet-faucet` reference build — recorded 2026-12-02
+
+Built locally from this repository, for the host-side comparison inside the window.
+
+| Field | Value |
+|---|---|
+| Binary | `ultranet-faucet` |
+| Local artifact | `target/release/ultranet-faucet` — kept in place; not copied, installed or transferred |
+| `FAUCET_SHA256` | `c5b9d4abb0f18a94ba6704dc6943d3b3f79b68802b90545acb0c843d87274a62` |
+| Source revision | `7ce8b5b410db25deed3e25488689a365f3b6dfbf` |
+| Branch | `feat/games-marketplace` |
+| Rust | `rustc 1.97.0 (2d8144b78 2026-07-07)` |
+| Cargo | `cargo 1.97.0 (c980f4866 2026-06-30)` |
+| Build command | `cargo build --release --locked --bin ultranet-faucet` |
+| Build result | successful, exit code 0 |
+| Artifact size | `14,622,256` bytes |
+
+**Disclosed limits of this record.**
+
+* **The production-installed binary has not been checked.** Nothing here says the copy at
+  `/opt/ultranet-faucet/ultranet-faucet` matches this hash or has been looked at at all: no host contact is
+  authorised outside the window. This hash is a reference to compare *against*, not a finding.
+* The build used an **existing warm `target/` directory** — the dependency artifacts were already present, so only
+  the `UltraNet` crate was compiled and linked. It is a legitimate `--locked` build from the revision above, but it
+  is not a cold build.
+* **Reproducible faucet builds have not been demonstrated.** Reproducibility was shown only for `ultranet-games`.
+* A host hash that **does not match** is therefore possible with nothing wrong on the host, and on its own does not
+  establish that the installed binary is incorrect.
+
+**How this is used.** Inside the approved execution window, `sha256sum /opt/ultranet-faucet/ultranet-faucet`
+compared against `FAUCET_SHA256` determines which §8.1 path applies. No branch is selected in advance.
 
 ## 8. Approvals required before this window
 
