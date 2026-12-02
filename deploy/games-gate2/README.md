@@ -1,12 +1,15 @@
 # Gate 2 — deploying the Games Reward Service behind the reverse proxy
 
-**Status: PREPARED, NOT EXECUTED. Gate 2 is not PASS.** Nothing in this directory has been run against a
-production host. Every command below is for an authorized operator to run later, in a maintenance window,
-after review.
+**Status: PARTIALLY EXECUTED — Step 1 done 2026-12-02, Gate 2 is still not PASS.** The unit is installed and the
+manager holds it as `loaded` / `disabled` / `inactive`; nothing is running, and no credential, environment file or
+proxy route exists yet. Apart from Step 1 — recorded in `WINDOW-EVIDENCE.md` — every command below is for an
+authorized operator to run later, in a maintenance window, after review. Steps 2–5 each need their own approval;
+the next one is drafted in `STEP2-CREDENTIALS.md` and `STEP2-APPROVAL-REQUEST.md`.
 
 Website gate 2 asks only one question: does `https://api.ultranetwork.cc/api/games/*` reach a running
-games service? Today it returns `404` — `/api/*` falls through to the node, because there is no
-`ultranet-games` unit and no `/api/games/*` handler. This package is what closes that gap.
+games service? Today it returns `404` — `/api/*` falls through to the node, because the reverse proxy has no
+`/api/games/*` handler and nothing is listening on 8095. The `ultranet-games` unit now exists (Step 1), but it is
+disabled and has never been started. This package is what closes the rest of that gap.
 
 ## What already existed, and what this task changed
 
@@ -39,7 +42,9 @@ that is not the one it looks like.
 | `ROLLBACK.md` | disable, restore the proxy, keep the database, prove the other services still work |
 | `WINDOW-REQUEST.md` | the approval request itself: purpose, scope, preconditions with their current status, phases, rollback triggers, boundaries — **DRAFT, unapproved**. §11 is the operator-ready template: approval, what the window acts on, the verification to record, in-scope and excluded work, rollback readiness, escalation and sign-off — **an unfilled field is not an approval** |
 | `WINDOW-PLAN.md` | the sequence for the window: what may begin when, what proves a step finished, what makes us stop |
-| `WINDOW-EVIDENCE.md` | the blank form the host's answers go into; the gate row is updated from it, not from this package |
+| `WINDOW-EVIDENCE.md` | the evidence record the host's answers go into — Phase A, Phase B, the account correction and **Step 1**, each dated and quoted — with the remaining form fields still blank; the gate row is updated from it, not from this package |
+| `STEP2-CREDENTIALS.md` | the Step 2 runbook: the four required credentials and `games.env` — authoritative sources, secret handling that never prints, owner/group/mode, preflight that fails closed, verification, rollback limited to what it creates, and the explicit stop before any start — **prepared, not executed** |
+| `STEP2-APPROVAL-REQUEST.md` | the approval request for Step 2: exact files, operations, verification, rollback, exclusions, and the decisions still open. **An unfilled field is not an approval** |
 | `SECURITY.md` | the ten required verifications, the catalog closure, the accepted verifier-listing residual (§5.1), and the operator-token decision (§5.2) |
 | `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 72 assertions against a live Caddy 2.8.4 |
 | `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |
