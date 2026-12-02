@@ -1,6 +1,7 @@
 # Step 2 — evidence form (credentials and `games.env`)
 
-**Status: NOT EXECUTED. This is a blank form, prepared 2026-12-02. No host was contacted while writing it.**
+**Status: NOT EXECUTED. This is a blank form, prepared 2026-12-02 and approved for `[19:00Z, 20:00Z)` the same day.
+No host was contacted while writing it.**
 
 It records one thing: the execution of Step 2 under its own approved window — the four encrypted credentials and
 `/etc/ultranet-games/games.env`. It is filled from what the host actually answers, never from what the runbook
@@ -18,11 +19,11 @@ the service ran, that is a defect in the execution, not a success in this form.
 
 | Field | Value |
 |---|---|
-| Change / ticket reference | `NOT PROVIDED` |
-| Named operator (who ran it) | `NOT PROVIDED` |
-| Named approver (who authorised it) | `NOT PROVIDED` |
-| Approved window, UTC start | `NOT PROVIDED` |
-| Approved window, UTC end | `NOT PROVIDED` |
+| Change / ticket reference | `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` |
+| Named operator (who ran it) | Vladan Jotov — the approved operator; confirm this row against who actually ran it |
+| Named approver (who authorised it) | Vladan Jotov — UltraNet Platform Owner |
+| Approved window, UTC start | `2026-12-02T19:00Z` — execution must not begin before **`19:01Z`** (host-clock precaution) |
+| Approved window, UTC end | `2026-12-02T20:00Z` — local 20:00–21:00 Europe/Belgrade |
 | Host identity (`hostname`) | `NOT PROVIDED` — expected `ubuntu-4gb-nbg1-2` |
 | Actual execution start (UTC) | `NOT PROVIDED` |
 | Actual execution end (UTC) | `NOT PROVIDED` |

@@ -1,6 +1,7 @@
 # Approval request — Gate 2, Step 2: credentials and the environment file
 
-**DRAFT. Nothing here has been executed. An unfilled field is not an approval.**
+**APPROVED 2026-12-02 for `[19:00Z, 20:00Z)` — NOT EXECUTED. Approval is not execution: nothing below runs
+outside that window. An unfilled field is still not an approval.**
 
 **What Gate 2 deploys.** The `ultranet-games` **platform service**: one process, one database, one catalog and
 results API serving **every** game. It is not a game. Deploying it does not deploy, activate, launch or enable any
@@ -8,8 +9,9 @@ individual game, and it does not settle which games appear, their tournaments or
 game-level decisions taken elsewhere by that game's owner, and none of them is made by this request.
 
 **Whose approval this needs.** The **UltraNet platform / production infrastructure authority** — whoever holds
-`ubuntu-4gb-nbg1-2` and authorises changes to it. That authority is **not identified by name in this document**
-(§8, §10: `NOT PROVIDED`), and nothing below may be read as asserting that it has been. In particular:
+`ubuntu-4gb-nbg1-2` and authorises changes to it. That authority is **Vladan Jotov, UltraNet Platform Owner**
+(§8, §10: confirmed 2026-12-02). He is identified here in the **platform** capacity and **not** as a game owner;
+no row below attributes platform ownership or infrastructure authority to a game owner. In particular:
 
 * an approval by a **game owner** is **not** an approval for this window. A game owner's authority is over that
   game's catalog, tournament and payout configuration — not over the host, the service account, the credentials,
@@ -34,10 +36,10 @@ start, enable or restart anything.
 | Field | Value |
 |---|---|
 | Service | `ultranet-games` — the shared UltraNet Games **platform service**, one instance serving every game |
-| Approving authority | **UltraNet platform / production infrastructure** — name `<NOT PROVIDED — required>`. A game owner is not this authority |
-| Change / ticket reference | `<NOT PROVIDED — required>` |
-| Named production operator | `<NOT PROVIDED — required>` |
-| Proposed window (UTC) | `<NOT PROVIDED — required>` — 30 minutes is enough for the work; record actual start and end |
+| Approving authority | **UltraNet platform / production infrastructure** — **Vladan Jotov, UltraNet Platform Owner**, confirmed 2026-12-02. Named in the platform capacity; not a game owner |
+| Change / ticket reference | `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` |
+| Named production operator | **Vladan Jotov** |
+| Approved window (UTC) | **`[2026-12-02T19:00Z, 2026-12-02T20:00Z)`** — local 20:00–21:00 Europe/Belgrade. **Do not begin before 19:01Z**: the host clock ran ≈23 s behind the workstation in Step 1, so the first minute is written off by design. Record actual start and end |
 | Host | `ubuntu-4gb-nbg1-2` |
 | Procedure | `deploy/games-gate2/STEP2-CREDENTIALS.md` |
 | Scope class | **files-only.** No service start, no socket, no database, no proxy change |
@@ -194,17 +196,25 @@ compared against `FAUCET_SHA256` determines which §8.1 path applies. No branch 
 
 ## 8. Approvals required before this window
 
-**Four fields. Each is empty, and an empty field is not an approval.** Nothing below is filled in on anyone's
-behalf, and no value may be inferred from a neighbouring document. The authority whose approval counts is defined
-at the top of this file — the UltraNet platform / production infrastructure authority. A **game owner** is a
-different role, does not hold this host, and **its approval is not an approval for this window**.
+**Four fields, all four answered on 2026-12-02.** They are answered together and this approval is that answer; it
+authorises preparation and execution inside the window, and executes nothing by itself. Nothing was filled in on
+anyone's behalf, and no value was inferred from a neighbouring document. The authority whose approval counts is
+defined at the top of this file — the UltraNet platform / production infrastructure authority, here **Vladan
+Jotov**. A **game owner** is a different role, does not hold this host, and **its approval is not an approval for
+this window**.
 
-| # | Field | State | What it has to contain |
+| # | Field | State | Note |
 |---|---|---|---|
-| 1 | Change reference | **`NOT PROVIDED`** | the ticket or change id this window runs under. Step 1's reference does not carry over |
-| 2 | Named production operator | **`NOT PROVIDED`** | the person who will run it |
-| 3 | Named platform approver | **`NOT PROVIDED`** | the person who authorises it, in the platform / production capacity above — not the operator, and not a game owner |
-| 4 | Approved execution window | **`NOT PROVIDED`** | an explicit `[UTC start, UTC end)`. The host clock ran ≈23 s behind the workstation in Step 1, so start at least a minute after the boundary and finish before the end |
+| 1 | Change reference | **`ULTRANET-GAMES-GATE2-STEP2-2026-12-02`** | confirmed 2026-12-02; distinct from Step 1's reference, which does not carry over |
+| 2 | Named production operator | **Vladan Jotov** | confirmed 2026-12-02; the person who runs it |
+| 3 | Named platform approver | **Vladan Jotov — UltraNet Platform Owner** | confirmed 2026-12-02; the platform / production capacity above, not the game-owner role. The same person as field 2 — see the note below |
+| 4 | Approved execution window | **`[2026-12-02T19:00Z, 2026-12-02T20:00Z)`** — local 20:00–21:00 Europe/Belgrade | confirmed 2026-12-02. **Do not begin before 19:01Z**: the host clock ran ≈23 s behind the workstation in Step 1, so the extra minute is deliberate, not slack. Finish before 20:00Z |
+
+**One person holds both roles.** Fields 2 and 3 are the same individual: the approver is also the operator. That is
+recorded rather than glossed — the separation this document otherwise assumes between whoever authorises and whoever
+executes is **not present** in this window, so nobody independent checks the operator's work during it. The
+compensating control is the record: every answer in `STEP2-EVIDENCE.md` comes from the host, and the gate row does
+not move on anything this window reports about itself.
 
 Two things are deliberately **not** on this list. The confirmed decisions are in §8.2 and are not asked again. The
 `ultranet-faucet` branch is not a field either: §8.1's procedure is fixed, and the hash measured on the host inside
@@ -263,9 +273,9 @@ host's binary and a reproducible build of our own.
 
 ### 8.2 Confirmed decisions — preserved, and not asked again
 
-Recorded as decisions taken on 2026-12-02 by the UltraNet platform authority for this change. They are **not**
-questions for the approver to answer again, and they are **not** a signature: the named platform approver is still
-`NOT PROVIDED` (§8). What these rows establish is the decision, not who made it.
+Recorded as decisions taken on 2026-12-02 by the UltraNet platform authority for this change — **Vladan Jotov,
+UltraNet Platform Owner**, named in §8 and §10. They are **not** questions for the approver to answer again, and
+they record the decision on its date rather than a signature applied to this document.
 
 | Decision | State |
 |---|---|
@@ -273,7 +283,7 @@ questions for the approver to answer again, and they are **not** a signature: th
 | Verification method | **CONFIRMED 2026-12-02: option A**, the transient `systemd-run` `check-config`. Still to be executed and validated (§4); option B remains the recorded fallback |
 | Payout wallet and financial operations | **CONFIRMED: the wallet stays unfunded for the whole of Step 2**, and no payout, reward, transfer or other financial operation runs in it. The step generates a key and writes its **address** into `games.env`; it funds nothing, sends nothing, and both `GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false` |
 | `ultranet-faucet` branch | **Not a decision.** The procedure in §8.1 is authorised as written; which branch runs is decided by the hash measured on the host inside the window, never in advance |
-| Offline encrypted copy of the payout signer | **`NOT PROVIDED`** — whether one is made, and where it lives, is the platform authority's decision; §6 keeps it out of this step |
+| Offline encrypted copy of the payout signer | **YES — confirmed 2026-12-02.** A copy is made to an **encrypted offline USB** device, access restricted to **Vladan Jotov**. This is the storage decision: it is **not** evidence that a copy exists, no copy is made here, and §6 keeps the making of it outside this window |
 | `/etc/ultranet-games` existence | **`NOT PROVIDED`** — a host fact read in preflight; creating it is in scope, and whether this step created it is recorded |
 | Scope exclusions of §6 | **unchanged**, and accepting them is part of approving this window |
 
@@ -299,16 +309,19 @@ questions for the approver to answer again, and they are **not** a signature: th
 | Item | Value |
 |---|---|
 | Approving authority | **UltraNet platform / production infrastructure** — not a game owner |
-| Approved by (named platform approver) | `<NOT PROVIDED>` |
-| Named production operator | `<NOT PROVIDED>` |
-| Change reference | `<NOT PROVIDED>` |
-| Window (UTC start / end) | `<NOT PROVIDED>` |
+| Approved by (named platform approver) | **Vladan Jotov — UltraNet Platform Owner**, confirmed 2026-12-02 |
+| Named production operator | **Vladan Jotov** |
+| Change reference | `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` |
+| Window (UTC start / end) | **`[2026-12-02T19:00Z, 2026-12-02T20:00Z)`** — local 20:00–21:00 Europe/Belgrade; not before **19:01Z** (host-clock precaution) |
 | Scope approved | the shared `ultranet-games` service; **no individual game is deployed, activated or enabled** |
 | Verification option (A transient unit / B defer to Step 3) | **A — confirmed 2026-12-02; still to be executed and validated in the window** |
 | `GAMES_CORS_ORIGINS` confirmed as one origin | **yes — exactly `https://dashboard.ultranetwork.cc`, confirmed 2026-12-02** |
 | Wallet unfunded; no payout, reward or transfer during Step 2 | **confirmed** |
 | `ultranet-faucet` branch | **determined by the hash measured in the window — not chosen in advance** |
-| Exclusions of §6 accepted | `<NOT PROVIDED>` |
+| Offline encrypted payout-signer copy | **YES — encrypted offline USB, access restricted to Vladan Jotov**; decided 2026-12-02, **not yet created** |
+| Exclusions of §6 accepted | **YES — confirmed 2026-12-02** |
 
-Until every row is written down, Step 2 does not run — not as a check, not "just to look", and not with a
-different value substituted for a missing one.
+Every row above is now written down, and that is the whole of what this document grants: preparation up to the
+window, and execution inside it under §2–§6. **Nothing has run.** Step 2 begins only after `19:01Z` on 2026-12-02
+and only within the approved scope — not before the boundary, not "just to look", and not with a value substituted
+for a missing one.

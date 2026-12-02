@@ -1,6 +1,7 @@
 # Step 2 — the four credentials and the environment file
 
-**Status: prepared 2026-12-02. Nothing in this file has been run. No host was contacted while writing it.**
+**Status: prepared and approved 2026-12-02 for `[19:00Z, 20:00Z)`. Nothing in this file has been run. No host was
+contacted while writing it.**
 
 Step 1 put the unit on the host and reloaded the manager. The service cannot start: its `ExecStartPre` runs
 `check-config`, and `check-config` needs four credentials that do not exist and an environment file that does not
@@ -291,8 +292,9 @@ the service reads them correctly is the journal of Step 3, not this step's outpu
 | `GAMES_CORS_ORIGINS` | one canonical origin, and the apex still serves the app rather than redirecting it | **confirmed by the UltraNet platform authority on 2026-12-02: exactly `https://dashboard.ultranetwork.cc`** |
 | `systemd-creds setup` | enabling encryption at rest is a host-level change outside this step | **not needed by this step** — the host key was observed present on 2026-12-02 (`root:root 0400`, 4112 bytes, §6.1); `setup` is still not run |
 | The transient `check-config` unit | a technique not yet exercised on this host; it is the chosen way to prove the address/key match and the CORS parse before a start | **confirmed by the UltraNet platform authority on 2026-12-02 (option A) — still to be executed and validated** |
-| Offline copy of the payout signer | it is the key to the wallet's balance; where an encrypted offline copy lives, and whether one is made, is the platform authority's decision | **not in scope** |
+| Offline copy of the payout signer | it is the key to the wallet's balance; where an encrypted offline copy lives, and whether one is made, is the platform authority's decision | **YES — encrypted offline copy on an encrypted offline USB, access restricted to Vladan Jotov** (confirmed 2026-12-02). Not made by this step (§6) |
 | `/etc/ultranet-games` existence | a host fact, read in preflight, never assumed | **unknown** |
-| Operator, window start/end, change reference | the window itself; the platform authority's decision of 2026-12-02 is that these stay open | **NOT PROVIDED — no value is to be invented** |
+| Operator, window start/end, change reference | the window itself; confirmed by the UltraNet platform authority on 2026-12-02 | **Vladan Jotov · `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` · `[2026-12-02T19:00Z, 2026-12-02T20:00Z)`** — not before 19:01Z (host-clock precaution) |
 
-An unfilled field here is not approval, and none of §3–§6 runs until every one of them is filled.
+The window is approved; §3–§6 run only inside it. `GAMES_PAYOUT_ADDRESS` is still filled from `keygen` output in the
+window, never invented, and an approved window is not a signed-off execution record.
