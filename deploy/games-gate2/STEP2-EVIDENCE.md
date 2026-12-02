@@ -113,7 +113,7 @@ Expected owner, group and mode for all four: `root:ultranet-games`, `0640`.
 
 | Check | Expected | Actual | Result |
 |---|---|---|---|
-| `GAMES_CORS_ORIGINS` equals the owner-approved value | exactly `https://dashboard.ultranetwork.cc`; one origin, no trailing slash, no wildcard | `NOT RUN` | `NOT RUN` |
+| `GAMES_CORS_ORIGINS` equals the value confirmed by the UltraNet platform authority | exactly `https://dashboard.ultranetwork.cc`; one origin, no trailing slash, no wildcard | `NOT RUN` | `NOT RUN` |
 | `GAMES_PAYOUT_ADDRESS` supplied | non-empty, taken from `keygen` output, never invented | `NOT RUN` | `NOT RUN` |
 | `GAMES_PAYOUT_ADDRESS` shape | 64 lowercase hex characters | `NOT RUN` | `NOT RUN` |
 | `GAMES_PAYOUT_ADDRESS` matches the payout key | proven by `check-config` — §5 if option A ran, otherwise `NOT VERIFIED` | `NOT RUN` | `NOT VERIFIED` |
@@ -128,8 +128,9 @@ Expected owner, group and mode for all four: `root:ultranet-games`, `0640`.
 
 ## 5. Option A — transient `check-config`
 
-Selected by the owner on 2026-12-02: a `systemd-run` transient unit carrying the same four
-`LoadCredentialEncrypted=` properties and the same `EnvironmentFile=`, running only `check-config`.
+Confirmed on 2026-12-02 by the UltraNet platform authority: a `systemd-run` transient unit carrying the same four
+`LoadCredentialEncrypted=` properties and the same `EnvironmentFile=`, running only `check-config`. The decision is
+recorded; the named platform approver remains `NOT PROVIDED` in §1, so this line is not a signature.
 
 **Until it has actually run, every row in this section is `NOT RUN`.**
 

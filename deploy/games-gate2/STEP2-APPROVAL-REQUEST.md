@@ -2,10 +2,29 @@
 
 **DRAFT. Nothing here has been executed. An unfilled field is not an approval.**
 
-Step 1 was executed on 2026-12-02 under `ULTRANET-GAMES-GATE2-2026-12-02` and is recorded in
-`WINDOW-EVIDENCE.md`: the unit is installed, `systemd-analyze verify` is silent, `daemon-reload` succeeded, and
-the manager holds it as `LoadState=loaded`, `UnitFileState=disabled`, `ActiveState=inactive`. The service has
-never started.
+**What Gate 2 deploys.** The `ultranet-games` **platform service**: one process, one database, one catalog and
+results API serving **every** game. It is not a game. Deploying it does not deploy, activate, launch or enable any
+individual game, and it does not settle which games appear, their tournaments or their payout settings — those are
+game-level decisions taken elsewhere by that game's owner, and none of them is made by this request.
+
+**Whose approval this needs.** The **UltraNet platform / production infrastructure authority** — whoever holds
+`ubuntu-4gb-nbg1-2` and authorises changes to it. That authority is **not identified by name in this document**
+(§8, §10: `NOT PROVIDED`), and nothing below may be read as asserting that it has been. In particular:
+
+* an approval by a **game owner** is **not** an approval for this window. A game owner's authority is over that
+  game's catalog, tournament and payout configuration — not over the host, the service account, the credentials,
+  the unit or the proxy;
+* an approval given for one step's scope does not extend to the next. Step 1 ran under
+  `ULTRANET-GAMES-GATE2-2026-12-02` and is recorded in `WINDOW-EVIDENCE.md` — unit installed, manager holds it
+  `loaded` / `disabled` / `inactive`, service never started. **That reference is not carried forward here.** §1
+  requires its own, because a set of files signed off once has not been signed off for a different set of
+  irreversible operations.
+
+**Why the bare word "owner" is avoided below.** In this product "owner" already means something specific and
+unrelated: the **owner-scoped game catalog**, gated per session (`deploy/games-gate2/README.md`, the Option C note;
+`deploy/games-gate2/VALIDATE.md` §7 and §10). Used bare in an approval document, it makes a **game owner** look
+like the authority for a production host. So where this means the authority it says **platform authority**; where it
+means the catalog role it says **game owner**.
 
 This request covers the next step only: **the four credentials and `/etc/ultranet-games/games.env`**. It does not
 start, enable or restart anything.
@@ -14,12 +33,15 @@ start, enable or restart anything.
 
 | Field | Value |
 |---|---|
+| Service | `ultranet-games` — the shared UltraNet Games **platform service**, one instance serving every game |
+| Approving authority | **UltraNet platform / production infrastructure** — name `<NOT PROVIDED — required>`. A game owner is not this authority |
 | Change / ticket reference | `<NOT PROVIDED — required>` |
 | Named production operator | `<NOT PROVIDED — required>` |
 | Proposed window (UTC) | `<NOT PROVIDED — required>` — 30 minutes is enough for the work; record actual start and end |
 | Host | `ubuntu-4gb-nbg1-2` |
 | Procedure | `deploy/games-gate2/STEP2-CREDENTIALS.md` |
 | Scope class | **files-only.** No service start, no socket, no database, no proxy change |
+| Not in scope | deploying, activating, launching or enabling any individual game; any game's catalog entry, tournament schedule or payout settings |
 
 ## 2. Exactly what will be created
 
@@ -45,8 +67,10 @@ leaves the host.
 1. **Preflight, read-only** — the ten checks of `STEP2-CREDENTIALS.md` §7. Any failure stops the run with its own
    exit code and nothing is created.
 2. `install -d -m 0700 /root/games-staging`.
-3. `ultranet-faucet keygen --output games-payout-signer.json` — built from the same revision as the installed
-   binary; it prints the **address**, which is the only value that leaves this step into a config file.
+3. `keygen --output games-payout-signer.json`, run with a faucet binary whose provenance is verified first (§8.1).
+   If the binary already installed at `/opt/ultranet-faucet/ultranet-faucet` hashes to our own build at the approved
+   revision, it is used as it stands; otherwise our build is staged at a disposable path, verified on the host and
+   removed in §5. `keygen` prints the **address**, which is the only value from this step that reaches a config file.
 4. Generate `games-abuse.key`, `games-probe-master.key`, `games-records-peer.key` — 48 random bytes each, straight
    to a file.
 5. Create the two directories if absent; record whether it did.
@@ -55,7 +79,8 @@ leaves the host.
 7. Install `games.env` from `deploy/games-gate2/games.env.proposed`, then set `GAMES_PAYOUT_ADDRESS` to the address
    from 3 and confirm `GAMES_CORS_ORIGINS` and `GAMES_CHESS_CHAIN_ID`.
 8. Verify — §4 below.
-9. `shred --remove` the four plaintexts and remove `/root/games-staging`.
+9. `shred --remove` the four plaintexts, remove `/root/games-staging`, and remove any staged `ultranet-faucet`
+   binary that §8.1's staged-build branch required.
 10. Record the evidence and stop.
 
 ## 4. Verification that must be recorded
@@ -68,11 +93,13 @@ leaves the host.
 | Ciphertext hashes | `sha256sum` of `games.env` and each `.cred`, recorded (these are safe to print; the plaintexts are not) |
 | Nothing left behind | `/root/games-staging` absent or empty |
 | State untouched | `systemctl is-active` = `inactive`; `UnitFileState` = `disabled`; no new socket on 8095 |
+| What option A proves, and what it cannot | record the two separately: systemd establishes that all four sources exist and decrypt; `check-config` adds the address↔key match, the abuse key's minimum length and the CORS parse — but it **never reads `games-probe-master.key`**, and reads the peer secret only when `GAMES_RECORDS_URL` is set, which it is not |
 
 The **address ↔ key** match and the **`GAMES_CORS_ORIGINS` parse** cannot be proven without the manager
-materialising credentials. **The owner selected option A on 2026-12-02.**
+materialising credentials. **Option A was confirmed on 2026-12-02** by the UltraNet platform authority; §8.2 records
+what that row establishes and what it deliberately does not — a name.
 
-* **A — transient unit (SELECTED).** A `systemd-run` unit carrying the same four `LoadCredentialEncrypted=`
+* **A — transient unit (CONFIRMED 2026-12-02).** A `systemd-run` unit carrying the same four `LoadCredentialEncrypted=`
   properties and the same `EnvironmentFile=`, running only `/opt/ultranet-games/ultranet-games check-config`. It
   starts no service, binds no socket, enables nothing and leaves no unit behind. **It has not been executed or
   validated yet**: this request records it as the chosen method, not as a proven one, and the window must run it
@@ -82,24 +109,39 @@ materialising credentials. **The owner selected option A on 2026-12-02.**
   a socket exists. Step 2 then ends structurally verified only, and the evidence says so. Switching to B inside
   the window is a decision the operator writes down, not one taken silently.
 
+### 4.1 Already observed, read-only — recorded once, not re-run as a substitute for the window
+
+| Fact | Value | When and where |
+|---|---|---|
+| Host credential key | `/var/lib/systemd/credential.secret` — exists, regular file, `root:root`, mode `0400`, 4112 bytes | observed 2026-12-02 on `ubuntu-4gb-nbg1-2` |
+
+Verified with existence, type and readability tests plus one metadata listing. **No contents were read, copied,
+hashed or changed**, and no `systemd-creds` command was run. This settles preflight check 8's *existence*
+precondition and nothing else: the window still re-reads the file, because a window that trusts an earlier
+observation is not a check. Detail in `STEP2-CREDENTIALS.md` §6.1 and `STEP2-EVIDENCE.md` §2.
+
 ## 5. Rollback
 
-Triggered by any failed check after a file is created. Removes **only** the seven paths in §2 (the two directories
-only if this step created them and they are empty), shreds any staging plaintext that still exists, and leaves the
-host exactly at the end of Step 1: unit installed, `loaded` / `disabled` / `inactive`, no credentials, no
-environment file.
+Triggered by any failed check after a file is created. Removes **only** what this execution created: the seven
+paths under `/etc` in §2 (the two directories only if this step created them and they are empty), the staging
+directory `/root/games-staging` with any plaintext still in it, and — if §8.1's staged-build branch was used — the
+staged `ultranet-faucet` binary. It leaves the host exactly at the end of Step 1: unit installed, `loaded` / `disabled` /
+`inactive`, no credentials, no environment file, no staged binary.
 
-**Never removed by this rollback:** the unit or its reload state, `/opt/ultranet-games`, the binary,
-`/var/lib/ultranet-games`, the Caddyfile backups, any Caddy or Cloudflare change. No `daemon-reload` is run — no
-unit file changes in this step.
+**Never removed by this rollback:** the unit or its reload state, `/opt/ultranet-games`, the games binary,
+`/opt/ultranet-faucet/ultranet-faucet`, `/var/lib/ultranet-faucet`, `/var/lib/ultranet-games`, the Caddyfile backups,
+any Caddy or Cloudflare change. No `daemon-reload` is run — no unit file changes in this step.
 
 ## 6. Excluded, explicitly
 
 * Starting, restarting, stopping, enabling or disabling `ultranet-games` — that is Step 3.
 * Any request to `http://127.0.0.1:8095` — there is nothing listening until Step 3.
 * `/etc/caddy/Caddyfile`, `caddy validate`, `caddy adapt`, `systemctl reload caddy`, Cloudflare — Step 4 and later.
-* `systemd-creds setup` — if the host credential key is missing, the run stops and asks; turning on encryption at
-  rest is its own change.
+* `systemd-creds setup` — not run in any case. The host key already exists (§4.1), and enabling encryption at rest
+  is its own change; if it were absent, the run would stop rather than run `setup`.
+* `systemctl daemon-reload` — Step 2 changes no unit file, so there is nothing to reload.
+* Installing `ultranet-faucet` under `/opt/…` or into any systemd path — a staged binary, if one is needed at all,
+  is disposable and removed before the window closes (§8.1).
 * Any wallet, ledger, AppChain, payment, reward or payout operation. The wallet is generated **unfunded**
   (`PAYOUT WALLET STATUS: DISABLED`, `WINDOW-REQUEST.md` §9.3 C) and nothing is sent to it.
 * Any `GAMES_OPERATOR_TOKEN` or `ULTRANET_ADMIN_TOKEN` in `games.env`.
@@ -115,34 +157,125 @@ unit file changes in this step.
 | `deploy/games-gate2/games.env.proposed` | `d2fdb7844b6ac6ae422e7724b6ff47eadfacf9bec88c2fc1e999bcb8062524b6` | the reviewed template; the installed file differs only in `GAMES_PAYOUT_ADDRESS` and the confirmation of `GAMES_CORS_ORIGINS` |
 | The four `.cred` files | **not knowable in advance** | generated in the window; their ciphertext hashes are recorded after creation |
 | `GAMES_PAYOUT_ADDRESS` | **not knowable in advance** | produced by `keygen` in the window; it must never be invented or copied |
+| `ultranet-faucet`, built at the approved revision | **`NOT PROVIDED`** until built | `FAUCET_SHA256` is recorded from the build; the host's installed binary is **measured** in the window and never assumed (§8.1) |
+| Host credential key | **observed 2026-12-02** — `root:root 0400`, 4112 bytes | metadata only; not a hash of a secret (§4.1) |
 
-## 8. Decisions this request needs from the owner
+## 8. Approvals required before this window
 
-1. Change reference, operator name, and window start/end (UTC) — **owner decision 2026-12-02: these remain
-   pending.** They stay empty above and no value is to be invented or inferred.
-2. ~~**`GAMES_CORS_ORIGINS`**~~ — **CONFIRMED 2026-12-02:** exactly `https://dashboard.ultranetwork.cc` as the
-   single allowed origin, with no trailing slash and no wildcard. The apex still answers `200` rather than
-   redirecting (`VALIDATE.md` §6.2), so a visitor on it will see "Catalog unavailable" until the redirect lands;
-   adding the apex to this list would reopen the decision, and is not authorised.
-3. ~~**Verification option A or B**~~ — **SELECTED 2026-12-02: option A**, the transient `systemd-run`
-   `check-config`, without starting the production service. **It still requires execution and validation** in the
-   window; option B remains the recorded fallback.
-4. **The payout wallet stays unfunded** — confirm; no balance is required to start and none is authorised.
-5. **Whether an offline encrypted copy of the payout signer is made**, and where it lives. It is the key to the
-   wallet's balance, and it is not created by this step.
-6. **`/etc/ultranet-games` may not exist** — a host fact, read in preflight, never assumed. There is no approval
-   needed to create it, only to record that this step did.
+**Four fields. Each is empty, and an empty field is not an approval.** Nothing below is filled in on anyone's
+behalf, and no value may be inferred from a neighbouring document. The authority whose approval counts is defined
+at the top of this file — the UltraNet platform / production infrastructure authority. A **game owner** is a
+different role, does not hold this host, and **its approval is not an approval for this window**.
 
-## 9. Sign-off
+| # | Field | State | What it has to contain |
+|---|---|---|---|
+| 1 | Change reference | **`NOT PROVIDED`** | the ticket or change id this window runs under. Step 1's reference does not carry over |
+| 2 | Named production operator | **`NOT PROVIDED`** | the person who will run it |
+| 3 | Named platform approver | **`NOT PROVIDED`** | the person who authorises it, in the platform / production capacity above — not the operator, and not a game owner |
+| 4 | Approved execution window | **`NOT PROVIDED`** | an explicit `[UTC start, UTC end)`. The host clock ran ≈23 s behind the workstation in Step 1, so start at least a minute after the boundary and finish before the end |
+
+Two things are deliberately **not** on this list. The confirmed decisions are in §8.2 and are not asked again. The
+`ultranet-faucet` branch is not a field either: §8.1's procedure is fixed, and the hash measured on the host inside
+the window decides which branch runs — choosing one now would be choosing without the measurement.
+
+### 8.1 The `ultranet-faucet` binary — established facts, and the fixed procedure
+
+`keygen` is the only thing this step needs from that binary, and it needs nothing else from it: it takes
+`--output <path>`, generates a Dilithium keypair, refuses a file named `sovereign_keys.json`, and refuses to
+overwrite an existing path (`keygen()` in `src/bin/ultranet-faucet.rs`). **It reads no environment, no `games.env`
+and no credential** — so it can be run by a binary that has never been configured.
+
+| Question | Answer | Where it comes from |
+|---|---|---|
+| Authoritative source | `src/bin/ultranet-faucet.rs` in this repository — same crate as the installed games binary | the file, and `Cargo.toml` |
+| Build procedure | `cargo build --release --locked --bin ultranet-faucet` | `deploy/README.md`, `deploy/games-gate2/INSTALL.md` §5.1, `deploy/faucet-staging-install-preflight.md` |
+| Toolchain | pinned **1.97.0**, `--locked` against `Cargo.lock` | `rust-toolchain.toml`; `cargo --version` measured 1.97.0 |
+| Installed path on the host | `/opt/ultranet-faucet/ultranet-faucet`, `root:root 0755` | `deploy/README.md`, `docs/FAUCET_OPERATIONS.md` |
+| The documented way to run `keygen` on the host | `/opt/ultranet-faucet/ultranet-faucet keygen --output …` | `docs/FAUCET_OPERATIONS.md` |
+| Can it be built here and transferred? | **Yes** — the pattern is already written down: verify the revision, build `--locked`, record the checksum, copy to a **disposable** path, compare the checksum on the host, and never install it under `/opt/…` for that purpose | `deploy/faucet-only-smoke-test.md`, "From the approved clean checkout", and its closing sentence on the disposable copy |
+| How can its revision be verified? | **Only by hash.** The binary embeds no revision and has no `--version`: `main()` accepts `serve`, `check-config`, `preview` and `keygen`, nothing else, and there is no `build.rs` | `src/bin/ultranet-faucet.rs`; absence of `build.rs` at the repository root |
+| Evidence required before it may be used | the full commit, a clean tree, the pinned toolchain, `sha256sum` of the build (64 hex), and **on the host**: a matching hash of either the installed binary or the staged copy, read back before execution | the two rows above |
+
+**Procedure — measure first; the measurement, not a preference, decides which of the two branches runs:**
+
+1. **Build the reference artifact** on the build host at the revision that produced the installed games binary:
+   `test "$(git rev-parse HEAD)" = "<approved revision>"`, `test -z "$(git status --porcelain --untracked-files=all)"`,
+   `cargo build --release --locked --bin ultranet-faucet`, then `sha256sum target/release/ultranet-faucet` →
+   `FAUCET_SHA256`. Record the commit and the hash together.
+2. **Measure the host's installed binary, read-only**: `sha256sum /opt/ultranet-faucet/ultranet-faucet`.
+   * **Equal to `FAUCET_SHA256`** → **the preferred branch.** It is the same binary from the same revision. Run
+     `keygen` with it. No new file reaches the host, so this branch has the smallest blast radius.
+   * **Not equal** → do **not** use it. Use only a verified reference build of our own, staged at a **disposable**
+     path, its hash checked **on the host** before execution, `keygen` run from there, and the copy deleted in the
+     cleanup of §5. It is never installed under `/opt`, never placed in a systemd path, and never left behind.
+3. Either way, `GAMES_PAYOUT_ADDRESS` is exactly what `keygen` printed, and the key never leaves the host.
+
+**No branch is chosen in advance.** Both are authorised as part of this procedure and neither is selected ahead of
+time; which one runs is an *outcome* of the hash comparison, read on the host, inside an authorised window. Nothing
+here is executed now: no `keygen`, no `ultranet-faucet`, no build, and no host contact.
+
+**Why not generate it somewhere else.** That would put the payout key on a second machine. The runbook's rule is
+that no plaintext leaves the host, and this is the one key that signs money.
+
+**Gaps that remain open, stated rather than assumed:**
+
+| Gap | Consequence |
+|---|---|
+| The host's current faucet binary has **never been measured by this session** — no host contact is authorised outside the window. A hash was recorded once: `docs/runbooks/chain-reset-2026-11-15-attestation.md` row 17, `befd96478716f96fb8b601f0453388cfe4cc8e8b0e7ad9c2dc1e100d91dcf8ea` | That value is **historical**. Step 2 re-measures it; comparing against a document instead of the host would be comparing against the past |
+| `ultranet-faucet` has **not** been shown to build reproducibly. Reproducibility was demonstrated only for `ultranet-games` (isolated-target rebuild, byte-identical) | A rebuild may legitimately differ from the installed binary, in which case the staged-build branch applies and the disposable copy is used |
+| Whether the installed faucet binary is at the approved revision | Unknown until measured. The faucet has its own deployment history, so "it is installed, therefore it is current" is exactly the assumption to avoid |
+
+**If none of this can be satisfied in the window**, the decision is `NOT RESOLVED`: do not substitute an arbitrary
+binary, do not generate the key on another machine, and stop — the missing information is the measured hash of the
+host's binary and a reproducible build of our own.
+
+### 8.2 Confirmed decisions — preserved, and not asked again
+
+Recorded as decisions taken on 2026-12-02 by the UltraNet platform authority for this change. They are **not**
+questions for the approver to answer again, and they are **not** a signature: the named platform approver is still
+`NOT PROVIDED` (§8). What these rows establish is the decision, not who made it.
+
+| Decision | State |
+|---|---|
+| `GAMES_CORS_ORIGINS` | **CONFIRMED 2026-12-02** — exactly `https://dashboard.ultranetwork.cc`, no trailing slash, no wildcard. The apex is deliberately not added |
+| Verification method | **CONFIRMED 2026-12-02: option A**, the transient `systemd-run` `check-config`. Still to be executed and validated (§4); option B remains the recorded fallback |
+| Payout wallet and financial operations | **CONFIRMED: the wallet stays unfunded for the whole of Step 2**, and no payout, reward, transfer or other financial operation runs in it. The step generates a key and writes its **address** into `games.env`; it funds nothing, sends nothing, and both `GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false` |
+| `ultranet-faucet` branch | **Not a decision.** The procedure in §8.1 is authorised as written; which branch runs is decided by the hash measured on the host inside the window, never in advance |
+| Offline encrypted copy of the payout signer | **`NOT PROVIDED`** — whether one is made, and where it lives, is the platform authority's decision; §6 keeps it out of this step |
+| `/etc/ultranet-games` existence | **`NOT PROVIDED`** — a host fact read in preflight; creating it is in scope, and whether this step created it is recorded |
+| Scope exclusions of §6 | **unchanged**, and accepting them is part of approving this window |
+
+## 9. What this request does not establish
+
+* **It does not establish Gate 2 PASS.** The website gate asks whether `/api/games/*` reaches a running games
+  service. Step 2 installs files; it starts nothing, binds no socket and adds no proxy route, so the origin still
+  answers `404` afterwards and `docs/GAMES_LIVE_RELEASE_GATES.md` Gate 2 stays **PARTIAL**.
+* **It does not start the service.** The first `ExecStart` — the first time the binary runs as `ultranet-games`,
+  creates its database and proves its configuration through `ExecStartPre` — is **Step 3**, with its own approval.
+  This request does not authorise it, and completing Step 2 is not evidence for it.
+* **It does not prove the binary runs.** Nothing here executes `serve`.
+* **It does not change the unit, the binary, the proxy or Cloudflare** — and it triggers no `daemon-reload`, because
+  no unit file changes.
+* **It does not deploy, activate, launch or enable any individual game.** Gate 2 prepares the shared `ultranet-games`
+  service: one process, one database, one catalog and results API that serves every game. Which games appear,
+  whether a catalog entry is published, a tournament's schedule, a game's pricing and its payout settings are
+  game-level decisions belonging to that game's **owner**, taken elsewhere, and none of them is made, changed or
+  approved here — which is exactly why `GAMES_GRID_PAYS` and `GAMES_CHESS_PAYS` stay `false`.
+
+## 10. Sign-off
 
 | Item | Value |
 |---|---|
-| Approved by | `<NOT PROVIDED>` |
+| Approving authority | **UltraNet platform / production infrastructure** — not a game owner |
+| Approved by (named platform approver) | `<NOT PROVIDED>` |
+| Named production operator | `<NOT PROVIDED>` |
 | Change reference | `<NOT PROVIDED>` |
-| Window (UTC) | `<NOT PROVIDED>` |
-| Verification option (A transient unit / B defer to Step 3) | **A — selected 2026-12-02; still to be executed and validated in the window** |
+| Window (UTC start / end) | `<NOT PROVIDED>` |
+| Scope approved | the shared `ultranet-games` service; **no individual game is deployed, activated or enabled** |
+| Verification option (A transient unit / B defer to Step 3) | **A — confirmed 2026-12-02; still to be executed and validated in the window** |
 | `GAMES_CORS_ORIGINS` confirmed as one origin | **yes — exactly `https://dashboard.ultranetwork.cc`, confirmed 2026-12-02** |
-| Wallet remains unfunded | `<NOT PROVIDED>` |
+| Wallet unfunded; no payout, reward or transfer during Step 2 | **confirmed** |
+| `ultranet-faucet` branch | **determined by the hash measured in the window — not chosen in advance** |
 | Exclusions of §6 accepted | `<NOT PROVIDED>` |
 
 Until every row is written down, Step 2 does not run — not as a check, not "just to look", and not with a

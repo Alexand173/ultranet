@@ -62,8 +62,8 @@ owners and no way to tell which one used it.
    plaintext lives only there.
 5. **Shred before the step ends**, with `shred --remove`, and verify the file is gone. A plaintext that outlives
    the window is a plaintext outside the approval.
-6. **No plaintext leaves the host.** The offline copy of the payout signer (`INSTALL.md` §5.3) is the owner's
-   decision, not an automatic step — see §11.
+6. **No plaintext leaves the host.** The offline copy of the payout signer (`INSTALL.md` §5.3) is the UltraNet
+   platform authority's decision, not an automatic step — see §11.
 7. **The journal is not a secret channel.** `check-config` prints configuration values and the rules in force, and
    reports credentials as *loaded* or *present* — never a value (`src/bin/ultranet-games.rs` `check_config`), which
    is what makes its output safe to paste into evidence. What it reads is **narrower than "all four"**: the payout
@@ -79,7 +79,8 @@ sudo <the ultranet-faucet binary, per the decision below> keygen --output games-
 
 The generator must be `ultranet-faucet` **built from the same revision as the installed games binary**
 (`INSTALL.md` §5.1); a key is only as trustworthy as the binary that made it, and this one signs money. There are
-two ways to satisfy that, and **the owner chooses one before the window**:
+two ways to satisfy that, and the applicable path is determined by the host-side SHA-256 comparison during an
+approved execution window; no branch is selected in advance (`STEP2-APPROVAL-REQUEST.md` §8.1):
 
 * build it on the build host with `cargo build --release --locked --bin ultranet-faucet`, transfer **the binary**
   to this host, and record its sha256 — the binary is not a secret; the key it produces is;
@@ -120,7 +121,7 @@ sudoedit /etc/ultranet-games/games.env
 | Name | Value | Status |
 |---|---|---|
 | `GAMES_PAYOUT_ADDRESS` | the address printed by §3 | **required**, unknown until generated; empty now by design |
-| `GAMES_CORS_ORIGINS` | `https://dashboard.ultranetwork.cc` | **confirmed by the owner on 2026-12-02** — exactly this one origin, with no trailing slash and no wildcard. The apex still answers `200` (`VALIDATE.md` §6.2), so a visitor on it sees "Catalog unavailable" until the redirect lands; the decision is **not** to add the apex |
+| `GAMES_CORS_ORIGINS` | `https://dashboard.ultranetwork.cc` | **confirmed by the UltraNet platform authority on 2026-12-02** — exactly this one origin, with no trailing slash and no wildcard. The apex still answers `200` (`VALIDATE.md` §6.2), so a visitor on it sees "Catalog unavailable" until the redirect lands; the decision is **not** to add the apex |
 | `GAMES_CHESS_CHAIN_ID` | `3` | already set in the template; confirm it is not `2`, which is the Records Registry |
 
 Everything else stays exactly as the template has it, including the deliberate absences:
@@ -223,7 +224,8 @@ A STOP at any of these leaves the host exactly as it was: nothing has been creat
 `$CREDENTIALS_DIRECTORY`, which only the manager creates — so proving that the address matches the key, and that
 `GAMES_CORS_ORIGINS` parses, needs the manager to materialise the credentials **without** starting the service.
 
-**Option A was selected by the owner on 2026-12-02, and it is the chosen method:**
+**Option A was confirmed on 2026-12-02 by the UltraNet platform authority, and it is the chosen method.** The
+decision is recorded; the named platform approver remains `NOT PROVIDED`, so this is not a signature:
 
 * a **transient unit** carrying the same four `LoadCredentialEncrypted=` properties and the same
   `EnvironmentFile=`, running only `/opt/ultranet-games/ultranet-games check-config`;
@@ -283,14 +285,14 @@ the service reads them correctly is the journal of Step 3, not this step's outpu
 
 ## 11. Values and decisions that are not mine to make
 
-| Item | Why it needs the owner | Current state |
+| Item | Why it needs the UltraNet platform authority | Current state |
 |---|---|---|
 | `GAMES_PAYOUT_ADDRESS` | generated in the window by §3; it cannot be known in advance and must not be invented. The decision is that the wallet stays **unfunded** | **empty**, to be filled from `keygen` output |
-| `GAMES_CORS_ORIGINS` | one canonical origin, and the apex still serves the app rather than redirecting it | **confirmed 2026-12-02: exactly `https://dashboard.ultranetwork.cc`** |
+| `GAMES_CORS_ORIGINS` | one canonical origin, and the apex still serves the app rather than redirecting it | **confirmed by the UltraNet platform authority on 2026-12-02: exactly `https://dashboard.ultranetwork.cc`** |
 | `systemd-creds setup` | enabling encryption at rest is a host-level change outside this step | **not needed by this step** — the host key was observed present on 2026-12-02 (`root:root 0400`, 4112 bytes, §6.1); `setup` is still not run |
-| The transient `check-config` unit | a technique not yet exercised on this host; it is the chosen way to prove the address/key match and the CORS parse before a start | **selected 2026-12-02 (option A) — still to be executed and validated** |
-| Offline copy of the payout signer | it is the key to the wallet's balance; where an encrypted offline copy lives, and whether one is made, is the owner's | **not in scope** |
+| The transient `check-config` unit | a technique not yet exercised on this host; it is the chosen way to prove the address/key match and the CORS parse before a start | **confirmed by the UltraNet platform authority on 2026-12-02 (option A) — still to be executed and validated** |
+| Offline copy of the payout signer | it is the key to the wallet's balance; where an encrypted offline copy lives, and whether one is made, is the platform authority's decision | **not in scope** |
 | `/etc/ultranet-games` existence | a host fact, read in preflight, never assumed | **unknown** |
-| Operator, window start/end, change reference | the window itself; the owner's decision of 2026-12-02 is that these stay open | **NOT PROVIDED — no value is to be invented** |
+| Operator, window start/end, change reference | the window itself; the platform authority's decision of 2026-12-02 is that these stay open | **NOT PROVIDED — no value is to be invented** |
 
 An unfilled field here is not approval, and none of §3–§6 runs until every one of them is filled.
