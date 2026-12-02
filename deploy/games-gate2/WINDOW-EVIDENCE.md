@@ -326,12 +326,20 @@ rather than presented as a captured time.
    access (the field was never used: no home directory existed, and the unit sets `WorkingDirectory=`), and it
    moved the host *towards* `INSTALL.md` §2 rather than away from it — but it is an unapproved write and belongs
    in the change record as one.
-2. **The state directory still does not match the documentation.** `/var/lib/ultranet-games` is `root:root 0755`
-   and dated **2026-11-21**, while `INSTALL.md` §3 requires `ultranet-games:ultranet-games 0700`. The games
-   database will live in that directory. Nothing in this corrective action touched it, and it is a **pre-start
-   blocker**: a world-readable database of player addresses and balances is not what the package describes, and
-   fixing it is a separate approved write (`chown ultranet-games:ultranet-games` + `chmod 0700`, or the
-   `install -d` line from `INSTALL.md` §3, which does both).
+2. **The state directory still does not match the documentation — and it has not been corrected.** Observed
+   state (read-only, `2026-12-02T14:37:05Z`): `/var/lib/ultranet-games` **exists**, owner/group **`root:root`**,
+   mode **`0755`**, mtime `2026-11-21 19:20:30Z`. `INSTALL.md` §3 requires
+   **`ultranet-games:ultranet-games`, mode `0700`**. The games database will live in that directory.
+
+   **Status: unresolved. No `chown` and no `chmod` has been run against it**, by this session or (as far as the
+   record shows) by anyone else; the mode predates the account entirely. It is a **pre-start blocker**: a
+   world-readable database of player addresses and balances is not what the package describes.
+
+   **A recursive `chown` is not authorized, and is not what is needed.** The fix is that one directory —
+   `sudo install -d -o ultranet-games -g ultranet-games -m 0700 /var/lib/ultranet-games` (which sets owner, group
+   and mode in one step), or `chown ultranet-games:ultranet-games` plus `chmod 0700` on the same path. **No
+   `-R`**: at this moment the directory is empty, so recursion would prove nothing and would become dangerous the
+   moment the database exists. This needs its own owner approval and is not part of any approval granted so far.
 
 ## Final gate decision
 
@@ -341,7 +349,7 @@ rather than presented as a captured time.
 
 | Field | Value |
 |---|---|
-| Outstanding blockers (as of the installation window, 2026-12-02) | **`/var/lib/ultranet-games` is `root:root 0755`, not the `ultranet-games:ultranet-games 0700` of `INSTALL.md` §3** — the database will live there, so this is a pre-start blocker; **no systemd unit installed**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account (home field corrected afterwards, outside the authorized scope), and the verified rollback backups. Nothing has been started, so nothing has been validated |
+| Outstanding blockers (as of the installation window, 2026-12-02) | **`/var/lib/ultranet-games` is `root:root 0755`, not the `ultranet-games:ultranet-games 0700` of `INSTALL.md` §3** — **not corrected, recursive chown not authorized**, and a pre-start blocker because the database will live there; **no systemd unit installed**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account (home field corrected afterwards, outside the authorized scope), and the verified rollback backups. Nothing has been started, so nothing has been validated |
 | Rollback performed | `YES / NO` |
 | Production configuration changed | `YES / NO` |
 | Final approval for public activation | `PENDING / APPROVED / NOT APPROVED` |
