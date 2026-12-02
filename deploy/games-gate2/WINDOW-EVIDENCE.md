@@ -341,6 +341,107 @@ rather than presented as a captured time.
    `-R`**: at this moment the directory is empty, so recursion would prove nothing and would become dangerous the
    moment the database exists. This needs its own owner approval and is not part of any approval granted so far.
 
+## Step 1 — the systemd unit installed, 2026-12-02, window [16:30Z, 17:30Z)
+
+**`STEP1_RESULT=PASS`, installer exit 0.** This section records one step and nothing beyond it: the unit file was
+installed, verified and loaded by the manager. The service was **not** enabled, **not** started and **not**
+restarted; no credential was installed, no `games.env` created, no Caddy or Cloudflare change made, no wallet,
+ledger, AppChain, payment, reward or payout operation performed.
+
+| Field | Value | How |
+|---|---|---|
+| Change | `ULTRANET-GAMES-GATE2-2026-12-02` — **Step 1 only** | the approval for this step |
+| Window | `[2026-12-02T16:30:00Z, 2026-12-02T17:30:00Z)` — half-open | the installer's own constants, checked locally and again on the host |
+| Installer | `step1-install-unit.sh`, SHA-256 `c07205d48f71c9f3898b91be1178782ddb41e6cca1269bc481bddc43beb5ac92` | hashed locally before launch; the invoking shell refused to run on any other value |
+| Unit source | `deploy/ultranet-games.service`, SHA-256 `4bd477496fc68be5dcc1de5c981616dd0e0d8f406f6032118d98d9702b0b779a` | local source, transferred copy and installed file all hashed to this value |
+| Start / end, workstation clock | `2026-12-02T16:32:11Z` / `2026-12-02T16:32:14Z` | `date -u` in the invoking shell |
+| Start / end, host clock | `2026-12-02T16:31:47Z` / `2026-12-02T16:31:50Z` | `date -u` inside the remote blocks — see the clock note below |
+
+### The installed file
+
+| Field | Value |
+|---|---|
+| Path | `/etc/systemd/system/ultranet-games.service` |
+| Size | 4 894 bytes |
+| Owner / group | `root:root` — not owned by the service user, as `INSTALL.md` §3 requires |
+| Mode | `0644` |
+| `dev:inode` | `2049:129875` — recorded **before** publication and re-read after it |
+| SHA-256 | `4bd477496fc68be5dcc1de5c981616dd0e0d8f406f6032118d98d9702b0b779a` |
+
+Publication was `ln` into the destination, so the name either did not exist or the run refused: the pre-flight and
+Gate 6 both observed the destination free, and the link itself was atomic. The bytes were prepared beside the
+destination at mode `0600`, hashed against the approved value, then set to `root:root 0644` before the link; the
+recorded identity is what the rollback path would have used to prove ownership had it been needed.
+
+### Gates that ran, and what each answered
+
+| Gate | Result |
+|---|---|
+| 1 — window, local | `window_open at 2026-12-02T16:32:11Z` |
+| 2 — remote window and hostname | `remote_window_ok`, `remote_hostname_ok`, `ubuntu-4gb-nbg1-2` |
+| 2 — staging path free | `remote_staging_free` |
+| 3 — systemd version | `systemd 255 (255.4-1ubuntu8.18)` |
+| 4 — installed binary | `3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1` — matched the approved artifact |
+| 5 — state directory | `ultranet-games:ultranet-games 700` — matched, and was **read only** |
+| 6 — destination free | `destination_free` |
+| 7 — staged hash | `4bd4774…` — matched |
+| 8 — prepared and published | `temp_final_meta=root:root 644`, `publish_ok identity=2049:129875` |
+| 9 — installed bytes | `installed_identity=2049:129875`, `installed_hash=4bd4774…`, `installed_file_ok` |
+| 10 — static verification | **`verify: silent`** — `systemd-analyze verify` printed nothing |
+| 11 — manager reload | **`daemon_reload_ok`** |
+| 12 — manager state | `LoadState=loaded`, `UnitFileState=disabled`, `is-active=inactive`, `manager_state_ok` |
+| 14 — staging cleanup | `staging_cleanup_ok`, `staging_state=removed` — no `TEMP_REMAINS` line was printed |
+
+Final manager state, as read by the run: **`LoadState=loaded`**, **`UnitFileState=disabled`**, **`ActiveState=inactive`**.
+
+### Attempt 1 — refused at the remote pre-flight, before any transfer
+
+The installer was launched at `2026-12-02T16:30:00Z` by the workstation clock. The host answered:
+
+```
+UTC 2026-12-02T16:29:37Z  HOST ubuntu-4gb-nbg1-2
+STOP: the host clock is outside [2026-12-02T16:30:00Z, 2026-12-02T17:30:00Z); refusing the staging file
+STOP: remote pre-flight failed (exit 40); nothing was transferred or written
+RESULT=FAILED_BEFORE_TRANSFER — the destination unit was not touched
+```
+
+**Nothing was transferred and nothing was written**, so there was no rollback to perform and the staging path was
+never occupied. The refusal is the gate working: the window is decided by the host clock, and the host clock had
+not yet reached the start instant.
+
+### Attempt 2 — inside the window, and it completed
+
+The identical command was re-run once at `2026-12-02T16:32:11Z` local (`16:31:47Z` host), with the installer hash
+re-verified first. It passed every gate above and exited 0. There were no further attempts.
+
+### Operational note — the host clock runs about 23 seconds behind this workstation
+
+Measured, not assumed, at the same instant: the workstation sent its pre-flight at `16:30:00Z` and the host
+reported `16:29:37Z`; the second attempt was sent at `16:32:11Z` and the host reported `16:31:47Z`. The offset is
+consistent at **≈ 23 s** across both observations.
+
+Consequences for any future window:
+
+* A launch at the *local* start instant is **always** marginally before the host's start instant, and will be
+  refused with exit 40 exactly as attempt 1 was — even when the authorisation is correct.
+* Start at least a minute after the nominal boundary, or fix time synchronisation on the host first.
+* The same skew applies at the tail: the installer's own checks stop writing at the **host's** `17:30:00Z`, which
+  is about 23 s after the workstation reaches it. Do not plan an operation to finish within a minute of the end.
+
+### Gate 5 and the state directory
+
+Gate 5 read `/var/lib/ultranet-games` as **`ultranet-games:ultranet-games 700`** and did not modify it — the run has
+no write to that path at all. This resolves, without rewriting it, item 2 of "Post-installation corrective action"
+above: the directory that was observed there as `root:root 0755` now matches `INSTALL.md` §3. The change was made
+outside this session and outside this step; this run only observed the result.
+
+### What this step does not claim
+
+It does not claim the binary runs, that the unit starts, or that any request reaches the service. Those are later
+steps with their own approvals. It claims exactly this: the approved unit file is installed at the documented path
+with the documented owner, group and mode, it verifies silently, the manager has reloaded it, and the manager
+currently holds it as `loaded` / `disabled` / `inactive`.
+
 ## Final gate decision
 
 - [ ] **PASS** — all required production checks passed.
@@ -349,7 +450,7 @@ rather than presented as a captured time.
 
 | Field | Value |
 |---|---|
-| Outstanding blockers (as of the installation window, 2026-12-02) | **`/var/lib/ultranet-games` is `root:root 0755`, not the `ultranet-games:ultranet-games 0700` of `INSTALL.md` §3** — **not corrected, recursive chown not authorized**, and a pre-start blocker because the database will live there; **no systemd unit installed**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account (home field corrected afterwards, outside the authorized scope), and the verified rollback backups. Nothing has been started, so nothing has been validated |
+| Outstanding blockers (as of the installation window, 2026-12-02) | `/var/lib/ultranet-games` now reads **`ultranet-games:ultranet-games 0700`** (Gate 5, read-only, `2026-12-02T16:31:49Z`); the `root:root 0755` recorded above was corrected **outside this session**, and this run did not modify that path; **the systemd unit is installed, verified and loaded — `LoadState=loaded`, `UnitFileState=disabled`, `ActiveState=inactive` — but the service has never been started**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account (home field corrected afterwards, outside the authorized scope), and the verified rollback backups. Nothing has been started, so nothing has been validated |
 | Rollback performed | `YES / NO` |
 | Production configuration changed | `YES / NO` |
 | Final approval for public activation | `PENDING / APPROVED / NOT APPROVED` |
