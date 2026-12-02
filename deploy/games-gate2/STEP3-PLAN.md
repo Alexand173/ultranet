@@ -7,6 +7,9 @@ Step 2 proved the files are correct; it could not prove the binary runs. This st
 first socket, and the first write to the state directory — which is why it needs its own approval rather than
 riding on Step 2's.
 
+The operator's running order, with the tick-boxes and the stop gates in the sequence they are used, is
+`STEP3-CHECKLIST.md`. This file is the scope and the rationale; that one is what gets filled in at the console.
+
 ## 0. Approval fields — all empty until supplied
 
 | Field | Value |
