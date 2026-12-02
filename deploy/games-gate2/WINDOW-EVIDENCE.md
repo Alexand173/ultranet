@@ -281,11 +281,57 @@ dir=/root/gate2-backup owner=root:root mode=700
 `INSTALL.md` §2 documents `--home-dir /var/lib/ultranet-games`. No home directory was created either way, and the
 unit uses `WorkingDirectory=/opt/ultranet-games`, `StateDirectory=` and `ProtectHome=true`, so this is a cosmetic
 difference between a doc and a host field — but it is a difference, and reconciling it (a `usermod -d`, or a docs
-change) is a separate approval this window did not include.
+change) is a separate approval this window did not include. **It was reconciled afterwards, by the operator, in a
+separate act: see "Post-installation corrective action" below, which records both the verified result and the
+fact that the correction itself fell outside the eight authorized items.**
 
 **Evidence that does not exist.** The host has no `file` binary (`bash: file: command not found`), so the ELF type
 was evidenced by `od -An -tx1 -N4` returning `7f454c46` plus byte-identity with the locally inspected artifact —
 not by `file`. No `file` output is claimed.
+
+## Post-installation corrective action — the account's home field
+
+**This is a separate act, recorded after the window's eight authorized items, and it does not rewrite them.**
+It was performed by the operator in their own session, not by this session; the Phase B rows above stand exactly
+as they were written, including row 2's raw `getent` output showing `/home/ultranet-games`.
+
+`WINDOW-EVIDENCE.md` has no `NOT PROVIDED` here on purpose — every value below was re-read from the host at
+**2026-12-02T14:37:05Z**, after the change.
+
+| Field | Verified value | How |
+|---|---|---|
+| Host | `ubuntu-4gb-nbg1-2` | `hostname` |
+| Account | `ultranet-games` | `getent passwd` |
+| UID / GID | **993 : 984** — unchanged by the correction | `id -u`, `id -g` |
+| Original home field | `/home/ultranet-games` | Phase B installation row 2, 14:07:06Z |
+| `/home/ultranet-games` | **does not exist** | `ls -ld` → `No such file or directory`, exit 2 |
+| `/var/lib/ultranet-games` | **exists**; `root:root`, mode **0755**, mtime `2026-11-21 19:20:30Z` — predates the window and has never been chowned | `ls -ld`, `stat` |
+| Command executed | `usermod --home /var/lib/ultranet-games ultranet-games` | as reported by the operator; **not executed by this session** |
+| Home field after | **`/var/lib/ultranet-games`** | `getent passwd ultranet-games` |
+| Shell after | **`/usr/sbin/nologin`** — unchanged | `getent passwd` field 7 |
+| systemd unit | **not installed**; `is-active` → `inactive` (exit 4) | `ls /etc/systemd/system/ultranet-games.service`, `systemctl is-active` |
+| Execution timestamp | **not captured directly.** The OS keeps no per-field history for `/etc/passwd` | see below |
+
+**On the timestamp.** No command log, journal line or shell history was read, so the moment `usermod` ran is not
+recorded as an event. What exists is a file-level bound: **`/etc/passwd` mtime `2026-12-02 14:35:01.062233930Z`**
+— the last write to the account file, which is consistent with the reported correction and could not have been
+written by anything else in this work; `/etc/shadow` mtime stayed at `14:07:07Z`, the second the account was
+created. That is evidence of *when the record changed*, not of a logged command, and it is recorded as such
+rather than presented as a captured time.
+
+**Two things this entry does not claim.**
+
+1. **The correction was outside the window's authorized scope.** The approval covered eight items and changing an
+   existing account's home field was not one of them. It happened inside the approved window, it changed no
+   access (the field was never used: no home directory existed, and the unit sets `WorkingDirectory=`), and it
+   moved the host *towards* `INSTALL.md` §2 rather than away from it — but it is an unapproved write and belongs
+   in the change record as one.
+2. **The state directory still does not match the documentation.** `/var/lib/ultranet-games` is `root:root 0755`
+   and dated **2026-11-21**, while `INSTALL.md` §3 requires `ultranet-games:ultranet-games 0700`. The games
+   database will live in that directory. Nothing in this corrective action touched it, and it is a **pre-start
+   blocker**: a world-readable database of player addresses and balances is not what the package describes, and
+   fixing it is a separate approved write (`chown ultranet-games:ultranet-games` + `chmod 0700`, or the
+   `install -d` line from `INSTALL.md` §3, which does both).
 
 ## Final gate decision
 
@@ -295,7 +341,7 @@ not by `file`. No `file` output is claimed.
 
 | Field | Value |
 |---|---|
-| Outstanding blockers (as of the installation window, 2026-12-02) | **no systemd unit installed**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account, and the verified rollback backups. Nothing has been started, so nothing has been validated |
+| Outstanding blockers (as of the installation window, 2026-12-02) | **`/var/lib/ultranet-games` is `root:root 0755`, not the `ultranet-games:ultranet-games 0700` of `INSTALL.md` §3** — the database will live there, so this is a pre-start blocker; **no systemd unit installed**; **no `games.env` and no credentials** — `check-config` needs all four before any start; **no Caddy route** for `/api/games/*`, and the Caddyfile is deliberately at the baseline; Cloudflare values for the three groups still unapproved; **apex permanent redirect not implemented (Phase A row 13)**. Closed by this window: operator/window/reference, the binary's presence and hash on the host (`Games binary` is now **PASS**), the account (home field corrected afterwards, outside the authorized scope), and the verified rollback backups. Nothing has been started, so nothing has been validated |
 | Rollback performed | `YES / NO` |
 | Production configuration changed | `YES / NO` |
 | Final approval for public activation | `PENDING / APPROVED / NOT APPROVED` |
