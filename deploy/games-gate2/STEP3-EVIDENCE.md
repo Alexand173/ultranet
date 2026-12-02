@@ -1,6 +1,6 @@
 # Step 3 — evidence form
 
-**Status: PENDING APPROVAL — NOT RUN. This is a blank evidence template.** Every row below is `NOT RUN` until an
+**Status: PENDING APPROVAL — NOT EXECUTED. This is a blank evidence template.** Every row below is `NOT RUN` until an
 operator fills it from what the host actually answers inside an approved window. **Nothing here is proof that Step 3 executed** — as it
 stands, the file is evidence of preparation, not of a start.
 
@@ -15,7 +15,7 @@ The scope is `STEP3-PLAN.md`; the running order is `STEP3-CHECKLIST.md`; this is
 | Production Operator | Vladan Jotov |
 | Approved execution window `[UTC start, UTC end)` | `NOT PROVIDED` |
 | Target host | `ubuntu-4gb-nbg1-2` |
-| Execution status | `NOT RUN` |
+| Execution status | `NOT EXECUTED` |
 
 **Step 2 approval does not authorise Step 3.** `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` authorised writing four
 credentials and `games.env` and starting nothing; its execution is recorded in `STEP2-EVIDENCE.md` (commit
@@ -73,7 +73,7 @@ Each stage records the timestamp, the exact command issued, its exit status, wha
 operator's notes. **All fields are `NOT RUN`.** The planned command is shown for convenience; the column that counts
 is the one recording what was actually issued.
 
-### C.1 Service start
+### Stage 1 — Service start
 
 | Field | Value |
 |---|---|
@@ -92,7 +92,7 @@ not issue another start. A failure earlier than that is a STOP too — capture t
 If the unit is still activating close to the deadline, a short diagnostic snapshot may be taken **before** T+20 where
 practicable, but collecting it must never move the deadline. At T+20 the reversal runs.
 
-### C.2 systemd state verification
+### Stage 2 — systemd state verification
 
 | Field | Value |
 |---|---|
@@ -109,7 +109,7 @@ practicable, but collecting it must never move the deadline. At T+20 the reversa
 | Result | `NOT RUN` |
 | Operator notes | |
 
-### C.3 Journal and database verification
+### Stage 3 — Journal and database verification
 
 | Field | Value |
 |---|---|
@@ -128,7 +128,7 @@ practicable, but collecting it must never move the deadline. At T+20 the reversa
 
 Paste the journal verbatim. Do not summarise it, and do not paste anything that looks like key material.
 
-### C.4 HTTP status endpoint and JSON validation
+### Stage 4 — HTTP status endpoint and JSON validation
 
 | Field | Value |
 |---|---|
@@ -144,7 +144,7 @@ Paste the journal verbatim. Do not summarise it, and do not paste anything that 
 Expected: HTTP `200` and a body that parses. `GET /api/games/status` is a real route (`src/games/api.rs:455`) and
 reports the rules in force. Do not paste credentials or anything sensitive from the response.
 
-### C.5 Listening socket verification
+### Stage 5 — Listening socket verification
 
 | Field | Value |
 |---|---|
@@ -154,11 +154,11 @@ reports the rules in force. Do not paste credentials or anything sensitive from 
 | Exit status | `NOT RUN` |
 | Listening address and port | `NOT RUN` |
 | Owning process and PID | `NOT RUN` |
-| PID equals the `MainPID` from C.2? | `NOT RUN` |
+| PID equals the `MainPID` from Stage 2? | `NOT RUN` |
 | Result | `NOT RUN` |
 | Operator notes | |
 
-Expected: `127.0.0.1:8095`, owned by `ultranet-games`, PID equal to C.2's `MainPID`. A bind on `0.0.0.0` or any
+Expected: `127.0.0.1:8095`, owned by `ultranet-games`, PID equal to Stage 2's `MainPID`. A bind on `0.0.0.0` or any
 other interface is a scope violation: capture the socket evidence and **stop immediately** — do not leave it running
 for extended analysis.
 

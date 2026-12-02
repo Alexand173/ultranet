@@ -8,7 +8,7 @@
 | Change reference | **`NOT PROVIDED`** |
 | Platform Owner / Approver | Vladan Jotov |
 | Production Operator | Vladan Jotov |
-| Execution window | **`NOT PROVIDED`** |
+| Approved execution window | **`NOT PROVIDED`** |
 
 **Section A's own STOP fires today: two of the four fields are empty.** Nothing below may begin until the change
 reference and the window are supplied and the approver has approved this scope. The scope and rationale are in
@@ -23,7 +23,7 @@ Repository state, verified when this checklist was recorded: Step 2 evidence com
 - [ ] Step 3 change reference recorded.
 - [ ] Platform Owner / Approver explicitly approves this Step 3 scope.
 - [ ] Named Production Operator confirmed.
-- [ ] Separate execution window approved.
+- [ ] Approved execution window recorded (start and end, UTC).
 - [ ] Confirm that Step 2 evidence commit `1604714` is available.
 - [ ] Confirm that Step 3 plan commit `4ba3d8c` is available.
 - [ ] Confirm no other production change is scheduled to conflict with the window.
@@ -48,7 +48,7 @@ Repository state, verified when this checklist was recorded: Step 2 evidence com
 
 ## C. Execute Step 3
 
-### 1. Start
+### Stage 1 — Service start
 
 - [ ] Start the 20-second clock: record the exact host UTC timestamp **immediately before** the command.
 - [ ] Run `systemctl start ultranet-games`.
@@ -63,7 +63,7 @@ not issue another start. Reversal per §D.
 **Unapproved interface:** if the socket evidence shows a bind on `0.0.0.0` or any interface other than
 `127.0.0.1`, capture that evidence and stop immediately — do not leave it running for analysis.
 
-### 2. Verify systemd
+### Stage 2 — systemd state verification
 
 - [ ] Run `systemctl is-active ultranet-games`.
 - [ ] Run `systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts -p ExecMainStatus -p UnitFileState ultranet-games`.
@@ -75,7 +75,7 @@ not issue another start. Reversal per §D.
 
 **STOP if any expected property fails.**
 
-### 3. Inspect journal and database
+### Stage 3 — Journal and database verification
 
 - [ ] Capture `journalctl -u ultranet-games --since "<recorded-start-time>" -o cat`.
 - [ ] Preserve the relevant output verbatim.
@@ -87,7 +87,7 @@ not issue another start. Reversal per §D.
 
 **STOP on startup failure, panic, fatal error, or unexpected service termination.**
 
-### 4. Verify HTTP endpoint
+### Stage 4 — HTTP status endpoint and JSON validation
 
 - [ ] Request `http://127.0.0.1:8095/api/games/status`.
 - [ ] Record HTTP status code.
@@ -97,7 +97,7 @@ not issue another start. Reversal per §D.
 
 **STOP on connection failure, non-200 response, or invalid JSON.**
 
-### 5. Verify socket
+### Stage 5 — Listening socket verification
 
 - [ ] Capture `ss -ltnp`.
 - [ ] Identify the listener on port `8095`.
@@ -119,7 +119,7 @@ If any execution check fails, do these **in this order**:
 
 Rules that do not bend under time pressure:
 
-- [ ] Diagnostic capture must not extend the 20-second deadline of §C.1.
+- [ ] Diagnostic capture must not extend the 20-second deadline of Stage 1.
 - [ ] Do not delete the database or any generated state.
 - [ ] Do not improvise repairs, and do not retry the start in the same window.
 - [ ] A bind on an unapproved interface is stopped immediately, not analysed in place.
@@ -150,5 +150,5 @@ Rules that do not bend under time pressure:
 - No AppChain, game registration, owner, fee, token, or CORS changes.
 - No unrelated production configuration changes.
 
-**Completion:** all five execution steps pass, or the failure is recorded and the service is stopped. **Step 3 does
+**Completion:** all five stages pass, or the failure is recorded and the service is stopped. **Step 3 does
 not authorize any subsequent Gate 2 step.**

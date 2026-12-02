@@ -1,7 +1,7 @@
 # Step 3 — start the service and verify it runs
 
-**Status: PENDING APPROVAL — NOT EXECUTED.** Proposed 2026-12-02. The service has never started. Step 2 is done and
-recorded in `STEP2-EVIDENCE.md` (commit `1604714`).
+**Status: PENDING APPROVAL — NOT EXECUTED.** The service has never started. Step 2 is done and recorded in
+`STEP2-EVIDENCE.md` (commit `1604714`).
 
 Step 2 proved the files are correct; it could not prove the binary runs. This step is the first `ExecStart`, the
 first socket, and the first write to the state directory — which is why it needs its own approval rather than
@@ -66,11 +66,11 @@ The service's bind address and database path are **not guesses**: `check-config`
 
 ### 3.0 The 20-second deadline, and the order that follows a failure
 
-This applies to Step 1 and is a hard stop condition, not a suggestion to wait longer.
+This applies to Stage 1 and is a hard stop condition, not a suggestion to wait longer.
 
 * Start the 20-second clock **immediately before** invoking `systemctl start ultranet-games`, using the **host**
   clock. Record the exit status and the timestamp immediately.
-* Reached `active (running)` **within 20 s** → proceed to Step 2.
+* Reached `active (running)` **within 20 s** → proceed to Stage 2.
 * Still `activating` at **T+20 s** → STOP. **Do not extend the timeout and do not issue another start.**
 * Startup failed earlier than that → capture the failure state and the relevant journal immediately.
 * Still activating close to the deadline → a short diagnostic snapshot may be taken **before** T+20 where
@@ -92,7 +92,7 @@ Ordering after any failure, without exception:
 4. Verify the `inactive` state.
 5. Preserve the database and all evidence.
 
-### Step 1 — start
+### Stage 1 — Service start
 
 Record the host-clock timestamp immediately before the command, then run:
 
@@ -104,18 +104,18 @@ Expected: exit 0; the unit reaches `active (running)` within **20 s** of the tim
 STOP: non-zero exit; `failed`; or still `activating` at T+20 s — per §3.0, the deadline is not negotiable and the
 reversal follows.
 
-### Step 2 — systemd state
+### Stage 2 — systemd state verification
 
 ```
 systemctl is-active ultranet-games
 systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts -p UnitFileState -p ExecMainStatus ultranet-games
 ```
 
-Expected: `active`, `running`, `MainPID` non-zero, `NRestarts=0`, `UnitFileState=disabled` (unchanged — this step must
-not enable anything), `ExecMainStatus=0`.
+Expected: `active`, `running`, `MainPID` non-zero, `NRestarts=0`, `UnitFileState=disabled` (unchanged — this stage
+must not enable anything), `ExecMainStatus=0`.
 STOP if any property differs.
 
-### Step 3 — journal
+### Stage 3 — Journal and database verification
 
 ```
 journalctl -u ultranet-games --since "<recorded-start-time>" -o cat
@@ -125,7 +125,7 @@ Expected: the `ExecStartPre` `check-config` result (configuration valid), then s
 database created or opened under `/var/lib/ultranet-games`.
 STOP on configuration failure, panic, fatal startup error, or unexpected termination.
 
-### Step 4 — status endpoint
+### Stage 4 — HTTP status endpoint and JSON validation
 
 `GET /api/games/status` is a real route (`src/games/api.rs:455`) and answers the rules in force.
 
@@ -138,14 +138,14 @@ Expected: HTTP **200**, and the body parses as JSON.
 STOP on connection failure, any status other than 200, or a body that does not parse.
 Do not paste credentials or anything sensitive out of the response — the endpoint reports rules, not secrets.
 
-### Step 5 — listening socket
+### Stage 5 — Listening socket verification
 
 ```
 ss -ltnp | grep ':8095'
 ```
 
 Expected: `LISTEN` on **`127.0.0.1:8095`**, owned by the `ultranet-games` process, PID equal to the `MainPID` from
-Step 2.
+Stage 2.
 STOP if there is no listener, a different process owns the port, or the bind is `0.0.0.0` / any other interface.
 
 ## 4. Failure handling
@@ -168,7 +168,7 @@ push, merge or deployment of any artifact.
 
 ## 6. Completion criteria
 
-Step 3 succeeds only when all five steps pass. Record in `STEP3-EVIDENCE.md`:
+Step 3 succeeds only when all five stages pass. Record in `STEP3-EVIDENCE.md`:
 
 * actual host timestamps, and the host clock offset;
 * exact commands and exit statuses;
