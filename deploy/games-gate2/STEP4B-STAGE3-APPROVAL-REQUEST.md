@@ -75,10 +75,15 @@ Do not repair this file, do not restore it from the backup, do not reload anythi
 1. **Pre-write copy.** `cp -a /etc/caddy/Caddyfile /root/gate2-backup/Caddyfile.pre-stage3.<STAMP>`, then `cmp` it with
    the source and hash it. This is a second rollback source taken inside the window; it does not replace the canonical
    backup and does not modify it.
-2. **Stage 3 — write.** The same deterministic `python3` insert as the rehearsal, applied to `/etc/caddy/Caddyfile`,
-   with the same 55 lines from the same source. Then `sha256sum` must equal `e36983eb…3fb937`, `stat` must show
-   `root:root 644`, and a `diff -u` against the canonical backup must be **one hunk, +55, −0**. The inode will change;
-   that is expected and is recorded.
+2. **Stage 3 — write.** The same deterministic `python3` insert as the rehearsal, with the same 55 lines from the
+   same source, but written to a **new file** in the same directory — `/etc/caddy/.Caddyfile.stage3.<STAMP>` — given
+   `root:root` and mode `0644` before it is used, and then **renamed over `/etc/caddy/Caddyfile` atomically**, so the
+   inode changes and no half-written file is ever visible at the live path. Before the rename the staged file must
+   hash to `e36983eb…3fb937`, differ from the live file, and carry `root:root 644`; after it, the live inode must
+   differ from the one recorded before the write, `sha256sum` must equal `e36983eb…3fb937`, `stat` must show
+   `root:root 644`, and a `diff -u` against the canonical backup must be **one hunk, +55, −0**. The staged path must
+   not survive. The inode change §5 predicts is therefore produced by construction, and a write that leaves the
+   inode unchanged is a STOP, not an acceptable variance.
 3. **Stage 4 — validate the installed file.** `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` →
    `rc=0`. `grep -c '@records'` and `grep -c '8096'` on the installed file → `0` and `0`. If validate fails, §7
    restores at once.
