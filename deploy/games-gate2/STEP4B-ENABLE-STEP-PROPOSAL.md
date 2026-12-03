@@ -76,12 +76,18 @@ the whole operational trade and it is why the step needs its own approval rather
 | 5 | Not already enabled | `systemctl is-enabled ultranet-games` → `disabled`, and the symlink absent | stop; nothing to do |
 | 6 | Running | `systemctl is-active` → `active`, `MainPID` recorded and non-zero | stop |
 | 7 | `check-config` passes | run it as the service's own transient unit, exactly as `STEP3-EVIDENCE.md` §Option A does, `rc=0` | stop — enabling a unit whose start would be refused is worse than leaving it disabled |
-| 8 | All four credential files | present, `root:root 0600`, readable | stop |
-| 9 | `games.env` | present, readable, read-only per the unit | stop |
+| 8 | All four credential files | present, **`root:ultranet-games 0640`**, readable — the ownership and mode `STEP2-CREDENTIALS.md` installed and verifies | stop |
+| 9 | `games.env` | present, **`root:ultranet-games 0640`**, readable, read-only per the unit | stop |
 | 10 | Listener | `8095` owned by the recorded `MainPID` | record; a mismatch is a stop |
 | 11 | Long-running | the service has been up long enough that its start was not a transient recovery | record |
 
 `systemctl is-enabled` on a disabled unit exits non-zero by design; the gate reads its output, not its exit code alone.
+
+**Gates 8 and 9 were corrected on 2026-12-03.** This table originally required `root:root 0600` for the credentials. That
+was wrong: `STEP2-CREDENTIALS.md` installs and verifies them as `root:ultranet-games 0640` — group-readable by the
+service's own group, which is what `LoadCredentialEncrypted=` needs — and the host matches Step 2 exactly. The wrong value
+stopped the first window with no change made (`STEP4B-ENABLE-EVIDENCE.md`). The host was not altered to fit the document;
+the document was corrected to fit the host and the authority that installed it.
 
 ### 3.2 Execution
 
