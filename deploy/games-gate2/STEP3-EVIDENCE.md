@@ -32,8 +32,9 @@ in the window.
 **These are not a substitute for the in-window preflight.** A baseline that is trusted is not a check. The operator
 re-read every row in §B.1 inside the approved window, and the in-window column is the value that counts.
 
-Two rows below describe state that this run changed **by design**: the service state (now `active`) and the database
-(now present). They are kept as the pre-run record, and §B.1 holds what was read before the start.
+Four rows below describe state that this run changed **by design**: the service state (now `active`), `MainPID` (now
+`1066538`), port 8095 (now listening) and the database (now present). They are kept as the pre-run record, and §B.1
+holds what was read before the start.
 
 | Item | Recorded baseline |
 |---|---|
@@ -140,7 +141,7 @@ Each stage records the timestamp, the exact command issued, its exit status, wha
 | Planned command | `systemctl start ultranet-games` |
 | Exact command issued | `systemctl start ultranet-games` |
 | Exit status | **`0`** |
-| Observed result | returned at `09:20:51Z`; `is-active` = `active` at the first check, `09:20:52Z`; elapsed **`0.2 s`** |
+| Observed result | returned at `09:20:51Z`; `is-active` = `active` at the first check, `09:20:52Z`; elapsed **`0.2 s`** (the two timestamps are second-resolution; the elapsed figure comes from `date +%s.%N`, which is why they appear a second apart) |
 | Reached `active (running)` within 20 s? | **yes** — 0.2 s against a 20 s deadline |
 | Result | **PASS** |
 | Operator notes | no timeout extension and no second start were needed |
@@ -173,7 +174,7 @@ reported `active` in a fifth of a second.
 | Planned command | `journalctl -u ultranet-games --since "<recorded start timestamp>" -o cat` |
 | Exact command issued | `journalctl -u ultranet-games --since "2026-12-03 09:20:45" -o cat` |
 | Exit status | `0` |
-| `ExecStartPre` / `check-config` outcome, quoted verbatim | `UltraNet games configuration is valid.` followed by the fourteen configuration lines, identical to §B.2 |
+| `ExecStartPre` / `check-config` outcome, quoted verbatim | `UltraNet games configuration is valid.` followed by the fifteen configuration lines, identical to §B.2 |
 | Application startup messages, quoted verbatim | `2026-12-03T09:20:52.293854Z  WARN chess is configured as record-only: wins are recorded and anchored but not paid` · `2026-12-03T09:20:52.293900Z  WARN GAMES_RECORDS_URL is not set: days will not be anchored automatically` · `2026-12-03T09:20:52.293963Z  INFO ultranet-games listening; the public catalog is readable from these origins, and only these bind=127.0.0.1:8095 origins=https://dashboard.ultranetwork.cc` · `2026-12-03T09:20:52.294467Z  INFO starting 4 workers` · `2026-12-03T09:20:52.294538Z  INFO starting service: "actix-web-service-127.0.0.1:8095", workers: 4, listening on: 127.0.0.1:8095` |
 | Any ERROR, panic, fatal error or unexpected exit | **none** — two deliberate `WARN` lines, both expected for a record-only, anchor-disabled deployment |
 | `/var/lib/ultranet-games/games.db` created? | **yes** — first `ExecStart` created it |
