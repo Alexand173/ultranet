@@ -1,19 +1,20 @@
 # Gate 2 — deploying the Games Reward Service behind the reverse proxy
 
-**Status: PARTIALLY EXECUTED — Steps 1 and 2 done 2026-12-02, Gate 2 is still not PASS.** The unit is installed and
-the manager holds it as `loaded` / `disabled` / `inactive`; nothing is running. **Step 2 ran on 2026-12-02 inside
+**Status: PARTIALLY EXECUTED — Steps 1, 2 and 3 done, Gate 2 is still not PASS.** The unit is installed, `loaded` /
+`disabled`, and **running on `127.0.0.1:8095`** since Step 3; it is not enabled, so a reboot takes it down. **Step 2 ran on 2026-12-02 inside
 `[19:00Z, 20:00Z)`** — first host action 19:01:11Z, last 19:04:44Z — under `ULTRANET-GAMES-GATE2-STEP2-2026-12-02`,
 approved by Vladan Jotov (UltraNet Platform Owner) and using `STEP2-CREDENTIALS.md` as the procedure: the four
 credentials and `/etc/ultranet-games/games.env` are installed and verified, and the result — **PASS** — is recorded
 in `STEP2-EVIDENCE.md` (commit `1604714`). There is still no proxy route and no running process, so every command
 below that touches the service or the edge is for an authorized operator to run later, in its own window.
-Step 3 is **approved** 2026-12-03T08:57:18Z for `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)` and not executed;
-Steps 4–5 still each need their own approval.
+**Step 3 executed and passed** on 2026-12-03: approved 08:57:18Z for `[09:00:00Z, 10:00:00Z)`, started 09:20:51Z,
+all five stages verified and recorded in `STEP3-EVIDENCE.md`. Steps 4–5 still each need their own approval.
 
 Website gate 2 asks only one question: does `https://api.ultranetwork.cc/api/games/*` reach a running
 games service? Today it returns `404` — `/api/*` falls through to the node, because the reverse proxy has no
-`/api/games/*` handler and nothing is listening on 8095. The `ultranet-games` unit now exists (Step 1), but it is
-disabled and has never been started. This package is what closes the rest of that gap.
+`/api/games/*` handler. The `ultranet-games` unit exists (Step 1) and is **running on 8095** (Step 3), but it is
+not enabled and the proxy has no games route, so the edge still answers `404`. This package is what closes the rest
+of that gap.
 
 ## What already existed, and what this task changed
 
@@ -50,10 +51,10 @@ that is not the one it looks like.
 | `STEP2-CREDENTIALS.md` | the Step 2 runbook: the four required credentials and `games.env` — authoritative sources, secret handling that never prints, owner/group/mode, preflight that fails closed, verification, rollback limited to what it creates, and the explicit stop before any start — **executed 2026-12-02 inside `[19:00Z, 20:00Z)`** |
 | `STEP2-APPROVAL-REQUEST.md` | the approval request for Step 2: exact files, operations, verification, rollback, exclusions, and the decisions that were open. **Approved 2026-12-02 by Vladan Jotov (UltraNet Platform Owner) under `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` for `[19:00Z, 20:00Z)`; executed 19:01:11Z–19:04:44Z** |
 | `STEP2-EVIDENCE.md` | the execution evidence form for the separately approved Step 2 window: identity, the ten preflight checks, the four credentials (ciphertext hashes only, never contents), the environment file with its CORS and payout checks, the option-A transient `check-config`, cleanup, and the final result with both signatures — **filled from the host on 2026-12-02, result PASS; `NOT RUN` would not have been a pass** |
-| `STEP3-PLAN.md` | the Step 3 request: starting the service and verifying it — preconditions, the five stages with their expected results and stop conditions, failure handling, exclusions, and its own approval fields — **APPROVED 2026-12-03T08:57:18Z — NOT EXECUTED** |
-| `STEP3-APPROVAL-REQUEST.md` | the approval request for the Step 3 window: what is being approved and what it does not cover, the five stages and the 20-second deadline as fixed by the plan, the baseline to re-read, the evidence required, the reversal, the exclusions, the statement that Step 2's approval and window do not carry over, and the six approval fields — **approved 2026-12-03T08:57:18Z for `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)` with the §7 exclusions accepted; not executed** |
-| `STEP3-CHECKLIST.md` | the operator's running order for Step 3: approval and preparation, read-only preflight, the five stages with their stop gates, failure handling, evidence list and exclusions — **APPROVED — NOT EXECUTED; its STOP now rests on the window opening and the preflight, not on missing fields** |
-| `STEP3-EVIDENCE.md` | the blank evidence form for Step 3: approval identity, the recorded baseline with an in-window re-read table, all five execution stages with timestamps, commands, exit statuses and verdicts, the reversal record, the outcome and sign-off, and the scope confirmation — **APPROVED — NOT EXECUTED; a blank template, not proof of a start** |
+| `STEP3-PLAN.md` | the Step 3 scope: starting the service and verifying it — preconditions, the five stages with their expected results and stop conditions, failure handling, exclusions, and its own approval fields — **APPROVED 2026-12-03T08:57:18Z; EXECUTED 09:20:51Z — PASS** |
+| `STEP3-APPROVAL-REQUEST.md` | the approval request for the Step 3 window: what was approved and what it did not cover, the five stages and the 20-second deadline as fixed by the plan, the baseline re-read, the evidence required, the reversal, the exclusions, the statement that Step 2's approval and window did not carry over, and the six approval fields — **approved 2026-12-03T08:57:18Z for `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)` with the §7 exclusions accepted; executed inside it, PASS** |
+| `STEP3-CHECKLIST.md` | the operator's running order for Step 3: approval and preparation, read-only preflight, the five stages with their stop gates, failure handling, evidence list and exclusions — **EXECUTED — PASS; all five stages cleared their gates** |
+| `STEP3-EVIDENCE.md` | the Step 3 evidence form: approval identity, the preflight with the option-A `check-config`, all five stages with timestamps, commands, exit statuses and verdicts, and the scope confirmation — **filled from the host on 2026-12-03, result PASS; service `active`, `UnitFileState=disabled`, database created** |
 | `SECURITY.md` | the ten required verifications, the catalog closure, the accepted verifier-listing residual (§5.1), and the operator-token decision (§5.2) |
 | `VALIDATION-RESULTS.md` | **generated** by `validate.mjs`; 72 assertions against a live Caddy 2.8.4 |
 | `validate.mjs` | the harness. Tests the artifact itself, not a copy of it |

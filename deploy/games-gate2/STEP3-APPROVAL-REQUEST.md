@@ -1,8 +1,8 @@
 # Approval request — Gate 2, Step 3: the first start and its verification
 
-**APPROVED — NOT EXECUTED. The approval was given on 2026-12-03 and is quoted verbatim in §9.1, with its date in
-field 6. An approval authorises a window; it executes nothing: no host was contacted, no command was run, and the
-service has never started. The execution record is `STEP3-EVIDENCE.md`, and it is still blank.**
+**APPROVED AND EXECUTED — PASS. The approval was given on 2026-12-03T08:57:18Z and is quoted verbatim in §9.1;
+execution ran inside the approved window at 2026-12-03T09:20:51Z and all five stages passed. The service is running
+on `127.0.0.1:8095` and is not enabled.**
 
 **What this request is for.** One authorised window in which the installed `ultranet-games` service is started once,
 verified by the four read-only stages that follow it, and left running. It is the first `ExecStart`, the first socket
@@ -241,14 +241,14 @@ stages that follow it, under §2–§7 and no other conditions. It does not star
 of `STEP3-EVIDENCE.md`, and does not extend to Step 4 or Step 5. A signature after the fact is a separate record:
 `STEP3-EVIDENCE.md` §E keeps its sign-off fields blank until the window has run.
 
-### 9.2 Nothing remains open before the window
+### 9.2 Executed inside the window
 
-Everything is settled: the procedure (the plan), the order (the checklist), the record (the evidence form), the
-target host, the reference, the window, the approver's role, the operator's identity, and the approval itself. The
-five stages and the 20-second deadline are fixed by the plan and are not open to variation in this window.
+The reference, the window, the approval, the five stages and the 20-second deadline all stood as approved during
+execution. The start ran at `2026-12-03T09:20:51Z`, reached `active (running)` in **0.2 s**, and all five stages
+passed — `STEP3-EVIDENCE.md`.
 
-What remains is the window opening at `2026-12-03T09:00:00Z` (10:00 CET). Executing inside it is the operator's
-action, recorded in `STEP3-EVIDENCE.md`; it is not a further approval, and it is not evidence that the gate passed.
+The service is running on `127.0.0.1:8095` with `UnitFileState=disabled`. It is not enabled and there is no proxy
+route, so Gate 2 stays **PARTIAL** and Steps 4 and 5 each need their own approval.
 
 ## 10. What this request does not establish
 
@@ -277,9 +277,9 @@ action, recorded in `STEP3-EVIDENCE.md`; it is not a further approval, and it is
 | Approval statement recorded | **yes — quoted verbatim in §9.1** |
 | Approval date and time (UTC) | **`2026-12-03T08:57:18Z`** |
 | Scope this request covers | Gate 2 Step 3 only: one start, five stages, one reversal path, as fixed by `STEP3-PLAN.md` §3 and `STEP3-CHECKLIST.md` |
-| Execution status | **`NOT EXECUTED`** — the service has never started |
+| Execution status | **`EXECUTED — PASS`** at 2026-12-03T09:20:51Z — service `active`, `UnitFileState=disabled` |
 | Exclusions of §7 accepted | **YES — 2026-12-03**, as part of the approval in §9.1 |
 
-**Prepared and approved 2026-12-03. Nothing here has run, no host has been contacted, and no production configuration
-has been modified.** The approval authorises one start inside `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)` and
-nothing else. What the host answers inside it goes into `STEP3-EVIDENCE.md`, which is still blank.
+**Prepared, approved and executed on 2026-12-03.** The start ran at `2026-12-03T09:20:51Z`, inside the approved
+window, and all five stages passed; `STEP3-EVIDENCE.md` is the record. Nothing was enabled, no proxy route was added
+and no configuration was modified during the run.

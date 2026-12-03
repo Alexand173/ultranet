@@ -1,8 +1,9 @@
 # Step 3 — start the service and verify it runs
 
-**Status: APPROVED — NOT EXECUTED.** Approved 2026-12-03T08:57:18Z for
-`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`. The service has never started. Step 2 is done and recorded in
-`STEP2-EVIDENCE.md` (commit `1604714`).
+**Status: EXECUTED — PASS (2026-12-03T09:20:51Z).** Approved 2026-12-03T08:57:18Z for
+`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)` and executed inside it; all five stages passed. The service is
+running on loopback and **not enabled**. Recorded in `STEP3-EVIDENCE.md`; Step 2 is in `STEP2-EVIDENCE.md`
+(commit `1604714`).
 
 Step 2 proved the files are correct; it could not prove the binary runs. This step is the first `ExecStart`, the
 first socket, and the first write to the state directory — which is why it needs its own approval rather than
@@ -13,8 +14,8 @@ The operator's running order, with the tick-boxes and the stop gates in the sequ
 
 ## 0. Approval fields — all four recorded; approval given 2026-12-03T08:57:18Z
 
-Recorded, and approved: the statement and its time are in `STEP3-APPROVAL-REQUEST.md` §9.1 and §11. Approval is not
-execution — the service has not started, and `STEP3-EVIDENCE.md` is still blank.
+Recorded, approved, and executed: the statement and its time are in `STEP3-APPROVAL-REQUEST.md` §9.1 and §11, and
+the run is in `STEP3-EVIDENCE.md` — started **2026-12-03T09:20:51Z**, all five stages passed.
 
 | Field | Value |
 |---|---|
@@ -185,4 +186,5 @@ Step 3 succeeds only when all five stages pass. Record in `STEP3-EVIDENCE.md`:
 
 Commit the evidence locally. Do not push or merge.
 
-**The service remains unstarted until the window is open and the preflight passes. The approval did not start it.**
+**The service started at 2026-12-03T09:20:51Z and remained up. It is not enabled: until Step 5 it does not survive a
+reboot, and until Step 4 the edge does not serve it.**

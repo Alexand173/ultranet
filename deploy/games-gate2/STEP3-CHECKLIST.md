@@ -1,6 +1,6 @@
 # Step 3 — operator checklist
 
-**Status: APPROVED — NOT EXECUTED.** Approved 2026-12-03T08:57:18Z; the window has not run.
+**Status: EXECUTED — PASS.** Approved 2026-12-03T08:57:18Z, executed 2026-12-03T09:20:51Z; all five stages passed.
 **Target host:** `ubuntu-4gb-nbg1-2`
 
 | Field | Value |
