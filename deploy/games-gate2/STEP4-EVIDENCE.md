@@ -28,17 +28,66 @@ procedure is `plan-step4-games-route-20261203_092700.md`.
 
 ## C. Stage 0 — preconditions
 
+Stage 0 ran read-only at host `2026-12-03T10:15:09Z`, inside the approved window.
+
 | Check | Host value | Timestamp (UTC) | Result |
 |---|---|---|---|
-| `sha256sum /etc/caddy/Caddyfile` | `NOT RUN` | `NOT RUN` | `NOT RUN` |
-| `stat` owner/group/mode/size | `NOT RUN` | `NOT RUN` | `NOT RUN` |
-| `caddy version` | `NOT RUN` | `NOT RUN` | `NOT RUN` |
-| `systemctl is-active caddy` | `NOT RUN` | `NOT RUN` | `NOT RUN` |
-| `systemctl is-active ultranet-games` | `NOT RUN` | `NOT RUN` | `NOT RUN` |
-| `curl http://127.0.0.1:8095/api/games/status` HTTP code | `NOT RUN` | `NOT RUN` | `NOT RUN` |
-| `GAMES_CORS_ORIGINS` read back from `games.env` | `NOT RUN` | `NOT RUN` | `NOT RUN` |
+| `sha256sum /etc/caddy/Caddyfile` | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` | 10:15:09Z | **PASS** — equals the §B baseline |
+| `stat` owner/group/mode/size | `root:root mode=644 size=3214 mtime=2026-10-31 13:38:53Z` | 10:15:09Z | **PASS** — 3 214 B, as §B |
+| line count | `108` | 10:15:09Z | **PASS** |
+| `caddy version` | `2.6.2` | 10:15:09Z | **PASS** |
+| `systemctl is-active caddy` | `active` / `running`, `MainPID=117984` | 10:15:09Z | **PASS** |
+| `systemctl is-active ultranet-games` | `active` / `running`, `MainPID=1066538`, `UnitFileState=disabled`, `NRestarts=0` | 10:15:09Z | **PASS** — matches `STEP3-EVIDENCE.md` |
+| `curl http://127.0.0.1:8095/api/games/status` HTTP code | `200` | 10:15:09Z | **PASS** |
+| `GAMES_CORS_ORIGINS` read back from `games.env` | exactly one line: `GAMES_CORS_ORIGINS=https://dashboard.ultranetwork.cc` | 10:15:09Z | **PASS** — the approved origin, no substitution needed |
 
-Any mismatch against §B is a STOP.
+The public edge was **not** re-measured, by decision. Every Stage 0 row passed against §B.
+
+### C.1 STOP — the installed site block is not the block the approved plan describes
+
+Stage 0 passed, but reading the block to prepare Stage 3 found a material mismatch between the installed
+`api.ultranetwork.cc` block and the premise the approved plan fixes. **Nothing was written; the window stopped here.**
+
+The installed block, verbatim — 12 lines, one handler:
+
+```
+ 9  api.ultranetwork.cc {
+10      reverse_proxy 127.0.0.1:8081 {
+11          import cloudflare-trusted-proxy
+12          # Caddy rebuilds X-Forwarded-For from trusted proxy metadata.
+13          # Direct-origin requests cannot choose the client identity.
+14          header_up -CF-Connecting-IP
+15          header_up -Forwarded
+16          header_up -X-Forwarded-For
+17          header_up -X-Forwarded-Host
+18          header_up -X-Forwarded-Proto
+19          header_up -X-Real-IP
+20      }
+21  }
+```
+
+| The plan fixes | Installed | Consequence |
+|---|---|---|
+| handler 1 `@records` → `127.0.0.1:8096`, `max_size 32768` | **absent** — no `@records`, no 8096 upstream, no `encode` | there is no "position 2–4" to insert at; the third-party-relevant ordering the plan calls *the* security property does not exist on the host |
+| handler 5 catch-all `handle { reverse_proxy 8081 }` | a bare `reverse_proxy 127.0.0.1:8081` (implicit catch-all) | `handle /api/games/*` inserted before it would move `/api/games/g*` and `/api/games/registry/*` off the node, which §4.5 check 8 expects to stay on Records |
+
+The Records Service **is** deployed and listening: `127.0.0.1:8096`, `users:(("ultranet-record",pid=641137))`,
+alongside `8081` (UltraNet node), `8090` (ultranet-faucet) and `8095` (ultranet-games). It is referenced by
+`deploy/caddy/api.ultranetwork.cc.games.example` and by the plan, but **not by the installed Caddyfile** — so those
+paths are proxied to the node today and answer `404`:
+
+| Path | `127.0.0.1:8081` (node) | `127.0.0.1:8095` (games) |
+|---|---|---|
+| `/api/records` | `404` | — |
+| `/api/apps` | `404` | — |
+| `/api/games/g` | `404` | `404` |
+| `/api/games/registry/x` | `404` | `404` |
+
+So the example file is a **target** configuration, not a description of production, and the approved insertion
+cannot be applied as written: doing so would require inventing the `@records` handler and routing to `8096`, which
+the plan lists as fixed and not to be redesigned.
+
+**Verdict: STOP at Stage 0. No backup taken, no rehearsal, no insertion, no reload, no host modification.**
 
 ## D. Stage 1 — backup
 
@@ -166,16 +215,18 @@ Mark exactly one:
 - [ ] `PASS` — the route answers, all Stage 6 checks passed.
 - [ ] `PASS WITH LIMITATION` — the route answers, and the only open item is the large-body acceptance of §I.2.
 - [ ] `ROLLED BACK` — a check failed and the configuration was restored; the origin answers `404`.
-- [ ] `NOT EXECUTED` — the window did not run.
+- [x] `NOT EXECUTED` — the window ran, Stage 0 ran and passed, and the change stopped at §C.1 before any write. No
+      insertion was attempted, so there is nothing to roll back.
 - [ ] `INCOMPLETE` — the window ran but ended before a verdict; name what is missing.
 
 | Field | Value |
 |---|---|
-| Final `/etc/caddy/Caddyfile` sha256 | `NOT RUN` |
-| `caddy` state | `NOT RUN` |
-| `/api/games/*` at the public edge | `NOT RUN` |
-| `ultranet-games` state (`is-active`, `UnitFileState`) | `NOT RUN` |
-| Unresolved issues | `NOT RUN` |
+| Final `/etc/caddy/Caddyfile` sha256 | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` — **unchanged**; the file was never written (mtime still `2026-10-31 13:38:53Z`) |
+| `caddy` state | `active`/`running`, `MainPID=117984` — never reloaded |
+| `/api/games/*` at the public edge | **not measured** — by decision, and unmeasured again here; the window changed nothing at the edge |
+| `ultranet-games` state (`is-active`, `UnitFileState`) | `active`/`running`, `disabled`, `MainPID=1066538`, `NRestarts=0` — untouched |
+| Backups | none taken — Stage 1 was not reached |
+| Unresolved issues | **`api.ultranetwork.cc` has no `@records` handler and never had one in this file**, so `/api/records`, `/api/apps`, `/api/games/g*` and `/api/games/registry/*` are proxied to the node and answer `404` while the Records Service listens on `8096` unrouted. This is a pre-existing production finding, independent of Games, and it invalidates the approved plan's insertion premise. Needs a re-planned Step 4 and a new approval |
 
 ### Sign-off
 
