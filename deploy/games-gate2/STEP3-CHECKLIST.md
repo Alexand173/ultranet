@@ -15,9 +15,10 @@ window are recorded; nothing below may begin until the approver's statement is r
 `STEP3-APPROVAL-REQUEST.md` §9.1, and the window is open. The scope and rationale are in `STEP3-PLAN.md`; this file
 is the operator's running order.
 
-Repository state, verified when this checklist was recorded: Step 2 evidence commit `1604714` and Step 3 plan commit
-`4ba3d8c` are both present on `feat/games-marketplace`, and the service is `inactive`, `disabled`, with nothing on
-8095.
+Repository state, verified when this checklist was recorded: Step 2 evidence commit `1604714` is present, and the
+Step 3 documentation stands at **`87e49ba`** — the current normalized revision, in which the plan, checklist and
+evidence read as they do now. It is **not** the commit that created the plan: `4ba3d8c` did that, and is recorded as
+historical in `STEP3-EVIDENCE.md` §B. The service is `inactive`, `disabled`, with nothing on 8095.
 
 ## A. Approval and preparation
 
@@ -26,7 +27,7 @@ Repository state, verified when this checklist was recorded: Step 2 evidence com
 - [ ] Named Production Operator confirmed.
 - [ ] Approved execution window recorded (start and end, UTC).
 - [ ] Confirm that Step 2 evidence commit `1604714` is available.
-- [ ] Confirm that Step 3 plan commit `4ba3d8c` is available.
+- [ ] Confirm that the current Step 3 documentation revision `87e49ba` is available.
 - [ ] Confirm no other production change is scheduled to conflict with the window.
 - [ ] Confirm the operator has the approved rollback command and evidence destination.
 

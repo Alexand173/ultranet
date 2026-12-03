@@ -208,7 +208,7 @@ Mark exactly one:
 | Role | Name | Date (UTC) | Signature / reference |
 |---|---|---|---|
 | Operator | Vladan Jotov | | |
-| Approver | Vladan Jotov — UltraNet Platform Owner | | |
+| Approver | Vladan Jotov | | |
 
 Both signature fields are deliberately blank. An approval to run is not a signature after the fact.
 
