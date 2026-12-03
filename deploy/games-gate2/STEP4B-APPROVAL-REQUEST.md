@@ -1,6 +1,7 @@
 # Approval request — Gate 2, Step 4B: the `/api/games/*` route, Design A
 
-**APPROVED — STAGE 1 EXECUTED AND PASSED 2026-12-03T11:03:39Z; STAGES 2–8 NOT RUN.** Approved under
+**APPROVED — STAGE 1 PASSED 2026-12-03T11:03:39Z; STAGE 2 PASSED 2026-12-03T12:01:07Z; STAGES 3–8 NOT RUN.**
+Approved under
 `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03` for `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)` by Vladan Jotov, who is
 also the operator. The procedure is `plan-step4b-games-route-revised-20261203_101052.md`; the executed record is
 `STEP4B-EVIDENCE.md` §C.1. **Stage 1 wrote two backup copies and nothing else** — the live configuration is unchanged
@@ -239,7 +240,7 @@ Cloudflare, does not fund the payout wallet, and does not extend to any later st
 | Stage 2 window | **`[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`** — §8.3 |
 | Approved design | **Design A (locked 2026-12-03)** |
 | Approval statement recorded | **yes — §8.1, Stage 2 in §8.3** |
-| Execution status | **`STAGE 1 EXECUTED — PASS`** at 2026-12-03T11:03:39Z; Stage 2 `AUTHORISED — NOT RUN`; stages 3–8 `NOT RUN` |
+| Execution status | **`STAGE 1 PASS`** 11:03:39Z · **`STAGE 2 PASS`** 12:01:07Z, 15/15 assertions; stages 3–8 `NOT RUN` |
 | Design review | 2026-12-03 — matcher matrix, local validate/adapt on the real file, rollback rehearsal (`STEP4B-EVIDENCE.md` §A) |
 
 **Prepared 2026-12-03. Nothing here has run; the host was read read-only and not modified.** The file changes only

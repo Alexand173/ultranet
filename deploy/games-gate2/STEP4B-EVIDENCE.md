@@ -1,6 +1,7 @@
 # Step 4B — evidence form (Design A)
 
-**Status: APPROVED — STAGE 1 EXECUTED AND PASSED 2026-12-03T11:03:39Z; STAGES 2–8 `NOT RUN`, §D `NOT RUN`.**
+**Status: APPROVED — STAGE 1 `PASS` 2026-12-03T11:03:39Z; STAGE 2 `PASS` 2026-12-03T12:01:07Z; STAGES 3–8
+`NOT RUN`, §D `NOT RUN`.**
 Approval: `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`, Stage 1 window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`,
 approver and operator Vladan Jotov. **Stage 2 is authorised for its own window,
 `[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`, under the same reference** (`STEP4B-APPROVAL-REQUEST.md` §8.3). §A is design review evidence gathered on 2026-12-03 without modifying the host; §B is the
@@ -161,7 +162,7 @@ What holds in both cases, and is all that Stage 6 may claim: **the service never
 |---|---|
 | 0 — Preconditions in the new window | **`PASS`** at 2026-12-03T11:03:39Z — every gate below re-read from the host |
 | 1 — Backup, two copies, canonical validated | **`PASS`** at 2026-12-03T11:03:39Z — see §C.1 |
-| 2 — Rehearsal on a temporary copy | **`AUTHORISED — NOT RUN`** — window `[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`; record in §C.2 |
+| 2 — Rehearsal on a temporary copy | **`PASS`** at 2026-12-03T12:01:07Z — `e36983eb…3fb937`, `+55/−0`, `validate`/`adapt` `rc=0`, **15/15** assertions; see §C.3 |
 | 3 — Insert into the live file | `NOT RUN` |
 | 4 — Validate the installed file | `NOT RUN` |
 | 5 — Reload, cursor-bounded journal | `NOT RUN` |
@@ -237,25 +238,41 @@ Any later comparison of adapted output must use the same path, or ignore that fi
 temp file or process is created on the host, so the watch cannot cause the drift it looks for. A checkpoint counts only
 as a saved file carrying both `snapshot_ok=1` and `admin_rc=ok`.
 
-| Field | Baseline | **C0** `11:32:19Z` | C1 | C2 |
+| Field | Baseline | **C0** `11:32:19Z` | **C1** `12:01:02Z` | **C2** `12:01:36Z` |
 |---|---|---|---|---|
-| `live_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | `PENDING` | `PENDING` |
-| `live_inode` | `1422108` | `1422108` | `PENDING` | `PENDING` |
-| `live_stat` | `root:root 644 3214 mtime=2026-10-31 13:38:53.027101005 +0000` | identical | `PENDING` | `PENDING` |
-| `canonical_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | `PENDING` | `PENDING` |
-| `canonical_inode` | `3251` | `3251` | `PENDING` | `PENDING` |
-| `pre_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | `PENDING` | `PENDING` |
-| `caddy_state` | `active` | `active` | `PENDING` | `PENDING` |
-| `mainpid` | `117984` | `117984` | `PENDING` | `PENDING` |
-| `nrestarts` | `0` | `0` | `PENDING` | `PENDING` |
-| `started` | `Sun 2026-11-15 06:49:00 UTC` | identical | `PENDING` | `PENDING` |
-| `rehearsal_files` | `0` | `0` | `PENDING` | `PENDING` |
-| `admin_bytes` | `3 823` | `3 823` | `PENDING` | `PENDING` |
-| `admin_config_sha` | `86e0a26d…074d9` | `86e0a26d…074d9` | `PENDING` | `PENDING` |
-| `admin_rc` | `ok` | `ok` | `PENDING` | `PENDING` |
+| `live_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | same | same |
+| `live_inode` | `1422108` | `1422108` | `1422108` | `1422108` |
+| `live_stat` | `root:root 644 3214 mtime=2026-10-31 13:38:53.027101005 +0000` | identical | identical | identical |
+| `canonical_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | same | same |
+| `canonical_inode` | `3251` | `3251` | `3251` | `3251` |
+| `pre_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | same | same |
+| `caddy_state` | `active` | `active` | `active` | `active` |
+| `mainpid` | `117984` | `117984` | `117984` | `117984` |
+| `nrestarts` | `0` | `0` | `0` | `0` |
+| `started` | `Sun 2026-11-15 06:49:00 UTC` | identical | identical | identical |
+| `rehearsal_files` | `0` | `0` | `0` | **`1`** |
+| `admin_bytes` | `3 823` | `3 823` | `3 823` | `3 823` |
+| `admin_config_sha` | `86e0a26d…074d9` | `86e0a26d…074d9` | same | same |
+| `admin_rc` | `ok` | `ok` | `ok` | `ok` |
 
 **C0 — `MATCH` at `2026-12-03T11:32:19Z`**: 14 of 14 fields reproduced exactly, `snapshot_ok=1`, `admin_rc=ok`,
 capture `/tmp/step4b-snapshots/20261203T113242Z-c0.txt`. The window was still safe to use.
+
+**C1 — `PASS` at `2026-12-03T12:01:02Z`**: 14 of 14 fields identical to C0, `snapshot_ok=1`, `admin_rc=ok`,
+capture `/tmp/step4b-snapshots/20261203T120125Z-c1b.txt`. Stage 2 was authorised on this result.
+
+**A first C1 capture at host `11:59:41Z` was superseded, and the reason is a clock fact worth recording.** The wait was
+driven by the workstation clock, which ran about 23 s **ahead** of the host: the capture fired at workstation `12:00:04Z`
+while `date -u` on the host read `11:59:41Z`, nineteen seconds before the window opened. Its values were identical to
+C0 and complete, so nothing was measured wrongly — but a checkpoint stamped before the window it gates is not a
+checkpoint. It was re-taken at `12:01:02Z`, inside the window by the host's own clock, and that is the capture above.
+The host clock, not the workstation clock, decides anything the host does.
+
+**C2 — `PASS` at `2026-12-03T12:01:36Z`**, immediately after Stage 2: 13 of 13 fields unchanged from C0 —
+`live_sha` `52111a8c…7578bf`, `live_inode` `1422108`, `live_stat` identical, both backup copies at the baseline,
+Caddy `active` / `MainPID 117984` / `NRestarts 0`, in-force configuration still `3 823` bytes hashing to
+`86e0a26d…074d9`. `rehearsal_files` moved `0` → `1`, which is the rehearsal this stage was authorised to create and the
+only intended difference. Capture `/tmp/step4b-snapshots/20261203T120200Z-c2.txt`.
 
 **Two baseline strings were corrected before this comparison ran, and the reason is recorded rather than hidden.** The
 plan carried `live_stat` as `…027101005Z` and `started` as `2026-11-15 06:49:00Z`; `stat` and `systemctl` on the host
@@ -263,6 +280,67 @@ print `…027101005 +0000` and `Sun 2026-11-15 06:49:00 UTC`. Both pairs were co
 epoch — `1793453933.027101005` and `1794725340` respectively — and `2026-11-15` is a Sunday. The baselines were
 rewritten to the host's own rendering so C1 and C2 compare byte-for-byte with no normalisation step that could hide a
 real difference. **This is a documentation correction, not drift.**
+
+### C.3 Stage 2 executed — 2026-12-03T12:01:07Z
+
+Started at host `12:01:07Z` with **833 s** of the window remaining, under
+`ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`. Procedure: `STEP4B-STAGE2-PROCEDURE.md`, including its §3 correction (D8).
+The whole stage was piped into `bash -s` over stdin; no command was assembled on the host.
+
+| # | Item | Result |
+|---|---|---|
+| 1 | C1 snapshot timestamp | **`2026-12-03T12:01:02Z`** (host clock) |
+| 2 | C1 snapshot | **`PASS`** — 14/14, `snapshot_ok=1`, `admin_rc=ok` |
+| 3 | C1 admin fingerprint | **`86e0a26d38acc6007136aea25e02a575bb38f6e87021833a2611961e877074d9`**, `3 823` B |
+| 4 | Stage 2 rehearsal SHA-256 | **`e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`** — the advisory hash **matched** the reviewed `Caddyfile.designA` |
+| 5 | Diff canonical → rehearsal | **`hunks=1 added=55 removed=0`** — additions only |
+| 6 | `caddy validate` | **`rc=0`**, `Valid configuration` |
+| 7 | `caddy adapt` | **`rc=0`**, `5 851` B written |
+| 8 | Structural assertions | **`15/15 PASS`**, `RESULT: PASS` |
+| 9 | C2 snapshot timestamp | **`2026-12-03T12:01:36Z`** (host clock) |
+| 10 | C2 live hash / inode | **`52111a8c…7578bf`** / **`1422108`** — unchanged |
+| 11 | C2 MainPID / admin hash | **`117984`** / **`86e0a26d…074d9`** — unchanged |
+| 12 | **Final status** | **`PASS`** for Stage 2; stages 3–8 **`NOT RUN`** |
+
+Preconditions as read from the host at `12:01:07Z`, all met: live and canonical both at the baseline hash; Caddy
+`active` with `MainPID 117984`; `ultranet-games` `active` and `disabled`; `python3` 3.12.3; `caddy` 2.6.2;
+`/root/gate2-backup` `drwx------ root:root` with space free; none of the three target names existing.
+
+The transformation, as reported by the run:
+
+```
+rehearsal before insert=52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf
+inserted 55 lines after line 9; 109 -> 164 split-lines
+rehearsal after insert=e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937
+advisory hash: match
+hunks=1 added=55 removed=0
+upstream 8095 count=2 (expect 2)
+upstream 8081 count=1 (expect 1)
+Valid configuration            validate_rc=0
+adapt_rc=0  bytes=5851
+RESULT: PASS                   assertions_rc=0
+```
+
+The fifteen assertions, each `PASS`: one server carries `api.ultranetwork.cc`; exactly 4 handler entries; entry 1
+matches `POST /api/games/verifiers`; entry 1 caps at `3145728`; entry 1 proxies to `127.0.0.1:8095`; entry 2 matches
+`/api/games/*`; entry 2 excludes `/api/games/g`, `/api/games/g/*`, `/api/games/registry/*`; entry 2 caps at `65536`;
+entry 2 proxies to `127.0.0.1:8095`; entry 3 matches `/internal/*`; entry 3 answers `static_response 404`; entry 4 is
+the catch-all with no matcher; entry 4 proxies to `127.0.0.1:8081`; no `8096` anywhere; no `/api/records` matcher.
+
+The three files this stage was authorised to write, and nothing else:
+
+| File | Size | Mode |
+|---|---|---|
+| `/root/gate2-backup/Caddyfile.rehearsal.20261203T110339Z` | `4 888` B | `-rw-------` |
+| `/root/gate2-backup/step4b-rehearsal-adapt.20261203T110339Z.json` | `5 851` B | `-rw-r--r--` |
+| `/root/gate2-backup/step4b-rehearsal.diff.20261203T110339Z` | `2 104` B | `-rw-r--r--` |
+
+Post-state, re-read after the stage: `/etc/caddy/Caddyfile`, the canonical backup and the `.pre-` copy all still hash
+to `52111a8c…7578bf`; `grep -c '@records'` and `grep -c '8096'` on the **live** file are both `0`; Caddy is `active`
+with `MainPID 117984` and `NRestarts 0`; the admin API answers `200`. **No `systemctl` command that changes state was
+run, nothing was reloaded, and the live file was not written.**
+
+Full capture: `/tmp/step4b-snapshots/20261203T120131Z-stage2.txt`, exit `0`, `STAGE2_DONE` reached, no `STOP:` line.
 
 ## D. Checks after the reload — NOT RUN
 
@@ -281,10 +359,12 @@ real difference. **This is a documentation correction, not drift.**
 
 ## E. Outcome
 
-- [ ] `PASS` — checks 1–12 pass, caps behave as §A.5 says.
+- [ ] `PASS` — checks 1–12 pass, caps behave as §A.5 says. **Cannot be claimed:** §D has not run, because no reload has
+  happened.
 - [ ] `ROLLED BACK` — a check failed and the configuration was restored; the edge answers `404` again.
-- [x] `NOT EXECUTED` — no window has run for Step 4B.
-- [ ] `INCOMPLETE` — the window ran but ended before a verdict; name what is missing.
+- [ ] `NOT EXECUTED` — no longer applies: two windows have run, §C.1 and §C.3.
+- [x] `INCOMPLETE` — Stage 1 and Stage 2 ran and passed; stages 3–8 did not run, so §D's twelve checks, the eight CORS
+  captures and the three cap results remain `NOT RUN`, and the live configuration is still the baseline.
 
 ## F. Limitations, carried forward rather than hidden
 
