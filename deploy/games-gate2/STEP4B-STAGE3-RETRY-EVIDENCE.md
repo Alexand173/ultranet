@@ -221,7 +221,7 @@ by the Games service. That difference is the clearest single indicator that Desi
 | Safety property | **held** — the service journal has `0` lines for the window |
 | Rollback | **§5 exactly**, one reload, `MainPID` unchanged, `NRestarts 0` |
 | Records routing | **not run**, and not permitted to be |
-| Repository | this form only; no commit, push or merge |
+| Repository | committed as ba1aae2; no push, no merge |
 
 **The change is not live. The window closed with the baseline in place, and the next attempt needs a new reference, a
 new window and its own approval — with `caps A` recorded as a refusal that may answer `413` or `502`.**
