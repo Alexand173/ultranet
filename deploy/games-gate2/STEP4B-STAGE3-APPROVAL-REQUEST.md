@@ -1,11 +1,15 @@
 # Approval request — Gate 2, Step 4B Stage 3: the live insertion and one reload
 
-**APPROVED — NOT RUN.** Fields 1–10 of §9 are complete. Vladan Jotov, as platform approver and as the named
-production operator, approved the full Stage 3 scope at **`2026-12-03T12:19:17Z`**, accepted every exclusion of §8,
-approved the pre-write copy and pre-authorised the §7 rollback. The window is
+**APPROVED, EXECUTED AND ROLLED BACK.** Fields 1–10 of §9 are complete. Vladan Jotov, as platform approver and as the
+named production operator, approved the full Stage 3 scope at **`2026-12-03T12:19:17Z`**, accepted every exclusion of
+§8, approved the pre-write copy and pre-authorised the §7 rollback. The window was
 `[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)` — local 2026-12-03, 13:40–14:10 Europe/Belgrade (CET).
-**Nothing has executed yet:** no host write, no reload, no configuration change. Execution begins only inside the
-window, and only after the C3 checkpoint and all ten preconditions of §4 pass.
+
+**Stage 3–6 ran at host `12:44:43Z` and were rolled back at `12:48:02Z`** under the same approval, after four Stage 6
+checks did not meet the expectations §6 recorded at the time. Stage 7 was used; Stage 8 is recorded. The live
+configuration is the baseline again. The measured results, including the original expectations side by side with what
+was observed, are in `STEP4B-EVIDENCE.md` §C.5 and §C.6, and §6.1 below records why the expectations were corrected.
+Nothing was re-attempted, and nothing outside §7 was run.
 
 ## 1. What has already passed, and what is still open
 
@@ -15,10 +19,11 @@ window, and only after the C3 checkpoint and all ten preconditions of §4 pass.
 | Step 4B Stage 2 — rehearsal on a third copy | **PASS** 2026-12-03T12:01:07Z, §C.3: `e36983eb…3fb937`, one hunk `+55/−0`, `validate` and `adapt` `rc=0`, 15/15 assertions |
 | C2 post-check | **PASS** 12:01:36Z: live file, its inode, `MainPID` and the in-force configuration unchanged |
 | Read-only review of the three rehearsal artefacts | **23/23 checks PASS**, §C.4 — the rehearsal is byte-identical to the reviewed `Caddyfile.designA` |
-| **Step 4B Stage 3 — write the live file and reload** | **NOT AUTHORISED, NOT RUN** |
+| **Step 4B Stage 3 — write the live file and reload** | **EXECUTED 12:44:43Z, ROLLED BACK 12:48:02Z** — §C.5, §C.6 |
 
-The live file is still `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`, 3 214 B, inode `1422108`,
-mtime `2026-10-31 13:38:53Z`. Caddy has not been reloaded or restarted: `MainPID 117984`, `NRestarts 0`.
+The live file is the baseline again: `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`, 3 214 B,
+inode `1422108`, mtime `2026-10-31 13:38:53Z`. Caddy was reloaded **twice** inside the window — once for the change
+and once for the rollback — and neither was a restart: `MainPID 117984` throughout, `NRestarts 0`.
 
 ## 2. What this request is for — and exactly how much it covers
 
@@ -99,7 +104,7 @@ No `systemctl restart`, no `stop`, no `start`, no `enable`, no `daemon-reload` a
 
 | # | Check | Expected |
 |---|---|---|
-| 1–5 | `/api/games/status`, `/explore`, response body, unknown id, `HEAD` | `200`, `200`, `{"success":true,"games":[]}`, `404` from the Games service, `200` |
+| 1–5 | `/api/games/status`, `/explore`, response body, unknown id, `HEAD` | `200`, `200`, a body **containing** `"success":true` and `"games":[]` — the service also returns an `economics` object, so an exact-string match is wrong — `404` from the Games service, and `HEAD` **`404`** (the service implements no `HEAD`; measured on loopback, §C.7) |
 | 6 | CORS, eight captures | as `STEP4B-APPROVAL-REQUEST.md` §4: approved origin echoed with `vary: Origin`; no credentials; never `*`; unapproved origin granted nothing; `204` preflight `GET, OPTIONS` / `Accept` / `max-age: 600`; `403 cors_origin_not_allowed`; `403 cors_method_not_allowed` |
 | 7 | `/internal/*`, `GET` and `POST` | `404` at the edge, service sees no such request |
 | 8 | `/api/games/g`, `/g/*`, `/api/games/registry/*` | answered by the **node**, unchanged — this is what proves the negation in production |
@@ -107,13 +112,42 @@ No `systemctl restart`, no `stop`, no `start`, no `enable`, no `daemon-reload` a
 | 10 | `/api/records`, `/api/apps`, `/api/validate`, `/` | unchanged from their pre-change readings |
 | 11 | Service state | `ultranet-games` still `active`, still `disabled`; `ultranet-records`, `ultranet-faucet` untouched |
 | 12 | Design integrity | `+55/−0` against the canonical backup, and `grep -c '@records'` on the live file still `0` |
-| caps A | `65 537` B and `3 145 729` B with `Content-Length` | **`502`** on Caddy 2.6.2, never a complete over-cap body |
-| caps B | `65 537` B, chunked | **`413`**; the upstream byte count is **not** claimed |
+| caps A | `65 537` B and `3 145 729` B with `Content-Length` | **`413`** on the host's own Caddy, for both bodies, and never a complete over-cap body |
+| caps B | `65 537` B, chunked | **`413`**; the upstream byte count is **not** claimed — a chunked body carries no length, so nothing can be compared |
 | admin | `GET /config/` after the reload | `200`, and the newly in-force configuration is captured and recorded as the new reference |
 
-The cap statuses are measured, not assumed: on **2.6.2** a `Content-Length` over-cap body answers `502` and a chunked
-one answers `413` (`STEP4B-EVIDENCE.md` §A.5). Recording `413` for a `Content-Length` request would be recording
-something this host does not produce.
+### 6.1 The expected statuses were wrong, and are corrected here — 2026-12-03
+
+The expectations written into §6 before the window were taken from the Caddy **2.6.2 release** binary run in the local
+harness. Stage 6 measured the production components themselves and three of them disagreed. The measurements are kept
+in `STEP4B-EVIDENCE.md` §C.5, including a column that states the original expectation alongside what was observed, so
+nothing is rewritten away.
+
+**The over-cap status depends on the build, not on the version number.** Measured on 2026-12-03, same configuration:
+
+| Request | 2.6.2 **release** (local harness) | **Host source build**, reported as `2.6.2` | 2.8.4 (harness) |
+|---|---|---|---|
+| 1 byte over cap, `Content-Length` | `502` | **`413`** | `413` |
+| 1 byte over cap, chunked | `413` | **`413`** | `413` |
+| at cap | `200` | `200` | `200` |
+
+The host was measured **directly**, bypassing Cloudflare (`curl --resolve api.ultranetwork.cc:443:127.0.0.1 -k`), so
+the `413` is Caddy's own answer and not the CDN's. The `502` belongs to the release artifact. This is the same
+distinction D3 already records for the compiled configuration: `caddy version` on the host prints a bare `2.6.2` with
+no build hash, so it is a build from source, and its behaviour is not the release's.
+
+Three consequences for any future window:
+
+* a check that expects `502` at the public edge is wrong twice over — wrong build, and Cloudflare in front of it;
+* `413` for both framings is **stricter** than the documented `502`, not weaker, and the property that matters still
+  holds: the service never receives a complete over-cap body (the Games journal recorded **0** lines mentioning
+  `events` for the interval);
+* `HEAD /api/games/explore` answering `404` is the **service's** answer, not the edge's — the response carries no
+  `access-control-allow-credentials` header, and the service returns `404` to `HEAD` on loopback. The `200` in the
+  matcher matrix was measured against a stub upstream that answered every method.
+
+Nothing about the matcher, the caps, the upstreams or the handler order changes here. Only the expected observations
+do, and the reason is recorded rather than the number quietly edited.
 
 ## 7. Rollback — pre-authorised, and only this
 
@@ -195,7 +229,8 @@ correctly, only that the edge refuses to deliver a complete one.
 | Stage 7 rollback pre-authorised (field 10) | **`PRE-AUTHORISED`** |
 | Approved design | **Design A (locked 2026-12-03)** |
 | Approval statement recorded | **yes — §9.1, 2026-12-03T12:19:17Z** |
-| Execution status | **`APPROVED — NOT RUN`**; stages 3–8 `NOT RUN` |
-| Basis | Stage 2 `PASS` (§C.3) and the artefact review 23/23 (§C.4) |
+| Execution status | **`STAGE 3–6 EXECUTED AND ROLLED BACK`** 12:48:02Z · Stage 7 **used** · Stage 8 **recorded** |
+| Basis | Stage 2 `PASS` (§C.3), the artefact review 23/23 (§C.4), Stage 3–6 executed and rolled back (§C.5, §C.6) |
+| Correction applied after §C.5 | **yes, 2026-12-03** — §6.1; the original expectations stay in §C.5's first column |
 
-**Prepared 2026-12-03. Nothing here has run. The host was read read-only and was not modified.**
+**Prepared 2026-12-03. Executed and rolled back the same day, inside the window; the live file is the baseline.**

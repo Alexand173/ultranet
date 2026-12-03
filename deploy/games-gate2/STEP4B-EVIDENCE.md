@@ -439,6 +439,39 @@ Final state: live file `52111a8c…7578bf`, `root:root 644`, `3 214` B, inode `1
 `/etc/caddy`**; `/root/gate2-backup` still holds the canonical copy, the `.pre-` copy, the Stage 2 rehearsal, the
 adapt JSON, both diffs and the in-window pre-write copy. **Nothing was re-attempted and nothing outside §7 was run.**
 
+### C.7 Correction to §A.5 and to the §6 expectations — recorded 2026-12-03
+
+**§A.5 above is left exactly as it was measured.** Its numbers belong to the Caddy **2.6.2 release** binary and to
+**2.8.4**, and they are correct for those artifacts. This note records what the **host's own** binary does, because
+Stage 6 measured it and it is not the same, and it is the reason the future expectations in
+`STEP4B-STAGE3-APPROVAL-REQUEST.md` §6 were corrected rather than the measurements being bent to fit them.
+
+| Request | 2.6.2 **release** (§A.5) | **Host source build** (Stage 6, 2026-12-03) |
+|---|---|---|
+| over cap, `Content-Length` | `502` | **`413`** |
+| over cap, chunked | `413` | **`413`** |
+| at cap | `200` | `200` |
+
+The host figures were taken **directly against Caddy on the host** with `curl --resolve
+api.ultranetwork.cc:443:127.0.0.1 -k`, so Cloudflare is not in the path and the status is Caddy's own. Two
+consequences, stated because they change what a future window may expect:
+
+* **`502` is a property of the release artifact, not of the version string.** The host prints a bare `2.6.2` with no
+  build hash (D3), and its over-cap behaviour is `413` for both framings — which is the stricter answer, not the weaker
+  one. A future check must assert `413`.
+* **The safety property is unchanged and was observed, not assumed:** the service received no complete over-cap body in
+  any case; the Games journal records **0** lines mentioning `events` for the interval.
+
+Two further facts recorded by the same run, which the old expectations also got wrong:
+
+| Observation | Measured | Why the old expectation was wrong |
+|---|---|---|
+| `HEAD /api/games/explore` | **`404`**, with no `access-control-allow-credentials` header, and the same `404` from the service on loopback | the `200` in the §A.2 matrix came from a stub upstream that answered every method; the real service implements no `HEAD` |
+| `GET /api/games/explore` body | `{"economics":{…},"games":[],"success":true}` | the recorded string `{"success":true,"games":[]}` is a **subset**; the service adds `economics` |
+
+None of this changes the matcher, the caps, the upstreams or the handler order. §C.5 keeps the original expectations
+side by side with what was observed, so the record shows both.
+
 ## D. Checks after the reload — NOT RUN
 
 | # | Check | Expected | Observed |

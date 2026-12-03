@@ -343,7 +343,9 @@ seems necessary, the window is already a STOP.
 body-cap refusal, an `/internal/*` 404 response, or upstream reachability, because the rehearsal file is never loaded:
 loading it would bind `:80`/`:443` and collide with the live Caddy on the same host. This procedure therefore asserts
 those three **in compiled form** — `max_size 3145728` / `65536`, `static_response 404`, `upstreams dial
-127.0.0.1:8095` and `8081` — and leaves the observed behaviour to Stage 6. The E1–E7 finding is exactly why this
+127.0.0.1:8095` and `8081` — and leaves the observed behaviour to Stage 6. Stage 6 has since measured it on the host's own build: an over-cap
+body answers **`413` for both framings**, not `502` for a `Content-Length` one (`STEP4B-EVIDENCE.md` §C.7).
+Nothing in this procedure depends on either number. The E1–E7 finding is exactly why this
 matters: an observed over-cap status depends on framing **and** version, and Stage 2 will produce **neither** `502`
 nor `413`, only the cap numbers. Any reviewer expecting an observed status from Stage 2 is expecting something this
 stage cannot deliver.
