@@ -69,7 +69,7 @@ The installed block, verbatim — 12 lines, one handler:
 | The plan fixes | Installed | Consequence |
 |---|---|---|
 | handler 1 `@records` → `127.0.0.1:8096`, `max_size 32768` | **absent** — no `@records`, no 8096 upstream, no `encode` | there is no "position 2–4" to insert at; the third-party-relevant ordering the plan calls *the* security property does not exist on the host |
-| handler 5 catch-all `handle { reverse_proxy 8081 }` | a bare `reverse_proxy 127.0.0.1:8081` (implicit catch-all) | `handle /api/games/*` inserted before it would move `/api/games/g*` and `/api/games/registry/*` off the node, which §4.5 check 8 expects to stay on Records |
+| handler 5 catch-all `handle { reverse_proxy 8081 }` | a bare `reverse_proxy 127.0.0.1:8081` (implicit catch-all) | `handle /api/games/*` inserted before it would move `/api/games/g`, `/api/games/g/*` and `/api/games/registry/*` off the node, which §4.5 check 8 expects to stay on Records |
 
 The Records Service **is** deployed and listening: `127.0.0.1:8096`, `users:(("ultranet-record",pid=641137))`,
 alongside `8081` (UltraNet node), `8090` (ultranet-faucet) and `8095` (ultranet-games). It is referenced by
@@ -228,7 +228,7 @@ Mark exactly one:
 | `/api/games/*` at the public edge | **not measured** — by decision, and unmeasured again here; the window changed nothing at the edge |
 | `ultranet-games` state (`is-active`, `UnitFileState`) | `active`/`running`, `disabled`, `MainPID=1066538`, `NRestarts=0` — untouched |
 | Backups | none taken — Stage 1 was not reached |
-| Unresolved issues | **`api.ultranetwork.cc` has no `@records` handler and never had one in this file**, so `/api/records`, `/api/apps`, `/api/games/g*` and `/api/games/registry/*` are proxied to the node and answer `404` while the Records Service listens on `8096` unrouted. This is a pre-existing production finding, independent of Games, and it invalidates the approved plan's insertion premise. Needs a re-planned Step 4 and a new approval |
+| Unresolved issues | **`api.ultranetwork.cc` has no `@records` handler and never had one in this file**, so `/api/records`, `/api/apps`, `/api/games/g`, `/api/games/g/*` and `/api/games/registry/*` are proxied to the node and answer `404` while the Records Service listens on `8096` unrouted. This is a pre-existing production finding, independent of Games, and it invalidates the approved plan's insertion premise. Needs a re-planned Step 4 and a new approval |
 
 ### Sign-off
 

@@ -11,7 +11,7 @@ gathered on 2026-12-03 without modifying the host; §B is the read-only host sta
 |---|---|
 | Design | **A** — Games route only, additions only |
 | In scope | `POST /api/games/verifiers` → `8095` (cap `3145728`); `/api/games/*` minus the records paths → `8095` (cap `65536`); `/internal/*` → `404` |
-| Excluded | `@records`; any route to `8096`; any change to `/api/records`, `/api/apps`, `/api/games/g*`, `/api/games/registry/*`; the existing `reverse_proxy 127.0.0.1:8081` stays byte-identical and stays the catch-all |
+| Excluded | `@records`; any route to `8096`; any change to `/api/records`, `/api/apps`, `/api/games/g`, `/api/games/g/*`, `/api/games/registry/*`; the existing `reverse_proxy 127.0.0.1:8081` stays byte-identical and stays the catch-all |
 
 ### A.1 Where the Records paths actually belong
 
@@ -29,11 +29,23 @@ gathered on 2026-12-03 without modifying the host; §B is the read-only host sta
 
 `/api/games/grid/*` is therefore a Games route, and any exclusion phrased as `g*` would take it away.
 
-### A.2 The matcher matrix — Caddy v2.6.2, the host's own version
+### A.2 The matcher matrix — Caddy v2.6.2
 
 Local binary: `v2.6.2 h1:wKoFIxpmOJLGl3QXoo6PNbYvGW4xLEgo32GPBEjWL8o=`
-(sha256 `04f4755f82f0e8af8e0b388342ccd06b2a913f84722b6a60d24f3d6c6bb1daad`). Three site blocks differing only in the
-matcher, in front of stub upstreams returning `UPSTREAM=<name>` and an `X-Upstream` header.
+(sha256 `04f4755f82f0e8af8e0b388342ccd06b2a913f84722b6a60d24f3d6c6bb1daad`) — the official release for that version.
+Three site blocks differing only in the matcher, in front of stub upstreams returning `UPSTREAM=<name>` and an
+`X-Upstream` header.
+
+**The production binary is not byte-identical to this one, and it need not be.** `caddy version` on the host prints a
+bare **`2.6.2`** with no `h1:` build hash, so it is a build from source rather than the release artifact. Their
+`http.*` module sets differ in exactly one entry, **`http.handlers.tracing`** (present in the release, absent on the
+host): local 55, production 54. Every module Design A depends on is present in both — `http.handlers.request_body`,
+`http.handlers.reverse_proxy`, `http.handlers.subroute`, `http.handlers.static_response`, `http.handlers.headers`,
+`http.handlers.encode`, `http.matchers.path`, `http.matchers.not`, `http.matchers.method`, `http.matchers.host`,
+`http.matchers.header` — **11 of 11**. That is parity of the relevant modules, not of the artifacts, which is why
+Stage 2 validates with the host's own binary.
+
+The matrix is **23 requests over 21 distinct paths** — `explore` is exercised as `GET`, `OPTIONS` and `HEAD`.
 
 | Path | method | V1 `handle /api/games/*` | V2 `not path /api/games/g*` | **V3 Design A** | required |
 |---|---|---|---|---|---|
@@ -99,24 +111,33 @@ adapter.
 This proves the restore path returns the baseline bytes. It is a file rehearsal, not a host rehearsal: the host
 procedure also reloads Caddy and re-checks the edge, and that is Stage 7's job.
 
-### A.5 Body caps on Caddy 2.6.2 — the recorded expectation changes
+### A.5 Body caps — the status depends on the framing, and on the version
 
-| Test | Client saw | Upstream saw |
+Same configuration and path, both versions, both framings:
+
+| Request | Caddy **2.6.2** (the host) | Caddy **2.8.4** (the harness) |
 |---|---|---|
-| `POST /api/games/events` 65 536 B (at cap) | `200` | `read=65536`, complete |
-| `POST /api/games/events` 65 537 B (1 over) | **`502`** | the request, `read=65536`, then the connection aborted |
-| `POST /api/games/verifiers` 3 145 728 B (at cap) | `200` | `read=3145728`, complete |
-| `POST /api/games/verifiers` 3 145 729 B (1 over) | **`502`** | the request, `read=3145728`, then aborted |
-| `POST /api/records` 32 769 B | `200` | the **node** — Games logged `0` requests, so Design A routes it to the catch-all and adds no cap |
+| `/api/games/events` 65 536 B, `Content-Length`, at cap | `200`; upstream `read=65536`, complete | `200`, `read=65536` |
+| `/api/games/events` 65 537 B, **`Content-Length`**, 1 over | **`502`**; upstream `read=65536`, then the connection aborted | `413`, `read=65536` |
+| `/api/games/events` 65 536 B, **chunked**, at cap | `200`; upstream logged `content_length=0` | `200`, same |
+| `/api/games/events` 65 537 B, **chunked**, 1 over | **`413`**; upstream logged `content_length=0` — **byte count NOT VERIFIED** | `413` |
+| `/api/games/verifiers` 3 145 728 B, `Content-Length`, at cap | `200`; `read=3145728`, complete | `200`, `read=3145728` |
+| `/api/games/verifiers` 3 145 729 B, `Content-Length`, 1 over | **`502`**; `read=3145728`, then aborted | `413`, `read=3145728` |
+| `/api/games/verifiers` 3 145 729 B, `Expect: 100-continue` sent **or** suppressed | **`502`** both ways | `413` both ways |
+| `POST /api/records` 32 769 B | `200` from the **node** — Games logged `0` requests; Design A routes it to the catch-all and adds no cap | — |
 
-Two statements are withdrawn because this contradicts them:
+What this changes in the record, stated without discrediting the earlier result:
 
-* `VALIDATION-RESULTS.md` lines 46–47 and 123–124 record `413`. That harness ran Caddy **2.8.4** and says so in its
-  own report; on the host's 2.6.2 the client sees `502`.
-* "Refused before the service saw them, leaving nothing in its journal" is false on 2.6.2 — the upstream receives the
-  request and exactly cap-many bytes.
+* **`413` was not wrong; it does not transfer.** `VALIDATION-RESULTS.md` lines 46–47 and 123–124 measured `413` under
+  Caddy **2.8.4**, and 2.8.4 answers `413` for both framings. On the host's **2.6.2** the same request returns `502`
+  when it carries a `Content-Length` and `413` when it is chunked. The harness result holds for its own version and
+  framing.
+* **"Refused before the service saw them, leaving nothing in its journal" is too strong.** With a known length the
+  upstream receives the request and exactly cap-many bytes before the abort.
+* **The chunked byte count is unknown.** With no `Content-Length` there is nothing to compare against, so how many
+  bytes reached the upstream is **NOT VERIFIED**; only the client status (`413`) is measured.
 
-What holds, and is all that Stage 6 may claim: **the service never receives a complete over-cap body**.
+What holds in both cases, and is all that Stage 6 may claim: **the service never receives a complete over-cap body.**
 
 ## B. Host state, read-only, 2026-12-03T10:30:37Z
 
@@ -159,7 +180,8 @@ What holds, and is all that Stage 6 may claim: **the service never receives a co
 | 10 | `/api/records`, `/api/apps`, `/api/validate`, `/` | unchanged | `NOT RUN` |
 | 11 | service state | `active`, `disabled` | `NOT RUN` |
 | 12 | design integrity | additions only, `@records` count `0` | `NOT RUN` |
-| caps | 65 537 B and 3 145 729 B | **`502`**, never a complete over-cap body | `NOT RUN` |
+| caps A | 65 537 B and 3 145 729 B, `Content-Length` | **`502`**, never a complete over-cap body | `NOT RUN` |
+| caps B | 65 537 B, chunked | **`413`**; upstream byte count not claimed | `NOT RUN` |
 
 ## E. Outcome
 
@@ -173,7 +195,12 @@ What holds, and is all that Stage 6 may claim: **the service never receives a co
 * **The 2 162 688-byte acceptance is NOT VERIFIED in production.** It is not sent to a live service; it is supported
   only by the adapted `max_size 3145728` and by the harness evidence in `VALIDATION-RESULTS.md`.
 * **Whether a truncated over-cap body reaches the service's parser before the abort is NOT VERIFIED.** The client
-  status and the byte counts are measured; the service's internal handling of that abort is not.
+  status and the `Content-Length` byte counts are measured; the service's internal handling of that abort is not.
+* **The chunked over-cap byte count is NOT VERIFIED.** A chunked body carries no length, so the stub could only record
+  `content_length=0`; the client status (`413` on 2.6.2) is measured, the volume delivered upstream is not.
+* **Module parity is 11 of 11, not artifact parity.** The host's binary is a source build reporting a bare `2.6.2`;
+  the local test binary is the official release and carries one module the host lacks (`http.handlers.tracing`,
+  unused here). Compile-time on the host is therefore re-established in Stage 2, not inherited from this review.
 * **The path matrix is runtime on an equivalent structure**, not on the real file: the real file binds `:80`/`:443`
   for four sites and cannot be run on this workstation. Compile-time is on the real file; Stage 6 measures production.
 * **The public edge was not re-measured.** `/api/games/*` is still expected to be `404` there, and that rests on the

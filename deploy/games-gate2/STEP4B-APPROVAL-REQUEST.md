@@ -47,7 +47,10 @@ Inserted after the `api.ultranetwork.cc {` opening brace; the existing eleven li
 | `handle /internal/*` | `path /internal/*` | — | `respond 404` |
 
 **The negative matcher is not decoration.** Three variants were run against a real Caddy **v2.6.2** — the host's
-version, downloaded and run locally with stub upstreams:
+version number, taken as the official release and run locally with stub upstreams. The host's own binary reports a
+bare `2.6.2` with no build hash, so it is a build from source; the two differ in one `http.*` module,
+`http.handlers.tracing`, which this configuration does not use, and all eleven modules it does use are present in
+both:
 
 | Path | `handle /api/games/*` | `not path /api/games/g*` | **Design A (three exact paths)** |
 |---|---|---|---|
@@ -56,7 +59,8 @@ version, downloaded and run locally with stub upstreams:
 
 So the obvious handler takes `/api/games/g` and `/api/games/registry/*`, and the obvious glob negation takes the Grid
 game's own routes. Design A uses the records paths' exact three patterns — the same set the records handler in
-`api.ultranetwork.cc.games.example` defines — and is correct on every one of 21 measured paths.
+`api.ultranetwork.cc.games.example` defines — and is correct on all **23 requests over 21 distinct paths**
+(`explore` is exercised as `GET`, `OPTIONS` and `HEAD`).
 
 Proxy options are quoted from that example: the `cloudflare-trusted-proxy` import, `header_up` suppressions for
 `-Authorization -Cookie -CF-Connecting-IP -Forwarded -X-Forwarded-Host -X-Forwarded-Proto -X-Real-IP`, and
@@ -91,22 +95,33 @@ cannot run locally. Compile-time is on the real file, runtime on its shape; Stag
 | 11 | service state | still `active`, still `disabled` |
 | 12 | design integrity | additions only, and `grep -c '@records'` still `0` |
 
-### Body caps — the status is `502`, not `413`
+### Body caps — the status depends on the framing, and on the version
 
-Measured on Caddy 2.6.2: an over-cap request is failed by the request-body wrapper and the client sees **`502`**, not
-`413`. `VALIDATION-RESULTS.md` records `413` because its harness ran Caddy **2.8.4**; the difference is the version.
+Measured on the same configuration and path, on both versions:
 
-| Test | Client | Upstream |
+| Request | Caddy **2.6.2** (the host) | Caddy **2.8.4** (the harness) |
 |---|---|---|
-| `/api/games/events` 65 537 B | **`502`** | receives the request and exactly 65 536 B, then the connection aborts |
-| `/api/games/verifiers` 3 145 729 B | **`502`** | receives it and exactly 3 145 728 B, then aborts |
-| `/api/records` 32 769 B | `200` | the node — no cap here, and this request does not add one |
+| `/api/games/events` 65 536 B, `Content-Length`, at cap | `200`, upstream `read=65536` | `200`, `read=65536` |
+| `/api/games/events` 65 537 B, **`Content-Length`**, 1 over | **`502`**, `read=65536`, then abort | `413`, `read=65536` |
+| `/api/games/events` 65 536 B, **chunked**, at cap | `200` | `200` |
+| `/api/games/events` 65 537 B, **chunked**, 1 over | **`413`** | `413` |
+| `/api/games/verifiers` 3 145 729 B, `Content-Length`, 1 over | **`502`**, `read=3145728`, then abort | `413`, `read=3145728` |
+| `/api/games/verifiers` 3 145 729 B, `Expect: 100-continue` sent **or** suppressed | **`502`** both ways | `413` both ways |
+| `/api/records` 32 769 B | `200` from the node — no cap here | — |
 
-**Two claims are withdrawn rather than repeated:** that the refusal is a `413`, and that the service "never sees"
-the over-cap request. On 2.6.2 it sees a truncated one. What holds is that **the service never receives a complete
-over-cap body**, so it cannot process an oversized submission as valid. Whether a truncated body reaches the
-service's parser before the abort is **NOT VERIFIED** and stays that way. The `2 162 688`-byte acceptance is not sent
-to the live service and is **NOT VERIFIED** in production.
+* **On 2.6.2 the status is `502` for a `Content-Length` body and `413` for a chunked one.** `Expect: 100-continue`
+  changes nothing. The checks in §4 send bodies of known length, so they expect **`502`** and must not record a `413`
+  that path will never produce.
+* **`413` is not wrong — it does not transfer.** `VALIDATION-RESULTS.md` measured `413` on **2.8.4**, and 2.8.4
+  answers `413` for both framings. Its result stands for the version and framing it ran.
+* **The byte counts are known only for `Content-Length`.** With a known length the upstream receives the request and
+  exactly cap-many bytes before the abort. With a chunked body there is no length to compare against, so **how many
+  bytes the upstream received is NOT VERIFIED** — only the client status is measured.
+
+Both cases support the claim that matters: **the service never receives a complete over-cap body**, so it cannot
+process an oversized submission as valid. Whether a truncated body reaches the service's parser before the abort is
+**NOT VERIFIED**, and the `2 162 688`-byte acceptance is not sent to the live service and stays **NOT VERIFIED** in
+production.
 
 ## 5. Rollback
 
@@ -119,7 +134,7 @@ restart or disable any service. **Do not** re-attempt the insertion in the same 
 No `systemctl enable` or persistence change; no `daemon-reload`; no unit edits; no restart or stop of any service; no
 Cloudflare change including `/api/games/*` rate limits; no apex redirect; no `games.env`, credential or binary
 changes; **no Records routing of any kind — no `@records`, no `8096`, and no change to `/api/records`, `/api/apps`,
-`/api/games/g*` or `/api/games/registry/*`**; no AppChain registration, ownership, fees, tokens or anchoring; no
+`/api/games/g`, `/api/games/g/*` or `/api/games/registry/*`**; no AppChain registration, ownership, fees, tokens or anchoring; no
 wallet, payout, reward or transfer activity; no `git push` or merge.
 
 Accepting these is part of approving the window, recorded in §8.
