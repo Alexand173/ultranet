@@ -1,9 +1,8 @@
 # Approval request — Gate 2, Step 3: the first start and its verification
 
-**PENDING APPROVAL — NOT EXECUTED. This document is a request for approval. It is not an approval, it authorises
-nothing, and filing it executed nothing: no host was contacted, no command was run, and the service has never
-started. The reference and the window are recorded; the approval act and its date are not, and a recorded value is
-not a signature.**
+**APPROVED — NOT EXECUTED. The approval was given on 2026-12-03 and is quoted verbatim in §9.1, with its date in
+field 6. An approval authorises a window; it executes nothing: no host was contacted, no command was run, and the
+service has never started. The execution record is `STEP3-EVIDENCE.md`, and it is still blank.**
 
 **What this request is for.** One authorised window in which the installed `ultranet-games` service is started once,
 verified by the four read-only stages that follow it, and left running. It is the first `ExecStart`, the first socket
@@ -18,7 +17,7 @@ and the first write to the state directory. Nothing else.
 | `STEP3-EVIDENCE.md` | the blank form the host's answers are recorded into | **the authority for what must be recorded** |
 
 If this request ever appears to add to, narrow or relax them, these three win and this document is wrong. It
-contributes two things they do not have: the approval fields, and the statement of what an approval would and would
+contributes two things they do not have: the approval fields, and the statement of what an approval does and does
 not cover. Where it restates the scope in §3–§7, it restates it without changing it.
 
 ## 1. What Step 3 is, and what it is not
@@ -51,7 +50,7 @@ of them fails.
 |---|---|
 | Service | `ultranet-games` — the shared UltraNet Games **platform service**, one instance serving every game |
 | Approving authority | **UltraNet platform / production infrastructure** — **Vladan Jotov**, acting in the platform capacity; **not** a game owner |
-| Change / ticket reference (Step 3's own) | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** — recorded 2026-12-03; Step 3-specific, and not an approval |
+| Change / ticket reference (Step 3's own) | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** — recorded 2026-12-03; Step 3-specific, and not Step 2's |
 | Named production operator | **Vladan Jotov** |
 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) |
 | Target host | `ubuntu-4gb-nbg1-2` — and no other host |
@@ -100,7 +99,7 @@ accidentally soften. It applies to **Stage 1**.
 * A bind on an unapproved interface such as `0.0.0.0` → capture the socket evidence and **stop immediately**; it is
   not analysed in place.
 
-Approving this window is approving that deadline as written. It is not a timeout to tune at the console.
+This window is approved with that deadline as written. It is not a timeout to tune at the console.
 
 ## 4. Preconditions — ten in the plan, eleven rows in the evidence form
 
@@ -183,7 +182,7 @@ This window does not authorise:
 * any other production change on the host during the window;
 * `git push`, merge or deployment of any artifact.
 
-Accepting these exclusions is part of approving this window.
+Accepting these exclusions is part of approving this window, and that acceptance is recorded in §11.
 
 ## 8. The Step 2 approval and window do not carry over
 
@@ -200,59 +199,56 @@ nothing. Its §6 excluded the start explicitly.
    prove the binary runs; this is the step that finds out.
 2. **Its window is closed.** `[2026-12-02T19:00Z, 2026-12-02T20:00Z)` ended before this request was written. There
    is no step to run now "inside the old window", and no leftover minutes to spend.
-3. **Step 3 needs its own reference, operator confirmation and window, and its own explicit approval of this scope.**
-   Step 3 has the first three: `ULTRANET-GAMES-GATE2-STEP3-2026-12-03`, one named operator, and
-   `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`. What it does not have is the fourth — the approval act, field 5.
+3. **Step 3 needed its own reference, operator, window and approval, and now has all four.**
+   `ULTRANET-GAMES-GATE2-STEP3-2026-12-03`, one named operator, `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`, and
+   the statement in §9.1 recorded at 2026-12-03T08:57:18Z. None of them is inherited from Step 2.
 
 The same applies upwards: Step 1's reference (`ULTRANET-GAMES-GATE2-2026-12-02`) installed the unit and is closed;
 neither it nor Step 2's covers a start. **An approval given for one step's scope does not extend to the next**, and
 completing Step 2 is not evidence for Step 3.
 
-## 9. Approvals required before this window
-
-**Fields 1–4 are recorded; fields 5 and 6 are empty.** The reference, the roles and the window are administrative
-facts, supplied on 2026-12-03. The approval act — the approver's statement, and its date — is not among them, and
-nothing below is inferred from it.
+## 9. Approvals — all six fields recorded
 
 | # | Field | State | Note |
 |---|---|---|---|
-| 1 | Change reference (Step 3's own) | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** | **recorded 2026-12-03.** Step 3-specific: it is not Step 2's reference and inherits nothing from it (§8). Recorded is not approved |
-| 2 | Named platform approver | **Vladan Jotov** | named; the platform / production capacity, not the game-owner role. Naming him is not his approval |
-| 3 | Named production operator | **Vladan Jotov** | named; the person who runs the console |
-| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) | **recorded 2026-12-03.** UTC start and end, in `[start, end)`. The offset against the workstation is still measured in preflight (§4.1), because a boundary is only as good as the clocks on either side of it |
-| 5 | Explicit approval of this scope | **`NOT PROVIDED`** | required. Until a statement of the form below is recorded, §2–§7 are a proposal |
-| 6 | Approval date/time (UTC) | **`NOT PROVIDED`** | required. The approval is dated when it is given, not when the window runs |
+| 1 | Change reference (Step 3's own) | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** | recorded 2026-12-03. Step 3-specific: it is not Step 2's reference and inherits nothing from it (§8) |
+| 2 | Named platform approver | **Vladan Jotov** | the platform / production capacity, not the game-owner role |
+| 3 | Named production operator | **Vladan Jotov** | the person who runs the console |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) | recorded 2026-12-03. The offset against the workstation is still measured in preflight (§4.1), because a boundary is only as good as the clocks on either side of it |
+| 5 | Explicit approval of this scope | **GIVEN — 2026-12-03**, quoted verbatim in §9.1 | the approval act itself; it covers §2–§7 and the exclusions of §7 |
+| 6 | Approval date/time (UTC) | **`2026-12-03T08:57:18Z`** | recorded at the moment of approval, 2 m 42 s before the window opened |
 
 **Why six fields and not the plan's four.** `STEP3-PLAN.md` §0 and `STEP3-CHECKLIST.md` track four — reference,
-approver, operator, window — and those four now read identically here. Fields 5 and 6 are not new facts about the
+approver, operator, window — and those four read identically here. Fields 5 and 6 are not new facts about the
 window; they are the **approval act itself**, which the checklist requires ("Platform Owner / Approver explicitly
-approves this Step 3 scope", §A) and which the four-field table has no slot to record. A recorded reference is a
-label, not an approval.
+approves this Step 3 scope", §A) and which the four-field table has no slot to record.
 
 **All four documents carry the same two values.** The reference and the window are written identically in
 `STEP3-PLAN.md` §0, `STEP3-CHECKLIST.md` §0, `STEP3-EVIDENCE.md` §A and this document — one reference, one window,
 and no second variant to reconcile later.
 
-### 9.1 The approval statement to be recorded
+### 9.1 The approval statement — recorded 2026-12-03T08:57:18Z
 
-The reference and the window are recorded, so an approval can now be stated. It is recorded verbatim, naming them and
-the scope — for example:
+Recorded verbatim, before the window opened:
 
 > I approve Gate 2 Step 3 for the shared `ultranet-games` platform service, under change reference
 > `ULTRANET-GAMES-GATE2-STEP3-2026-12-03`, for the window `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`, with the
 > scope, stages, 20-second deadline, reversal and exclusions of `STEP3-APPROVAL-REQUEST.md` §2–§7 as they stand at
-> that time. Recorded `<date and time, UTC>`.
+> that time. Recorded 2026-12-03T08:57:18Z.
 
-**A bare "approved" is not this statement**, and neither is supplying the reference and the window: those make the
-statement possible and nothing more. An approval without a date is incomplete too — it is dated when it is given, not
-when the window runs. Recorded verbatim in the field, with its time, is what makes it an approval.
+**What this statement does and does not do.** It authorises one start inside that window and the four verification
+stages that follow it, under §2–§7 and no other conditions. It does not start anything, does not tick a single row
+of `STEP3-EVIDENCE.md`, and does not extend to Step 4 or Step 5. A signature after the fact is a separate record:
+`STEP3-EVIDENCE.md` §E keeps its sign-off fields blank until the window has run.
 
-### 9.2 What remains open
+### 9.2 Nothing remains open before the window
 
-Everything else is settled: the procedure (the plan), the order (the checklist), the record (the evidence form), the
-target host, the reference, the window, the approver's role and the operator's identity. The five stages and the
-20-second deadline are fixed by the plan and are not open to variation in this window. What remains is the decision
-itself — fields 5 and 6 — and the window opening.
+Everything is settled: the procedure (the plan), the order (the checklist), the record (the evidence form), the
+target host, the reference, the window, the approver's role, the operator's identity, and the approval itself. The
+five stages and the 20-second deadline are fixed by the plan and are not open to variation in this window.
+
+What remains is the window opening at `2026-12-03T09:00:00Z` (10:00 CET). Executing inside it is the operator's
+action, recorded in `STEP3-EVIDENCE.md`; it is not a further approval, and it is not evidence that the gate passed.
 
 ## 10. What this request does not establish
 
@@ -274,17 +270,16 @@ itself — fields 5 and 6 — and the window opening.
 | Item | Value |
 |---|---|
 | Approving authority | **UltraNet platform / production infrastructure** — not a game owner |
-| Approved by (named platform approver) | **Vladan Jotov** — *named; approval `NOT PROVIDED`* |
+| Approved by (named platform approver) | **Vladan Jotov** — approved 2026-12-03T08:57:18Z |
 | Named production operator | **Vladan Jotov** |
 | Change reference | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** — recorded 2026-12-03 |
 | Window (UTC start / end) | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) |
-| Approval statement recorded | **`NOT PROVIDED`** |
-| Approval date and time (UTC) | **`NOT PROVIDED`** |
+| Approval statement recorded | **yes — quoted verbatim in §9.1** |
+| Approval date and time (UTC) | **`2026-12-03T08:57:18Z`** |
 | Scope this request covers | Gate 2 Step 3 only: one start, five stages, one reversal path, as fixed by `STEP3-PLAN.md` §3 and `STEP3-CHECKLIST.md` |
 | Execution status | **`NOT EXECUTED`** — the service has never started |
-| Exclusions of §7 accepted | **`NOT PROVIDED`** — part of the approval, not separate from it |
+| Exclusions of §7 accepted | **YES — 2026-12-03**, as part of the approval in §9.1 |
 
-**Prepared 2026-12-03 for review. Nothing here has run, no host has been contacted, and no production configuration
-has been modified.** The reference and the window are recorded; nothing else is. The service starts only after the
-statement in §9.1 is recorded and that window is open — not before the boundary, not "just to look", and not on the
-strength of a label.
+**Prepared and approved 2026-12-03. Nothing here has run, no host has been contacted, and no production configuration
+has been modified.** The approval authorises one start inside `[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)` and
+nothing else. What the host answers inside it goes into `STEP3-EVIDENCE.md`, which is still blank.

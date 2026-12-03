@@ -1,6 +1,6 @@
 # Step 3 — operator checklist
 
-**Status: PENDING APPROVAL — NOT EXECUTED.**
+**Status: APPROVED — NOT EXECUTED.** Approved 2026-12-03T08:57:18Z; the window has not run.
 **Target host:** `ubuntu-4gb-nbg1-2`
 
 | Field | Value |
@@ -10,10 +10,10 @@
 | Production Operator | Vladan Jotov |
 | Approved execution window | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) |
 
-**Section A's own STOP still fires: no field is empty, but the approval act is not recorded.** The reference and the
-window are recorded; nothing below may begin until the approver's statement is recorded in
-`STEP3-APPROVAL-REQUEST.md` §9.1, and the window is open. The scope and rationale are in `STEP3-PLAN.md`; this file
-is the operator's running order.
+**Section A's STOP no longer fires: the four fields, the approval statement and its time are all recorded.** Nothing
+below may begin before the window opens at `2026-12-03T09:00:00Z` and the §B preflight passes — an approval makes the
+window available, it does not make the host ready. The scope and rationale are in `STEP3-PLAN.md`; this file is the
+operator's running order.
 
 Repository state, verified when this checklist was recorded: Step 2 evidence commit `1604714` is present, and the
 Step 3 documentation stands at **`87e49ba`** — the current normalized revision, in which the plan, checklist and

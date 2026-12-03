@@ -1,6 +1,7 @@
 # Step 3 — start the service and verify it runs
 
-**Status: PENDING APPROVAL — NOT EXECUTED.** The service has never started. Step 2 is done and recorded in
+**Status: APPROVED — NOT EXECUTED.** Approved 2026-12-03T08:57:18Z for
+`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`. The service has never started. Step 2 is done and recorded in
 `STEP2-EVIDENCE.md` (commit `1604714`).
 
 Step 2 proved the files are correct; it could not prove the binary runs. This step is the first `ExecStart`, the
@@ -10,10 +11,10 @@ riding on Step 2's.
 The operator's running order, with the tick-boxes and the stop gates in the sequence they are used, is
 `STEP3-CHECKLIST.md`. This file is the scope and the rationale; that one is what gets filled in at the console.
 
-## 0. Approval fields — reference and window recorded 2026-12-03
+## 0. Approval fields — all four recorded; approval given 2026-12-03T08:57:18Z
 
-Recorded. The approval act itself is not: Step 3 stays **PENDING APPROVAL** until the approver's statement is
-recorded in `STEP3-APPROVAL-REQUEST.md` §9.1, and a recorded value is not a signature.
+Recorded, and approved: the statement and its time are in `STEP3-APPROVAL-REQUEST.md` §9.1 and §11. Approval is not
+execution — the service has not started, and `STEP3-EVIDENCE.md` is still blank.
 
 | Field | Value |
 |---|---|
@@ -38,7 +39,7 @@ Verify that the installed `ultranet-games` service:
 ## 2. Preconditions
 
 1. A change reference for Step 3 specifically.
-2. Explicit approval from the UltraNet Platform Owner / approver.
+2. Explicit approval from the UltraNet Platform Owner / approver — **given 2026-12-03T08:57:18Z**.
 3. The named production operator.
 4. A separate approved execution window.
 5. Host is `ubuntu-4gb-nbg1-2`.
@@ -184,4 +185,4 @@ Step 3 succeeds only when all five stages pass. Record in `STEP3-EVIDENCE.md`:
 
 Commit the evidence locally. Do not push or merge.
 
-**The service remains unstarted until Step 3 is separately approved and its window is open.**
+**The service remains unstarted until the window is open and the preflight passes. The approval did not start it.**

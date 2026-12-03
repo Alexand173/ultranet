@@ -1,8 +1,8 @@
 # Step 3 — evidence form
 
-**Status: PENDING APPROVAL — NOT EXECUTED. This is a blank evidence template.** Every row below is `NOT RUN` until an
-operator fills it from what the host actually answers inside an approved window. **Nothing here is proof that Step 3 executed** — as it
-stands, the file is evidence of preparation, not of a start.
+**Status: APPROVED — NOT EXECUTED. This is a blank evidence template.** Approved 2026-12-03T08:57:18Z for the window
+in §A. Every row below is `NOT RUN` until an operator fills it from what the host actually answers inside that window.
+**Nothing here is proof that Step 3 executed** — as it stands, the file is evidence of preparation, not of a start.
 
 The scope is `STEP3-PLAN.md`; the running order is `STEP3-CHECKLIST.md`; this is the record they produce.
 
@@ -20,8 +20,8 @@ The scope is `STEP3-PLAN.md`; the running order is `STEP3-CHECKLIST.md`; this is
 **Step 2 approval does not authorise Step 3.** `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` authorised writing four
 credentials and `games.env` and starting nothing; its execution is recorded in `STEP2-EVIDENCE.md` (commit
 `1604714`). Starting a process and creating a database is a different act and needs its own reference, its own
-approval and its own window. The reference and the window are recorded as of 2026-12-03; the approval act is not, so
-this form stays blank.
+approval and its own window. The reference, the window and the approval (`2026-12-03T08:57:18Z`) are recorded; none
+of the execution rows below is, so this form stays blank.
 
 ## B. Pre-execution baseline
 
@@ -87,7 +87,7 @@ is the one recording what was actually issued.
 | Operator notes | |
 
 **The 20-second rule.** The clock starts on the host the moment before the command is issued. Reaching
-`active (running)` inside 20 s proceeds to C.2. Still `activating` at **T+20 s** is a hard STOP: do not extend it, do
+`active (running)` inside 20 s proceeds to Stage 2. Still `activating` at **T+20 s** is a hard STOP: do not extend it, do
 not issue another start. A failure earlier than that is a STOP too — capture the immediate state and journal first.
 If the unit is still activating close to the deadline, a short diagnostic snapshot may be taken **before** T+20 where
 practicable, but collecting it must never move the deadline. At T+20 the reversal runs.
