@@ -75,7 +75,7 @@ the whole operational trade and it is why the step needs its own approval rather
 | 4 | Unit syntax | `systemd-analyze verify` completes without errors | stop |
 | 5 | Not already enabled | `systemctl is-enabled ultranet-games` → `disabled`, and the symlink absent | stop; nothing to do |
 | 6 | Running | `systemctl is-active` → `active`, `MainPID` recorded and non-zero | stop |
-| 7 | `check-config` passes | run it as the service's own transient unit, exactly as `STEP3-EVIDENCE.md` §Option A does, `rc=0` | stop — enabling a unit whose start would be refused is worse than leaving it disabled |
+| 7 | `check-config` passes | `rc=0`, run **as the service's own transient unit** — `systemd-run` carrying the unit's `User=`, `Group=`, `WorkingDirectory=`, `EnvironmentFile=` and four `LoadCredentialEncrypted=` properties, as Option A defines it in `STEP2-CREDENTIALS.md`, and as it was executed in `STEP2-EVIDENCE.md` §5 and `STEP3-EVIDENCE.md` §B.2. That is the only documented way to reach `$CREDENTIALS_DIRECTORY`, which the manager creates | stop — enabling a unit whose start would be refused is worse than leaving it disabled |
 | 8 | All four credential files | present, **`root:ultranet-games 0640`**, readable — the ownership and mode `STEP2-CREDENTIALS.md` installed and verifies | stop |
 | 9 | `games.env` | present, **`root:ultranet-games 0640`**, readable, read-only per the unit | stop |
 | 10 | Listener | `8095` owned by the recorded `MainPID` | record; a mismatch is a stop |

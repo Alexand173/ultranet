@@ -8,8 +8,11 @@ requires it.
 **Window 1, `[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)`, opened and closed with no change.** Eleven preconditions were
 read from the host; ten passed and gate 8 did not, because this document required `root:root 0600` for the credentials
 while Step 2 installs them as `root:ultranet-games 0640`. The enable command was **not** run and no rollback was needed.
-The record is `STEP4B-ENABLE-EVIDENCE.md`; the corrected gate 8 is noted under §4; **a new window is requested in §12 and
-is `NOT GIVEN`.**
+The record is `STEP4B-ENABLE-EVIDENCE.md` and the corrected gate 8 is noted under §4.
+
+**§12 carries an approved second window, `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` — 15:30–16:00 CET — and it is
+`APPROVED — NOT RUN`.** Its eight confirmation fields are filled from the owner's confirmation; the gates of §12.2 are
+still read from the host inside that window, so the approval is not itself an execution.
 
 The approval was given in conversation on 2026-12-03 and **no exact time was stated, so none is recorded** (field 6).
 The window opens only when the host's own clock reaches its start; the preconditions of §4 are read from the host inside
@@ -199,7 +202,7 @@ balance change. It also does not cover anything after the window, and it does no
 
 | Item | Value |
 |---|---|
-| State | **`STOPPED IN WINDOW 1 — NOT EXECUTED`** (gate 8, corrected; §12 asks for a new window) |
+| State | **WINDOW 1 `STOPPED — NOT EXECUTED`** (gate 8, corrected in §4) · **WINDOW 2 `APPROVED — NOT RUN`** (§12, approved at the time recorded in §12.4) |
 | Reference (field 1) | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`** |
 | Approver (field 2) | **Vladan Jotov** |
 | Operator (field 3) | **Vladan Jotov** |
@@ -214,31 +217,87 @@ balance change. It also does not cover anything after the window, and it does no
 **Approved; window 1 stopped at precondition 8 with the host unchanged; `systemctl enable` was never run.** The only
 production contact was read-only, and no permission, unit, environment or configuration was modified.
 
-## 12. A new window — requested, not granted
+## 12. Window 2 — approved, not run
 
-**`NOT GIVEN`.** Window 1 used the approval above and produced no change: precondition 8 disagreed with this document,
-so the step stopped (`STEP4B-ENABLE-EVIDENCE.md`). Executing it therefore needs a **second window**, and a second window
-needs its own approval — the window of field 4 has been used and cannot be re-entered.
+**`APPROVED — NOT RUN`.** The owner approved this window at **`2026-12-03T14:12:01Z`** — the time the confirmation was received, recorded
+as received; no earlier time is reconstructed and none is inferred. Window 1,
+`[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)`, has been used and closed with no change (`STEP4B-ENABLE-EVIDENCE.md`); a
+window that has passed cannot be re-entered, which is why this is a second, separate window.
 
-The scope is unchanged. `systemctl enable ultranet-games`, one symlink in `multi-user.target.wants`, with
-`systemctl disable ultranet-games` as the undo, and §8 unchanged and still exhaustive.
+**Nothing has run yet.** The eleven gates of §12.2 are read from the host inside
+`[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` and the host's clock decides the window; any failure there is a STOP with
+no change.
 
-| Item | State |
+### 12.1 What is approved
+
+| | |
 |---|---|
-| New execution window `[UTC start, UTC end)` | **`NOT GIVEN`** |
-| Explicit approval of that window | **`NOT GIVEN`** |
-| Approver confirmation of field 5 for the new window | **`NOT GIVEN`** |
-| New approval time (UTC) | **`NOT GIVEN`** |
-| Change reference | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`**, carried over unless the owner supersedes it with a new one |
-| Scope | unchanged — field 8, §3, §5 |
-| Rollback pre-authorisation for the new window | **`NOT GIVEN`** — field 10 covers window 1 only |
-| The one thing that changed since window 1 | **gates 8 and 9**, corrected to `root:ultranet-games 0640` and dated in §4 |
-| Preconditions for the new run | all eleven re-read from the host inside the new window; **no value is carried over from window 1** |
-| Baseline the new window starts from | `active`, `UnitFileState=disabled`, `MainPID 1066538`, `NRestarts 0`, symlink absent, unit hash `4bd47749…0b779a` |
+| Change reference | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`** — unchanged from window 1 |
+| Platform Owner / approver | **Vladan Jotov** |
+| Production operator | **Vladan Jotov** |
+| Date | **2026-12-03** |
+| Proposed window, UTC | **`[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)`** |
+| Same window, local | **15:30–16:00 Europe/Belgrade (CET)** |
+| The only production command | **`systemctl enable ultranet-games`** |
+| Expected effect | one symlink — `/etc/systemd/system/multi-user.target.wants/ultranet-games.service` → `/etc/systemd/system/ultranet-games.service`; `UnitFileState` `disabled` → `enabled` |
+| Rollback | **`systemctl disable ultranet-games`** — removes the symlink and returns `UnitFileState` to `disabled`; it does not stop the running service |
+| State of window 2 | **`APPROVED — NOT RUN`** |
 
-**What granting it must look like.** A UTC window with the start and the end stated, the operator named and present, the
-approval given by the approver of field 2, and the acceptance of §8 repeated for that window — the window of window 1
-does not carry over, and neither does its rollback pre-authorisation.
+**Not authorised, and this list is part of the proposal:** `systemctl start`, `stop`, `restart` or `reload` of any unit;
+`daemon-reload`; any unit-file or drop-in edit; any change to `games.env`, a credential file, the binary or the database;
+**any change to credential ownership or permissions on the host** — those are already correct and are read, never set;
+any Caddy, Caddyfile, Cloudflare, Records, Faucet, AppChain change; any fee, wallet, key, ownership or balance change;
+any Grid, Chess or Records code; any `git push`, merge or deploy.
 
-A window written into this table by anyone other than the owner would be an approval that was never given. Until it is
-written there by the owner, this request authorises nothing and ends as it is: **`STOPPED IN WINDOW 1 — NOT EXECUTED`**.
+### 12.2 Preconditions — the same eleven gates of §4, re-read inside the new window
+
+No value is carried over from window 1. Each row is read from the host after the window opens on the host's clock.
+
+| # | Gate | Expected in the new window |
+|---|---|---|
+| 1 | Window | host time inside `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` with the reserved time remaining before step 1 |
+| 2 | Unit present | `/etc/systemd/system/ultranet-games.service`, `root:root 0644`, `4 894` B |
+| 3 | Unit unchanged | sha256 `4bd477496fc68be5dcc1de5c981616dd0e0d8f406f6032118d98d9702b0b779a` |
+| 4 | Unit syntax | `systemd-analyze verify` completes without error |
+| 5 | Not already enabled | `is-enabled` reads `disabled` **and** the `multi-user.target.wants` symlink is absent |
+| 6 | Running | `is-active` reads `active`; `MainPID` recorded and non-zero; `NRestarts` `0`. **The `MainPID` read in this window is the reference for the post-check**; `1066538` is what window 1 saw, not an assertion about this one |
+| 7 | Transient `check-config` | rc=0, run as the service's own transient unit exactly as before — `systemd-run` carrying `User=`, `Group=`, `WorkingDirectory=`, `EnvironmentFile=` and the four `LoadCredentialEncrypted=` properties (`STEP2-CREDENTIALS.md`, Option A). This is also how the credentials are proven to decrypt |
+| 8 | Credentials | all four present and readable as **`root:ultranet-games 0640`** — what `STEP2-CREDENTIALS.md` installs and verifies. Read-only; nothing is changed to make them match |
+| 9 | Environment | `games.env` present, readable, **`root:ultranet-games 0640`** |
+| 10 | Listener | `:8095` owned by the `MainPID` of gate 6 |
+| 11 | Stability and neighbours | `ActiveEnterTimestamp` recorded; `ultranet`, `ultranet-records`, `ultranet-faucet`, `caddy` all `active` |
+
+### 12.3 STOP criteria — no change is made if any of these holds
+
+* the window is not open by the **host's** clock, or the reserved time has run out;
+* any of the eleven gates does not read as expected — including gate 8, which is why window 1 stopped;
+* the unit hash differs from gate 3, or the unit file has changed at all since it was reviewed;
+* `check-config` refuses, or the transient unit leaves anything behind;
+* the service is not `active`, `MainPID` is zero, or `NRestarts` is not `0` at the start;
+* the listener on `:8095` belongs to a different process than the service's own `MainPID`;
+* the step would require any command outside §12.1 — in particular a `daemon-reload`, a `restart`, or any write to a
+  unit, environment, credential or configuration file. A step that needs one of those is out of scope, not an extension
+  of it;
+* any doubt about the scope: stopping is free, and this step can be repeated in a later window.
+
+### 12.4 Fields confirmed by the owner
+
+| # | Field | State |
+|---|---|---|
+| 1 | Change reference confirmed for this window | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`** — confirmed for window 2 |
+| 2 | Approver confirmation | **Vladan Jotov** — platform owner |
+| 3 | Operator confirmation | **Vladan Jotov** |
+| 4 | The window `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` approved as written | **`APPROVED`** — 15:30–16:00 Europe/Belgrade (CET) |
+| 5 | Explicit acceptance of the scope of §12.1 | **`ACCEPTED`** — `systemctl enable ultranet-games` and nothing else |
+| 6 | Explicit acceptance of the exclusions of §12.1 and of §8 | **`ACCEPTED`** — all of them |
+| 7 | Rollback `systemctl disable ultranet-games` pre-authorised for this window | **`PRE-AUTHORISED`** — inside this window only |
+| 8 | Approval time (UTC) | **`2026-12-03T14:12:01Z`** — the time the confirmation was received; not reconstructed |
+
+### 12.5 What the grant covers, and what it does not
+
+The window, the scope, the exclusions and the rollback pre-authorisation above are granted **for window 2 only**. They do
+not extend to any later window, they do not revive window 1, and they authorise no command outside §12.1 — a step that
+needs one is out of scope, not an extension of it.
+
+If the gates of §12.2 fail, or the window closes before the command runs, nothing is changed and the step is stopped:
+stopping is free, and this step can be repeated in a later window with its own approval.
