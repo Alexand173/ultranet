@@ -342,6 +342,34 @@ run, nothing was reloaded, and the live file was not written.**
 
 Full capture: `/tmp/step4b-snapshots/20261203T120131Z-stage2.txt`, exit `0`, `STAGE2_DONE` reached, no `STOP:` line.
 
+### C.4 Read-only review of the three rehearsal artefacts — 2026-12-03
+
+Fetched with `cat` only; nothing on the host was written, modified or deleted.
+
+| Artefact | sha256 (fetched copy equals host) | Size |
+|---|---|---|
+| `Caddyfile.rehearsal.20261203T110339Z` | `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937` | 4 888 B, mode `600` |
+| `step4b-rehearsal-adapt.20261203T110339Z.json` | `bd4f0f24e383ce1d3beadd37ede91782bd9a28f45fcc8c149a19917af582534f` | 5 851 B, mode `644` |
+| `step4b-rehearsal.diff.20261203T110339Z` | `9bfbfa19bee8a5703d67eeb231d35a3f2511d6176a54045ebcc809acf415eded` | 2 104 B, mode `644` |
+
+**23 of 23 checks passed. No defect was found in any artefact.**
+
+| Group | Checks |
+|---|---|
+| Identity | sha256 `e36983eb…3fb937`; **byte-identical to the reviewed `Caddyfile.designA`**; 163 lines, 4 888 B (3 214 + 1 674) |
+| Additions only | removing the 55 inserted lines restores the baseline byte for byte; insert follows the `api.ultranetwork.cc` opener; the pre-existing catch-all still follows, untouched |
+| Design A | no `@records`, no `8096`, no `/api/records`; exactly one `method POST`, in the verifier block; `method GET` count unchanged at 2 (both pre-existing, baseline lines 51 and 96); the three-path negation exact; caps `3145728` and `65536` as bare integers; `8095` × 2 and `8081` × 1; two imports and 14 `header_up` suppressions (7 each); two transports with both timeouts; `/internal/*` → `respond 404`; order verifier → games → internal |
+| Diff artefact | body identical to a regeneration of the two files; one hunk `@@ -7,6 +7,61 @@`; names the canonical source and the rehearsal target, and never `/etc/caddy/Caddyfile` |
+| Adapt artefact | the procedure's own §4.4 script re-run against the fetched file: `RESULT: PASS`, 15 `PASS` lines, `rc=0`; no `8096`, no `/api/records`; `hide[]` names the rehearsal only (D2); **equal to the workstation reference once `hide[]` is removed** (D3) |
+
+**A first pass of this review reported six discrepancies, and none of them was in an artefact.** They were defects in
+the checking: whole-file counts for `method POST`, `header_up`, `import` and `dial_timeout` that ignored the same
+directives already present in the baseline (lines 46, 51, 58, 68, 76, 77, 87, 96); an assertion script path that had
+never been written, so the call failed instead of asserting; and a diff comparison that treated GNU `diff`'s
+`---`/`+++` mtime headers and the file's trailing newline as content. Each was re-derived with the check scoped to the
+inserted region, and the artefacts then passed. Recorded because a review that reports six failures and then
+twenty-three passes should show why the first six were wrong.
+
 ## D. Checks after the reload — NOT RUN
 
 | # | Check | Expected | Observed |
