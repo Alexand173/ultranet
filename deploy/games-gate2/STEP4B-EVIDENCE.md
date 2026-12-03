@@ -370,6 +370,51 @@ never been written, so the call failed instead of asserting; and a diff comparis
 inserted region, and the artefacts then passed. Recorded because a review that reports six failures and then
 twenty-three passes should show why the first six were wrong.
 
+### C.5 Stage 3–6 executed — 2026-12-03T12:44:43Z
+
+Approved under `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03` for
+`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`, approval recorded `12:19:17Z`. C3 at the host's `12:40:05Z` matched
+C0 on all 13 compared fields (`rehearsal_files` `0` → `1`, the Stage 2 rehearsal), `snapshot_ok=1`, `admin_rc=ok`.
+The run started at host `12:44:43Z` with **1 517 s** remaining.
+
+| Step | Observed |
+|---|---|
+| Pre-write copy | `/root/gate2-backup/Caddyfile.pre-stage3.20261203T124443Z`, mode `600`, hash `52111a8c…7578bf` |
+| Staged file | `/etc/caddy/.Caddyfile.stage3.20261203T124443Z.1077373`, `root:root 644`, `4 888` B, inode `1446105`, hash `e36983eb…3fb937` |
+| Replacement | atomic rename over `/etc/caddy/Caddyfile`; **inode `1422108` → `1446105`**; staged path gone |
+| Live file | `e36983eb…3fb937`, `root:root 644`, `4 888` B |
+| Diff vs canonical | **`hunks=1 added=55 removed=0`** |
+| `@records` / `8096` on the installed file | `0` / `0` |
+| `caddy validate` on the installed file | **`rc=0`**, `Valid configuration` |
+| Reload | **one** `systemctl reload caddy`, `reload_rc=0`, cursor `12:44:44` |
+| Caddy after | `active`, `MainPID 117984` **unchanged**, `NRestarts 0` |
+| Journal | `Reloading caddy.service` → `admin.api … /load` → `load complete` → `Reloaded caddy.service`; no error line |
+| Configuration in force | `3 823` B `86e0a26d…074d9` → **`5 815` B `a6e96315…0541`** |
+| `ultranet-games` | `active`, `disabled` — untouched |
+
+**Stage 6, measured from the public edge: 27 checks pass, 4 do not match their documented expectation.** The four are
+reported as mismatches, not as passes, and the isolation evidence is given rather than an opinion:
+
+| # | Documented expectation | Observed | Isolation |
+|---|---|---|---|
+| 3 | explore body `{"success":true,"games":[]}` | `{"economics":{"entry_payments_enabled":false,"rewards_enabled":false},"games":[],"success":true}` | the recorded string is a **subset** of the live payload; `success=true` and `games=[]` both hold; the extra key comes from the service, which already returned it on loopback before the change |
+| 5 | `HEAD /api/games/explore` → `200` | **`404`** | not the node: the response carries **no** `access-control-allow-credentials`; the service answers `404` to `HEAD` on loopback itself. The `200` in the matrix was measured against a stub upstream that answered every method |
+| caps A | 65 537 B `Content-Length` → `502` | **`413`** | measured **directly against Caddy on the host**, bypassing Cloudflare (`--resolve …:443:127.0.0.1`): `413` for `Content-Length` **and** `413` for chunked. So the `502` belongs to the 2.6.2 **release** binary used in the local harness, not to the host's source build (D3) |
+| caps A | 3 145 729 B `Content-Length` → `502` | **`413`** | same measurement and same cause |
+
+The passing side of the same measurement is what matters for safety: the **service never receives a complete over-cap
+body** — the Games journal records **0** lines mentioning `events` for the interval, so nothing was processed as a valid
+submission. `413` for both framings is stricter than the documented `502`, not weaker.
+
+Everything else matched: `status` `200`, `explore` `200`, unknown id `404`, all twelve CORS captures, `/internal/*`
+`404` on GET and POST, the four records paths `404` **with the node's own `allow-credentials` header**, `grid/day`
+`400` from the service with **no** node header, `grid/answers` with no node header, and `/api/records`, `/api/apps`,
+`/api/validate`, `/` byte-comparable to their pre-change readings.
+
+**No routing, matcher, cap, upstream or handler-order defect was found, and no rollback has been run.** §7 of the
+request makes any §6 mismatch a rollback trigger; that decision is with the owner, because each of the four is a
+documentation expectation contradicted by the component it describes, not an effect of this change.
+
 ## D. Checks after the reload — NOT RUN
 
 | # | Check | Expected | Observed |
