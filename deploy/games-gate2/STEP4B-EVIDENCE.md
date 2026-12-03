@@ -230,6 +230,40 @@ Any later comparison of adapted output must use the same path, or ignore that fi
 
 **Stages 2–8 were not attempted.** No rehearsal, no insertion, no reload, no verification run in this window.
 
+### C.2 Stage 2 — authorised window and checkpoints
+
+**Authorised window `[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`**, same reference,
+`STEP4B-APPROVAL-REQUEST.md` §8.3. Snapshots are written on the **workstation** under `/tmp/step4b-snapshots/`; no log,
+temp file or process is created on the host, so the watch cannot cause the drift it looks for. A checkpoint counts only
+as a saved file carrying both `snapshot_ok=1` and `admin_rc=ok`.
+
+| Field | Baseline | **C0** `11:32:19Z` | C1 | C2 |
+|---|---|---|---|---|
+| `live_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | `PENDING` | `PENDING` |
+| `live_inode` | `1422108` | `1422108` | `PENDING` | `PENDING` |
+| `live_stat` | `root:root 644 3214 mtime=2026-10-31 13:38:53.027101005 +0000` | identical | `PENDING` | `PENDING` |
+| `canonical_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | `PENDING` | `PENDING` |
+| `canonical_inode` | `3251` | `3251` | `PENDING` | `PENDING` |
+| `pre_sha` | `52111a8c…7578bf` | `52111a8c…7578bf` | `PENDING` | `PENDING` |
+| `caddy_state` | `active` | `active` | `PENDING` | `PENDING` |
+| `mainpid` | `117984` | `117984` | `PENDING` | `PENDING` |
+| `nrestarts` | `0` | `0` | `PENDING` | `PENDING` |
+| `started` | `Sun 2026-11-15 06:49:00 UTC` | identical | `PENDING` | `PENDING` |
+| `rehearsal_files` | `0` | `0` | `PENDING` | `PENDING` |
+| `admin_bytes` | `3 823` | `3 823` | `PENDING` | `PENDING` |
+| `admin_config_sha` | `86e0a26d…074d9` | `86e0a26d…074d9` | `PENDING` | `PENDING` |
+| `admin_rc` | `ok` | `ok` | `PENDING` | `PENDING` |
+
+**C0 — `MATCH` at `2026-12-03T11:32:19Z`**: 14 of 14 fields reproduced exactly, `snapshot_ok=1`, `admin_rc=ok`,
+capture `/tmp/step4b-snapshots/20261203T113242Z-c0.txt`. The window was still safe to use.
+
+**Two baseline strings were corrected before this comparison ran, and the reason is recorded rather than hidden.** The
+plan carried `live_stat` as `…027101005Z` and `started` as `2026-11-15 06:49:00Z`; `stat` and `systemctl` on the host
+print `…027101005 +0000` and `Sun 2026-11-15 06:49:00 UTC`. Both pairs were confirmed to be the *same instant* by
+epoch — `1793453933.027101005` and `1794725340` respectively — and `2026-11-15` is a Sunday. The baselines were
+rewritten to the host's own rendering so C1 and C2 compare byte-for-byte with no normalisation step that could hide a
+real difference. **This is a documentation correction, not drift.**
+
 ## D. Checks after the reload — NOT RUN
 
 | # | Check | Expected | Observed |
