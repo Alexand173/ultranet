@@ -1,8 +1,11 @@
 # Approval request — Step 4B Stage 3 retry (Design A, corrected expectations)
 
-**`PROPOSED — NOT APPROVED`.** Every field of §7 is `NOT GIVEN`. No reference, no window, no approval and no
-pre-authorisation exists, and **no host command may be run under this document** until the owner has filled those fields.
-The technical source is `STEP4B-STAGE3-RETRY-PROPOSAL.md`; this request does not add to it, it asks for it.
+**`APPROVED — NOT RUN`.** Fields 1–10 of §7 are filled; the owner approved the exact scope of §2, the exclusions of §6, the
+pre-write copy and the rollback of §5, and pre-authorised the rollback, at **`2026-12-03T14:46:28Z`** — the time the confirmation was
+received, recorded as received and not reconstructed. The window is
+`[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`, local 16:15–16:45 Europe/Belgrade (CET). **Nothing has run yet:** the ten
+preconditions are read from the host inside the window, the host's own clock decides when it opens, and any failure there is
+a STOP with no change. The technical source is `STEP4B-STAGE3-RETRY-PROPOSAL.md`; this request does not add to it.
 
 **What is being requested.** One window in which the reviewed Design A bytes —
 `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`, additions only, `+55/−0`, no `@records`, nothing
@@ -97,32 +100,33 @@ or the Stage 3 in-window pre-write copy; no `git push` or merge.
 Records routing is a separate change with its own approval (`RECORDS-ROUTING-APPROVAL-REQUEST.md`) and is **not** part of
 this request.
 
-## 7. Approval fields — all outstanding
+## 7. Approval fields — recorded
 
 | # | Field | State |
 |---|---|---|
-| 1 | Change reference for this retry | **`NOT GIVEN`** |
-| 2 | Platform Owner / approver | **`NOT GIVEN`** |
-| 3 | Production operator | **`NOT GIVEN`** |
-| 4 | Date, and execution window `[UTC start, UTC end)` with its Europe/Belgrade equivalent | **`NOT GIVEN`** |
-| 5 | Explicit approval of the exact scope of §2 | **`NOT GIVEN`** |
-| 6 | Acceptance of the exclusions of §6 | **`NOT GIVEN`** |
-| 7 | Acceptance of the pre-write backup procedure of §5 | **`NOT GIVEN`** |
-| 8 | Acceptance of the rollback procedure of §5 | **`NOT GIVEN`** |
-| 9 | Rollback pre-authorised inside the window | **`NOT GIVEN`** |
-| 10 | Approval timestamp (UTC) | **`NOT GIVEN`** — to be recorded as stated when given, never reconstructed |
+| 1 | Change reference for this retry | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY-2026-12-03`** — the reference this approval is recorded under |
+| 2 | Platform Owner / approver | **Vladan Jotov** — approving; fields 5 and 6 carry the approval |
+| 3 | Production operator | **Vladan Jotov** — named; the operator is named here, and the operator's presence in the window is a precondition of §4, not something this line asserts |
+| 4 | Date, and execution window `[UTC start, UTC end)` with its Europe/Belgrade equivalent | **2026-12-03**, approved window **`[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`** — local **16:15–16:45 Europe/Belgrade (CET)**. The host's own clock decides when it opens |
+| 5 | Explicit approval of the exact scope of §2 | **`APPROVED`** — the reviewed `e36983eb…3fb937` bytes, `+55/−0`, no `@records`, nothing to `8096`, one reload |
+| 6 | Acceptance of the exclusions of §6 | **`ACCEPTED`** — all of §6 |
+| 7 | Acceptance of the pre-write backup procedure of §5 | **`ACCEPTED`** — `Caddyfile.pre-retry.<STAMP>` under `/root/gate2-backup`, hashed and compared before anything is written |
+| 8 | Acceptance of the rollback procedure of §5 | **`ACCEPTED`** — stage-and-rename from the canonical copy, verify, `caddy validate`, one reload |
+| 9 | Rollback pre-authorised inside the window | **`PRE-AUTHORISED`** — inside `[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`, per §5 |
+| 10 | Approval timestamp (UTC) | **`2026-12-03T14:46:28Z`** — the time the confirmation was received; not reconstructed |
 
 ## 8. Status
 
 | Item | Value |
 |---|---|
-| State | **`PROPOSED — NOT APPROVED`** |
-| Reference (field 1) | **`NOT GIVEN`** |
-| Approver (field 2) | **`NOT GIVEN`** |
-| Operator (field 3) | **`NOT GIVEN`** |
-| Window (field 4) | **`NOT GIVEN`** |
-| Rollback (fields 8–9) | **`NOT GIVEN`** |
+| State | **`APPROVED — NOT RUN`** |
+| Reference (field 1) | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY-2026-12-03`** |
+| Approver (field 2) | **Vladan Jotov** — approving, field 5 `APPROVED` |
+| Operator (field 3) | **Vladan Jotov** |
+| Window (field 4) | **`[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`** — 16:15–16:45 CET |
+| Rollback (fields 8–9) | **`ACCEPTED`** / **`PRE-AUTHORISED`** inside the window |
 | The change | the reviewed `e36983eb…3fb937` bytes, `+55/−0`, one reload |
 
-**The retry runs only after a separate approval, and only inside the window that approval names.** Nothing here has run,
-and the host has not been contacted in preparing it.
+**Approved at `2026-12-03T14:46:28Z` for `[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)` — and not run.** The approval authorises this scope
+in this window and nothing else; a run outside the window, or a scope wider than §2, is not covered by it. Nothing here has
+run, and the host has not been contacted in preparing it.
