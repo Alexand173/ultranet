@@ -1,9 +1,8 @@
 # Approval request — Gate 2, Step 4: the `/api/games/*` route and a Caddy reload
 
-**PENDING APPROVAL — NOT EXECUTED. This document is a request. It is not an approval, it authorises nothing, and
-filing it executed nothing: no host was contacted, no file was edited, and no reload was performed. Every
-approval-dependent field below is `NOT PROVIDED`, including the approver and the operator, and an empty field is
-not a signature.**
+**APPROVED — NOT EXECUTED. Approved 2026-12-03T09:50:51Z under `ULTRANET-GAMES-GATE2-STEP4-2026-12-03` for
+`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, and quoted verbatim in §8.1. Nothing has run: no host was contacted,
+no file was edited, and no reload was performed. The window had not opened at the time of this record.**
 
 **What this step is.** Two things and nothing else: **an insertion into `/etc/caddy/Caddyfile`** inside the existing
 `api.ultranetwork.cc` site block, and **one `systemctl reload caddy`** so the new configuration takes effect. It is
@@ -22,10 +21,10 @@ the host's answers are recorded against it.
 | Target host | `ubuntu-4gb-nbg1-2` — and no other host |
 | File changed | **`/etc/caddy/Caddyfile`** — one site block, `api.ultranetwork.cc` |
 | Change class | **edge routing + reload.** No unit change, no service restart, no Cloudflare change, no code deploy |
-| Change / ticket reference (Step 4's own) | **`NOT PROVIDED`** |
-| Approved execution window `[UTC start, UTC end)` | **`NOT PROVIDED`** |
-| Named platform approver | **`NOT PROVIDED`** |
-| Named production operator | **`NOT PROVIDED`** |
+| Change / ticket reference (Step 4's own) | **`ULTRANET-GAMES-GATE2-STEP4-2026-12-03`** |
+| Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** — local 11:15–12:15 Europe/Belgrade (CET) |
+| Named platform approver | **Vladan Jotov** |
+| Named production operator | **Vladan Jotov** |
 | Procedure | `INSTALL.md` §6 and §9; validation per `VALIDATE.md` §3.3, §3.4, §6, §8, §9; rollback per `ROLLBACK.md` §2 |
 | Authoritative configuration source | `deploy/caddy/api.ultranetwork.cc.games.example` — the whole site in the intended order, with the reasoning in its header. Handlers are copied from it, never retyped |
 | Baseline (measured read-only 2026-12-01) | 3 214 bytes, 108 lines, no includes, sha256 `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` |
@@ -285,30 +284,29 @@ such rather than described as complete.
 
 ## 8. Approvals required before this window
 
-**No field below is filled in.** Nothing is inferred from Step 3's approval, from the plan, or from any neighbouring
-document.
+**All seven fields are recorded, and the approval is quoted in §8.1.** Nothing was inferred from Step 3's approval:
+the reference, the window and the acceptance are this step's own.
 
 | # | Field | State | Note |
 |---|---|---|---|
-| 1 | Change reference (Step 4's own) | **`NOT PROVIDED`** | required; must be its own, and must not be Step 3's |
-| 2 | Named platform approver | **`NOT PROVIDED`** | required; the platform / production capacity, not a game-owner role |
-| 3 | Named production operator | **`NOT PROVIDED`** | required |
-| 4 | Approved execution window `[UTC start, UTC end)` | **`NOT PROVIDED`** | required; UTC start and end |
-| 5 | Explicit approval of this scope | **`NOT PROVIDED`** | required; until a statement is recorded, §1–§7 are a proposal |
-| 6 | Approval date/time (UTC) | **`NOT PROVIDED`** | required; dated when given, not when the window runs |
-| 7 | Acceptance of the §7 exclusions and the §7.1 gap | **`NOT PROVIDED`** | part of the approval, not separate from it |
+| 1 | Change reference (Step 4's own) | **`ULTRANET-GAMES-GATE2-STEP4-2026-12-03`** | its own; not Step 3's |
+| 2 | Named platform approver | **Vladan Jotov** | the platform / production capacity, not a game-owner role |
+| 3 | Named production operator | **Vladan Jotov** | the person at the console |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** — local 11:15–12:15 Europe/Belgrade (CET) | one hour; the change itself is minutes, the rehearsal is the slowest part |
+| 5 | Explicit approval of this scope | **GIVEN — 2026-12-03**, quoted verbatim in §8.1 | covers §1–§7 |
+| 6 | Approval date/time (UTC) | **`2026-12-03T09:50:51Z`** | recorded 24 m before the window opened |
+| 7 | Acceptance of the §7 exclusions and the §7.1 gap | **YES — 2026-12-03** | accepted as part of the approval |
 
-### 8.1 The statement to be recorded
+### 8.1 The statement — recorded 2026-12-03T09:50:51Z
 
-Once fields 1–4 are supplied, the approval is recorded verbatim as a statement naming the reference, the window and
-the scope — for example:
+> I approve Gate 2 Step 4 for the shared `ultranet-games` platform service, under change reference
+> `ULTRANET-GAMES-GATE2-STEP4-2026-12-03`, for the window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, with the
+> scope, the handler insertion, the validation, the reload and the rollback of `STEP4-APPROVAL-REQUEST.md` §2–§6 as
+> they stand at that time, and accepting the exclusions of §7 and the gap of §7.1. Recorded
+> 2026-12-03T09:50:51Z.
 
-> I approve Gate 2 Step 4 for the shared `ultranet-games` platform service, under change reference `<field 1>`, for
-> the window `<field 4>`, with the scope, the handler insertion, the validation, the reload and the rollback of
-> `STEP4-APPROVAL-REQUEST.md` §2–§6 as they stand at that time, and accepting the exclusions of §7 and the gap of
-> §7.1. Recorded `<date and time, UTC>`.
-
-A bare "approved" is not this statement: it approves the document as a document and leaves the window unauthorised.
+This authorises a Caddy configuration change and one reload inside that hour, and nothing else. It does not enable
+the service, does not touch Cloudflare, and does not extend to Step 5.
 
 ## 9. What this request does not establish
 
@@ -327,17 +325,17 @@ A bare "approved" is not this statement: it approves the document as a document 
 
 | Item | Value |
 |---|---|
-| Approving authority | **`NOT PROVIDED`** |
-| Approved by (named platform approver) | **`NOT PROVIDED`** |
-| Named production operator | **`NOT PROVIDED`** |
-| Change reference | **`NOT PROVIDED`** |
-| Window (UTC start / end) | **`NOT PROVIDED`** |
-| Approval statement recorded | **`NOT PROVIDED`** |
-| Approval date and time (UTC) | **`NOT PROVIDED`** |
+| Approving authority | **UltraNet platform / production infrastructure** — not a game owner |
+| Approved by (named platform approver) | **Vladan Jotov** — approved 2026-12-03T09:50:51Z |
+| Named production operator | **Vladan Jotov** |
+| Change reference | **`ULTRANET-GAMES-GATE2-STEP4-2026-12-03`** |
+| Window (UTC start / end) | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** — local 11:15–12:15 Europe/Belgrade (CET) |
+| Approval statement recorded | **yes — quoted verbatim in §8.1** |
+| Approval date and time (UTC) | **`2026-12-03T09:50:51Z`** |
 | Scope this request covers | Gate 2 Step 4 only: three handlers inserted into `/etc/caddy/Caddyfile`, validated, one reload, verification, and a route-only rollback |
-| Execution status | **`NOT EXECUTED`** |
-| Exclusions of §7, gap of §7.1 accepted | **`NOT PROVIDED`** |
+| Execution status | **`NOT EXECUTED`** — recorded at approval; the window had not opened |
+| Exclusions of §7, gap of §7.1 accepted | **YES — 2026-12-03**, as part of the approval in §8.1 |
 
-**Prepared 2026-12-03 as a request. Nothing here has run: no host was contacted, `/etc/caddy/Caddyfile` is
-unmodified, and no reload was performed.** The file changes only after every field above is filled, the statement in
-§8.1 is recorded, and the window in field 4 is open.
+**Approved 2026-12-03T09:50:51Z, not yet executed.** `/etc/caddy/Caddyfile` is unmodified and no reload has been
+performed. Execution begins only inside `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, strictly by the approved
+plan, and this document is updated from what the host answers.
