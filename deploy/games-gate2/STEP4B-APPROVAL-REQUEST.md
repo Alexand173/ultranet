@@ -1,8 +1,10 @@
 # Approval request — Gate 2, Step 4B: the `/api/games/*` route, Design A
 
-**PENDING APPROVAL — NOT EXECUTED. This document authorises nothing and it executed nothing: the production host was
-read read-only during its preparation and was not modified.** Fields 1–7 are `NOT PROVIDED`; an empty field is not a
-signature. The procedure is `plan-step4b-games-route-revised-20261203_101052.md`.
+**APPROVED — STAGE 1 EXECUTED AND PASSED 2026-12-03T11:03:39Z; STAGES 2–8 NOT RUN.** Approved under
+`ULTRANET-GAMES-GATE2-STEP4B-2026-12-03` for `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)` by Vladan Jotov, who is
+also the operator. The procedure is `plan-step4b-games-route-revised-20261203_101052.md`; the executed record is
+`STEP4B-EVIDENCE.md` §C.1. **Stage 1 wrote two backup copies and nothing else** — the live configuration is unchanged
+and Caddy was not reloaded.
 
 **Design A is locked by the owner, 2026-12-03.** Field 8 records it. Design B — restoring `@records` → `8096` — is
 **not** part of this request and is a separate change; see §2.
@@ -151,14 +153,35 @@ empty rollback section is not a pass.
 
 | # | Field | State |
 |---|---|---|
-| 1 | Change reference (Step 4B's own) | **`NOT PROVIDED`** |
-| 2 | Named platform approver | **`NOT PROVIDED`** |
-| 3 | Named production operator | **`NOT PROVIDED`** |
-| 4 | Approved execution window `[UTC start, UTC end)` | **`NOT PROVIDED`** |
-| 5 | Explicit approval of this scope | **`NOT PROVIDED`** |
-| 6 | Approval date/time (UTC) | **`NOT PROVIDED`** |
-| 7 | Acceptance of the §6 exclusions | **`NOT PROVIDED`** |
+| 1 | Change reference (Step 4B's own) | **`ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`** |
+| 2 | Named platform approver | **Vladan Jotov** |
+| 3 | Named production operator | **Vladan Jotov** |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** — local 11:15–12:15 Europe/Belgrade (CET) |
+| 5 | Explicit approval of this scope | **GIVEN — 2026-12-03**, quoted in §8.1 |
+| 6 | Approval date/time (UTC) | **`2026-12-03`**, on the record cited in §8.1 |
+| 7 | Acceptance of the §6 exclusions | **YES — 2026-12-03** |
 | 8 | Approved design | **Design A — locked by the owner, 2026-12-03.** Additions only; no `@records`; no `8096` |
+
+### 8.1 The approval statement — recorded 2026-12-03
+
+Given for the reference and window of fields 1 and 4, with the approver and operator of fields 2 and 3: Design A is
+authorised as §3 fixes it, the procedure is the revised plan, and Stage 1 was scoped to the backup alone. **Stage 1
+executed at `2026-12-03T11:03:39Z` and passed; no later stage ran.**
+
+The statement as recorded:
+
+> I approve Gate 2 Step 4B for the shared `ultranet-games` platform service, under change reference
+> `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`, for the window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, with
+> **Design A** and the three handler blocks of `STEP4B-APPROVAL-REQUEST.md` §3 — the additions-only diff, the `not
+> path` exclusion of `/api/games/g`, `/api/games/g/*` and `/api/games/registry/*`, no `@records` handler and nothing
+> routed to `8096` — the verification of §4, the rollback of §5 and the exclusions of §6. Recorded 2026-12-03.
+
+### 8.2 What was executed under it
+
+Stage 1 only: `install -d -m 0700 /root/gate2-backup`, then two `cp -a` copies of the live Caddyfile —
+`/root/gate2-backup/Caddyfile.20261203T110339Z` and `/etc/caddy/Caddyfile.pre-20261203T110339Z` — each `cmp`-identical
+to the source and hashing to the baseline, with `caddy validate` on the canonical copy returning `Valid
+configuration`. The live file was not written and Caddy was not reloaded. Full capture: `STEP4B-EVIDENCE.md` §C.1.
 
 The statement to record, once fields 1–4 are known:
 
@@ -181,13 +204,13 @@ Cloudflare, does not fund the payout wallet, and does not extend to any later st
 | Item | Value |
 |---|---|
 | Approving authority | UltraNet platform / production infrastructure — not a game owner |
-| Approved by | **`NOT PROVIDED`** |
-| Named production operator | **`NOT PROVIDED`** |
-| Change reference | **`NOT PROVIDED`** |
-| Window (UTC start / end) | **`NOT PROVIDED`** |
+| Approved by | **Vladan Jotov** — 2026-12-03 |
+| Named production operator | **Vladan Jotov** |
+| Change reference | **`ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`** |
+| Window (UTC start / end) | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** |
 | Approved design | **Design A (locked 2026-12-03)** |
-| Approval statement recorded | **`NOT PROVIDED`** |
-| Execution status | **`NOT EXECUTED`** |
+| Approval statement recorded | **yes — §8.1** |
+| Execution status | **`STAGE 1 EXECUTED — PASS`** at 2026-12-03T11:03:39Z; stages 2–8 `NOT RUN` |
 | Design review | 2026-12-03 — matcher matrix, local validate/adapt on the real file, rollback rehearsal (`STEP4B-EVIDENCE.md` §A) |
 
 **Prepared 2026-12-03. Nothing here has run; the host was read read-only and not modified.** The file changes only

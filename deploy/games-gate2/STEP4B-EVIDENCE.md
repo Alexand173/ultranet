@@ -1,9 +1,9 @@
 # Step 4B — evidence form (Design A)
 
-**Status: NOT EXECUTED — PENDING APPROVAL. Every row in §C and §D is `NOT RUN`.** §A is design review evidence
-gathered on 2026-12-03 without modifying the host; §B is the read-only host state as observed. Approval is
-`STEP4B-APPROVAL-REQUEST.md` §8 — fields 1–7 `NOT PROVIDED`. Procedure:
-`plan-step4b-games-route-revised-20261203_101052.md`.
+**Status: APPROVED — STAGE 1 EXECUTED AND PASSED 2026-12-03T11:03:39Z; STAGES 2–8 `NOT RUN`, §D `NOT RUN`.**
+Approval: `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`, window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, approver
+and operator Vladan Jotov. §A is design review evidence gathered on 2026-12-03 without modifying the host; §B is the
+read-only host state as observed. Procedure: `plan-step4b-games-route-revised-20261203_101052.md`.
 
 ## A. Design record — Design A, locked by the owner 2026-12-03
 
@@ -154,12 +154,12 @@ What holds in both cases, and is all that Stage 6 may claim: **the service never
 | Games binary and unit hashes | — | **NOT re-verified** — outside this step |
 | Records loopback answers | `/api/games/g` → `200`; `/api/records`, `/api/apps`, `/api/games/registry/x` → `404` | measured 2026-12-03 earlier in the same review |
 
-## C. Stages — NOT RUN
+## C. Stages
 
 | Stage | State |
 |---|---|
-| 0 — Preconditions in the new window | `NOT RUN` |
-| 1 — Backup, two copies, canonical validated | `NOT RUN` |
+| 0 — Preconditions in the new window | **`PASS`** at 2026-12-03T11:03:39Z — every gate below re-read from the host |
+| 1 — Backup, two copies, canonical validated | **`PASS`** at 2026-12-03T11:03:39Z — see §C.1 |
 | 2 — Rehearsal on a temporary copy | `NOT RUN` |
 | 3 — Insert into the live file | `NOT RUN` |
 | 4 — Validate the installed file | `NOT RUN` |
@@ -167,6 +167,67 @@ What holds in both cases, and is all that Stage 6 may claim: **the service never
 | 6 — Verify, twelve checks | `NOT RUN` |
 | 7 — Rollback (only if triggered) | `NOT RUN` |
 | 8 — Record and commit | `NOT RUN` |
+
+### C.1 Stage 1 executed — 2026-12-03T11:03:39Z
+
+Precondition gate, read from the host immediately before the operation, **all met** — otherwise nothing is written:
+
+| Gate | Value |
+|---|---|
+| Window | `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, **681 s remaining** at the start; still inside it at the end |
+| `sha256sum /etc/caddy/Caddyfile` | `52111a8c…7578bf` — equals the baseline |
+| `stat` | `root:root 644`, 3 214 B, mtime `2026-10-31 13:38:53Z` |
+| `caddy` | `active`/`running`, `MainPID=117984`, started `2026-11-15 06:49:00Z` |
+| `ultranet-games` | `active`, `UnitFileState=disabled` |
+| Free space | 25 385 632 KiB on `/root` and `/etc/caddy` |
+| `$STAMP` unused | yes |
+
+The operation, and only this:
+
+```
+stamp=20261203T110339Z
+install -d -m 0700 /root/gate2-backup                              rc=0   (drwx------ root:root)
+cp -a /etc/caddy/Caddyfile /root/gate2-backup/Caddyfile.20261203T110339Z        rc=0
+cp -a /etc/caddy/Caddyfile /etc/caddy/Caddyfile.pre-20261203T110339Z            rc=0
+```
+
+| Check | Result |
+|---|---|
+| canonical path | `/root/gate2-backup/Caddyfile.20261203T110339Z` |
+| canonical `sha256` | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` |
+| canonical `stat` | `root:root 644 3214 mtime=2026-10-31 13:38:53Z` |
+| secondary path | `/etc/caddy/Caddyfile.pre-20261203T110339Z` |
+| secondary `sha256` | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` |
+| secondary `stat` | `root:root 644 3214 mtime=2026-10-31 13:38:53Z` |
+| `cmp` source↔canonical | identical |
+| `cmp` source↔secondary | identical |
+| both hash to the baseline | yes |
+| `caddy validate --config "$CANONICAL" --adapter caddyfile` | **`Valid configuration`**, `rc=0` — run on the **backup**, not the live file |
+
+Post-state, re-read after the operation:
+
+| Fact | Value |
+|---|---|
+| Live file `sha256` | `52111a8c…7578bf` — **unchanged**; mtime still `2026-10-31 13:38:53Z` |
+| `caddy` | `active`/`running`, `MainPID=117984`, `ExecMainStartTimestamp` still `2026-11-15 06:49:00Z` |
+| `NRestarts` / `Result` | `0` / `success` |
+| Listeners | `*:443` fd=8 and `*:80` fd=7, both owned by pid 117984 |
+| Admin API | `GET /config/` → `200`; `GET /config/apps/http/servers` → `200` |
+| Handlers in force for `api.ultranetwork.cc` | **1 entry only** — the catch-all; no Games route is live, which is the expected state for a Stage 1 that changes no configuration |
+| `ultranet-games` | `active`, `disabled` — untouched |
+| `ultranet-records.service`, `ultranet-faucet` | `active` — untouched |
+| Journal, Stage 1 interval `11:03:00Z`→`11:03:52Z` | **`captured_lines=0`** — recorded as zero, and it proves nothing on its own |
+| Journal, whole window `10:15:00Z`→now | 0 lines |
+| Reload-related lines in the window | **none** |
+
+**`caddy adapt` output depends on the path it is given, and that is not a config difference.** Adapting the live file
+and the backup yields JSON differing in exactly one field: `file_server` auto-hides the config file it was loaded
+from, so the live run carries `"hide":["/etc/caddy/Caddyfile"]` and the backup run carries
+`"hide":["/root/gate2-backup/Caddyfile.20261203T110339Z"]`. Three consecutive adapts of the **same** path are
+byte-identical (`87c76cdc…5225`), so the adapter is deterministic and the difference is path-derived metadata only.
+Any later comparison of adapted output must use the same path, or ignore that field.
+
+**Stages 2–8 were not attempted.** No rehearsal, no insertion, no reload, no verification run in this window.
 
 ## D. Checks after the reload — NOT RUN
 
