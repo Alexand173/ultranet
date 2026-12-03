@@ -2,12 +2,12 @@
 
 **PENDING APPROVAL — NOT EXECUTED. This document is a request for approval. It is not an approval, it authorises
 nothing, and filing it executed nothing: no host was contacted, no command was run, and the service has never
-started. Two fields below are empty by design — the change reference and the window — and an empty field is not a
-signature.**
+started. The change reference in field 1 is a proposal, the window is empty by design, and neither a proposal nor an
+empty field is a signature.**
 
 **What this request is for.** One authorised window in which the installed `ultranet-games` service is started once,
-verified against five fixed checks, and left running. It is the first `ExecStart`, the first socket and the first
-write to the state directory. Nothing else.
+verified by the four read-only stages that follow it, and left running. It is the first `ExecStart`, the first socket
+and the first write to the state directory. Nothing else.
 
 **The scope is not written here.** It already exists, and this document does not restate it with variations:
 
@@ -50,8 +50,8 @@ of them fails.
 | Field | Value |
 |---|---|
 | Service | `ultranet-games` — the shared UltraNet Games **platform service**, one instance serving every game |
-| Approving authority | **UltraNet platform / production infrastructure** — **Vladan Jotov, UltraNet Platform Owner**. Named in the platform capacity; **not** a game owner |
-| Change / ticket reference (Step 3's own) | **`NOT PROVIDED`** |
+| Approving authority | **UltraNet platform / production infrastructure** — **Vladan Jotov**, acting in the platform capacity; **not** a game owner |
+| Change / ticket reference (Step 3's own) | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** — *proposed 2026-12-03; not confirmed, and not an approval* |
 | Named production operator | **Vladan Jotov** |
 | Approved execution window `[UTC start, UTC end)` | **`NOT PROVIDED`** |
 | Target host | `ubuntu-4gb-nbg1-2` — and no other host |
@@ -201,7 +201,8 @@ nothing. Its §6 excluded the start explicitly.
 2. **Its window is closed.** `[2026-12-02T19:00Z, 2026-12-02T20:00Z)` ended before this request was written. There
    is no step to run now "inside the old window", and no leftover minutes to spend.
 3. **Step 3 needs its own reference, operator confirmation and window, and its own explicit approval of this scope.**
-   Field 1 and field 4 of §9 are empty for exactly this reason, and nothing may begin until they are filled in.
+   Field 1 of §9 is a **proposal** and field 4 is empty for exactly this reason; nothing may begin until both are
+   settled — the reference by confirmation, the window by being supplied.
 
 The same applies upwards: Step 1's reference (`ULTRANET-GAMES-GATE2-2026-12-02`) installed the unit and is closed;
 neither it nor Step 2's covers a start. **An approval given for one step's scope does not extend to the next**, and
@@ -209,44 +210,51 @@ completing Step 2 is not evidence for Step 3.
 
 ## 9. Approvals required before this window
 
-**No field below is filled in.** The named roles are recorded; the approval act, the change reference and the window
-are not, and no value has been inferred from a neighbouring document or from Step 2.
+**No field below is confirmed.** Field 1 carries a **proposed** reference and fields 2 and 3 name the roles; the
+window, the approval act and its date are empty. No value has been inferred from a neighbouring document or from
+Step 2, and a proposal is not a confirmation.
 
 | # | Field | State | Note |
 |---|---|---|---|
-| 1 | Change reference (Step 3's own) | **`NOT PROVIDED`** | required. Must be a reference for **Step 3**, and must not be Step 2's — §8 |
-| 2 | Named platform approver | **Vladan Jotov — UltraNet Platform Owner** | named; the platform / production capacity, not the game-owner role. Naming him is not his approval |
+| 1 | Change reference (Step 3's own) | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** — *proposed 2026-12-03* | **proposed, not confirmed.** Step 3-specific by construction: it is not Step 2's reference and inherits nothing from it (§8). It becomes the reference of record only when the approver confirms it |
+| 2 | Named platform approver | **Vladan Jotov** | named; the platform / production capacity, not the game-owner role. Naming him is not his approval |
 | 3 | Named production operator | **Vladan Jotov** | named; the person who runs the console |
-| 4 | Approved execution window `[UTC start, UTC end)` | **`NOT PROVIDED`** | required. Start and end, UTC, with the offset against the workstation measured in preflight (§4.1) |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`NOT PROVIDED`** | **required, and deliberately not proposed.** Start and end as UTC timestamps in `[start, end)`, with the offset against the workstation measured in preflight (§4.1). Nothing is substituted for it here, and no date or time is invented |
 | 5 | Explicit approval of this scope | **`NOT PROVIDED`** | required. Until a statement of the form below is recorded, §2–§7 are a proposal |
 | 6 | Approval date/time (UTC) | **`NOT PROVIDED`** | required. The approval is dated when it is given, not when the window runs |
 
 **Why six fields and not the plan's four.** `STEP3-PLAN.md` §0 and `STEP3-CHECKLIST.md` track four — reference,
-approver, operator, window — and in that table two are empty: the reference and the window. Fields 5 and 6 are not
-new facts about the window; they are the **approval act itself**, which the checklist requires ("Platform Owner /
-Approver explicitly approves this Step 3 scope", §A) and which the four-field table has no slot to record. A name in
-field 2 is a name, not an approval. Nothing in this table contradicts the plan or the checklist: the same two facts
-are missing, and the act that would make them usable is recorded rather than inferred.
+approver, operator, window — and in those tables the reference and the window both still read `NOT PROVIDED`,
+because neither is confirmed. This request **proposes** the reference and leaves the window unanswered. Fields 5 and
+6 are not new facts about the window; they are the **approval act itself**, which the checklist requires ("Platform
+Owner / Approver explicitly approves this Step 3 scope", §A) and which the four-field table has no slot to record. A
+name in field 2 is a name, not an approval.
+
+**The proposal has not been written into the other documents, on purpose.** The plan, the checklist and the evidence
+form keep `NOT PROVIDED` until this reference is confirmed. Writing a proposal into the operator's documents would
+make it look like a decision, and the three are updated together — after confirmation — in one change.
 
 ### 9.1 The approval statement to be recorded
 
-Fields 1–4 must be filled first. Then, and only then, the approver's approval is recorded as a statement naming the
-reference, the window and the scope — for example:
+Field 1's proposal must be confirmed and field 4 filled before an approval can be stated. Then, and only then, it is
+recorded as a statement naming the reference, the window and the scope — for example:
 
 > I approve Gate 2 Step 3 for the shared `ultranet-games` platform service, under change reference `<field 1>`, for
 > the window `<field 4>`, with the scope, stages, 20-second deadline, reversal and exclusions of
 > `STEP3-APPROVAL-REQUEST.md` §2–§7 as they stand at that time. Recorded `<date and time, UTC>`.
 
-**A bare "approved" is not this statement.** It approves the plan document as a plan, which leaves every field above
-empty and the window unauthorised. So does an approval that names a window but no reference, or a reference but no
-window. Recorded verbatim in the field, with its time, is what makes it an approval.
+**A bare "approved" is not this statement.** It approves the plan document as a plan, which leaves the window, the
+approval act and its date unrecorded. So does an approval that names a window but not the reference, or accepts the
+proposed reference but supplies no window. Recorded verbatim in the field, with its time, is what makes it an
+approval.
 
 ### 9.2 Why these are the only open items
 
 Everything else is already decided and is not asked again: the procedure (the plan), the order (the checklist), the
 record (the evidence form), the target host, the approver's role and the operator's identity are all settled above
 and were settled before this document. The five stages and the 20-second deadline are fixed by the plan and are not
-open to variation in this window. What remains is a reference, a window, and a decision.
+open to variation in this window. What remains is the window, and a decision on the proposed reference and the
+scope.
 
 ## 10. What this request does not establish
 
@@ -268,10 +276,10 @@ open to variation in this window. What remains is a reference, a window, and a d
 | Item | Value |
 |---|---|
 | Approving authority | **UltraNet platform / production infrastructure** — not a game owner |
-| Approved by (named platform approver) | **Vladan Jotov — UltraNet Platform Owner** — *named; approval `NOT PROVIDED`* |
+| Approved by (named platform approver) | **Vladan Jotov** — *named; approval `NOT PROVIDED`* |
 | Named production operator | **Vladan Jotov** |
-| Change reference | **`NOT PROVIDED`** |
-| Window (UTC start / end) | **`NOT PROVIDED`** |
+| Change reference | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** — *proposed 2026-12-03; not confirmed* |
+| Window (UTC start / end) | **`NOT PROVIDED`** — `[start, end)`, required before anything may run |
 | Approval statement recorded | **`NOT PROVIDED`** |
 | Approval date and time (UTC) | **`NOT PROVIDED`** |
 | Scope this request covers | Gate 2 Step 3 only: one start, five stages, one reversal path, as fixed by `STEP3-PLAN.md` §3 and `STEP3-CHECKLIST.md` |
@@ -279,6 +287,6 @@ open to variation in this window. What remains is a reference, a window, and a d
 | Exclusions of §7 accepted | **`NOT PROVIDED`** — part of the approval, not separate from it |
 
 **Prepared 2026-12-03 for review. Nothing here has run, no host has been contacted, and no production configuration
-has been modified.** The service starts only after §9's fields are filled, the statement in §9.1 is recorded, and the
-window in field 4 is open — not before the boundary, not "just to look", and not with a value substituted for a
-missing one.
+has been modified.** The service starts only after field 1's proposal is confirmed, field 4 is supplied, the
+statement in §9.1 is recorded, and that window is open — not before the boundary, not "just to look", and not with a
+value substituted for a missing one.

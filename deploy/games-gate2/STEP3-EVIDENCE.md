@@ -43,8 +43,7 @@ re-reads every row in §B.1 inside the approved window, and the in-window column
 | Database | `/var/lib/ultranet-games/games.db` absent |
 | Port 8095 | Nothing listening |
 | Step 2 evidence commit | `1604714` |
-| Step 3 plan commit | `4ba3d8c` |
-| Step 3 checklist commit | `f8e7f38` |
+| Step 3 documentation revision | **`87e49ba`** — the current one: the normalization commit, which holds the Step 3 plan, checklist and this evidence form as they now read. It is **not** the commit that created those files — `4ba3d8c` (plan) and `f8e7f38` (checklist) are historical, recording creation and not the text in force. The approval request was added after it, in `68a21fb` |
 
 ### B.1 In-window preflight — read this, do not trust §B
 
