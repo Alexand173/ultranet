@@ -1,0 +1,182 @@
+# Step 4B — evidence form (Design A)
+
+**Status: NOT EXECUTED — PENDING APPROVAL. Every row in §C and §D is `NOT RUN`.** §A is design review evidence
+gathered on 2026-12-03 without modifying the host; §B is the read-only host state as observed. Approval is
+`STEP4B-APPROVAL-REQUEST.md` §8 — fields 1–7 `NOT PROVIDED`. Procedure:
+`plan-step4b-games-route-revised-20261203_101052.md`.
+
+## A. Design record — Design A, locked by the owner 2026-12-03
+
+| | |
+|---|---|
+| Design | **A** — Games route only, additions only |
+| In scope | `POST /api/games/verifiers` → `8095` (cap `3145728`); `/api/games/*` minus the records paths → `8095` (cap `65536`); `/internal/*` → `404` |
+| Excluded | `@records`; any route to `8096`; any change to `/api/records`, `/api/apps`, `/api/games/g*`, `/api/games/registry/*`; the existing `reverse_proxy 127.0.0.1:8081` stays byte-identical and stays the catch-all |
+
+### A.1 Where the Records paths actually belong
+
+`src/games/api.rs` is the authority on which paths are the Games service's:
+
+| Route (source) | Owner |
+|---|---|
+| `GET /api/games/status` (`:455`), `GET /api/games/grid/day` (`:456`), `GET /api/games/days/{game}/{date}` (`:457`) | Games |
+| `/api/games/catalog*` (`:458`–`:465`), `/api/games/verifiers*` (`:468`–`:476`) | Games |
+| `GET /api/games/explore`, `/explore/{game_id}` (`:477`–`:478`), `OPTIONS` variants (`:482`–`:484`) | Games |
+| `/api/games/auth/*` (`:488`–`:490`), `POST /api/games/grid/answers` (`:491`), `POST /api/games/chess/results` (`:492`) | Games |
+| `POST /api/games/events` (`:494`), `/api/games/matches*` (`:496`–`:497`), `/api/games/wallet/{address}` (`:498`), `POST /api/games/withdraw` (`:499`), `GET /api/games/payouts/{id}` (`:500`) | Games |
+| `/api/games/g`, `/api/games/g/*` | **Records** — not in the table above; the records handler in the example owns them |
+| `/api/games/registry/*` | **Records** — same |
+
+`/api/games/grid/*` is therefore a Games route, and any exclusion phrased as `g*` would take it away.
+
+### A.2 The matcher matrix — Caddy v2.6.2, the host's own version
+
+Local binary: `v2.6.2 h1:wKoFIxpmOJLGl3QXoo6PNbYvGW4xLEgo32GPBEjWL8o=`
+(sha256 `04f4755f82f0e8af8e0b388342ccd06b2a913f84722b6a60d24f3d6c6bb1daad`). Three site blocks differing only in the
+matcher, in front of stub upstreams returning `UPSTREAM=<name>` and an `X-Upstream` header.
+
+| Path | method | V1 `handle /api/games/*` | V2 `not path /api/games/g*` | **V3 Design A** | required |
+|---|---|---|---|---|---|
+| `/api/games/status` | GET | Games | Games | **Games** | Games |
+| `/api/games/explore` | GET | Games | Games | **Games** | Games |
+| `/api/games/explore/abc123` | GET | Games | Games | **Games** | Games |
+| `/api/games/grid/day` | GET | Games | **node ✗** | **Games** | Games |
+| `/api/games/grid/answers` | POST | Games | **node ✗** | **Games** | Games |
+| `/api/games/catalog` | GET | Games | Games | **Games** | Games |
+| `/api/games/days/grid/2026-12-03` | GET | Games | Games | **Games** | Games |
+| `/api/games/wallet/ultra1xyz` | GET | Games | Games | **Games** | Games |
+| `/api/games/verifiers` | POST | Games | Games | **Games** | Games |
+| `/api/games/events` | POST | Games | Games | **Games** | Games |
+| `/api/games/explore` | OPTIONS | Games | Games | **Games** | Games |
+| `/api/games/explore` | HEAD | Games (200, `X-Upstream: games`) | Games | **Games** | Games |
+| `/api/games/g` | GET | **Games ✗** | node | **node** | node |
+| `/api/games/g/` | GET | **Games ✗** | node | **node** | node |
+| `/api/games/g/abc` | GET | **Games ✗** | node | **node** | node |
+| `/api/games/registry/x` | GET | **Games ✗** | **Games ✗** | **node** | node |
+| `/api/games/registry/game/abc` | GET | **Games ✗** | **Games ✗** | **node** | node |
+| `/api/records` | GET | node | node | **node** | node |
+| `/api/apps` | GET | node | node | **node** | node |
+| `/api/validate` | GET | node | node | **node** | node |
+| `/` | GET | node | node | **node** | node |
+| `/internal/secret` | GET | `404` | `404` | **`404`** | `404` |
+| `/internal/items` | POST | `404` | `404` | **`404`** | `404` |
+
+V1 fails on four paths, V2 on four, **V3 on none**. `/internal/*` was `404` at the edge in every variant and the node
+stub logged **0** requests for it — the handler answers before the proxy.
+
+The `HEAD` row is classified by the `X-Upstream` header because `HEAD` carries no body; the first matrix run could
+only report `200` with an unidentifiable upstream, so the stub was changed to send that header and the row re-run.
+
+### A.3 Compile-time on the real file
+
+The production Caddyfile was read read-only (`cat`, no write) and hashed locally, so the copy under test is the
+installed file.
+
+| Check | Result |
+|---|---|
+| Fetched copy | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`, 3 214 B, 108 lines — equals the host's |
+| Inserted after the site opening brace | 163 lines, `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937` |
+| `diff -u` original → inserted | 1 hunk, **+55 added, −0 removed** |
+| The eleven existing lines | matched verbatim in the result, unmodified — no re-indent, no reorder |
+| `grep -c '@records'` in the result | **0** |
+| `grep -c '8096'` in the result | **0** |
+| `caddy validate --config … --adapter caddyfile` (2.6.2) | `Valid configuration` |
+| `caddy adapt` compiled order for `api.ultranetwork.cc` | 1. `path /api/games/verifiers` + `method POST` → handle<br>2. `path /api/games/*` + `NOT path /api/games/g, /api/games/g/*, /api/games/registry/*` → handle<br>3. `path /internal/*` → handle<br>4. unmatched → handle (the untouched bare `reverse_proxy 127.0.0.1:8081`) |
+
+The fourth entry matters: the adapter compiles the existing bare `reverse_proxy` into the final unmatched handler by
+itself, so the catch-all needs **no restructuring** and the additions-only property survives contact with the real
+adapter.
+
+### A.4 Rollback rehearsal, files only
+
+| Step | Result |
+|---|---|
+| Backup copy of the fetched file | `52111a8c…7578bf` |
+| Applied file | `e36983eb…3fb937`, 163 lines |
+| Restored from backup | `52111a8c…7578bf` — `cmp` reports byte-identical to the original |
+| `caddy validate` on the restored file | `Valid configuration` |
+
+This proves the restore path returns the baseline bytes. It is a file rehearsal, not a host rehearsal: the host
+procedure also reloads Caddy and re-checks the edge, and that is Stage 7's job.
+
+### A.5 Body caps on Caddy 2.6.2 — the recorded expectation changes
+
+| Test | Client saw | Upstream saw |
+|---|---|---|
+| `POST /api/games/events` 65 536 B (at cap) | `200` | `read=65536`, complete |
+| `POST /api/games/events` 65 537 B (1 over) | **`502`** | the request, `read=65536`, then the connection aborted |
+| `POST /api/games/verifiers` 3 145 728 B (at cap) | `200` | `read=3145728`, complete |
+| `POST /api/games/verifiers` 3 145 729 B (1 over) | **`502`** | the request, `read=3145728`, then aborted |
+| `POST /api/records` 32 769 B | `200` | the **node** — Games logged `0` requests, so Design A routes it to the catch-all and adds no cap |
+
+Two statements are withdrawn because this contradicts them:
+
+* `VALIDATION-RESULTS.md` lines 46–47 and 123–124 record `413`. That harness ran Caddy **2.8.4** and says so in its
+  own report; on the host's 2.6.2 the client sees `502`.
+* "Refused before the service saw them, leaving nothing in its journal" is false on 2.6.2 — the upstream receives the
+  request and exactly cap-many bytes.
+
+What holds, and is all that Stage 6 may claim: **the service never receives a complete over-cap body**.
+
+## B. Host state, read-only, 2026-12-03T10:30:37Z
+
+| Fact | Value | Status |
+|---|---|---|
+| `/etc/caddy/Caddyfile` sha256 | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` | **re-verified** — identical to Stage 0 at 10:15:09Z |
+| `stat` | `root:root 644`, 3 214 B, mtime `2026-10-31 13:38:53Z` | **re-verified** — unchanged |
+| `grep -c '@records' /etc/caddy/Caddyfile` | **0** | **new** — the records handler has never been in this file |
+| `caddy` | `active`, `MainPID=117984` | **re-verified** |
+| `ultranet-games` | `active`, `UnitFileState=disabled`, `MainPID=1066538` | **re-verified** |
+| `ultranet-records.service` | `active`, `MainPID=641137` | **new** — previously seen only as a listening process |
+| Listeners | `8096 ultranet-record` · `8095 ultranet-games` · `8090 ultranet-faucet` · `8081 UltraNet` | **re-verified** |
+| `/api/games/*` at the public edge | — | **NOT re-verified** — deliberately not measured; the last reading is Phase A, 2026-12-01 |
+| Games binary and unit hashes | — | **NOT re-verified** — outside this step |
+| Records loopback answers | `/api/games/g` → `200`; `/api/records`, `/api/apps`, `/api/games/registry/x` → `404` | measured 2026-12-03 earlier in the same review |
+
+## C. Stages — NOT RUN
+
+| Stage | State |
+|---|---|
+| 0 — Preconditions in the new window | `NOT RUN` |
+| 1 — Backup, two copies, canonical validated | `NOT RUN` |
+| 2 — Rehearsal on a temporary copy | `NOT RUN` |
+| 3 — Insert into the live file | `NOT RUN` |
+| 4 — Validate the installed file | `NOT RUN` |
+| 5 — Reload, cursor-bounded journal | `NOT RUN` |
+| 6 — Verify, twelve checks | `NOT RUN` |
+| 7 — Rollback (only if triggered) | `NOT RUN` |
+| 8 — Record and commit | `NOT RUN` |
+
+## D. Checks after the reload — NOT RUN
+
+| # | Check | Expected | Observed |
+|---|---|---|---|
+| 1–5 | `/api/games/status`, `/explore`, body, unknown id, `HEAD` | `200`, `200`, `{"success":true,"games":[]}`, `404` from the service, `200` | `NOT RUN` |
+| 6 | CORS, eight captures | as `STEP4B-APPROVAL-REQUEST.md` §4 | `NOT RUN` |
+| 7 | `/internal/*` GET and POST | `404`, service untouched | `NOT RUN` |
+| 8 | `/api/games/g`, `/g/*`, `/api/games/registry/*` | node, unchanged | `NOT RUN` |
+| 9 | `/api/games/grid/day`, `/grid/answers` | Games | `NOT RUN` |
+| 10 | `/api/records`, `/api/apps`, `/api/validate`, `/` | unchanged | `NOT RUN` |
+| 11 | service state | `active`, `disabled` | `NOT RUN` |
+| 12 | design integrity | additions only, `@records` count `0` | `NOT RUN` |
+| caps | 65 537 B and 3 145 729 B | **`502`**, never a complete over-cap body | `NOT RUN` |
+
+## E. Outcome
+
+- [ ] `PASS` — checks 1–12 pass, caps behave as §A.5 says.
+- [ ] `ROLLED BACK` — a check failed and the configuration was restored; the edge answers `404` again.
+- [x] `NOT EXECUTED` — no window has run for Step 4B.
+- [ ] `INCOMPLETE` — the window ran but ended before a verdict; name what is missing.
+
+## F. Limitations, carried forward rather than hidden
+
+* **The 2 162 688-byte acceptance is NOT VERIFIED in production.** It is not sent to a live service; it is supported
+  only by the adapted `max_size 3145728` and by the harness evidence in `VALIDATION-RESULTS.md`.
+* **Whether a truncated over-cap body reaches the service's parser before the abort is NOT VERIFIED.** The client
+  status and the byte counts are measured; the service's internal handling of that abort is not.
+* **The path matrix is runtime on an equivalent structure**, not on the real file: the real file binds `:80`/`:443`
+  for four sites and cannot be run on this workstation. Compile-time is on the real file; Stage 6 measures production.
+* **The public edge was not re-measured.** `/api/games/*` is still expected to be `404` there, and that rests on the
+  Phase A reading of 2026-12-01, not on a current measurement.
+* **The Records routing defect stays open.** `/api/games/g` answers `200` on `8096` and `404` through the edge; Design
+  A neither fixes nor worsens it, and it needs its own change.
