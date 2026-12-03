@@ -1,7 +1,8 @@
 # Step 4B — evidence form (Design A)
 
-**Status: APPROVED — STAGE 1 `PASS` 2026-12-03T11:03:39Z; STAGE 2 `PASS` 2026-12-03T12:01:07Z; STAGES 3–8
-`NOT RUN`, §D `NOT RUN`.**
+**Status: STAGE 1 `PASS` 11:03:39Z · STAGE 2 `PASS` 12:01:07Z · STAGE 3–6 EXECUTED AND ROLLED BACK 12:48:02Z ·
+STAGE 8 RECORDED · §D `NOT RUN`.** The change went live for 3 min 19 s and was restored under the same approval;
+the edge answers the baseline again.
 Approval: `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`, Stage 1 window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`,
 approver and operator Vladan Jotov. **Stage 2 is authorised for its own window,
 `[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`, under the same reference** (`STEP4B-APPROVAL-REQUEST.md` §8.3). §A is design review evidence gathered on 2026-12-03 without modifying the host; §B is the
@@ -163,11 +164,11 @@ What holds in both cases, and is all that Stage 6 may claim: **the service never
 | 0 — Preconditions in the new window | **`PASS`** at 2026-12-03T11:03:39Z — every gate below re-read from the host |
 | 1 — Backup, two copies, canonical validated | **`PASS`** at 2026-12-03T11:03:39Z — see §C.1 |
 | 2 — Rehearsal on a temporary copy | **`PASS`** at 2026-12-03T12:01:07Z — `e36983eb…3fb937`, `+55/−0`, `validate`/`adapt` `rc=0`, **15/15** assertions; see §C.3 |
-| 3 — Insert into the live file | `NOT RUN` |
-| 4 — Validate the installed file | `NOT RUN` |
-| 5 — Reload, cursor-bounded journal | `NOT RUN` |
-| 6 — Verify, twelve checks | `NOT RUN` |
-| 7 — Rollback (only if triggered) | `NOT RUN` |
+| 3 — Insert into the live file | **`EXECUTED`** 12:44:43Z, then **reverted** at 12:48:02Z — see §C.5 and §C.6 |
+| 4 — Validate the installed file | **`rc=0`** on the installed file (and again on the restored file) |
+| 5 — Reload, cursor-bounded journal | **one reload**, `rc=0`, `MainPID` unchanged; journal bounded and clean |
+| 6 — Verify, twelve checks | **27 pass, 4 documented expectations not met** — §C.5 |
+| 7 — Rollback (only if triggered) | **`PASS`** — pre-authorised, executed 12:48:02Z, §C.6 |
 | 8 — Record and commit | `NOT RUN` |
 
 ### C.1 Stage 1 executed — 2026-12-03T11:03:39Z
@@ -415,6 +416,29 @@ Everything else matched: `status` `200`, `explore` `200`, unknown id `404`, all 
 request makes any §6 mismatch a rollback trigger; that decision is with the owner, because each of the four is a
 documentation expectation contradicted by the component it describes, not an effect of this change.
 
+### C.6 Rollback executed — 2026-12-03T12:48:02Z
+
+Triggered by the owner under §7 after the four §6 mismatches in §C.5, inside the same window, using the pre-authorised
+procedure and nothing beyond it.
+
+| # | Step | Observed |
+|---|---|---|
+| 1 | Restore the canonical copy | staged `/etc/caddy/.Caddyfile.rollback.<STAMP>` from `Caddyfile.20261203T110339Z`, `root:root 644`, hash checked, renamed atomically over `/etc/caddy/Caddyfile` |
+| 2 | Hash and inode | **`52111a8c…7578bf`**; inode **`1446105` → `1422108`** |
+| 3 | `caddy validate` on the restored file | **`rc=0`**, `Valid configuration` |
+| 4 | Reload | **one** `systemctl reload caddy`, `rollback_reload_rc=0`, cursor `12:48:02` |
+| 5 | Caddy and routes | `active`, `MainPID 117984` unchanged, `NRestarts 0`; journal `Reloading caddy.service` → `/load` with `Content-Length 3823` → `load complete` → `Reloaded caddy.service`; `/api/games/status`, `/explore`, `/grid/day`, `/g`, `/registry/x`, `/internal/secret` all **`404`** again; `/api/records` `404`, `/api/apps` `404`, `/api/validate` `200`, `/` `200`; `/api/games/g` still carries the node's `allow-credentials` header |
+| 6 | Configuration in force | back to **`3 823` B `86e0a26d…074d9`** — the baseline fingerprint |
+
+The inode now reads `1422108`, the same **number** the file carried at C0. That is the filesystem reusing a freed inode
+number after the two renames, **not** evidence that the original file survived: the restored path was written as new
+bytes and renamed into place. Recorded so the number is not misread later.
+
+Final state: live file `52111a8c…7578bf`, `root:root 644`, `3 214` B, inode `1422108`; `ultranet-games`,
+`ultranet-records.service` and `ultranet-faucet` all `active`; **no `stage3` or `rollback` temporary file left in
+`/etc/caddy`**; `/root/gate2-backup` still holds the canonical copy, the `.pre-` copy, the Stage 2 rehearsal, the
+adapt JSON, both diffs and the in-window pre-write copy. **Nothing was re-attempted and nothing outside §7 was run.**
+
 ## D. Checks after the reload — NOT RUN
 
 | # | Check | Expected | Observed |
@@ -436,8 +460,9 @@ documentation expectation contradicted by the component it describes, not an eff
   happened.
 - [ ] `ROLLED BACK` — a check failed and the configuration was restored; the edge answers `404` again.
 - [ ] `NOT EXECUTED` — no longer applies: two windows have run, §C.1 and §C.3.
-- [x] `INCOMPLETE` — Stage 1 and Stage 2 ran and passed; stages 3–8 did not run, so §D's twelve checks, the eight CORS
-  captures and the three cap results remain `NOT RUN`, and the live configuration is still the baseline.
+- [x] `ROLLED BACK` — Stage 3–6 ran, four checks did not meet their documented expectation, and the configuration was
+  restored from the canonical copy at 12:48:02Z; the edge answers the baseline again. §C.6.
+- [ ] `INCOMPLETE` — does not apply: the window reached a verdict and the verdict is rollback.
 
 ## F. Limitations, carried forward rather than hidden
 
