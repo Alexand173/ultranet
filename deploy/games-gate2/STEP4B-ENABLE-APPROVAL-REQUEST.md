@@ -1,9 +1,13 @@
 # Approval request — a separate step to enable `ultranet-games`
 
-**`PROPOSED — NOT APPROVED`.** Nothing in this document is authorised. No window exists, no reference exists, no
-approval has been given, and **no systemd command may be run under this document until fields 1–10 of §9 carry values
-supplied by the owner**. It is a request, not a record: nothing here has executed and nothing here records an
-execution.
+**`APPROVED — NOT RUN`.** Fields 1–7, 9 and 10 of §9 carry the values the owner supplied; field 8 states the scope in
+one sentence. The approval covers compiling and maintaining this document, the single production command
+`systemctl enable ultranet-games`, and the rollback `systemctl disable ultranet-games` if the approved procedure
+requires it. **Nothing has executed**: no host command has been run, and nothing here records an execution.
+
+The approval was given in conversation on 2026-12-03 and **no exact time was stated, so none is recorded** (field 6).
+The window opens only when the host's own clock reaches its start; the preconditions of §4 are read from the host inside
+it, and any failure there is a STOP with no change.
 
 Companion analysis: `STEP4B-ENABLE-STEP-PROPOSAL.md` — why the service is `active` but `disabled`, what the unit's
 `[Install]` section and its boot-path directives do, and the operational trade enabling makes. This document does not
@@ -127,38 +131,40 @@ ownership, fee, token or anchoring change; no wallet, payout, reward or transfer
 Chess or Records code; no reopening of Design A or of the Stage 3–6 rollback; no `git push` or merge; no deletion of
 any Gate 2 artefact, including the two Stage 1 copies, the Stage 2 rehearsal and the Stage 3 in-window pre-write copy.
 
-## 9. Approvals — all ten fields outstanding
+## 9. Approvals — recorded
 
 | # | Field | State |
 |---|---|---|
-| 1 | Change reference | **`NOT GIVEN`** |
-| 2 | Named platform approver | **`NOT GIVEN`** |
-| 3 | Named production operator | **`NOT GIVEN`** |
-| 4 | Approved execution window `[UTC start, UTC end)` | **`NOT GIVEN`** |
-| 5 | Explicit approval of this scope | **`NOT GIVEN`** |
-| 6 | Approval date/time (UTC) | **`NOT GIVEN`** |
-| 7 | Acceptance of the §8 exclusions | **`NOT GIVEN`** |
-| 8 | Approved scope statement | **`NOT GIVEN`** — there is no design variant to choose here; what field 8 must name is `systemctl enable ultranet-games` and nothing else |
-| 9 | Destination approved for the pre-change capture and the post-change evidence (on-host reads, recorded in the repository) | **`NOT GIVEN`** |
-| 10 | Rollback (`systemctl disable`) pre-authorised inside the window | **`NOT GIVEN`** |
+| 1 | Change reference | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`** — the reference used in every field, table and statement of this document |
+| 2 | Named platform approver | **Vladan Jotov** — platform owner, approving |
+| 3 | Named production operator | **Vladan Jotov** |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)`** — local 2026-12-03, 15:00–16:00 Europe/Belgrade (CET). The host's own clock decides every window question |
+| 5 | Explicit approval of this scope | **`APPROVED`** — given in conversation on 2026-12-03, covering this document's preparation and upkeep, the enable command and the rollback |
+| 6 | Approval date/time (UTC) | **`2026-12-03` — date only; no exact time was stated, so none is recorded.** The approval was given in conversation and is not reconstructed to a timestamp |
+| 7 | Acceptance of the §8 exclusions | **`ACCEPTED`** — all of §8, 2026-12-03 |
+| 8 | Approved scope statement | **`systemctl enable ultranet-games`, and its rollback `systemctl disable ultranet-games`.** One symlink in `multi-user.target.wants`. Nothing else, and §8 is part of the approval |
+| 9 | Destination approved for the pre-change capture and the post-change evidence (on-host reads, recorded in the repository) | **`APPROVED`** — read-only host output captured on the workstation and recorded in `deploy/games-gate2/STEP4B-ENABLE-EVIDENCE.md`. **No file is created on the host** |
+| 10 | Rollback (`systemctl disable`) pre-authorised inside the window | **`PRE-AUTHORISED`** — §7 exactly as written, inside `[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)` |
 
-### 9.1 The approval statement — not drafted
+### 9.1 The approval, as recorded — 2026-12-03, no exact time
 
-No statement is written here, and none should be copied from another document. A pre-written sentence invites signing
-without reading, and the earlier approximation of that pattern is exactly what produced the §7.1 deviation recorded in
-`STEP4B-ROLLBACK-VERIFICATION.md` §2.
+The approval was given in conversation on 2026-12-03 and covered three things, each of which is a field or a section of
+this document rather than a separate permission:
 
-The statement, when it is given, must name in the approver's own words:
+| # | Approved | Where it lands |
+|---|---|---|
+| a | Compiling and maintaining this approval documentation | fields 1, 5 and this section |
+| b | The production command `systemctl enable ultranet-games`, inside the window of field 4 | field 8, §3, §5 |
+| c | The rollback `systemctl disable ultranet-games`, if the approved procedure requires it before the window closes | field 10, §7 |
 
-1. the change reference of field 1;
-2. the window of field 4;
-3. the operator of field 3;
-4. the single command being authorised — `systemctl enable ultranet-games`;
-5. acceptance of §8 as written;
-6. the rollback of §7, if it is being pre-authorised;
-7. the UTC time at which it is given.
+**No UTC timestamp for the approval is recorded, because none was stated.** Field 6 therefore carries the date and says
+so. A timestamp reconstructed after the fact would be indistinguishable from a measured one in the record later, which
+is worse than a stated absence — the same reasoning that keeps `NOT VERIFIED` values as `NOT VERIFIED` throughout the
+Gate 2 evidence.
 
-Until that exists, this document authorises nothing.
+What the approval does **not** cover is §8, and §8 is exhaustive: no start, stop, restart or `daemon-reload`; no unit,
+`games.env`, credential, Caddy, Cloudflare, Records, Faucet, AppChain or financial change; no key, ownership, fee or
+balance change. It also does not cover anything after the window, and it does not make Gate 2 pass.
 
 ## 10. What this request does not establish
 
@@ -181,15 +187,16 @@ Until that exists, this document authorises nothing.
 
 | Item | Value |
 |---|---|
-| State | **`PROPOSED — NOT APPROVED`** |
-| Reference (field 1) | **`NOT GIVEN`** |
-| Approver (field 2) | **`NOT GIVEN`** |
-| Operator (field 3) | **`NOT GIVEN`** |
-| Window (field 4) | **`NOT GIVEN`** |
+| State | **`APPROVED — NOT RUN`** |
+| Reference (field 1) | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`** |
+| Approver (field 2) | **Vladan Jotov** |
+| Operator (field 3) | **Vladan Jotov** |
+| Window (field 4) | **`[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)`** — local 15:00–16:00 CET |
+| Approval time (field 6) | **date only, 2026-12-03 — exact time not stated, not reconstructed** |
 | Change | `systemctl enable ultranet-games` — one symlink in `multi-user.target.wants` |
-| Rollback | `systemctl disable ultranet-games` — field 10 `NOT GIVEN` |
-| Preconditions | eleven gates, §4, all read inside the window |
-| Must be closed before approval | unit hash, the transient `check-config` run, four credentials, `MainPID` stability |
-| Prepared | 2026-12-03 — document date only; **no window, reference, approval or operator exists** |
+| Rollback | `systemctl disable ultranet-games` — field 10 `PRE-AUTHORISED` |
+| Preconditions | eleven gates, §4, all read from the host inside the window |
+| Evidence destination | `deploy/games-gate2/STEP4B-ENABLE-EVIDENCE.md` — no file is written on the host |
+| Prepared | 2026-12-03 |
 
-**Nothing in this document has been executed. The host has not been contacted in preparing it.**
+**Approved, not executed. Nothing in this document has run, and the host was not contacted in preparing it.**
