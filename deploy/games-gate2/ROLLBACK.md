@@ -47,24 +47,95 @@ exactly where they were.
 INSTALL.md §6>`. The `/etc/caddy/Caddyfile.pre-<timestamp>` copy taken in the same step is a secondary
 convenience copy, not an equal authority — it is not restored from, and it is not promoted to canon.
 
+**This restore step was realigned on 2026-12-03, and the alignment is dated rather than back-dated.** Until then this
+section prescribed `cp -a "$CANONICAL" /etc/caddy/Caddyfile` — a copy straight onto the live path. The rollback that
+executed on 2026-12-03 at `12:48:02Z` staged the canonical bytes to a temporary file and renamed them into place;
+`STEP4B-ROLLBACK-VERIFICATION.md` §2 records that as a deviation from the text in force at the time. What follows is
+the mechanism that ran, matching `STEP4B-STAGE3-APPROVAL-REQUEST.md` §7.1. It does not retroactively authorise the
+earlier difference, and it changes no recorded result.
+
 ```bash
 CANONICAL=/root/gate2-backup/Caddyfile.<timestamp>
+LIVE=/etc/caddy/Caddyfile
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+STAGED="/etc/caddy/.Caddyfile.rollback.${STAMP}.$$"
+
 sudo test -f "$CANONICAL"
-sudo sha256sum "$CANONICAL"        # must equal the pre-change baseline recorded in WINDOW-EVIDENCE.md
+sudo sha256sum "$CANONICAL" "$LIVE"    # canonical must equal the pre-change baseline in WINDOW-EVIDENCE.md
 ```
 
 If the canonical copy is missing, unreadable, or hashes to something else, **stop**. That is an operator-review
 situation, not a reason to reach for the secondary copy: a rollback from an unverified file is a second change
 made under pressure. Record what was found before doing anything else.
 
+**Stage, do not copy onto the live path.** The staged file is a separate temporary file in the same directory, so the
+later rename cannot cross a filesystem boundary, and `/etc/caddy/Caddyfile` is not opened for writing at any point:
+
 ```bash
-sudo cp -a "$CANONICAL" /etc/caddy/Caddyfile
-sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-sudo systemctl reload caddy
+sudo cp -a "$CANONICAL" "$STAGED"
+sudo chown root:root "$STAGED"
+sudo chmod 0644 "$STAGED"
+sudo sha256sum "$STAGED"                       # printed, not merely compared
+sudo stat -c '%U:%G %a %s' "$STAGED"           # root:root 644, same byte count as the canonical copy
 ```
 
-Validation before reload: a malformed restore leaves Caddy running the previous configuration with an error in
-the journal, but it is better to know before asking it to reload.
+The hash must equal the canonical baseline — for the 2026-12-03 baseline that value is
+`52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` — and the values are echoed into the capture. A
+check whose result is never written down leaves nothing to review later
+(`STEP4B-ROLLBACK-VERIFICATION.md` row 2). **If the staged hash differs, delete the staged file and stop; nothing is
+renamed.**
+
+**Replace atomically, then verify the result rather than the intention.**
+
+```bash
+sudo mv -f "$STAGED" "$LIVE"                   # the inode must change; $STAGED must not survive
+sudo sha256sum "$LIVE"                         # back to the baseline
+sudo stat -c '%U:%G %a %s %i' "$LIVE"          # root:root 644, canonical byte count, new inode
+sudo grep -c '@records' "$LIVE"                # 0
+```
+
+Record the new inode as read. Do not assert a particular number: the filesystem may reuse a freed one, and
+`STEP4B-EVIDENCE.md` §C.6 records exactly that having happened.
+
+**Validate before any reload.**
+
+```bash
+sudo caddy validate --config "$LIVE" --adapter caddyfile    # must be rc=0
+```
+
+A malformed restore leaves Caddy running the previous configuration with an error in the journal, so it is better to
+know before asking it to reload. A validation failure is a **stop**: do not reload, leave the restored file on disk,
+report. `caddy validate` never needs the daemon to be reloaded first.
+
+**Exactly one reload — and only inside a separately approved window and scope.** A rollback is an approved operation
+like any other: the window names it, and the reload is part of that scope. Outside such a window, stop with the
+restored file on disk and Caddy still running the previous configuration. That state is recoverable; an unapproved
+reload is not a smaller act than an unapproved write.
+
+```bash
+journalctl -u caddy -n 0 --show-cursor         # capture the cursor first
+sudo systemctl reload caddy                    # once
+journalctl -u caddy --since "<captured cursor>"
+systemctl show -p MainPID -p NRestarts caddy   # MainPID unchanged, NRestarts 0
+```
+
+A reload must not change `MainPID`, and a second reload in the same window is a **stop**, not a retry. Prove the origin
+is back in §1.4. No `daemon-reload`, no `restart`, no `stop` belongs in this step.
+
+### 1.3.1 What stops the restore, and what to do about it
+
+| Check | If it fails |
+|---|---|
+| canonical copy missing, unreadable, or hashing to something else | **STOP** before anything is written; operator review. Do not use the `.pre-<timestamp>` copy |
+| staged file's hash, owner or mode | delete the staged file, **STOP**; nothing renamed |
+| hash, owner, mode or inode after the rename | **STOP**, do not reload. Re-staging from the canonical copy is a further change: it needs the operator's decision, and both attempts are recorded |
+| `caddy validate` ≠ `rc=0` | **STOP**, do not reload; the restored bytes stay on disk and the failure is reported, not retried |
+| no approved window covering the reload | do not reload; hand the window back with the file restored |
+| `MainPID` changed or `NRestarts` ≠ `0` | **STOP**: a restart is not a rollback, and something other than the reload acted |
+| edge not back to baseline after the reload | **STOP** and escalate. No second restore in the same window without a fresh approval |
+
+Nothing in this step deletes the database, the credentials or the journals, and nothing here re-attempts the change
+that was rolled back.
 
 ### 1.4 Prove the origin is back
 
@@ -82,14 +153,31 @@ else must answer as it did before the window.
 
 ## 2. Partial rollback — close the route, leave the service running
 
+The restore is §1.3 with nothing done to the service: same canonical source, same staging, same verification, same
+single reload. It is reproduced here so this section can be followed without reading the other one.
+
 ```bash
-sudo cp -a /root/gate2-backup/Caddyfile.<timestamp> /etc/caddy/Caddyfile
-sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-sudo systemctl reload caddy
+CANONICAL=/root/gate2-backup/Caddyfile.<timestamp>
+LIVE=/etc/caddy/Caddyfile
+STAGED="/etc/caddy/.Caddyfile.rollback.$(date -u +%Y%m%dT%H%M%SZ).$$"
+
+sudo test -f "$CANONICAL"
+sudo sha256sum "$CANONICAL"                    # the baseline in WINDOW-EVIDENCE.md
+sudo cp -a "$CANONICAL" "$STAGED"
+sudo chown root:root "$STAGED"
+sudo chmod 0644 "$STAGED"
+sudo sha256sum "$STAGED"                       # printed; a mismatch stops here, nothing renamed
+sudo mv -f "$STAGED" "$LIVE"
+sudo sha256sum "$LIVE"
+sudo stat -c '%U:%G %a %s %i' "$LIVE"          # root:root 644, canonical size, new inode
+sudo caddy validate --config "$LIVE" --adapter caddyfile
+sudo systemctl reload caddy                    # only inside an approved window, and once
 ```
 
 Same rule as §1.3: the canonical `/root/gate2-backup` copy is the only source, and a missing or mismatched one is
-a stop for operator review rather than a reason to use `/etc/caddy/Caddyfile.pre-<timestamp>`.
+a stop for operator review rather than a reason to use `/etc/caddy/Caddyfile.pre-<timestamp>`. The STOP table of
+§1.3.1 applies unchanged — including the one that matters most here: the service is never stopped, restarted or
+disabled by a partial rollback, and `MainPID` must be the same one that was running before.
 
 The service keeps running on `127.0.0.1:8095`, unreachable from outside, still recording and still closing
 days. This is the right move when the proxy route is suspect but the service is healthy: it keeps the day
