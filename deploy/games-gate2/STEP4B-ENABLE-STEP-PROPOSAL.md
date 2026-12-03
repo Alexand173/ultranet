@@ -124,7 +124,9 @@ without an observed value stays `NOT RUN`.
 ### 3.6 Window and approval
 
 A **separate** window and a **separate** explicit approval, in a request of its own, naming the reference, the window,
-the operator, the approver and the acceptance of an exclusion list built from §3. This proposal authorises nothing.
+the operator, the approver and the acceptance of an exclusion list built from §3. That request now exists as
+`STEP4B-ENABLE-APPROVAL-REQUEST.md`, likewise `PROPOSED — NOT APPROVED` with every one of its ten fields
+`NOT GIVEN`. This proposal authorises nothing.
 
 ## 4. What enabling does **not** do
 

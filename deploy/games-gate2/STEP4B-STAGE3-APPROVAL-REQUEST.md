@@ -152,18 +152,61 @@ do, and the reason is recorded rather than the number quietly edited.
 ## 7. Rollback — pre-authorised, and only this
 
 Triggered by any STOP in §6, by a failed validate, by a changed `MainPID`, or by the file not hashing to
-`e36983eb…3fb937`. In this order:
+`e36983eb…3fb937`.
 
-1. `cp -a /root/gate2-backup/Caddyfile.20261203T110339Z /etc/caddy/Caddyfile` — the canonical copy, byte-identical to
-   the pre-change file;
-2. `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` → must be `rc=0`;
-3. `systemctl reload caddy` **once** — the second and last reload permitted in the window;
-4. hash must be `52111a8c…7578bf`; `/api/games/*` must answer `404` again; `/api/records`, `/api/apps` and `/` must
-   answer as they did before;
-5. record the rollback in §C of the evidence with the reload count and the journal.
+### 7.1 The rollback procedure — stage, verify, rename, validate, one reload
+
+**This text describes the rollback that actually ran at `12:48:02Z`, and it was aligned with it afterwards rather than
+before.** The approval of field 10 was given at `12:19:17Z` against §7 as it then stood, which said
+`cp -a … /etc/caddy/Caddyfile` — a copy straight onto the live path. The run staged the canonical bytes to a temporary
+file and renamed them into place; `STEP4B-ROLLBACK-VERIFICATION.md` §2 records that as a deviation from the approved
+text, not as an authorised variant of it. The steps below are what a future rollback must follow. They do not
+retroactively authorise the earlier difference, and they change none of the scope: the same restore source, the same
+single reload, the same exclusions.
+
+The restore source is the canonical copy, `/root/gate2-backup/Caddyfile.20261203T110339Z`. It is read, never written.
+
+1. **Stage the rollback file as a separate temporary file — never copy onto the live path.**
+   `cp -a /root/gate2-backup/Caddyfile.20261203T110339Z /etc/caddy/.Caddyfile.rollback.<STAMP>.<PID>`, in the same
+   directory as the live file so the later rename cannot cross a filesystem boundary. `/etc/caddy/Caddyfile` is not
+   opened for writing at any point in this step.
+2. **Set ownership and permissions before the staged file is usable.** `chown root:root` and `chmod 0644`, then
+   `stat -c '%U:%G %a'` must read `root:root 644` — the mode the live file carries at the baseline.
+3. **Verify SHA-256 before any replacement, and print the values.** `sha256sum` on the staged file must equal
+   `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`, and must differ from the live file's hash. The
+   hash, the mode and the byte count are echoed into the capture, not merely compared: a check whose value is never
+   written down leaves a gap in the record (`STEP4B-ROLLBACK-VERIFICATION.md` row 2). A mismatch is a STOP — the staged
+   file is deleted and nothing is renamed.
+4. **Replace the live file atomically with `mv`.** `mv -f` the staged file over `/etc/caddy/Caddyfile`. The live inode
+   must change and the staged path must not survive, so no partial file is ever visible at the live path.
+5. **Verify the result, not the intention.** `sha256sum` on the live file → `52111a8c…7578bf`;
+   `stat -c '%U:%G %a %s'` → `root:root 644 3214`; `grep -c '@records'` → `0`; the inode differs from the one recorded
+   immediately before step 1. The new inode is recorded **as read** and is not asserted to be any particular number,
+   because the filesystem may reuse a freed one.
+6. **`caddy validate` on the installed file.** `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` →
+   `rc=0`. A failure is a STOP: the file is not reloaded into Caddy, the restored file stays on disk, and the failure is
+   reported rather than retried.
+7. **Exactly one Caddy reload — the second and last permitted in the window.** Capture the journal cursor, then
+   `systemctl reload caddy` **once**. `active`, `MainPID 117984` unchanged (a reload must not change the PID),
+   `NRestarts 0`. A second reload is a STOP, not a retry. The record states the window's **total** reload count — two,
+   one in Stage 5 and one here — rather than leaving it to be summed by the reader.
+8. **Re-check the edge.** `/api/games/*` must answer `404` again; `/api/records`, `/api/apps`, `/api/validate` and `/`
+   must answer as they did before the change; `/api/games/g` must still carry the node's own header.
+9. **Record** the rollback in §C of the evidence with the reload total, the bounded journal read, the echoed hash and
+   mode of the staged file, and the before/after hashes and inodes.
 
 **Do not** stop or restart any service, do not `daemon-reload`, do not re-attempt the insertion in the same window,
 and do not reuse the pre-write copy as a new canonical backup. Rollback returns the baseline; it does not repair it.
+
+### 7.2 Two requirements this amendment adds, which the run did not have
+
+Separated because they were **not** part of what executed on 2026-12-03 and must not be read as describing it:
+
+* **A window gate inside the procedure.** The rollback that ran carried no self-enforcing window check; the bound held
+  because the operator ran it while the window was open, and the host's journal places it inside. A future rollback
+  computes the remaining window time before step 1 and STOPs if the window is closed.
+* **The echoed values of step 3.** The script asserted the staged file's hash and mode but printed neither, so the
+  record could only infer them from the absence of a failure line. Step 3 now requires the values themselves.
 
 ## 8. Exclusions — exhaustive, and accepted as part of approving
 
@@ -190,7 +233,7 @@ exclusions.
 | 7 | Acceptance of the §8 exclusions | **`ACCEPTED`** — all of §8, 2026-12-03 |
 | 8 | Approved design | **Design A — locked 2026-12-03**, unchanged |
 | 9 | Pre-write copy under `/root/gate2-backup` approved | **`APPROVED`** — `Caddyfile.pre-stage3.<STAMP>`, 2026-12-03 |
-| 10 | Stage 7 rollback pre-authorised inside the window | **`PRE-AUTHORISED`** — §7 exactly as written, 2026-12-03 |
+| 10 | Stage 7 rollback pre-authorised inside the window | **`PRE-AUTHORISED`** — §7 as it stood at 2026-12-03T12:19:17Z. **§7.1 was amended after execution** to describe the mechanism that ran; see the note at §7.1 — a dated alignment, not a retroactive approval |
 
 ### 9.1 The approval statement — recorded 2026-12-03T12:19:17Z
 

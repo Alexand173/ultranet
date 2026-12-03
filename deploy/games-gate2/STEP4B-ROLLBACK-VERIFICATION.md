@@ -51,6 +51,13 @@ was not what executed**, and that is recorded here rather than smoothed over.
 The correction is to the procedure, not to the history: a future rollback must either be written as stage-and-rename,
 or execute `cp -a` as §7 says. §7 itself is unchanged in this audit; the discrepancy is the owner's to resolve.
 
+**Disposition — recorded 2026-12-03, after this audit was written.** The owner resolved it in favour of the procedure:
+§7.1 of `STEP4B-STAGE3-APPROVAL-REQUEST.md` now prescribes stage-and-rename, which is the mechanism the run used. Row 4
+stays `INCONSISTENT`, because it judges the text that was in force at `12:48:02Z`, and a later alignment does not make
+the earlier execution match the earlier text. The amendment also closes the two gaps for any future rollback — step 3
+requires the staged file's hash and mode to be echoed (row 2) and step 7 requires the window's reload total to be stated
+(row 10) — and adds a window gate the run did not have (§4 above). No value in this table was changed.
+
 ## 3. The two gaps, and what would close them
 
 * **Row 10 — the reload total.** The window saw **two** reloads: one in Stage 5 (`12:44:44`) and one in the rollback
