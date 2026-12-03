@@ -4,7 +4,8 @@
 `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03` for `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)` by Vladan Jotov, who is
 also the operator. The procedure is `plan-step4b-games-route-revised-20261203_101052.md`; the executed record is
 `STEP4B-EVIDENCE.md` §C.1. **Stage 1 wrote two backup copies and nothing else** — the live configuration is unchanged
-and Caddy was not reloaded.
+and Caddy was not reloaded. **Stage 2 has its own window, `[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`, authorised
+under the same reference — §8.3.** The Stage 1 window is closed and does not carry over.
 
 **Design A is locked by the owner, 2026-12-03.** Field 8 records it. Design B — restoring `@records` → `8096` — is
 **not** part of this request and is a separate change; see §2.
@@ -161,6 +162,7 @@ empty rollback section is not a pass.
 | 6 | Approval date/time (UTC) | **`2026-12-03`**, on the record cited in §8.1 |
 | 7 | Acceptance of the §6 exclusions | **YES — 2026-12-03** |
 | 8 | Approved design | **Design A — locked by the owner, 2026-12-03.** Additions only; no `@records`; no `8096` |
+| 9 | Stage 2 window — separate, same reference | **`[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`**, C0 read-only baseline at `11:30:00Z`; §8.3 |
 
 ### 8.1 The approval statement — recorded 2026-12-03
 
@@ -193,6 +195,32 @@ The statement to record, once fields 1–4 are known:
 
 A bare "approved" approves the document as a document and leaves the window unauthorised.
 
+### 8.3 Stage 2 authorisation — recorded 2026-12-03
+
+Stage 2 is authorised for its **own** window under the same reference. It is the rehearsal only: a third copy under
+`/root/gate2-backup`, the insert, the additions-only diff, `validate` and `adapt` with the host's own binary, and the
+fifteen structural assertions — two files created under `/root/gate2-backup`, **nothing written to
+`/etc/caddy/Caddyfile`, no `systemctl` command, no reload, no restore, no repair.** Procedure:
+`STEP4B-STAGE2-PROCEDURE.md`; plan: `plan-step4b-stage2-window-and-driftwatch-20261203_111220.md`.
+
+| Field | Value |
+|---|---|
+| Reference | **`ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`** — confirmed by the approver to cover Stage 2 |
+| Window | **`[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`** — local 13:00–13:15 Europe/Belgrade (CET) |
+| C0 baseline | **`2026-12-03T11:30:00Z`**, read-only, no host write |
+| Design | **Design A**, unchanged and locked |
+| Exclusions | §6 applies in full to Stage 2 |
+| Approval given | **2026-12-03** |
+
+Three read-only checkpoints decide it: **C0** establishes the `admin_config_sha` reference, **C1** at window open
+decides whether Stage 2 may run, **C2** after the assertions proves the live file, its inode, `MainPID` and the
+configuration in force are unchanged. A checkpoint counts only as a saved file carrying both `snapshot_ok=1` and
+`admin_rc=ok`; an inconclusive one is re-run once, then the window is cancelled without a host write.
+
+**Drift means stop.** Owner's protocol: capture, report the differing field with both values and the time, stop
+everything, then request a fresh Stage 1 — no rehearsal file, no repair, no restore, no reload, and `STAMP` is never
+reused.
+
 ## 9. What this request does not establish
 
 Gate 2 PASS: the service stays `disabled`, so a reboot leaves the route pointing at a dead upstream until Step 5. It
@@ -207,10 +235,11 @@ Cloudflare, does not fund the payout wallet, and does not extend to any later st
 | Approved by | **Vladan Jotov** — 2026-12-03 |
 | Named production operator | **Vladan Jotov** |
 | Change reference | **`ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`** |
-| Window (UTC start / end) | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** |
+| Window (UTC start / end) | **`[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`** — Stage 1 only, closed |
+| Stage 2 window | **`[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`** — §8.3 |
 | Approved design | **Design A (locked 2026-12-03)** |
-| Approval statement recorded | **yes — §8.1** |
-| Execution status | **`STAGE 1 EXECUTED — PASS`** at 2026-12-03T11:03:39Z; stages 2–8 `NOT RUN` |
+| Approval statement recorded | **yes — §8.1, Stage 2 in §8.3** |
+| Execution status | **`STAGE 1 EXECUTED — PASS`** at 2026-12-03T11:03:39Z; Stage 2 `AUTHORISED — NOT RUN`; stages 3–8 `NOT RUN` |
 | Design review | 2026-12-03 — matcher matrix, local validate/adapt on the real file, rollback rehearsal (`STEP4B-EVIDENCE.md` §A) |
 
 **Prepared 2026-12-03. Nothing here has run; the host was read read-only and not modified.** The file changes only

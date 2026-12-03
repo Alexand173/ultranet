@@ -1,8 +1,9 @@
 # Step 4B — evidence form (Design A)
 
 **Status: APPROVED — STAGE 1 EXECUTED AND PASSED 2026-12-03T11:03:39Z; STAGES 2–8 `NOT RUN`, §D `NOT RUN`.**
-Approval: `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`, window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, approver
-and operator Vladan Jotov. §A is design review evidence gathered on 2026-12-03 without modifying the host; §B is the
+Approval: `ULTRANET-GAMES-GATE2-STEP4B-2026-12-03`, Stage 1 window `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`,
+approver and operator Vladan Jotov. **Stage 2 is authorised for its own window,
+`[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`, under the same reference** (`STEP4B-APPROVAL-REQUEST.md` §8.3). §A is design review evidence gathered on 2026-12-03 without modifying the host; §B is the
 read-only host state as observed. Procedure: `plan-step4b-games-route-revised-20261203_101052.md`.
 
 ## A. Design record — Design A, locked by the owner 2026-12-03
@@ -160,7 +161,7 @@ What holds in both cases, and is all that Stage 6 may claim: **the service never
 |---|---|
 | 0 — Preconditions in the new window | **`PASS`** at 2026-12-03T11:03:39Z — every gate below re-read from the host |
 | 1 — Backup, two copies, canonical validated | **`PASS`** at 2026-12-03T11:03:39Z — see §C.1 |
-| 2 — Rehearsal on a temporary copy | `NOT RUN` |
+| 2 — Rehearsal on a temporary copy | **`AUTHORISED — NOT RUN`** — window `[2026-12-03T12:00:00Z, 2026-12-03T12:15:00Z)`; record in §C.2 |
 | 3 — Insert into the live file | `NOT RUN` |
 | 4 — Validate the installed file | `NOT RUN` |
 | 5 — Reload, cursor-bounded journal | `NOT RUN` |
