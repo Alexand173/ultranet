@@ -87,7 +87,20 @@ and checked before the replacement, an atomic `mv`, the result verified, `caddy 
 the window. That procedure was written after the 2026-12-03 rollback and describes what actually ran; it does not
 retroactively authorise the difference, which `STEP4B-ROLLBACK-VERIFICATION.md` §2 still records.
 
-## 6. What this retry must not do
+## 6. This retry goes first — and the Records change waits on its verdict
+
+**Agreed order: this retry runs first; the Records routing change runs only after this one records `PASS`.**
+
+| | |
+|---|---|
+| Why this one first | its own change is independent of Records, and Design A already excludes the three Records paths; it adds the `/internal/*` → `404` handler that keeps `/internal/v1/anchor` unreachable, which the Records change deliberately does not duplicate |
+| What the other change waits for | this retry's recorded `PASS` — its approval request (`RECORDS-ROUTING-APPROVAL-REQUEST.md` §2) makes that the first check of its window |
+| If this retry is stopped or rolled back | the live file returns to `52111a8c…7578bf`; the Records change is then **not** run, because applying it to that baseline is a different change needing its own proposal |
+
+Nothing in this retry depends on Records, and nothing here is a prerequisite for anything other than the change listed
+above. The Records work is not a reason to widen this scope.
+
+## 7. What this retry must not do
 
 No change to Design A's bytes, matcher, caps, upstreams or handler order; no `@records`; nothing to `8096`; no Records
 routing of any kind; no Cloudflare change; no `games.env`, credential, unit or binary change; no `systemctl enable`,
@@ -97,7 +110,7 @@ window; no deletion of the Stage 1 copies, the Stage 2 rehearsal or the Stage 3 
 **Records routing is a different change** (`RECORDS-ROUTING-PROPOSAL.md`) and is not a prerequisite for this one. The
 two are independent, and §5 of that proposal records the sequencing decision as the owner's.
 
-## 7. What this proposal does not establish
+## 8. What this proposal does not establish
 
 * that the change is safe because it passed before — it is safe because the checks are measured on the host, which is
   what the corrected expectations now require;
@@ -106,7 +119,7 @@ two are independent, and §5 of that proposal records the sequencing decision as
 * that the public edge behaves as the origin does — Cloudflare is in front of it, which is exactly why cap checks are
   measured **directly** against Caddy on the host rather than through the CDN.
 
-## 8. Approval fields — all outstanding
+## 9. Approval fields — all outstanding
 
 | # | Field | State |
 |---|---|---|
@@ -116,7 +129,7 @@ two are independent, and §5 of that proposal records the sequencing decision as
 | 4 | Execution window `[UTC start, UTC end)` | **`NOT GIVEN`** |
 | 5 | Explicit approval of the retry scope | **`NOT GIVEN`** |
 | 6 | Acceptance of the corrected expectations of §2 | **`NOT GIVEN`** |
-| 7 | Acceptance of the exclusions of §6 | **`NOT GIVEN`** |
+| 7 | Acceptance of the exclusions of §7 | **`NOT GIVEN`** |
 | 8 | Rollback pre-authorised inside the window | **`NOT GIVEN`** |
 | 9 | Approval time (UTC) | **`NOT GIVEN`** |
 

@@ -106,17 +106,26 @@ proof was the compiled matcher list. This change carries the same requirement (�
 | CORS | **no header at the edge.** The service owns the decision; a blanket header would make a wildcard real |
 | Not touched | the Games handlers, the verifier handler, `/internal/*`, the catch-all, every other site block |
 
-## 5. Sequencing — an open decision, with a recommendation
+## 5. Sequencing — decided: the Games retry runs first
 
-Two orders are possible, and they are not equivalent:
+**The order is settled: Games Stage 3 retry first, this change only after that retry records `PASS`.** The two orders were
+not equivalent, and the one chosen is the one that keeps Design A's bytes untouched and needs no duplicate handler:
 
-| # | Order | Effect in the interval between the two changes |
+| # | Order | Effect |
 |---|---|---|
-| A | **Games retry first, then Records** *(recommended)* | After the retry, Design A's `/internal/*` → `404` is in force and the three Records paths answer `404` from the node — the pre-change state for them, unchanged. The Records change is then purely additive: it moves those three plus the `/api/records*` and `/api/apps*` paths to `8096` |
-| B | **Records first, then Games retry** | Records goes live immediately, but `/internal/v1/anchor` reaches the node until Design A lands, because the `/internal/*` → `404` handler is part of Design A and adding it twice is not acceptable. That is not a regression — it is today's behaviour — but it leaves a known gap open longer |
+| **A** | **Games retry first, then Records** — **chosen** | After the retry, Design A's `/internal/*` → `404` is in force and the three Records paths answer `404` from the node, which is their pre-change state. This change is then purely additive: it moves those three, plus `/api/records*` and `/api/apps*`, to `8096`, against a file whose Games half is already proven |
+| B | Records first, then Games retry — **not chosen** | Records would go live against a baseline that has no Games handler and no `/internal/*` → `404`, so `/internal/v1/anchor` would keep reaching the node until Design A landed. Adding `/internal/*` here as well would duplicate a handler Design A already owns, and narrowing Design A to avoid that is not permitted |
 
-**Recommended: A.** It keeps Design A's bytes unchanged, needs no duplicate `/internal/*` handler, and leaves the records
-paths no worse than they are today until the second change lands. The owner decides; this document does not.
+### 5.1 The dependency, as a STOP
+
+**This change does not run unless the Games Stage 3 retry has recorded `PASS`.** If the retry was stopped or rolled back,
+the live file is back at `52111a8c…7578bf`, and applying `@records` to that baseline is a *different* change on a different
+file — not this one, and not something to improvise inside a window.
+
+The first check of this window is therefore not about `8096` at all: it reads the retry's recorded verdict, the live file's
+hash (`e36983eb…3fb937`), that `/api/games/*` answers at the edge, and that `/internal/v1/anchor` is `404` there. Any of
+those failing is a **STOP with no change**. The approval that authorises this change is
+`RECORDS-ROUTING-APPROVAL-REQUEST.md`, and its §2 carries the same condition.
 
 ## 6. Preconditions, STOP criteria and the tests this change must pass
 

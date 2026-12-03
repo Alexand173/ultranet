@@ -61,5 +61,9 @@ These are the last measured values, not live readings. Nothing in this document 
 | **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md` | **`PROPOSED — NOT APPROVED`** |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md` | **`PROPOSED — NOT APPROVED`** |
 
-Each needs its own reference, window, acceptance of exclusions and rollback pre-authorisation. Neither authorises the
-other, and the sequence between them is an open decision recorded in `RECORDS-ROUTING-PROPOSAL.md` §5.
+Each needs its own reference, window, acceptance of exclusions and rollback pre-authorisation, and each now has an
+approval request to be filled: `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` and `RECORDS-ROUTING-APPROVAL-REQUEST.md`, both
+`PROPOSED — NOT APPROVED`.
+
+**Agreed order: G first, R only after G records `PASS`.** A rolled-back or stopped retry leaves the file at the baseline,
+and the Records change is not run against it — that would be a different change on a different file.
