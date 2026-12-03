@@ -1,11 +1,11 @@
 # Approval request — Gate 2, Step 4B Stage 3: the live insertion and one reload
 
-**PROPOSED — NOT APPROVED.** The change reference, the named approver and operator, and the execution window are
-recorded in §9. The explicit approval of this scope, the acceptance of §8, the pre-write copy and the pre-authorised
-rollback **all remain `NOT GIVEN`**. Stage 3 is unauthorised, no host write is authorised, and nothing in this
-document has run. The window `[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)` — local 2026-12-03, 13:40–14:10
-Europe/Belgrade (CET) — is recorded and fixed, but recording it opens nothing: the four `NOT GIVEN` fields must each
-be given before anything executes, and until then the live configuration stays at the baseline.
+**APPROVED — NOT RUN.** Fields 1–10 of §9 are complete. Vladan Jotov, as platform approver and as the named
+production operator, approved the full Stage 3 scope at **`2026-12-03T12:19:17Z`**, accepted every exclusion of §8,
+approved the pre-write copy and pre-authorised the §7 rollback. The window is
+`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)` — local 2026-12-03, 13:40–14:10 Europe/Belgrade (CET).
+**Nothing has executed yet:** no host write, no reload, no configuration change. Execution begins only inside the
+window, and only after the C3 checkpoint and all ten preconditions of §4 pass.
 
 ## 1. What has already passed, and what is still open
 
@@ -143,17 +143,17 @@ exclusions.
 | # | Field | State |
 |---|---|---|
 | 1 | Change reference | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03`** — recorded; the reference used in every field, table and statement of this document |
-| 2 | Named platform approver | **Vladan Jotov** — named 2026-12-03; naming is not approval, which is field 5 |
+| 2 | Named platform approver | **Vladan Jotov** — named and approving, 2026-12-03T12:19:17Z |
 | 3 | Named production operator | **Vladan Jotov** |
-| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`** — local 2026-12-03, 13:40–14:10 Europe/Belgrade (CET). The window is fixed; the approval that would open it is field 5 and is **`NOT GIVEN`** |
-| 5 | Explicit approval of this scope | **NOT GIVEN** |
-| 6 | Approval date/time (UTC) | — |
-| 7 | Acceptance of the §8 exclusions | **NOT GIVEN** |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`** — local 2026-12-03, 13:40–14:10 Europe/Belgrade (CET). The window is fixed and field 5 is **`APPROVED`**; it opens at its start, and execution still waits on §4 |
+| 5 | Explicit approval of this scope | **`APPROVED`** — the complete Stage 3 scope, 2026-12-03 |
+| 6 | Approval date/time (UTC) | **`2026-12-03T12:19:17Z`** — the recorded time the approval instruction arrived, not a reconstructed one |
+| 7 | Acceptance of the §8 exclusions | **`ACCEPTED`** — all of §8, 2026-12-03 |
 | 8 | Approved design | **Design A — locked 2026-12-03**, unchanged |
-| 9 | Pre-write copy under `/root/gate2-backup` approved | **NOT GIVEN** — an addition to the Stage 2 footprint, named here so it is not a surprise |
-| 10 | Stage 7 rollback pre-authorised inside the window | **NOT GIVEN** |
+| 9 | Pre-write copy under `/root/gate2-backup` approved | **`APPROVED`** — `Caddyfile.pre-stage3.<STAMP>`, 2026-12-03 |
+| 10 | Stage 7 rollback pre-authorised inside the window | **`PRE-AUTHORISED`** — §7 exactly as written, 2026-12-03 |
 
-### 9.1 The statement to record — not yet recorded
+### 9.1 The approval statement — recorded 2026-12-03T12:19:17Z
 
 > I approve Gate 2 Step 4B Stage 3 for the shared `ultranet-games` platform service, under change reference
 > `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03`, for the window `[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`, to
@@ -161,11 +161,11 @@ exclusions.
 > `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`, additions only, no `@records` handler and nothing
 > routed to `8096` — into `/etc/caddy/Caddyfile`, to validate the installed file, to reload Caddy once, and to run the
 > verification of §6, with the rollback of §7 pre-authorised and the exclusions of §8 accepted.
-> Recorded `<recorded date and time, UTC — NOT YET GIVEN>`.
+> Recorded `2026-12-03T12:19:17Z`.
 
-**This statement has not been given.** A bare "approved" approves this document as a document and leaves the scope
-unauthorised. Filling the reference, the two names and the window is not approval: fields 5, 7, 9 and 10 of §9 must
-each be given explicitly, and the window must not be treated as open merely because it is scheduled.
+**This statement is now given**, for the reference, the window and this scope, by the approver of field 2, who is also
+the operator of field 3. Fields 5, 7, 9 and 10 carry their own states above; the window opens at its start and closes
+at its end, and no part of the change may run outside it.
 
 ## 10. What this request does not establish
 
@@ -180,17 +180,17 @@ correctly, only that the edge refuses to deliver a complete one.
 | Item | Value |
 |---|---|
 | Approving authority | UltraNet platform / production infrastructure — not a game owner |
-| Approved by | **Vladan Jotov** — named 2026-12-03; **approval `NOT GIVEN`** |
+| Approved by | **Vladan Jotov** — 2026-12-03T12:19:17Z |
 | Named production operator | **Vladan Jotov** |
 | Change reference | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03`** |
-| Window (UTC start / end) | **`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`** — local 13:40–14:10 CET; fixed, not activated |
-| Explicit scope approval (field 5) | **`NOT GIVEN`** |
-| §8 exclusions accepted (field 7) | **`NOT GIVEN`** |
-| Pre-write copy approved (field 9) | **`NOT GIVEN`** |
-| Stage 7 rollback pre-authorised (field 10) | **`NOT GIVEN`** |
+| Window (UTC start / end) | **`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`** — local 13:40–14:10 CET |
+| Explicit scope approval (field 5) | **`APPROVED`** — full Stage 3 scope |
+| §8 exclusions accepted (field 7) | **`ACCEPTED`** |
+| Pre-write copy approved (field 9) | **`APPROVED`** |
+| Stage 7 rollback pre-authorised (field 10) | **`PRE-AUTHORISED`** |
 | Approved design | **Design A (locked 2026-12-03)** |
-| Approval statement recorded | **no** |
-| Execution status | **`PROPOSED — NOT RUN`**; stages 3–8 `NOT RUN` |
+| Approval statement recorded | **yes — §9.1, 2026-12-03T12:19:17Z** |
+| Execution status | **`APPROVED — NOT RUN`**; stages 3–8 `NOT RUN` |
 | Basis | Stage 2 `PASS` (§C.3) and the artefact review 23/23 (§C.4) |
 
 **Prepared 2026-12-03. Nothing here has run. The host was read read-only and was not modified.**
