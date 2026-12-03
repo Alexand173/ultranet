@@ -1,11 +1,13 @@
 # Approval request — Step 4B Stage 3 retry (Design A, corrected expectations)
 
-**`APPROVED — NOT RUN`.** Fields 1–10 of §7 are filled; the owner approved the exact scope of §2, the exclusions of §6, the
-pre-write copy and the rollback of §5, and pre-authorised the rollback, at **`2026-12-03T14:46:28Z`** — the time the confirmation was
-received, recorded as received and not reconstructed. The window is
-`[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`, local 16:15–16:45 Europe/Belgrade (CET). **Nothing has run yet:** the ten
-preconditions are read from the host inside the window, the host's own clock decides when it opens, and any failure there is
-a STOP with no change. The technical source is `STEP4B-STAGE3-RETRY-PROPOSAL.md`; this request does not add to it.
+**`EXECUTED — ROLLED BACK — NOT PASS`.** Fields 1–10 of §7 are filled; the owner approved the exact scope of §2, the exclusions
+of §6, the pre-write copy and the rollback of §5, and pre-authorised the rollback, at **`2026-12-03T14:46:28Z`** — the time the
+confirmation was received, recorded as received and not reconstructed. The window was
+`[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`, local 16:15–16:45 Europe/Belgrade (CET), and the host's own clock decided when it
+opened. **It ran:** the ten preconditions passed at `15:15:28Z`, Design A was applied at `15:15:42Z`, one reload followed,
+eleven of the twelve checks passed, **`caps A` did not**, and the file was restored to the baseline at `15:20:26Z`. The approval
+of §7 is unchanged by that outcome, and the execution is recorded in `STEP4B-STAGE3-RETRY-EVIDENCE.md`. The technical source is
+`STEP4B-STAGE3-RETRY-PROPOSAL.md`; this request does not add to it.
 
 **What is being requested.** One window in which the reviewed Design A bytes —
 `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`, additions only, `+55/−0`, no `@records`, nothing
@@ -119,14 +121,24 @@ this request.
 
 | Item | Value |
 |---|---|
-| State | **`APPROVED — NOT RUN`** |
+| State | **`EXECUTED — ROLLED BACK — NOT PASS`** |
 | Reference (field 1) | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY-2026-12-03`** |
 | Approver (field 2) | **Vladan Jotov** — approving, field 5 `APPROVED` |
 | Operator (field 3) | **Vladan Jotov** |
 | Window (field 4) | **`[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`** — 16:15–16:45 CET |
 | Rollback (fields 8–9) | **`ACCEPTED`** / **`PRE-AUTHORISED`** inside the window |
 | The change | the reviewed `e36983eb…3fb937` bytes, `+55/−0`, one reload |
+| Executed (host clock) | ten gates **`PASS`** `15:15:28Z`; applied `15:15:42Z`; one reload `15:15:43Z`; restored `15:20:26Z` — live for **4 min 44 s** |
+| Applied state | `e36983eb…3fb937`, `163` lines, `+55/−0`, `@records=0`, `8096=0`, `validate rc=0`, `MainPID 117984` unchanged, in force `a6e96315…0541` |
+| Verification | **11 of 12 checks pass**; **`caps A` fails** — `65 537` B with `Content-Length` answers `413` or `502` run to run on the `65 536`-cap route |
+| Safety property | **held** — `journalctl -u ultranet-games` has `0` lines for the window; the service never received a complete over-cap body |
+| Rollback executed | **`2026-12-03T15:20:26Z`**, §5 exactly — stage-and-rename from the canonical copy, hash and mode echoed, one reload |
+| Final state | `/etc/caddy/Caddyfile` `52111a8c…7578bf`, `3 214` B, `root:root 644`; in force `86e0a26d…074d9`, `3 823` B; `/api/games/*` `404` again |
+| Evidence | `STEP4B-STAGE3-RETRY-EVIDENCE.md` |
+| Verdict | **`ROLLED BACK — NOT PASS`** |
 
-**Approved at `2026-12-03T14:46:28Z` for `[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)` — and not run.** The approval authorises this scope
-in this window and nothing else; a run outside the window, or a scope wider than §2, is not covered by it. Nothing here has
-run, and the host has not been contacted in preparing it.
+**Approved at `2026-12-03T14:46:28Z` for `[2026-12-03T15:15:00Z, 2026-12-03T15:45:00Z)`, executed inside that window at
+`2026-12-03T15:15:42Z`, and rolled back at `2026-12-03T15:20:26Z` as `ROLLED BACK — NOT PASS`.** The approval authorised this scope
+in this window and nothing else; a run outside the window, or a scope wider than §2, was not covered by it, and none was made.
+The fields and timestamps of §7 are untouched by the outcome — the execution and its measurements are recorded in
+`STEP4B-STAGE3-RETRY-EVIDENCE.md`, separately from the approval.
