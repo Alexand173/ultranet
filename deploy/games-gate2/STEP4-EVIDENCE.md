@@ -216,7 +216,9 @@ Mark exactly one:
 - [ ] `PASS WITH LIMITATION` — the route answers, and the only open item is the large-body acceptance of §I.2.
 - [ ] `ROLLED BACK` — a check failed and the configuration was restored; the origin answers `404`.
 - [x] `NOT EXECUTED` — the window ran, Stage 0 ran and passed, and the change stopped at §C.1 before any write. No
-      insertion was attempted, so there is nothing to roll back.
+      insertion was attempted, so there is nothing to roll back. **Closed by decision on 2026-12-03: abort this
+      window, re-plan Step 4 against the installed 12-line block, and seek a new approval and a new window.** The
+      remaining minutes of `[10:15:00Z, 11:15:00Z)` were deliberately not used.
 - [ ] `INCOMPLETE` — the window ran but ended before a verdict; name what is missing.
 
 | Field | Value |

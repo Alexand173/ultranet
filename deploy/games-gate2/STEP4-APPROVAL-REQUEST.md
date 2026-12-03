@@ -333,9 +333,14 @@ the service, does not touch Cloudflare, and does not extend to Step 5.
 | Approval statement recorded | **yes — quoted verbatim in §8.1** |
 | Approval date and time (UTC) | **`2026-12-03T09:50:51Z`** |
 | Scope this request covers | Gate 2 Step 4 only: three handlers inserted into `/etc/caddy/Caddyfile`, validated, one reload, verification, and a route-only rollback |
-| Execution status | **`NOT EXECUTED`** — recorded at approval; the window had not opened |
+| Execution status | **`NOT EXECUTED` — STOP at Stage 0**, 2026-12-03T10:15:09Z. Window closed unused by decision |
 | Exclusions of §7, gap of §7.1 accepted | **YES — 2026-12-03**, as part of the approval in §8.1 |
 
-**Approved 2026-12-03T09:50:51Z, not yet executed.** `/etc/caddy/Caddyfile` is unmodified and no reload has been
-performed. Execution begins only inside `[2026-12-03T10:15:00Z, 2026-12-03T11:15:00Z)`, strictly by the approved
-plan, and this document is updated from what the host answers.
+**Approved 2026-12-03T09:50:51Z, executed to Stage 0, then stopped.** Stage 0 ran read-only inside the window at
+`2026-12-03T10:15:09Z` and every precondition passed — the file hashed to the baseline and caddy and games were both
+`active`. It then stopped **before any write**, because the installed `api.ultranetwork.cc` block is not the block
+§2 assumes: it has no `@records` handler and no `8096` upstream, only a bare `reverse_proxy 127.0.0.1:8081`.
+
+`/etc/caddy/Caddyfile` is unmodified — hash `52111a8c…7578bf`, mtime still `2026-10-31 13:38:53Z`. No backup was
+taken, no rehearsal ran, no reload was performed, and no host state changed. The finding is recorded in
+`STEP4-EVIDENCE.md` §C.1; the superseding request is `STEP4B-APPROVAL-REQUEST.md`. **This reference is closed.**
