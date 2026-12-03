@@ -10,17 +10,18 @@ The scope is `STEP3-PLAN.md`; the running order is `STEP3-CHECKLIST.md`; this is
 
 | Field | Value |
 |---|---|
-| Change reference (Step 3's own) | `NOT PROVIDED` |
+| Change reference (Step 3's own) | `ULTRANET-GAMES-GATE2-STEP3-2026-12-03` |
 | Platform Owner / Approver | Vladan Jotov |
 | Production Operator | Vladan Jotov |
-| Approved execution window `[UTC start, UTC end)` | `NOT PROVIDED` |
+| Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) |
 | Target host | `ubuntu-4gb-nbg1-2` |
 | Execution status | `NOT EXECUTED` |
 
 **Step 2 approval does not authorise Step 3.** `ULTRANET-GAMES-GATE2-STEP2-2026-12-02` authorised writing four
 credentials and `games.env` and starting nothing; its execution is recorded in `STEP2-EVIDENCE.md` (commit
 `1604714`). Starting a process and creating a database is a different act and needs its own reference, its own
-approval and its own window. Until those exist, this form stays blank.
+approval and its own window. The reference and the window are recorded as of 2026-12-03; the approval act is not, so
+this form stays blank.
 
 ## B. Pre-execution baseline
 

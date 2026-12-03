@@ -10,14 +10,17 @@ riding on Step 2's.
 The operator's running order, with the tick-boxes and the stop gates in the sequence they are used, is
 `STEP3-CHECKLIST.md`. This file is the scope and the rationale; that one is what gets filled in at the console.
 
-## 0. Approval fields — all empty until supplied
+## 0. Approval fields — reference and window recorded 2026-12-03
+
+Recorded. The approval act itself is not: Step 3 stays **PENDING APPROVAL** until the approver's statement is
+recorded in `STEP3-APPROVAL-REQUEST.md` §9.1, and a recorded value is not a signature.
 
 | Field | Value |
 |---|---|
-| Change reference (Step 3's own) | `NOT PROVIDED` |
+| Change reference (Step 3's own) | `ULTRANET-GAMES-GATE2-STEP3-2026-12-03` |
 | Platform Owner / Approver | Vladan Jotov |
 | Production Operator | Vladan Jotov |
-| Approved execution window `[UTC start, UTC end)` | `NOT PROVIDED` |
+| Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) |
 
 Step 2's reference (`ULTRANET-GAMES-GATE2-STEP2-2026-12-02`) **does not carry over**: it authorised files, and this
 authorises a running process and a database.
@@ -181,4 +184,4 @@ Step 3 succeeds only when all five stages pass. Record in `STEP3-EVIDENCE.md`:
 
 Commit the evidence locally. Do not push or merge.
 
-**The service remains unstarted until Step 3 is separately approved and its window explicitly confirmed.**
+**The service remains unstarted until Step 3 is separately approved and its window is open.**

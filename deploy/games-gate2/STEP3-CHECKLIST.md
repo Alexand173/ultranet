@@ -5,14 +5,15 @@
 
 | Field | Value |
 |---|---|
-| Change reference | **`NOT PROVIDED`** |
+| Change reference | **`ULTRANET-GAMES-GATE2-STEP3-2026-12-03`** |
 | Platform Owner / Approver | Vladan Jotov |
 | Production Operator | Vladan Jotov |
-| Approved execution window | **`NOT PROVIDED`** |
+| Approved execution window | **`[2026-12-03T09:00:00Z, 2026-12-03T10:00:00Z)`** — local 10:00–11:00 Europe/Belgrade (CET) |
 
-**Section A's own STOP fires today: two of the four fields are empty.** Nothing below may begin until the change
-reference and the window are supplied and the approver has approved this scope. The scope and rationale are in
-`STEP3-PLAN.md`; this file is the operator's running order.
+**Section A's own STOP still fires: no field is empty, but the approval act is not recorded.** The reference and the
+window are recorded; nothing below may begin until the approver's statement is recorded in
+`STEP3-APPROVAL-REQUEST.md` §9.1, and the window is open. The scope and rationale are in `STEP3-PLAN.md`; this file
+is the operator's running order.
 
 Repository state, verified when this checklist was recorded: Step 2 evidence commit `1604714` and Step 3 plan commit
 `4ba3d8c` are both present on `feat/games-marketplace`, and the service is `inactive`, `disabled`, with nothing on
