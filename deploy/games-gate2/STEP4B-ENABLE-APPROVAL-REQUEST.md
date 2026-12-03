@@ -1,6 +1,7 @@
 # Approval request — a separate step to enable `ultranet-games`
 
-**`STOPPED IN WINDOW 1 — NOT EXECUTED`.** Fields 1–7, 9 and 10 of §9 carry the values the owner supplied; field 8 states
+**`EXECUTED — ENABLE — PASS`** (window 2, `2026-12-03T14:30:53Z`). Window 1 stopped with no change; window 2 ran the
+single approved command and it returned `0`. Fields 1–7, 9 and 10 of §9 carry the values the owner supplied; field 8 states
 the scope in one sentence. The approval covers compiling and maintaining this document, the single production command
 `systemctl enable ultranet-games`, and the rollback `systemctl disable ultranet-games` if the approved procedure
 requires it.
@@ -10,9 +11,10 @@ read from the host; ten passed and gate 8 did not, because this document require
 while Step 2 installs them as `root:ultranet-games 0640`. The enable command was **not** run and no rollback was needed.
 The record is `STEP4B-ENABLE-EVIDENCE.md` and the corrected gate 8 is noted under §4.
 
-**§12 carries an approved second window, `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` — 15:30–16:00 CET — and it is
-`APPROVED — NOT RUN`.** Its eight confirmation fields are filled from the owner's confirmation; the gates of §12.2 are
-still read from the host inside that window, so the approval is not itself an execution.
+**§12 carries the second window, `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` — 15:30–16:00 CET — and it was executed:
+`ENABLE — PASS` at `2026-12-03T14:30:53Z`.** All eleven gates passed there, the command ran once with exit `0`, and the
+result is recorded in §12.6 and in `STEP4B-ENABLE-EVIDENCE.md` §9. The running service was not disturbed: `MainPID`
+`1066538` and `NRestarts 0` before and after.
 
 The approval was given in conversation on 2026-12-03 and **no exact time was stated, so none is recorded** (field 6).
 The window opens only when the host's own clock reaches its start; the preconditions of §4 are read from the host inside
@@ -202,7 +204,7 @@ balance change. It also does not cover anything after the window, and it does no
 
 | Item | Value |
 |---|---|
-| State | **WINDOW 1 `STOPPED — NOT EXECUTED`** (gate 8, corrected in §4) · **WINDOW 2 `APPROVED — NOT RUN`** (§12, approved at the time recorded in §12.4) |
+| State | **WINDOW 1 `STOPPED — NOT EXECUTED`** (gate 8, corrected in §4) · **WINDOW 2 `EXECUTED — ENABLE — PASS`** at `2026-12-03T14:30:53Z` (§12.6) |
 | Reference (field 1) | **`ULTRANET-GAMES-GATE2-ENABLE-2026-12-03`** |
 | Approver (field 2) | **Vladan Jotov** |
 | Operator (field 3) | **Vladan Jotov** |
@@ -217,16 +219,16 @@ balance change. It also does not cover anything after the window, and it does no
 **Approved; window 1 stopped at precondition 8 with the host unchanged; `systemctl enable` was never run.** The only
 production contact was read-only, and no permission, unit, environment or configuration was modified.
 
-## 12. Window 2 — approved, not run
+## 12. Window 2 — executed: `ENABLE — PASS`
 
-**`APPROVED — NOT RUN`.** The owner approved this window at **`2026-12-03T14:12:01Z`** — the time the confirmation was received, recorded
-as received; no earlier time is reconstructed and none is inferred. Window 1,
-`[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)`, has been used and closed with no change (`STEP4B-ENABLE-EVIDENCE.md`); a
-window that has passed cannot be re-entered, which is why this is a second, separate window.
+**`APPROVED` at `2026-12-03T14:12:01Z` and `EXECUTED` at `2026-12-03T14:30:53Z`.** The approval time is the time the
+confirmation was received, recorded as received; no earlier time is reconstructed and none is inferred. Window 1,
+`[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)`, had already been used and closed with no change
+(`STEP4B-ENABLE-EVIDENCE.md`); a window that has passed cannot be re-entered, which is why this was a second, separate
+window.
 
-**Nothing has run yet.** The eleven gates of §12.2 are read from the host inside
-`[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` and the host's clock decides the window; any failure there is a STOP with
-no change.
+**All eleven gates of §12.2 were read from the host inside this window and passed before the command ran**; the values are
+in §12.6 and in the evidence. Had any failed, the step would have stopped with no change.
 
 ### 12.1 What is approved
 
@@ -241,7 +243,7 @@ no change.
 | The only production command | **`systemctl enable ultranet-games`** |
 | Expected effect | one symlink — `/etc/systemd/system/multi-user.target.wants/ultranet-games.service` → `/etc/systemd/system/ultranet-games.service`; `UnitFileState` `disabled` → `enabled` |
 | Rollback | **`systemctl disable ultranet-games`** — removes the symlink and returns `UnitFileState` to `disabled`; it does not stop the running service |
-| State of window 2 | **`APPROVED — NOT RUN`** |
+| State of window 2 | **`EXECUTED — ENABLE — PASS`** at `2026-12-03T14:30:53Z` |
 
 **Not authorised, and this list is part of the proposal:** `systemctl start`, `stop`, `restart` or `reload` of any unit;
 `daemon-reload`; any unit-file or drop-in edit; any change to `games.env`, a credential file, the binary or the database;
@@ -293,7 +295,7 @@ No value is carried over from window 1. Each row is read from the host after the
 | 7 | Rollback `systemctl disable ultranet-games` pre-authorised for this window | **`PRE-AUTHORISED`** — inside this window only |
 | 8 | Approval time (UTC) | **`2026-12-03T14:12:01Z`** — the time the confirmation was received; not reconstructed |
 
-### 12.5 What the grant covers, and what it does not
+### 12.5 What the grant covered, and what it did not
 
 The window, the scope, the exclusions and the rollback pre-authorisation above are granted **for window 2 only**. They do
 not extend to any later window, they do not revive window 1, and they authorise no command outside §12.1 — a step that
@@ -301,3 +303,28 @@ needs one is out of scope, not an extension of it.
 
 If the gates of §12.2 fail, or the window closes before the command runs, nothing is changed and the step is stopped:
 stopping is free, and this step can be repeated in a later window with its own approval.
+
+### 12.6 Result, as executed — `2026-12-03T14:30:53Z`
+
+**`ENABLE — PASS`.** The command ran **once** and returned **`0`**, printing
+`Created symlink /etc/systemd/system/multi-user.target.wants/ultranet-games.service → /etc/systemd/system/ultranet-games.service.`
+Host time before the command `14:30:52Z`, after it `14:30:53Z`.
+
+| # | Check of §6 | Observed |
+|---|---|---|
+| 1 | `systemctl is-enabled` | **`enabled`**, rc `0` |
+| 2 | Symlink | present, `lrwxrwxrwx root:root`, `42` bytes, target `/etc/systemd/system/ultranet-games.service`; parent directory `root:root 755` |
+| 3 | `UnitFileState` / `UnitFilePreset` | `enabled` / `enabled` |
+| 4 | Service state | `active`; `MainPID 1066538` **unchanged**; `NRestarts 0`; `Result success`; `ActiveEnterTimestamp` still `Thu 2026-12-03 09:20:51 UTC` |
+| 5 | Listener | `127.0.0.1:8095` still `pid=1066538` |
+| 6 | Unit file and its hash | unchanged, `4bd47749…0b779a`, `root:root 0644`, `4 894` B |
+| 7 | Environment, credentials, binary, database | unchanged: `games.env` `0d8520d1…3ff`, `9 489` B, `root:ultranet-games 0640`; four `.cred` `0640`; binary `35530588…103c1`; `games.db` `ultranet-games:ultranet-games 0600`, `4 096` B |
+| 8 | Caddy and its configuration | untouched: `active`, `MainPID 117984`, `NRestarts 0`, started `Sun 2026-11-15 06:49:01 UTC`; in-force config `86e0a26d…074d9`, `3 823` B. The raw admin capture is `3 824` bytes because Caddy ends the JSON with a newline; dropping that byte reproduces the baseline hash exactly |
+| 9 | Public edge | `/api/games/status` `404`, `/api/games/explore` `404`, `/api/validate` `200`, `/` `200` — unchanged, and `enabled` does not make the route live |
+| 10 | Neighbours | `ultranet`, `ultranet-records`, `ultranet-faucet` all `active` |
+| 11 | Journal | `0` lines for `ultranet-games` since `14:30:00`; **`0` reload lines** for `caddy` — its four lines are this window's own read-only admin `GET`s |
+
+**No `start`, `stop`, `restart` or `daemon-reload` was issued, and none was needed.** The rollback was not required and was
+not run.
+
+What this does not establish: that the service comes up at boot. Only a reboot shows that, and it is outside this step.

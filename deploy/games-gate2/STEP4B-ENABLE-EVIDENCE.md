@@ -1,9 +1,15 @@
-# Evidence — the enable step, window 1
+# Evidence — the enable step
 
-**Status: `ENABLE — STOPPED / NOT EXECUTED`.** Window `[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)` opened and was
+**Window 1 — `ENABLE — STOPPED / NOT EXECUTED`.** Window `[2026-12-03T14:00:00Z, 2026-12-03T15:00:00Z)` opened and was
 read from the host; ten of eleven preconditions passed and **precondition 8 did not**, so the step stopped with no change.
 `systemctl enable ultranet-games` was **never run**, no symlink exists, no rollback was required, and the service is in
 exactly the state it was in before the window: `active`, `UnitFileState=disabled`, `MainPID 1066538`.
+
+**Window 2 — `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)` — `ENABLE — PASS` at `2026-12-03T14:30:53Z`.** All eleven
+preconditions passed against the corrected document, the command ran once and returned `0`, and `UnitFileState` is now
+`enabled`. The running process was not touched: `MainPID 1066538`, `NRestarts 0`, `ActiveEnterTimestamp` unchanged.
+Record: §9 below. Sections 1–8 describe window 1 and are left as they were written; nothing in them is rewritten by
+window 2.
 
 Every value below was read from the host with a read-only command and is quoted as it came back. The one command that
 executed anything was the transient `check-config` of precondition 7, which is the procedure the document prescribes and
@@ -153,3 +159,102 @@ A **new window** is required and is requested in `STEP4B-ENABLE-APPROVAL-REQUEST
 confirmation and no approval exists for it. The scope is unchanged — `systemctl enable ultranet-games`, one symlink, with
 `systemctl disable ultranet-games` as the undo — and the only thing that changed since this window is the corrected
 precondition 8.
+
+## 9. Window 2 — executed 2026-12-03T14:30:53Z
+
+Approved under the same reference in `STEP4B-ENABLE-APPROVAL-REQUEST.md` §12, approval recorded at `2026-12-03T14:12:01Z`,
+window `[2026-12-03T14:30:00Z, 2026-12-03T15:00:00Z)`.
+
+### 9.1 The eleven preconditions, re-read inside window 2
+
+Read at host `2026-12-03T14:30:24Z`, **1 776 s** remaining. Nothing was carried over from window 1.
+
+| # | Gate | Observed | Verdict |
+|---|---|---|---|
+| 1 | Window, host clock | `host_now=14:30:24Z`, `remaining_s=1776` | **PASS** |
+| 2 | Unit present | `root:root 644`, `4 894` B | **PASS** |
+| 3 | Unit unchanged | `4bd47749…0b779a` | **PASS** |
+| 4 | Unit syntax | `systemd-analyze verify` → `rc=0` | **PASS** |
+| 5 | Not already enabled | `disabled`, symlink absent | **PASS** |
+| 6 | Running | `active`, `MainPID 1066538`, `NRestarts 0`, active since `Thu 2026-12-03 09:20:51 UTC` | **PASS** |
+| 7 | Transient `check-config` | `rc=0`, invocation `5a69bcd38fb944029b5f6354ecb0e32e`, `Payout signer: loaded, address matches` | **PASS** |
+| 8 | Credentials | four present, **`root:ultranet-games 640`** — now what the document expects | **PASS** |
+| 9 | `games.env` | `root:ultranet-games 640`, `9 489` B, sha `0d8520d1…3ff` | **PASS** |
+| 10 | Listener | `127.0.0.1:8095` owned by `pid=1066538` | **PASS** |
+| 11 | Stability | all four services `active` | **PASS** |
+
+### 9.2 The command, and its output
+
+| | |
+|---|---|
+| Host time before | `2026-12-03T14:30:52Z` |
+| Command | `systemctl enable ultranet-games` — issued **once** |
+| Output | `Created symlink /etc/systemd/system/multi-user.target.wants/ultranet-games.service → /etc/systemd/system/ultranet-games.service.` |
+| Exit status | **`0`** |
+| Host time after | `2026-12-03T14:30:53Z` |
+
+### 9.3 Read-back, immediately after
+
+| Fact | Observed |
+|---|---|
+| `systemctl is-enabled` | **`enabled`**, rc `0` |
+| `UnitFileState` | `enabled` |
+| `UnitFilePreset` | `enabled` |
+| Symlink | `lrwxrwxrwx 1 root root 42` → `/etc/systemd/system/ultranet-games.service` |
+| `multi-user.target.wants` directory | `root:root 755` |
+| `is-active` | `active` |
+| `MainPID` | **`1066538`** — identical to before the command |
+| `ActiveEnterTimestamp` | `Thu 2026-12-03 09:20:51 UTC` — unchanged |
+| `NRestarts` / `Result` | `0` / `success` |
+
+### 9.4 The service was not disturbed, and nothing else changed
+
+| Check | Observed |
+|---|---|
+| Listener `:8095` | `users:(("ultranet-games",pid=1066538,fd=14))` — the same process |
+| Unit file | `4bd47749…0b779a` — unchanged |
+| Binary | `3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1` — unchanged |
+| `games.env` | `root:ultranet-games 640`, `9 489` B, sha `0d8520d1…3ff` — unchanged |
+| Four `.cred` files | `root:ultranet-games 640`, sizes `20 420` / `227` / `239` / `239` — unchanged |
+| `games.db` | `ultranet-games:ultranet-games 600`, `4 096` B — unchanged |
+| Caddy | `active`, `MainPID 117984`, `NRestarts 0`, started `Sun 2026-11-15 06:49:01 UTC` — untouched |
+| Neighbours | `ultranet`, `ultranet-records`, `ultranet-faucet` all `active` |
+| Transient units left | `0` |
+
+**The in-force Caddy configuration is byte-identical to the recorded baseline, and the one-byte difference in the capture
+is a notation artifact, stated rather than ignored.** The raw admin capture is **3 824** bytes hashing to
+`1e98d09eaba012ddd73bc2ca6cc1bb8e2c163cc9dc2f68db99890794125767e6`, because Caddy terminates the JSON with a newline.
+Removing that one trailing byte gives **3 823** bytes hashing to `86e0a26d38acc6007136aea25e02a575bb38f6e87021833a2611961e877074d9`
+— exactly the fingerprint recorded after the Stage 3 rollback. The configuration did not change; the two numbers describe
+the same bytes.
+
+### 9.5 The public edge, read-only
+
+| Request | Status |
+|---|---|
+| `GET /api/games/status` | **`404`** |
+| `GET /api/games/explore` | **`404`** |
+| `GET /api/validate` | `200` |
+| `GET /` | `200` |
+
+`enable` adds no listener and no route, so the edge answers exactly as it did before the window. **A reader must not read
+`enabled` as "the Games route is live": it is not.**
+
+### 9.6 No start, stop, restart or reload
+
+| Journal | Lines since `2026-12-03 14:30:00` |
+|---|---|
+| `ultranet-games` | **`0`** — the unit was not started, stopped or restarted |
+| `caddy` | `4`, all of them this window's own read-only `admin.api received request GET` calls; **`0`** `Reloading` / `Reloaded` lines |
+
+`daemon-reload` was not run and was not required: `enable` produced the symlink and `UnitFileState` changed without one.
+Had one been required, that would have been a STOP.
+
+### 9.7 Verdict
+
+**`ENABLE — PASS`.** One command, one symlink, exit `0`, the running service untouched, and no change to any unit,
+environment, credential, binary, database or Caddy configuration. The rollback `systemctl disable ultranet-games` was
+**not** needed and was **not** run.
+
+What this does **not** establish: that the service actually comes up at boot. That can only be shown by a reboot, which
+is outside this step and outside its approval.
