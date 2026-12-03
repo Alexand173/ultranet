@@ -1,9 +1,11 @@
 # Approval request — Gate 2, Step 4B Stage 3: the live insertion and one reload
 
-**PROPOSED — NOT APPROVED. No window is authorised, no host write is authorised, and nothing in this document has
-run.** The proposed window is `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)` — a proposal only. Until an approval
-naming the reference, the window and this scope is recorded in §9, Stage 3 stays unauthorised and the live
-configuration stays at the baseline.
+**PROPOSED — NOT APPROVED.** The change reference, the named approver and operator, and the execution window are
+recorded in §9. The explicit approval of this scope, the acceptance of §8, the pre-write copy and the pre-authorised
+rollback **all remain `NOT GIVEN`**. Stage 3 is unauthorised, no host write is authorised, and nothing in this
+document has run. The window `[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)` — local 2026-12-03, 13:40–14:10
+Europe/Belgrade (CET) — is recorded and fixed, but recording it opens nothing: the four `NOT GIVEN` fields must each
+be given before anything executes, and until then the live configuration stays at the baseline.
 
 ## 1. What has already passed, and what is still open
 
@@ -20,7 +22,7 @@ mtime `2026-10-31 13:38:53Z`. Caddy has not been reloaded or restarted: `MainPID
 
 ## 2. What this request is for — and exactly how much it covers
 
-One authorised window in which four things happen, in this order, and nothing else: **Stage 3** writes the live file,
+One window — once authorised — in which four things happen, in this order, and nothing else: **Stage 3** writes the live file,
 **Stage 4** validates the installed file, **Stage 5** reloads Caddy exactly once with a bounded journal, **Stage 6**
 runs the twelve verification checks plus the CORS and body-cap measurements. **Stage 7 is the rollback**, and it is
 pre-authorised here so that it needs no second approval if it is triggered. **Stage 8** records the result.
@@ -136,14 +138,14 @@ deletion of the Stage 1 and Stage 2 artefacts, which are the rollback source and
 **Design A stays locked.** This request does not reopen the matcher, the caps, the upstreams, the handler order or the
 exclusions.
 
-## 9. Approvals — to be filled; nothing here is approved yet
+## 9. Approvals — recorded, with the four activation fields outstanding
 
 | # | Field | State |
 |---|---|---|
-| 1 | Change reference | proposed **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-04`** — or the existing `…-STEP4B-2026-12-03` if the owner prefers to extend it |
-| 2 | Named platform approver | **to be named** |
-| 3 | Named production operator | **to be named** |
-| 4 | Approved execution window `[UTC start, UTC end)` | **proposed `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)`** — local 11:00–11:30 Europe/Belgrade (CET); not approved |
+| 1 | Change reference | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03`** — recorded; the reference used in every field, table and statement of this document |
+| 2 | Named platform approver | **Vladan Jotov** — named 2026-12-03; naming is not approval, which is field 5 |
+| 3 | Named production operator | **Vladan Jotov** |
+| 4 | Approved execution window `[UTC start, UTC end)` | **`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`** — local 2026-12-03, 13:40–14:10 Europe/Belgrade (CET). The window is fixed; the approval that would open it is field 5 and is **`NOT GIVEN`** |
 | 5 | Explicit approval of this scope | **NOT GIVEN** |
 | 6 | Approval date/time (UTC) | — |
 | 7 | Acceptance of the §8 exclusions | **NOT GIVEN** |
@@ -151,16 +153,19 @@ exclusions.
 | 9 | Pre-write copy under `/root/gate2-backup` approved | **NOT GIVEN** — an addition to the Stage 2 footprint, named here so it is not a surprise |
 | 10 | Stage 7 rollback pre-authorised inside the window | **NOT GIVEN** |
 
-### 9.1 The statement to record, once fields 1–4 are known
+### 9.1 The statement to record — not yet recorded
 
-> I approve Gate 2 Step 4B Stage 3 for the shared `ultranet-games` platform service, under change reference `<field 1>`,
-> for the window `<field 4>`, to write the reviewed Design A bytes — the rehearsal hashing
+> I approve Gate 2 Step 4B Stage 3 for the shared `ultranet-games` platform service, under change reference
+> `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03`, for the window `[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`, to
+> write the reviewed Design A bytes — the rehearsal hashing
 > `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`, additions only, no `@records` handler and nothing
 > routed to `8096` — into `/etc/caddy/Caddyfile`, to validate the installed file, to reload Caddy once, and to run the
-> verification of §6, with the rollback of §7 pre-authorised and the exclusions of §8 accepted. Recorded `<date, UTC>`.
+> verification of §6, with the rollback of §7 pre-authorised and the exclusions of §8 accepted.
+> Recorded `<recorded date and time, UTC — NOT YET GIVEN>`.
 
-A bare "approved" approves this document as a document and leaves both the reference and the window unauthorised. The
-window must not be assumed from the proposal in field 4.
+**This statement has not been given.** A bare "approved" approves this document as a document and leaves the scope
+unauthorised. Filling the reference, the two names and the window is not approval: fields 5, 7, 9 and 10 of §9 must
+each be given explicitly, and the window must not be treated as open merely because it is scheduled.
 
 ## 10. What this request does not establish
 
@@ -175,10 +180,14 @@ correctly, only that the edge refuses to deliver a complete one.
 | Item | Value |
 |---|---|
 | Approving authority | UltraNet platform / production infrastructure — not a game owner |
-| Approved by | **— not yet approved —** |
-| Named production operator | **— to be named —** |
-| Change reference | **proposed**, see field 1 |
-| Window (UTC start / end) | **proposed** `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)` |
+| Approved by | **Vladan Jotov** — named 2026-12-03; **approval `NOT GIVEN`** |
+| Named production operator | **Vladan Jotov** |
+| Change reference | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-2026-12-03`** |
+| Window (UTC start / end) | **`[2026-12-03T12:40:00Z, 2026-12-03T13:10:00Z)`** — local 13:40–14:10 CET; fixed, not activated |
+| Explicit scope approval (field 5) | **`NOT GIVEN`** |
+| §8 exclusions accepted (field 7) | **`NOT GIVEN`** |
+| Pre-write copy approved (field 9) | **`NOT GIVEN`** |
+| Stage 7 rollback pre-authorised (field 10) | **`NOT GIVEN`** |
 | Approved design | **Design A (locked 2026-12-03)** |
 | Approval statement recorded | **no** |
 | Execution status | **`PROPOSED — NOT RUN`**; stages 3–8 `NOT RUN` |
