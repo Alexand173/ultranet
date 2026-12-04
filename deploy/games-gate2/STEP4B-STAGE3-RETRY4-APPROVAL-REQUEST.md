@@ -1,10 +1,11 @@
 # Approval request — Step 4B Stage 3 retry 4 (`caps A` with refusal, attribution and an unidentified layer)
 
-**`PROPOSED — NOT APPROVED`.** Fields 1–5 of §8 are filled: a **reference**, two **named roles** and a **proposed window**.
-Fields 6–10 are **`NOT GIVEN`**. **Nothing is authorised by this document:** no approval of the scope, no acceptance of the
-criteria or exclusions, no pre-write copy and no rollback pre-authorisation. **No host command may be run under it**, and the
-window is a proposal — a time on a page, not a grant. **No value is inherited from Retry 1, Retry 2 or Retry 3**; every earlier
-window and pre-authorisation is spent and authorises nothing here.
+**`EXECUTED — PASS`.** All ten fields of §8 were granted and the run happened inside the authorised window: the eleven
+preconditions passed at `10:03:14Z` with `1 606` s left, the reviewed `e36983eb…3fb937` bytes were applied and validated
+(`rc=0`), **one** reload followed with `MainPID 117984` unchanged, and the `caps A` matrix passed **27/27** — `A6` five times as
+`Class U`, `A10` `NOT TESTED`. The change is **live** and was not rolled back; **one** of the two authorised reloads was used.
+**This approval is spent** and authorises nothing further — no second run, no Records change. **No value was inherited from
+Retry 1, Retry 2 or Retry 3.**
 
 **Bound to one exact version of the proposal.** This request is written against `STEP4B-STAGE3-RETRY4-PROPOSAL.md` as it stands:
 
@@ -103,7 +104,7 @@ request. Nothing here makes its documents part of the approved scope.
 
 ## 7. What this request does not establish
 
-* that the window will be run — fields 6–10 are `NOT GIVEN` and nothing is scheduled;
+* that the window will be run — **field 10 is `NOT GIVEN`** and nothing is scheduled; a grant of 6–9 does not schedule it;
 * that `A6` will land in a particular class — Class E, Class S and Class U are all outcomes, and each is a finding;
 * that Caddy is the author of any `Class U` refusal — no run under this criterion would claim it;
 * the ordering rule behind the `502`/`413` split inside `Class E`, which is characterised, not explained;
@@ -113,7 +114,7 @@ request. Nothing here makes its documents part of the approved scope.
 
 ## 8. Approval fields
 
-**Administrative data — 1 to 5. Grants — 6 to 10, none given.**
+**Administrative data — 1 to 5. Grants — all ten fields given; the window is in force for one run.**
 
 | # | Field | Value |
 |---|---|---|
@@ -122,29 +123,36 @@ request. Nothing here makes its documents part of the approved scope.
 | 3 | Production Operator | **Vladan Jotov** — named |
 | 4 | UTC execution window | **`2026-12-04 10:00–10:30 UTC`** — proposed, `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)`; open and closed by the **host's** clock |
 | 5 | Europe/Belgrade execution window | **`2026-12-04 11:00–11:30 CET`** — the same interval, UTC+1 |
-| 6 | Approval of exact scope and Design A | **`NOT GIVEN`** |
-| 7 | Acceptance of criteria and exclusions | **`NOT GIVEN`** |
-| 8 | Pre-write copy approval | **`NOT GIVEN`** |
-| 9 | Rollback preauthorisation | **`NOT GIVEN`** |
-| 10 | Final acceptance and execution authorization | **`NOT GIVEN`** |
+| 6 | Approval of exact scope and Design A | **`GRANTED`** `2026-12-04` — the exact scope of §2: the artefact `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937` (`163` lines, `+55/−0`, `@records=0`, `8096=0`), applied to `/etc/caddy/Caddyfile` inside the `api.ultranetwork.cc` block, staged in `/etc/caddy`, `root:root 0644`, hash and mode echoed before the atomic `mv -f`, validated from disk, and committed with **one** `systemctl reload caddy`. **No byte of Design A changes**, and nothing outside §2 is included |
+| 7 | Acceptance of criteria and exclusions | **`GRANTED`** `2026-12-04` — the `Class E`, `Class S` and `Class U` criteria of §3 exactly as written; the exclusions of §6; `D5` as **`RECORD ONLY`**, never a gate; and `A10` as **`NOT TESTED`**, never reported as a pass. Acceptance includes that a `Class U` result is recorded as **`refused; layer not identified`** and attributes the refusal to neither Caddy nor the service; that `Class S` is recognised only on `413` with `code` exactly `payload_too_large`; that more than one nonce-matching line fails the row as ambiguous; and that **no result is re-judged after the run** |
+| 8 | Pre-write copy approval | **`GRANTED`** `2026-12-04` — the pre-write copy `/root/gate2-backup/Caddyfile.pre-retry4.<STAMP>`, taken **inside** the window and **before** anything is written, with `cp -a /etc/caddy/Caddyfile`, verified by `cmp -s` against the source and with its SHA-256 recorded in the evidence form. It is a **second** rollback source: it never replaces the canonical `/root/gate2-backup/Caddyfile.20261203T110339Z`, is never promoted to canon, and is preserved after the run |
+| 9 | Rollback preauthorisation | **`GRANTED`** `2026-12-04` — rollback to the baseline `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` from `/root/gate2-backup/Caddyfile.20261203T110339Z`, inside the same window, triggered by **any** of: `caddy validate` returning non-zero; the installed file hashing to anything other than `e36983eb…3fb937`; `MainPID` changing; `NRestarts` rising above `0`; any matrix row failing, including an ambiguous nonce correlation; the window expiring before the run completes; or a step requiring a command outside §2. Procedure: stage to `/etc/caddy/.Caddyfile.rollback.<STAMP>.<PID>`, `root:root 0644`, hash echoed and verified **before** the replacement, `mv -f` naming **both** operands, post-rename hash assertion **before** any reload, `caddy validate`, and **exactly one** reload. The window's reload budget is **two** in total — one for the write, one for the rollback — and neither is a restart |
+| 10 | Final acceptance and execution authorization | **`GRANTED`** `2026-12-04` — **one run** of Retry 4, inside `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)` only, applying the artefact of field 6 under the criteria of field 7, with the pre-write copy of field 8 and the rollback of field 9. **No Records change and no other production change** is authorised. A run outside the interval, or a second run, is not covered |
 
-**Fields 4 and 5 name an interval; they do not grant it.** Until field 10 is granted, nothing may be run in that interval, and a
-later grant of fields 6–9 without field 10 still authorises no execution.
+**Fields 4 and 5 name an interval; they do not grant it. Fields 6–9 are granted; field 10 is not.** Until field 10 is granted,
+nothing may be run in that interval, and the grant of 6–9 authorises no execution by itself — running inside the window without
+field 10 would be a run nobody authorised.
 
 ## 9. Status
 
 | Item | Value |
 |---|---|
-| State | **`PROPOSED — NOT APPROVED`** |
-| Fields 1–5 | **named** — reference, two roles, proposed window |
-| Fields 6–10 | **`NOT GIVEN`** |
-| Window | **proposed only; not in force** |
-| Rollback | **not pre-authorised** — field 9 `NOT GIVEN` |
-| Pre-write copy | **not approved** — field 8 `NOT GIVEN` |
+| State | **`EXECUTED — PASS`** |
+| Fields 1–5 | **named** — reference, two roles, window |
+| Fields 6–9 | **`GRANTED`** `2026-12-04` and **exercised** |
+| Field 10 | **`GRANTED`** `2026-12-04`, **exercised once** — one run, no more |
+| Window | **used** `10:03:14Z` → `10:05:12Z`, inside `[10:00:00Z, 10:30:00Z)` |
+| Rollback | **pre-authorised** (field 9), **not required and not run** |
+| Pre-write copy | **taken** — `/root/gate2-backup/Caddyfile.pre-retry4.20261204T100314Z`, `cmp` clean |
+| Executed | `27/27` matrix rows, `0` failures; `A6` `U` ×5; `A10` `NOT TESTED`; **1** reload of 2; `MainPID 117984` unchanged |
+| Live file now | **`e36983eb…3fb937`**, `163` lines, `@records=0`, `8096=0` — **live** |
+| Evidence | `STEP4B-STAGE3-RETRY4-EVIDENCE.md` |
 | Bound proposal | blob `5ab17542…` / sha256 `c6e86e28…` / `324` lines |
 | The change | the reviewed `e36983eb…3fb937` bytes, `+55/−0`, one reload — **unchanged by this request** |
 | Records | untouched; `PROPOSED — NOT APPROVED`; outside this request |
 | Inherited from earlier attempts | **nothing** — no reference, no window, no grant |
 
-**Nothing is approved. The reference, the two names and the interval are administrative data; the five grants are absent, and
-the change is not authorised to run.**
+**Approved in full, executed once, and passed.** The run happened inside the granted window, used one of the two authorised
+reloads, required no rollback, and the change is live. **This approval is spent**: it authorised that one run and nothing else —
+no second run, no rerun inside the remainder of the window, no Records change. What the run measured is in
+`STEP4B-STAGE3-RETRY4-EVIDENCE.md`, not here.
