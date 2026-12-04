@@ -1,10 +1,11 @@
 # Approval request V3 — public routing for the Records Service (`@records` → `127.0.0.1:8096`)
 
-> ## `DRAFT — NOT APPROVED. NO FIELD IS GRANTED. NO WINDOW EXISTS.`
+> ## `IN FORCE — NOT APPROVED. NO FIELD IS GRANTED. NO WINDOW EXISTS.`
 >
 > **This document authorises nothing.** Fields 1–10 of §9 are unfilled. It names no date, no window, and no grant, and it
-> carries none forward from V2: **no grant is inherited, implied, or revived by this draft.** It exists so that a request with a
-> corrected criterion can be read before anyone is asked to grant anything against it.
+> carries none forward from V2: **no grant is inherited, implied, or revived here.** It is the request in force — the only
+> document any Records field may be granted against — and it was made so that the corrected criterion can be decided on, not
+> so that anything can be run.
 
 ## 0. Why this version exists
 
@@ -33,7 +34,7 @@ untouched.
 | Git blob | `1b8fdd1a1ebfff49420b60127943afc884ae144d` |
 | SHA-256 | `24ad9c14d9a7875ba23602246682b78c3f94dd3e66bea9f98c0e2f34cb0d635e` |
 | Lines / bytes | `417` / `34 899` |
-| Status of V2 | `APPROVED — NOT RUN` for a window that has expired; **unchanged by this draft** |
+| Status of V2 | **`SUPERSEDED`** by this V3 — it stands as `APPROVED — NOT RUN` for a window that expired unused, and **no field may be granted against it** any more |
 
 ## 1. Where this sits
 
@@ -171,7 +172,7 @@ interval. **None of that has happened, and this draft does not ask for it.**
 
 | Item | Value |
 |---|---|
-| State | **`DRAFT — NOT APPROVED`** |
+| State | **`PROPOSED — NOT APPROVED`** — the request in force; V2 superseded |
 | Fields 1–3 | **unfilled** |
 | Fields 4–5 | **unfilled** — no date, no window |
 | Fields 6–10 | **unfilled** — nothing granted, nothing inherited |
@@ -181,5 +182,6 @@ interval. **None of that has happened, and this draft does not ask for it.**
 | Preparation behind it | `RECORDS-ROUTING-PREP-REPORT.md`; artefacts under `deploy/games-gate2/artefacts/` |
 | Live file today | **`e36983eb…3fb937`**, `163` lines, `@records=0`, `8096=0` — unchanged by this draft |
 
-**A draft is not a request for approval.** Reading it is not granting it, and naming a field's value here would be a claim on
-someone's decision. This document stops at the point where the owner's decision begins.
+**A request in force is not an approval.** Reading it is not granting it, and naming a field's value here would be a claim on
+someone's decision. Every field stays a slot until the owner fills it, and this document stops at the point where that decision
+begins.

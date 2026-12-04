@@ -155,7 +155,8 @@ in `PASS`; it ends in `INCOMPLETE` or in a rollback.
 - [x] this report — post-image hash, validation, route map, the loopback count, and what failed
 - [x] the host was written never; the Caddyfile crossed once; `P1` not performed
 - [x] no reload, no restart, no push, no merge, no V2 edit
-- [x] `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md` — written as a **draft only**: `R9` reduced to the two node near misses,
-      `registryXYZ` moved to `R10`, all ten fields unfilled, nothing inherited from V2
+- [x] `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md` — `R9` reduced to the two node near misses, `registryXYZ` moved to `R10`, all
+      ten fields unfilled, nothing inherited from V2; **promoted to the request in force on the owner's instruction**, with
+      every field still unfilled and no window named
 - [ ] **not done, and deliberately:** any window, any date, any grant, any field value — all of it waits on the owner's
       decision about F1

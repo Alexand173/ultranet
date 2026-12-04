@@ -3,8 +3,9 @@
 **Gate 2 is not complete, but the Games route is live.** The Stage 3 configuration went live under **Retry 4** and **passed** —
 **`EXECUTED — PASS`**, `27/27` matrix rows (`STEP4B-STAGE3-RETRY4-EVIDENCE.md`) — so `/api/games/*` is answered by the Games
 service instead of the node's catch-all. **Records is still running and unrouted.** It remains a separate change with its own
-approval, which does not exist; the ordering rule that held it behind a Games `PASS` is now satisfied, and that is the only thing
-that changed for it. The three earlier Games attempts (G, G2, G3) ran and were rolled back; their records are unchanged.
+approval: the ordering rule that held it behind a Games `PASS` is satisfied, and the request in force is now
+**`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`**, which supersedes V2 and has **no field granted**. The three earlier Games attempts
+(G, G2, G3) ran and were rolled back; their records are unchanged.
 
 ## 1. Step by step
 
@@ -74,9 +75,10 @@ paths were measured during Retry 4, between `10:03:14Z` and `10:05:12Z` on 2026-
    which is a documented limitation, not a pass.
 2. **Records is unrouted.** The service answers on `127.0.0.1:8096`, but the live `api.ultranetwork.cc` block has no
    `@records` handler and no `8096` upstream, so every Records path is answered by the node and returns `404`.
-3. **Records still needs its own approval.** The ordering rule — Games first, Records only after a recorded `PASS` — is
-   satisfied, but no Records approval exists and none can ride on the Games one. That approval is the only thing standing
-   between Records and its own window.
+3. **Records still needs its own approval, and now has a request to give it against.** The ordering rule — Games first, Records
+   only after a recorded `PASS` — is satisfied. The request in force is `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`, which
+   supersedes V2; **no field of it is granted**, so no Records approval exists and none can ride on the Games one. That grant is
+   the only thing standing between Records and its own window.
 
 ## 4. What comes next
 
@@ -95,17 +97,26 @@ below is further along the ladder than the table says.
 
 | Change | Documents | State now |
 |---|---|---|
-| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, and the request in force **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`** — `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**, not an approvable request | **`APPROVED — NOT RUN`** — grants 6–9 and field 10 given `2026-12-04`, bound to `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; field 10 **`UNUSED`**; execution **`NOT EXECUTED — STOP`**; the live Caddyfile is unchanged at `e36983eb…3fb937` |
+| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, and the request in force **`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`** — V2 is **superseded** (its grants expired unused), and `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**; neither may be granted against | **`PROPOSED — NOT APPROVED`** — V3 carries the corrected `R9`/`R10`; fields 1–10 **unfilled**, no window, **nothing inherited**; the live Caddyfile is unchanged at `e36983eb…3fb937` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
 | **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY2-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `08:30:25Z` → `08:32:11Z` inside `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; `caps A` failed on body shape |
 | **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md`, `STEP4B-STAGE3-RETRY3-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY3-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `09:02:38Z` → `09:04:42Z` inside `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`; `A6` unprovable, the edge logs no chunked abort |
 | **G4** — Step 4B Stage 3 retry 4, the same Design A bytes, `caps A` with refusal, attribution and `Class U` | `STEP4B-STAGE3-RETRY4-PROPOSAL.md`, `STEP4B-STAGE3-RETRY4-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY4-EVIDENCE.md` | **`EXECUTED — PASS`** — ran `10:03:14Z` → `10:05:12Z` inside `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)`; `27/27`, `A6` `Class U` ×5, `A10` `NOT TESTED`; **live**, one reload of two |
 
-**R has been granted and not run.** Its request, **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`**, carries the reference, the
-window, the acceptance of the exclusions and the rollback pre-authorisation; `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the
-**superseded draft** that no field may be granted against. Every grant lapses when its interval expires. **Records routing
-has not been run**, and the Games window is not its authorisation — nothing in this section and nothing in any Games
-approval grants it one.
+**R's grant expired unused, and V2 is now superseded.** V2 carried the reference, a window, the acceptance of the exclusions and
+the rollback pre-authorisation, all bound to `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; the outcome recorded against them is
+**`NOT EXECUTED — STOP`**, and a grant lapses when its interval expires. **V2 is left byte-identical** — blob `1b8fdd1a…`, sha256
+`24ad9c14…`, `417` lines — and **no field may be granted against it** any more. The request in force is
+**`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`**.
+
+**Why V3, and not V2 with an erratum.** V2 §4 `R9` required three near misses to stay on the node, but `/api/games/registryXYZ` is
+answered by **Games** and always was — `@games_routes` negates `/api/games/registry/*`, and that path does not match it. Judged
+literally, `R9` would fail a **correct** change. V3 moves that path into `R10` as a must-not-move row and keeps the two genuine
+near misses in `R9`; the artefact, the scope, the gates, the rollback target and every other row are unchanged. Because the
+criterion changed, **field 7 is not renewed but decided again** — and it, like every other field of V3, is **ungranted**.
+
+**Records routing has not been run**, and the Games window is not its authorisation — nothing in this section and nothing in any
+Games approval grants it one.
 
 **G has been spent, and it stays in the record.** Its approval was used inside its window on 2026-12-03 and the change is
 not live. `STEP4B-STAGE3-RETRY-EVIDENCE.md` is unchanged by G2: the failed retry is history, not a draft.
@@ -174,4 +185,5 @@ evidence `STEP4B-STAGE3-RETRY4-EVIDENCE.md`. **That approval is spent.**
 is now **met** — G4 records `PASS` — so Records routing is no longer held behind it. It is still **not run**, and **the
 authorisation remains unused**: the grants were given for `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` and **`NOT
 EXECUTED — STOP`** is the outcome recorded against them. The live file now carries Design A, so a Records change would be a
-change on **this** file, with its own window and its own pre-authorisation.
+change on **this** file, with its own window and its own pre-authorisation. **Neither exists:** V3 names no window, holds no
+grant, and nothing is scheduled.
