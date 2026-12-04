@@ -82,14 +82,22 @@ readings agree with the values below.
 |---|---|---|
 | **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md` | **`PROPOSED — NOT APPROVED`** |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
+| **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — no reference, no window, no pre-authorisation |
 
 **R is untouched and remains `PROPOSED — NOT APPROVED`.** It needs its own reference, window, acceptance of exclusions and
 rollback pre-authorisation; its request is `RECORDS-ROUTING-APPROVAL-REQUEST.md`.
 
-**G has been spent.** Its approval was used inside its window on 2026-12-03 and the change is not live. Nothing in this
-package authorises another attempt, and none is proposed here: a further attempt would need a new reference, a new window and
-its own approval. The expectations are not amended by this document — what was measured is in
-`STEP4B-STAGE3-RETRY-EVIDENCE.md` §5.
+**G has been spent, and it stays in the record.** Its approval was used inside its window on 2026-12-03 and the change is
+not live. `STEP4B-STAGE3-RETRY-EVIDENCE.md` is unchanged by G2: the failed retry is history, not a draft.
 
-**Agreed order stands: G first, R only after G records `PASS`.** G did not record `PASS`, the file is at the baseline, and
-the Records change is not run against it — that would be a different change on a different file.
+**G2 is prepared and unauthorised.** It carries the same `e36983eb…3fb937` bytes and the same matcher, caps and exclusions,
+because the analysis found no technical reason to change them — the edge caps are deliberately looser than every service
+limit (`49 152` B on `/api/games/events`, `2 162 688` B on the verifier route, `32 768` B elsewhere), so lowering them would
+replace the service's explanatory JSON `413` with an empty refusal. What G2 does change is the `caps A` criterion: from "a
+`413`" to "a refusal with a recorded representation", which admits `502` on stated conditions and is named as a changed
+criterion rather than a re-reading of the old one. It also withdraws the previous record's `journalctl` argument, because
+`src/games` installs no access log. It needs its own reference, window and approval, and none is granted here.
+
+**Agreed order stands: the Games route first, R only after it records `PASS`.** Neither G nor G2 has recorded `PASS`, the
+file is at the baseline, and the Records change is not run against it — that would be a different change on a different
+file.
