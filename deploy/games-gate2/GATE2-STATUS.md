@@ -95,15 +95,15 @@ below is further along the ladder than the table says.
 
 | Change | Documents | State now |
 |---|---|---|
-| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, and the request in force **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`** — `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**, not an approvable request | **`PROPOSED — NOT APPROVED`** — every field of its request is `NOT GIVEN` |
+| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, and the request in force **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`** — `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**, not an approvable request | **`APPROVED — NOT RUN`** — grants 6–9 and field 10 given `2026-12-04`, bound to `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; field 10 **`UNUSED`**; execution **`NOT EXECUTED — STOP`**; the live Caddyfile is unchanged at `e36983eb…3fb937` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
 | **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY2-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `08:30:25Z` → `08:32:11Z` inside `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; `caps A` failed on body shape |
 | **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md`, `STEP4B-STAGE3-RETRY3-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY3-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `09:02:38Z` → `09:04:42Z` inside `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`; `A6` unprovable, the edge logs no chunked abort |
 | **G4** — Step 4B Stage 3 retry 4, the same Design A bytes, `caps A` with refusal, attribution and `Class U` | `STEP4B-STAGE3-RETRY4-PROPOSAL.md`, `STEP4B-STAGE3-RETRY4-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY4-EVIDENCE.md` | **`EXECUTED — PASS`** — ran `10:03:14Z` → `10:05:12Z` inside `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)`; `27/27`, `A6` `Class U` ×5, `A10` `NOT TESTED`; **live**, one reload of two |
 
-**R is untouched and remains `PROPOSED — NOT APPROVED`.** It needs its own reference, window, acceptance of exclusions and
-rollback pre-authorisation; its request is **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`**, and
-`RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft** that no field may be granted against. **Records routing
+**R has been granted and not run.** Its request, **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`**, carries the reference, the
+window, the acceptance of the exclusions and the rollback pre-authorisation; `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the
+**superseded draft** that no field may be granted against. Every grant lapses when its interval expires. **Records routing
 has not been run**, and the Games window is not its authorisation — nothing in this section and nothing in any Games
 approval grants it one.
 
@@ -171,6 +171,7 @@ the approved origin. **The change is live**, one of the two authorised reloads w
 evidence `STEP4B-STAGE3-RETRY4-EVIDENCE.md`. **That approval is spent.**
 
 **Order, stated once: the Games retry first; Records routing only after a recorded `PASS` for the Games retry.** That condition
-is now **met** — G4 records `PASS` — so Records routing is no longer held behind it. It is still **not run** and **not
-authorised**: its own request remains `PROPOSED — NOT APPROVED`, and no Games approval authorises it. The live file now carries
-Design A, so a Records change would be a change on **this** file, with its own window and its own pre-authorisation.
+is now **met** — G4 records `PASS` — so Records routing is no longer held behind it. It is still **not run**, and **the
+authorisation remains unused**: the grants were given for `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` and **`NOT
+EXECUTED — STOP`** is the outcome recorded against them. The live file now carries Design A, so a Records change would be a
+change on **this** file, with its own window and its own pre-authorisation.
