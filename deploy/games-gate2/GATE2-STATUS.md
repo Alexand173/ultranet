@@ -4,8 +4,8 @@
 edge answers `404` for `/api/games/*` because the Stage 3 configuration was rolled back, and its retry ran on 2026-12-03 and
 was rolled back as well — **`ROLLED BACK — NOT PASS`** (`STEP4B-STAGE3-RETRY-EVIDENCE.md`). Records is running and unrouted.
 Both are separate changes with their own approvals, and neither is authorised today. A second Games attempt, G2, ran in its
-window on 2026-12-04 and was rolled back — **`ROLLED BACK — NOT PASS`** (§4); a third, G3, is approved for a window later the
-same day and has not run.
+window on 2026-12-04 and was rolled back — **`ROLLED BACK — NOT PASS`** (§4); a third, G3, ran in its window later the same day
+and was rolled back as well — **`ROLLED BACK — NOT PASS`** (§4).
 
 ## 1. Step by step
 
@@ -98,7 +98,7 @@ below is further along the ladder than the table says.
 | **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, `RECORDS-ROUTING-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — every field of its request is `NOT GIVEN` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
 | **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY2-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `08:30:25Z` → `08:32:11Z` inside `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; `caps A` failed on body shape |
-| **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md`, `STEP4B-STAGE3-RETRY3-APPROVAL-REQUEST.md` | **`APPROVED — NOT RUN`** — approved `2026-12-04T08:46:05Z` for `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`; nothing has run |
+| **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md`, `STEP4B-STAGE3-RETRY3-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY3-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `09:02:38Z` → `09:04:42Z` inside `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`; `A6` unprovable, the edge logs no chunked abort |
 
 **R is untouched and remains `PROPOSED — NOT APPROVED`.** It needs its own reference, window, acceptance of exclusions and
 rollback pre-authorisation; its request is `RECORDS-ROUTING-APPROVAL-REQUEST.md`. **Records routing has not been run**, and
@@ -126,20 +126,35 @@ over-cap request, and three of its four rows returned a `413` carrying the servi
 `E1`, `E2` and `E4` did not. Verdict **`ROLLED BACK — NOT PASS`**; evidence `STEP4B-STAGE3-RETRY2-EVIDENCE.md` §5. **That
 approval is spent** and authorises nothing beyond its window.
 
-**G3 is approved and has not run.** `STEP4B-STAGE3-RETRY3-PROPOSAL.md` keeps the same `e36983eb…3fb937` bytes and replaces
-the half of the criterion that failed: it distinguishes **which layer refused** — an edge rejection is `413` or `502` with an
-empty body and **exactly one** Caddy log line whose full `uri` carries that request's nonce; a service rejection is `413`
-carrying exactly `payload_too_large`; an `invalid_request` on an over-cap body is a FAIL because it proves the body was parsed.
-It also stops demanding an edge rejection on the verifier route, where the service limit is the lower one and the edge cap
-cannot be reached — row `A10` is recorded as **NOT TESTED**, not as a pass.
+**G3 ran, and it failed on `A6`.** `STEP4B-STAGE3-RETRY3-PROPOSAL.md` kept the same `e36983eb…3fb937` bytes and replaced the
+half of the criterion that failed: it distinguishes **which layer refused** — an edge rejection is `413` or `502` with an empty
+body and **exactly one** Caddy log line whose full `uri` carries that request's nonce; a service rejection is `413` carrying
+exactly `payload_too_large`; an `invalid_request` on an over-cap body is a FAIL because it proves the body was parsed. It also
+stopped demanding an edge rejection on the verifier route, where the service limit is the lower one — row `A10` is recorded as
+**NOT TESTED**, not as a pass.
 
-The approval is `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY3-2026-12-04`, given by **Vladan Jotov** — approver and operator — at
+The approval was `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY3-2026-12-04`, given by **Vladan Jotov** — approver and operator — at
 **`2026-12-04T08:46:05Z`** for **`[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`**, 10:00–10:30 CET, with the rollback
-pre-authorised to the canonical `52111a8c…7578bf`. Fields 1–10 are recorded in the request's §8, which is bound to the
-proposal at `73b252e` — blob `a1d03cbc…060608`, sha256 `892b02a7…00c742`, `243` lines.
+pre-authorised to the canonical `52111a8c…7578bf`. Fields 1–10 are recorded in the request's §8, which was bound to the
+proposal at `73b252e` — blob `a1d03cbc…060608`, sha256 `892b02a7…00c742`, `243` lines — and that anchor was re-checked
+immediately before the window opened.
 
-**Approval is not execution.** No host command has been run for G3, no verdict exists, and `/api/games/*` still answers `404`
-from the node. A run outside `[09:00, 09:30)` is not covered by that approval.
+**It ran, and `A6` could not be evidenced.** All eleven preconditions passed at `09:02:38Z` with `1 642` s left; the bytes
+applied cleanly (`validate rc=0`, one reload, `MainPID 117984` unchanged) and the matrix ran serially with a fresh
+`?probe=<16 hex>` per request — **42 requests**. `A1`–`A5` and `A7`–`A9` passed: every over-cap request was refused, none was
+served, none reached JSON parsing, and `A7`/`A8` produced both documented shapes each with its own proof — `18` Caddy
+`requestbody` lines in the window, all `18` carrying a nonce. **`A6` did not:** five chunked `65 537`-byte requests all
+answered `413` with an empty body and **zero nonce-matching lines** — zero lines of *any* message, at any level, confirmed by
+pulling the whole journal and searching each nonce. Caddy does not log the chunked-body abort, so the edge refusal cannot be
+tied to its request and the criterion's proof does not exist for that framing. The row is recorded as failed, not
+reinterpreted. The file was restored to the baseline at `09:04:42Z`, `validate rc=0`, one reload, configuration in force
+`86e0a26d…074d9`, and `/api/games/*` answers `404` from the node again. Verdict **`ROLLED BACK — NOT PASS`**; evidence
+`STEP4B-STAGE3-RETRY3-EVIDENCE.md` §5. **That approval is spent.**
+
+**One deviation is recorded, not hidden.** The first rollback `mv` was issued without a destination: the live file was not
+touched, but the reload that followed was a no-op, so the window contains **three** `load complete` lines against an approved
+budget of two. No configuration changed, `MainPID 117984` and `NRestarts 0` held throughout, and the end state is the baseline;
+the deviation and its correction are in the evidence form §6.1.
 
 **Order, stated once: the Games retry first; Records routing only after a recorded `PASS` for the Games retry.** None of G,
 G2 or G3 has recorded `PASS`, the live file is at the baseline, and the Records change may not be run against it — that would

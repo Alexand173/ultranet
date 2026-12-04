@@ -1,12 +1,13 @@
 # Approval request — Step 4B Stage 3 retry 3 (`caps A` decided by the layer that refused)
 
-**`APPROVED — NOT RUN`.** Fields 1–10 of §8 were approved by the owner at **`2026-12-04T08:46:05Z`** — the time the
-confirmation was received, recorded as received and not reconstructed — for the window
-**`[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`**, local **10:00–10:30 Europe/Belgrade (CET)**, and they are preserved in
-full below. **The request is in force for that window and nothing has run:** no host command has been issued for it, the
-window has not been entered, and **no host command may be run outside the approved interval** — a run after it closes, or
-wider than §2, is not covered. Retry 3 stays at `APPROVED — NOT RUN` in this file and in `GATE2-STATUS.md` until an execution
-records a verdict.
+**`EXECUTED — ROLLED BACK — NOT PASS`.** Fields 1–10 of §8 were approved by the owner at **`2026-12-04T08:46:05Z`** — the
+time the confirmation was received, recorded as received and not reconstructed — for the window
+**`[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`**, local **10:00–10:30 Europe/Belgrade (CET)**, and they are preserved
+unchanged in §8. **The change ran once, inside that window:** the eleven preconditions passed at `09:02:38Z`, the reviewed
+bytes were applied and validated, one reload followed, and **`A6` failed** — five chunked over-cap requests were refused with
+an empty body but left **no Caddy log line of any kind**, so the edge refusal could not be tied to its request; the file was
+restored to the baseline at `09:04:42Z`. The verdict is **`ROLLED BACK — NOT PASS`**, recorded in
+`STEP4B-STAGE3-RETRY3-EVIDENCE.md`. **This approval is spent** and is not transferable to any later attempt.
 
 **Bound to one exact version of the proposal.** This request is written against `STEP4B-STAGE3-RETRY3-PROPOSAL.md` as it
 exists at commit **`73b252e2df1956538097dfcb4219bbaeac8deeb4`**:
@@ -168,20 +169,28 @@ field 4 and for nothing else.
 
 | Item | Value |
 |---|---|
-| **State** | **`APPROVED — NOT RUN`** |
-| In force | **yes, for `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)` only** — and nothing has run |
+| **State** | **`EXECUTED — ROLLED BACK — NOT PASS`** |
+| In force | **no** — the window was used `09:02:38Z` → `09:04:42Z` and the approval is spent |
 | Fields 1–10 | **approved** at `2026-12-04T08:46:05Z`, preserved unchanged |
 | Reference (field 1) | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY3-2026-12-04`** |
 | Approver (field 2) | **Vladan Jotov** |
 | Operator (field 3) | **Vladan Jotov** |
 | Window (field 4) | **`[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`** — 10:00–10:30 CET; in force in that interval |
-| Rollback (field 8) | **`PRE-AUTHORISED`** inside that window, to `52111a8c…7578bf` |
+| Rollback (field 8) | **`PRE-AUTHORISED`** inside that window, to `52111a8c…7578bf` — and **exercised** at `09:04:42Z` |
 | Approval timestamp (field 10) | **`2026-12-04T08:46:05Z`** — as received |
-| Bound proposal | `73b252e` / blob `a1d03cbc…060608` / sha256 `892b02a7…00c742` / `243` lines |
+| Bound proposal | `73b252e` / blob `a1d03cbc…060608` / sha256 `892b02a7…00c742` / `243` lines — re-checked before the window |
 | The change | the reviewed `e36983eb…3fb937` bytes, `+55/−0`, one reload |
-| Records | untouched; `PROPOSED — NOT APPROVED`; waits on a Games `PASS` |
+| Executed | applied `2026-12-04T09:02:38Z`: `e36983eb…3fb937`, `163` lines, `+55/−0`, `@records=0`, `8096=0`, `validate rc=0`, one reload, `MainPID 117984` unchanged, in force `a6e96315…0541`; live for **2 min 4 s** |
+| Preconditions | **11 of 11 passed** at `09:02:38Z`, `1 642` s left |
+| Verification | **`A6` FAILED** — five chunked `65 537`-byte requests answered `413` with an empty body and **zero** nonce-matching Caddy lines (zero lines of any message); `A1`–`A5` and `A7`–`A9` passed, `18` of `18` edge lines carrying their nonce; `A10` `NOT TESTED`. The `§5.4` checks were not measured — the run stopped at `caps A` |
+| Rollback executed | `2026-12-04T09:04:42Z`: `52111a8c…7578bf`, `root:root 644 3214`, `108` lines, `validate rc=0`, one reload, `MainPID` unchanged, `NRestarts 0`; **three** `load complete` lines in the window — one was a no-op (§6.1 of the evidence) |
+| Final state | baseline `52111a8c…7578bf`; in force `86e0a26d…074d9`, `3 823` B; `/api/games/*` answers `404` from the node again |
+| Evidence | `STEP4B-STAGE3-RETRY3-EVIDENCE.md` |
+| Records | untouched; `PROPOSED — NOT APPROVED`; still waits on a Games `PASS` |
 
-**Approved at `2026-12-04T08:46:05Z` for `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)` — and not run.** The approval
-authorises the scope of §2, under the criterion of §3, in that window and nothing else: outside it, or wider than it, nothing
-is covered. No host command has been issued, `/api/games/*` still answers `404` from the node, and **no verdict exists for
-Retry 3**. The run's own evidence — not this request — will record what happens.
+**Approved at `2026-12-04T08:46:05Z` for `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`, executed inside that window at
+`09:02:38Z`, and rolled back at `09:04:42Z` as `ROLLED BACK — NOT PASS`.** `A6` failed because the proof the criterion requires
+does not exist for chunked framing: the edge refused, five times, and logged nothing at all — so the refusal cannot be
+attributed. The fields and timestamps of §8 are untouched by the outcome; what ran, and what it measured, is in the evidence
+form. **The approval is spent**: a fourth attempt needs a new reference, a new window, a new approval, and first a decision on
+how a chunked edge refusal can be evidenced.
