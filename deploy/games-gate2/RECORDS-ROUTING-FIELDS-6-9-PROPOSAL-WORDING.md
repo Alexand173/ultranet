@@ -24,9 +24,9 @@ It is **not** an approval, not an amendment to V2, and not a change to the propo
 | | |
 |---|---|
 | File | `deploy/games-gate2/RECORDS-ROUTING-APPROVAL-REQUEST-V2.md` |
-| Commit | `23751c9` |
-| SHA-256 | `b13c33da86cc491db1ddf42fabc62f7bd70ea71e09aba96effdd8eb2608978fc` |
-| Lines | `335` |
+| Commit | `70ad820` — the last commit; the transposition of these four texts into V2 §9.1 is an **uncommitted** working-tree change on top of it |
+| SHA-256 | `5d5b688756d015f250f42aa43b5f8fbffa81292b9e3b9496a8b80d45fbbdf6ac` at that commit; `01028def4445547c5a17aa3acdd4715d9277bf2800dee0deba6c86a9c7200c53` in the working tree |
+| Lines | `335` at that commit; `402` in the working tree |
 | Fields 1–5 | **named** — `ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`, Vladan Jotov ×2, one administrative interval |
 | Fields 6–10 | **`NOT GIVEN`** |
 
@@ -42,8 +42,19 @@ passed would produce four grants that authorise a write in a period that no long
    fields 4–5  re-dated to a future 30-minute interval  ──▶  fields 6–9 granted against it  ──▶  field 10 at the time
 ```
 
-Re-dating 4–5 is a separate, smaller edit — the same three places as before (row 4, row 5, the §10 window row) — and it is not
-done here. **No value in this document assumes a new interval.**
+Re-dating 4–5 is a separate, smaller edit — the same three places as before (row 4, row 5, the §10 window row). **It has since
+been done:** V2 now names `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` (commit `70ad820`), and no value in *this* document is
+a date.
+
+**A grant does not travel with the interval.**
+
+> Grants for fields 6–9 apply only to the execution interval recorded in fields 4–5 at the moment those grants are given.
+> Any subsequent change to either field 4 or field 5 requires explicit reconfirmation of grants 6–9; the grants do not
+> transfer automatically to the new interval.
+
+**Every `<DATE OF GRANT>` is a real date.** It is the day the owner actually gives that grant — never the window's date, never a
+planned or hypothetical date, and never filled in on the owner's behalf. It must fall **before** the interval of fields 4–5
+opens: a grant dated after the start of the window would authorise a period that had already begun.
 
 ## 3. Field 6 — approval of the exact scope
 
@@ -81,7 +92,9 @@ substitute, and `R13`/`R14` judge them.
 > otherwise take as negotiable: `R12` accepts a **refusal** rather than a status — `413` or `502`, because the status is not
 > stable on Caddy 2.6.2 — provided the cap itself passes at `32 768` with a **service-authored** answer; `R9`'s near misses
 > (`/api/recordsXYZ`, `/api/appsXYZ`, `/api/games/registryXYZ`) must stay on the **node**, and one of them answered by Records
-> fails the run; `R8` may be recorded `NOT TESTED` **only** on probe evidence, never to avoid a failure; and **no result is
+> fails the run; `R8` may be recorded `NOT TESTED` **only** on probe evidence, never to avoid a failure; **the gates `P0`–`P11`
+> of §5.2 as explicit, mandatory preconditions of the run — each read inside the window by the host's clock, with `MainPID`
+> recorded rather than asserted, none waivable inside the window, and any failure a STOP with no change**; and **no result is
 > re-judged after the run**.
 
 **What granting it would mean:** the owner accepts that a run can be recorded as a pass while `R12`'s refusal is a `502`, and
@@ -193,8 +206,8 @@ and the experiment agree. A reader who assumes `413` would wrongly fail the row.
 |---|---|
 | Fields 6–9 | **`NOT GIVEN`** — the wording above is a proposal, not a value |
 | Field 10 | **`NOT GIVEN`** |
-| Change to V2 | **none** — V2 is unchanged at `23751c9`, sha256 `b13c33da…78fc` |
-| Precondition before 6–9 | fields 4–5 **re-dated** to a future interval — §2 |
+| Change to V2 by this document | **none** — the four texts are now carried in **V2 §9.1** (uncommitted), which is the operative copy; this document stays the drafting record and the description of what each grant would mean |
+| Precondition before 6–9 | **met** — fields 4–5 name `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; any grant must still precede that opening (§2) |
 | Host commands in preparing this | **none** |
 | Inherited from any Games grant | **nothing** |
 
