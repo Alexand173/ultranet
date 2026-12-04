@@ -1,11 +1,12 @@
 # Approval request V3 — public routing for the Records Service (`@records` → `127.0.0.1:8096`)
 
-> ## `IN FORCE — NOT APPROVED. NO FIELD IS GRANTED. NO WINDOW EXISTS.`
+> ## `GRANTS 4–10 GIVEN — NOT RUN. ONE RUN AUTHORISED FOR THE WINDOW OF FIELD 4.`
 >
-> **This document authorises nothing.** Fields 1–10 of §9 are unfilled. It names no date, no window, and no grant, and it
-> carries none forward from V2: **no grant is inherited, implied, or revived here.** It is the request in force — the only
-> document any Records field may be granted against — and it was made so that the corrected criterion can be decided on, not
-> so that anything can be run.
+> **This document authorises one execution and nothing more.** Fields 4–10 of §9 are granted for
+> `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`; fields 1–3 remain unfilled. It authorises **one run** of the artefact of field 6
+> under the criteria of field 7, with the pre-write copy of field 8 and the rollback of field 9 — no second run, no rerun after a
+> rollback, and no production change of any other kind. **It is not the `APPROVED — NOT RUN` state**, which requires fields 1–10.
+> Nothing has run, and the window has not been opened.
 
 ## 0. Why this version exists
 
@@ -141,52 +142,56 @@ no change to any Games route, cap or matcher.
 
 ## 8. What this request does not establish
 
-* that any field will be granted, or that a window will be chosen — **nothing here is scheduled**;
+* that the run will happen — the window is named in field 4 and granted in field 10, but **nothing beyond it is scheduled**, and
+  a STOP at any gate leaves it unruns;
 * that the artefact still applies to the host's file when a window opens — `P1` re-reads it, and a drift is a STOP;
 * that `R12`'s status is stable — it is a refusal row precisely because `413` and `502` both occur on `2.6.2`;
 * that `R9`'s two remaining paths were mis-stated — they were not; their measured behaviour matches V2;
 * that Gate 2 completes — this change routes Records; it does not audit what Records returns.
 
-## 9. Approval fields — all ten unfilled
+## 9. Approval fields — 4–10 given, 1–3 un-named
 
-**Every cell below is a slot, not an answer.** No value is carried from V2: the earlier window has expired, and a change of
-criterion is a change of what would be granted.
+**No value is carried from V2:** the earlier window has expired, and a change of criterion is a change of what was granted.
+Fields 4–10 were granted on `2026-12-04` for the window of field 4, in the words below. **Fields 1–3 remain slots** — naming an
+approver or an operator grants nothing on its own, and this file does not name them on anyone's behalf.
 
 | # | Field | Value |
 |---|---|---|
 | 1 | Change reference for **this** change | ⌷ — not named |
 | 2 | Platform Owner / approver | ⌷ — no one named; naming grants nothing |
 | 3 | Production operator | ⌷ — not named |
-| 4 | Date and execution window `[UTC start, UTC end)` | ⌷ — **no window proposed** |
-| 5 | The same window in Europe/Belgrade | ⌷ — follows field 4, and does not exist before it |
-| 6 | Approval of the exact scope of §2, including the artefact | ⌷ — **not granted** |
-| 7 | Acceptance of the matrix of §4 and the exclusions of §7 | ⌷ — **not granted; requires a fresh grant because the criterion changed** |
-| 8 | Pre-write copy of §6 | ⌷ — **not granted** |
-| 9 | Rollback pre-authorisation | ⌷ — **not granted** |
-| 10 | Final acceptance and execution authorisation | ⌷ — **not granted**; one run would be required, and none is authorised |
+| 4 | Date and execution window `[UTC start, UTC end)` | **`[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`** — `30` minutes, half-open, opened and closed by the **host's** clock |
+| 5 | The same window in Europe/Belgrade | **`2026-12-04 14:30–15:00 CET (Europe/Belgrade)`** — the same interval, UTC+1, no DST transition between them |
+| 6 | Approval of the exact scope of §2, including the artefact | **`GRANTED`** **2026-12-04** — the exact scope of V3 §2 and nothing else: the artefact `eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6` — `5 698` B, `185` lines, `+22/−0` in **one** hunk at the anchor on line 9 — applied to `/etc/caddy/Caddyfile` inside the `api.ultranetwork.cc` block, whose pre-image is `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937` (`163` lines, `4 888` B), built from the block `96f4eb312a0c01027f723a36089ebf3d826861620bb75b3702f2b8b36d2c1b53` (`22` lines). **No other byte changes:** no Games route, matcher, cap or upstream; no Cloudflare; no unit, `games.env`, credential, binary or database; no application code. Method: pre-write copy, stage in `/etc/caddy`, `root:root 0644`, hash and mode echoed before the atomic `mv -f`, validated from disk, and committed with **exactly one** `systemctl reload caddy`. The rollback target for this change is `e36983eb…3fb937`, **never** `52111a8c…7578bf` |
+| 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`GRANTED`** **2026-12-04** — the matrix of V3 §4 **exactly as worded there**, namely: **`R1`–`R8`, `R11`** unchanged from V2 — the Records paths answer from `127.0.0.1:8096` at the edge and on loopback with the same status, and `/internal/v1/anchor` answers `404` at the edge from the untouched Design A handler; **`R9`** — the **two** near misses `/api/recordsXYZ` and `/api/appsXYZ` must still be answered by the **node**, identified by its `access-control-allow-credentials` header on a `404`, and being answered by Records is a defect; **`R10`** — the **four** paths that must not move — `/api/games/status`, `/api/games/explore`, `/api/games/grid/day` and `/api/games/registryXYZ` — are compared against the frozen reading in `artefacts/r10-baseline.json` and must be unchanged in status, origin and content type, and **`registryXYZ` being answered by Games is the expected behaviour before and after this change**, so the row fails on a **move**, not on the origin it already has; **`R12`** — run as `runR12()`, posting a body of exactly `32 768` B and then exactly `32 769` B, where at the cap the answer must be **service-authored** (non-empty JSON carrying the service's own `code`, an empty edge refusal at exactly the cap failing because it would mean the edge refused one byte early) and above the cap a **refusal** (`413` or `502`, either shape, both observed on this build) with an **empty** body, with `journalctl -u ultranet-records` showing no line in which that over-cap body was parsed or answered at the application level, and **an `INCOMPLETE` `R12` leaving the whole run `INCOMPLETE`, never `PASS`**; **`R13`/`R14`** static, not harness rows — `+22/−0`, `185` lines, `@records` `2`, `8096` `1`, Design A's `55` lines byte-identical, and from `caddy adapt` of the installed file `@records` first, the verifier handler, `@games_routes` **with its three-path negation intact**, `/internal/*`, catch-all last, and **no path claimed by two handlers**; **the exclusions of §7** accepted as written, including no `systemctl enable`, `disable`, `start`, `stop`, `restart` or `daemon-reload`, and no second insertion attempt in the same window; and **also accepted**, that an observation which does not reach a process is recorded as **`UNAVAILABLE`** and is not a pass, that a run containing one cannot end in `PASS`, that **no result is re-judged after the run**, and that the `R9` wording defect of V2 is settled by this matrix rather than reopened by it |
+| 8 | Pre-write copy of §6 | **`GRANTED`** **2026-12-04** — the pre-write copy `/root/gate2-backup/Caddyfile.pre-records.<STAMP>`, taken **inside** the window and **before** anything is written: `cp -a /etc/caddy/Caddyfile`, verified with `cmp -s` against the source, with the pre-image SHA-256 recorded in the evidence form and asserted to equal `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`. It is a **second** rollback source: it never replaces the canonical `/root/gate2-backup/Caddyfile.20261203T110339Z`, is never promoted to canon, and is preserved after the run. A `cmp` mismatch or a different pre-image hash is a **STOP** before any write |
+| 9 | Rollback pre-authorisation | **`GRANTED`** **2026-12-04** — rollback to **`e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`**, the live file at the time of writing, so that a rollback preserves the live Games routing. **The baseline `52111a8c…7578bf` is expressly not this change's rollback target**: restoring it would silently revert the Games route, which is a different change and is not authorised here. Triggered by **any** of: `caddy validate` returning non-zero; the installed file hashing to anything other than `eb4f4448…`; `MainPID` changing; `NRestarts` rising above `0`; any matrix row failing, including a `MOVED` `R10` row, an `UNAVAILABLE` observation or an ambiguous nonce correlation; the window expiring before the run completes; or a step requiring a command outside V3 §2. Procedure: stage to `/etc/caddy/.Caddyfile.rollback.<STAMP>.<PID>`, `root:root 0644`, hash echoed and verified **before** the replacement, `mv -f` naming **both** operands, post-rename hash assertion **before** any reload, `caddy validate`, and **exactly one** reload. The window's reload budget is **two** in total — one for the write, one for the rollback — and neither is a restart |
+| 10 | Final acceptance and execution authorisation | **`GRANTED`** **2026-12-04** — **one run** of V3, inside `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` only, applying the artefact of field 6 under the criteria of field 7, with the pre-write copy of field 8 and the rollback of field 9. A run outside that interval, a second run inside it, or a rerun after a rollback is **not covered**. It authorises **no other production change** — no Records routing beyond that artefact, no Games route, cap or matcher, no Cloudflare, no unit, `games.env`, credential, binary or database, and no `push` or merge |
 
-**Fields 6–9 are not carried forward.** Their earlier grant was given for `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` and
-expired with it, and **field 7 in particular described a criterion that was wrong** — re-granting it against V3 is a decision
-about the corrected `R9`/`R10`, not a renewal of the old text. **Field 10 is not carried forward either**, and it was never
-exercised.
+**Fields 6–9 were not carried forward; they were granted again.** The earlier grant was given for
+`[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` and expired with it, and **field 7 in particular described a criterion that was
+wrong** — the grant above is a decision about the corrected `R9`/`R10`, not a renewal of the old text. **Field 10 was not carried
+forward either**; it is a fresh, single authorisation for the interval in field 4.
 
-A grant of 6–9 would authorise no execution. A window named in 4–5 would authorise nothing until 10 is granted for that exact
-interval. **None of that has happened, and this request does not ask for it.**
+**The grants cover one run and nothing else.** Fields 4–10 authorise **one** execution inside
+`[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`. They authorise no execution outside that interval, no second run, no rerun after a
+rollback, and no change beyond the artefact of field 6. **Nothing has run**, and this file records no execution.
 
 ## 10. Status
 
 | Item | Value |
 |---|---|
-| State | **`PROPOSED — NOT APPROVED`** — the request in force; V2 superseded |
-| Fields 1–3 | **unfilled** |
-| Fields 4–5 | **unfilled** — no date, no window |
-| Fields 6–10 | **unfilled** — nothing granted, nothing inherited |
-| Executed | **no** — nothing has run, and nothing is authorised to |
+| State | **`GRANTS 4–10 GIVEN — NOT RUN`** — V2 superseded. **`APPROVED — NOT RUN` is deliberately not claimed**: that state requires fields 1–10, and fields 1–3 are still slots |
+| Fields 1–3 | **unfilled** — reference, approver and operator not named here; **naming grants nothing** |
+| Fields 4–5 | **named** — `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` / `2026-12-04 14:30–15:00 CET (Europe/Belgrade)` |
+| Fields 6–10 | **`GRANTED`** `2026-12-04` — **one run**, inside the window of field 4 |
+| Window | **not opened** — opens and closes by the **host's** clock; `30` minutes |
+| Executed | **no** — nothing has run |
 | Supersedes | `RECORDS-ROUTING-APPROVAL-REQUEST-V2.md` (blob `1b8fdd1a…`, sha256 `24ad9c14…`), **which stays byte-identical** |
 | Superseded by | — |
 | Preparation behind it | `RECORDS-ROUTING-PREP-REPORT.md`; artefacts under `deploy/games-gate2/artefacts/` |
 | Live file today | **`e36983eb…3fb937`**, `163` lines, `@records=0`, `8096=0` — unchanged by this request |
 
-**A request in force is not an approval.** Reading it is not granting it, and naming a field's value here would be a claim on
-someone's decision. Every field stays a slot until the owner fills it, and this document stops at the point where that decision
-begins.
+**A grant is not a run.** Fields 4–10 authorise one execution inside the window of field 4; they do not perform it, and nothing
+in this file records an execution. The window has not been opened, the artefact has not been staged, and the live file remains
+`e36983eb…3fb937`.
