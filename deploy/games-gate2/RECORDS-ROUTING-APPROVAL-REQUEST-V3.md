@@ -3,7 +3,7 @@
 > ## `GRANTS 4–10 GIVEN — NOT RUN. ONE RUN AUTHORISED FOR THE WINDOW OF FIELD 4.`
 >
 > **This document authorises one execution and nothing more.** Fields 4–10 of §9 are granted for
-> `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`; fields 1–3 remain unfilled. It authorises **one run** of the artefact of field 6
+> `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`; fields 2–3 remain unfilled. It authorises **one run** of the artefact of field 6
 > under the criteria of field 7, with the pre-write copy of field 8 and the rollback of field 9 — no second run, no rerun after a
 > rollback, and no production change of any other kind. **It is not the `APPROVED — NOT RUN` state**, which requires fields 1–10.
 > Nothing has run, and the window has not been opened.
@@ -149,15 +149,15 @@ no change to any Games route, cap or matcher.
 * that `R9`'s two remaining paths were mis-stated — they were not; their measured behaviour matches V2;
 * that Gate 2 completes — this change routes Records; it does not audit what Records returns.
 
-## 9. Approval fields — 4–10 given, 1–3 un-named
+## 9. Approval fields — 4–10 given, 2–3 un-named
 
 **No value is carried from V2:** the earlier window has expired, and a change of criterion is a change of what was granted.
-Fields 4–10 were granted on `2026-12-04` for the window of field 4, in the words below. **Fields 1–3 remain slots** — naming an
+Fields 4–10 were granted on `2026-12-04` for the window of field 4, in the words below. **Fields 2–3 remain slots** — naming an
 approver or an operator grants nothing on its own, and this file does not name them on anyone's behalf.
 
 | # | Field | Value |
 |---|---|---|
-| 1 | Change reference for **this** change | ⌷ — not named |
+| 1 | Change reference for **this** change | **`ULTRANET-RECORDS-GATE2-ROUTING-V3-2026-12-04`** |
 | 2 | Platform Owner / approver | ⌷ — no one named; naming grants nothing |
 | 3 | Production operator | ⌷ — not named |
 | 4 | Date and execution window `[UTC start, UTC end)` | **`[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`** — `30` minutes, half-open, opened and closed by the **host's** clock |
@@ -181,8 +181,9 @@ rollback, and no change beyond the artefact of field 6. **Nothing has run**, and
 
 | Item | Value |
 |---|---|
-| State | **`GRANTS 4–10 GIVEN — NOT RUN`** — V2 superseded. **`APPROVED — NOT RUN` is deliberately not claimed**: that state requires fields 1–10, and fields 1–3 are still slots |
-| Fields 1–3 | **unfilled** — reference, approver and operator not named here; **naming grants nothing** |
+| State | **`GRANTS 4–10 GIVEN — NOT RUN`** — V2 superseded. **`APPROVED — NOT RUN` is deliberately not claimed**: that state requires fields 1–10, and fields 2–3 are still slots |
+| 1 | **named** — `ULTRANET-RECORDS-GATE2-ROUTING-V3-2026-12-04` |
+| 2–3 | **unfilled** — approver and operator not named here; **naming grants nothing** |
 | Fields 4–5 | **named** — `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` / `2026-12-04 14:30–15:00 CET (Europe/Belgrade)` |
 | Fields 6–10 | **`GRANTED`** `2026-12-04` — **one run**, inside the window of field 4 |
 | Window | **not opened** — opens and closes by the **host's** clock; `30` minutes |
