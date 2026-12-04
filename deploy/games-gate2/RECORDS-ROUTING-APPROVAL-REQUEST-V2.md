@@ -306,8 +306,8 @@ The interval of fields 4–5 **schedules nothing** — no run may occur in it wh
 | 1 | Change reference for **this** change | **`ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`** — administrative; the date is the **execution day**, never the approval day; Records-specific, not derived from `ULTRANET-GAMES-GATE2-…` |
 | 2 | Platform Owner / approver | **Vladan Jotov** — named; **grants nothing by being named** |
 | 3 | Production operator | **Vladan Jotov** — named; the same person as field 2, recorded rather than assumed |
-| 4 | Date, and execution window `[UTC start, UTC end)` | **`2026-12-04 11:00–11:30 UTC`** — `[2026-12-04T11:00:00Z, 2026-12-04T11:30:00Z)`, **30 minutes**, opened and closed by the **host's** clock; **administrative only** — nothing may run in it while fields 6–10 are `NOT GIVEN`; not derived from any Games window |
-| 5 | The same window in Europe/Belgrade | **`2026-12-04 12:00–12:30 CET`** — the same interval, Europe/Belgrade (UTC+1), not a second interval |
+| 4 | Date, and execution window `[UTC start, UTC end)` | **`2026-12-04 11:15–11:45 UTC`** — `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`, **30 minutes**, opened and closed by the **host's** clock; **administrative only** — nothing may run in it while fields 6–10 are `NOT GIVEN`; not derived from any Games window |
+| 5 | The same window in Europe/Belgrade | **`2026-12-04 12:15–12:45 CET`** — the same interval, Europe/Belgrade (UTC+1), not a second interval |
 | 6 | Approval of the exact scope of §2, including the artefact of §2.1 | **`NOT GIVEN`** — must name the `+22/−0` block, the insertion point, the cap, `Authorization` preservation and the single reload |
 | 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`NOT GIVEN`** — including that `R12` accepts a refusal rather than a status, that `R9`'s near misses must stay on the node, that `R8` may be `NOT TESTED` on probe evidence, and that **no result is re-judged after the run** |
 | 8 | Pre-write copy of §6 | **`NOT GIVEN`** — `Caddyfile.pre-records.<STAMP>`, inside the window, `cmp`-verified, hashing `e36983eb…3fb937`, preserved after the run, never promoted to canon |
@@ -322,7 +322,7 @@ The interval of fields 4–5 **schedules nothing** — no run may occur in it wh
 | Reference (field 1) | **`ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`** — named |
 | Approver (field 2) | **Vladan Jotov** — named |
 | Operator (field 3) | **Vladan Jotov** — named |
-| Window (fields 4, 5) | **named, not granted** — `[2026-12-04T11:00:00Z, 2026-12-04T11:30:00Z)`, 30 min, host clock; nothing runs in it |
+| Window (fields 4, 5) | **named, not granted** — `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`, 30 min, host clock; nothing runs in it |
 | Scope, criteria, pre-write copy, rollback (fields 6–9) | **`NOT GIVEN`** |
 | Execution authorisation (field 10) | **`NOT GIVEN`** |
 | Blocker before approval | **cleared** — the §5.1 probe ran `2026-12-04T10:21:14Z`; all four families present, `0` paths narrowed |
