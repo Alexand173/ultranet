@@ -57,10 +57,10 @@ paths were measured during Retry 4, between `10:03:14Z` and `10:05:12Z` on 2026-
 | Fact | Value |
 |---|---|
 | `ultranet-games` | `active`, `UnitFileState=enabled`, `MainPID 1066538`, `NRestarts 0`, listening `127.0.0.1:8095` |
-| `ultranet-records` | `active`, `MainPID 641137`, listening `127.0.0.1:8096` |
+| `ultranet-records` | `active`; `MainPID 641137` was observed on 2026-12-03 (historical, not current); listening on `127.0.0.1:8096` |
 | `ultranet-faucet` / node | `active`, `127.0.0.1:8090` / `127.0.0.1:8081` |
 | Caddy | `active`, `MainPID 117984`, started 2026-11-15T06:49:01Z, `NRestarts 0` |
-| `/etc/caddy/Caddyfile` | **`e36983eb…3fb937`**, `4 888` B, `163` lines, `root:root 644` — Design A, **live** since 2026-12-04T10:03:14Z. The baseline `52111a8c…7578bf` remains the canonical rollback source |
+| `/etc/caddy/Caddyfile` | **`e36983eb…3fb937`**, `4 888` B, `163` lines, `root:root 644` — Design A, **live** since 2026-12-04T10:03:14Z. The baseline `52111a8c…7578bf` remains the canonical rollback source **for Step 4B**. For a Records-routing change, the rollback target is `e36983eb…3fb937`, preserving the live Games routing |
 | Configuration in force | **`a6e96315…0541`**, `5 815` B normalised |
 | Public `/api/games/*` | **served by the Games service** — `status` `200`, `explore` `200` with `success:true`, `games:[]`, `economics`; an unknown id `404` |
 | Public `/api/records`, `/api/apps`, `/api/games/g`, `/api/games/registry/*` | `404` — answered by the node's catch-all; Records is not routed |
@@ -95,15 +95,17 @@ below is further along the ladder than the table says.
 
 | Change | Documents | State now |
 |---|---|---|
-| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, `RECORDS-ROUTING-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — every field of its request is `NOT GIVEN` |
+| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, and the request in force **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`** — `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**, not an approvable request | **`PROPOSED — NOT APPROVED`** — every field of its request is `NOT GIVEN` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
 | **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY2-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `08:30:25Z` → `08:32:11Z` inside `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; `caps A` failed on body shape |
 | **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md`, `STEP4B-STAGE3-RETRY3-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY3-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `09:02:38Z` → `09:04:42Z` inside `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`; `A6` unprovable, the edge logs no chunked abort |
 | **G4** — Step 4B Stage 3 retry 4, the same Design A bytes, `caps A` with refusal, attribution and `Class U` | `STEP4B-STAGE3-RETRY4-PROPOSAL.md`, `STEP4B-STAGE3-RETRY4-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY4-EVIDENCE.md` | **`EXECUTED — PASS`** — ran `10:03:14Z` → `10:05:12Z` inside `[2026-12-04T10:00:00Z, 2026-12-04T10:30:00Z)`; `27/27`, `A6` `Class U` ×5, `A10` `NOT TESTED`; **live**, one reload of two |
 
 **R is untouched and remains `PROPOSED — NOT APPROVED`.** It needs its own reference, window, acceptance of exclusions and
-rollback pre-authorisation; its request is `RECORDS-ROUTING-APPROVAL-REQUEST.md`. **Records routing has not been run**, and
-the Games window is not its authorisation — nothing in this section and nothing in any Games approval grants it one.
+rollback pre-authorisation; its request is **`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md`**, and
+`RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft** that no field may be granted against. **Records routing
+has not been run**, and the Games window is not its authorisation — nothing in this section and nothing in any Games
+approval grants it one.
 
 **G has been spent, and it stays in the record.** Its approval was used inside its window on 2026-12-03 and the change is
 not live. `STEP4B-STAGE3-RETRY-EVIDENCE.md` is unchanged by G2: the failed retry is history, not a draft.
