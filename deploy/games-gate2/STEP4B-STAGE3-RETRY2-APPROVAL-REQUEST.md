@@ -1,10 +1,12 @@
 # Approval request — Step 4B Stage 3 retry 2 (`caps A` as a refusal)
 
-**`APPROVED — NOT RUN`.** Fields 1–10 of §8 are filled by the owner at **`2026-12-04T08:12:45Z`** — the time the confirmation
-was received, recorded as received and not reconstructed — for the window
-**`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`**, local **09:30–10:00 Europe/Belgrade (CET)**. **Nothing has run:** no host
-command was issued in preparing this, and the design, the bytes, the criterion and the matrix are exactly as published under
-`78cdf7e`. The approval authorises this scope in that window and nothing else. The technical source is
+**`EXECUTED — ROLLED BACK — NOT PASS`.** Fields 1–10 of §8 were filled by the owner at **`2026-12-04T08:12:45Z`** — the time
+the confirmation was received, recorded as received and not reconstructed — for the window
+**`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`**, local **09:30–10:00 Europe/Belgrade (CET)**, and they are preserved
+unchanged in §8. **The change ran once, inside that window:** the eleven preconditions passed at `08:30:25Z`, the reviewed
+bytes were applied and validated, one reload followed, and **`caps A` failed** on body shape; the file was restored to the
+baseline at `08:32:11Z`. The verdict is **`ROLLED BACK — NOT PASS`**, recorded in `STEP4B-STAGE3-RETRY2-EVIDENCE.md`.
+**This approval is spent** and is not transferable to any later attempt. The technical source is
 `STEP4B-STAGE3-RETRY2-PROPOSAL.md`; this request does not add to it, it asks for it.
 
 **What is being requested.** One window in which the reviewed Design A bytes —
@@ -162,18 +164,25 @@ under another name. Approving §2 alone would not have been enough, and the crit
 
 | Item | Value |
 |---|---|
-| State | **`APPROVED — NOT RUN`** |
+| State | **`EXECUTED — ROLLED BACK — NOT PASS`** |
 | Reference (field 1) | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY2-2026-12-04`** |
 | Approver (field 2) | **Vladan Jotov** — approving, field 5 `APPROVED` |
 | Operator (field 3) | **Vladan Jotov** |
 | Window (field 4) | **`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`** — 09:30–10:00 CET |
-| Rollback (field 8) | **`PRE-AUTHORISED`** inside the window, to `52111a8c…7578bf` |
+| Rollback (field 8) | **`PRE-AUTHORISED`** inside the window, to `52111a8c…7578bf` — and **exercised** at `08:32:11Z` |
 | Approved (field 10) | **`2026-12-04T08:12:45Z`** — as received, not reconstructed |
+| Executed | applied `2026-12-04T08:30:25Z`: `e36983eb…3fb937`, `163` lines, `+55/−0`, `@records=0`, `8096=0`, `validate rc=0`, one reload, `MainPID 117984` unchanged, in force `a6e96315…0541`; live for **1 min 46 s** |
+| Preconditions | **11 of 11 passed** at `08:30:25Z` |
+| Verification | **`caps A` FAILED** — `E1`, `E2` and `E4` returned `413` carrying the service's `payload_too_large` where the criterion required an empty body; `E3` and every `ASSERT` row passed. The other eleven checks were not measured in this run — it stopped at `caps A` |
+| Rollback executed | `2026-12-04T08:32:11Z`: `52111a8c…7578bf`, `root:root 644 3214`, `108` lines, `validate rc=0`, one reload, `MainPID` unchanged, `NRestarts 0`; **two** reloads in the window, neither a restart |
+| Final state | baseline `52111a8c…7578bf`; in force `86e0a26d…074d9`, `3 823` B; `/api/games/*` answers `404` from the node again |
+| Evidence | `STEP4B-STAGE3-RETRY2-EVIDENCE.md` |
 | The change | the reviewed `e36983eb…3fb937` bytes, `+55/−0`, one reload |
-| The criterion | refusal with a recorded representation — §3, unchanged by the approval |
-| Dependency | none; this retry goes first, Records waits on its `PASS` |
+| The criterion | refusal with a recorded representation — §3, as approved — **and it did not pass** |
+| Dependency | none; Records waited on a `PASS` that did not happen, and remains unrun |
 
-**Approved at `2026-12-04T08:12:45Z` for `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)` — and not run.** Filling these fields
-executes nothing: the state is `APPROVED — NOT RUN`, no verdict is written, and `/api/games/*` still answers `404` from the
-node. Execution is a separate step inside that window, and it is the run's own evidence — not this request — that records
-what happened.
+**Approved at `2026-12-04T08:12:45Z` for `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`, executed inside that window at
+`2026-12-04T08:30:25Z`, and rolled back at `2026-12-04T08:32:11Z` as `ROLLED BACK — NOT PASS`.** The approval covered this
+scope in that window and nothing else, and it is **now spent**: a later attempt needs a new reference, a new window, a new
+approval and — as `STEP4B-STAGE3-RETRY3-PROPOSAL.md` sets out — a criterion that distinguishes which layer refused. The
+fields and timestamps of §8 are untouched by the outcome; what ran, and what it measured, is in the evidence form.

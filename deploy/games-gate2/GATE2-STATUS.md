@@ -3,8 +3,8 @@
 **Gate 2 is not complete.** The service is installed, running and enabled, but the public Games route is **not live**: the
 edge answers `404` for `/api/games/*` because the Stage 3 configuration was rolled back, and its retry ran on 2026-12-03 and
 was rolled back as well — **`ROLLED BACK — NOT PASS`** (`STEP4B-STAGE3-RETRY-EVIDENCE.md`). Records is running and unrouted.
-Both are separate changes with their own approvals, and neither is authorised today. A second Games attempt, G2, is approved
-for a window on 2026-12-04 and has not run (§4) — an approval, not an execution.
+Both are separate changes with their own approvals, and neither is authorised today. A second Games attempt, G2, ran in its
+window on 2026-12-04 and was rolled back — **`ROLLED BACK — NOT PASS`** (§4); a third, G3, is proposed and unauthorised.
 
 ## 1. Step by step
 
@@ -96,7 +96,8 @@ below is further along the ladder than the table says.
 |---|---|---|
 | **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, `RECORDS-ROUTING-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — every field of its request is `NOT GIVEN` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
-| **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md` | **`APPROVED — NOT RUN`** — approved `2026-12-04T08:12:45Z` for `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; nothing has run |
+| **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY2-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `08:30:25Z` → `08:32:11Z` inside `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; `caps A` failed on body shape |
+| **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md` | **`PROPOSED — NOT APPROVED`** — no reference, no approved window, no approval request yet |
 
 **R is untouched and remains `PROPOSED — NOT APPROVED`.** It needs its own reference, window, acceptance of exclusions and
 rollback pre-authorisation; its request is `RECORDS-ROUTING-APPROVAL-REQUEST.md`. **Records routing has not been run**, and
@@ -105,24 +106,32 @@ the Games window is not its authorisation — nothing in this section and nothin
 **G has been spent, and it stays in the record.** Its approval was used inside its window on 2026-12-03 and the change is
 not live. `STEP4B-STAGE3-RETRY-EVIDENCE.md` is unchanged by G2: the failed retry is history, not a draft.
 
-**G2 is approved and has not run.** It carries the same `e36983eb…3fb937` bytes and the same matcher, caps and exclusions,
-because the analysis found no technical reason to change them — the edge caps are deliberately looser than every service
-limit (`49 152` B on `/api/games/events`, `2 162 688` B on the verifier route, `32 768` B elsewhere), so lowering them would
-replace the service's explanatory JSON `413` with an empty refusal. What G2 does change is the `caps A` criterion: from "a
-`413`" to "a refusal with a recorded representation", which admits `502` on stated conditions and is named as a changed
-criterion rather than a re-reading of the old one. It also withdraws the previous record's `journalctl` argument, because
-`src/games` installs no access log.
+**G2 is spent, and it stays in the record.** It carried the same `e36983eb…3fb937` bytes and the same matcher, caps and
+exclusions, because the analysis found no technical reason to change them — the edge caps are deliberately looser than every
+service limit (`49 152` B on `/api/games/events`, `2 162 688` B on the verifier route, `32 768` B elsewhere), so lowering
+them would replace the service's explanatory JSON `413` with an empty refusal. What G2 changed was the `caps A` criterion:
+from "a `413`" to "a refusal with a recorded representation". It also withdrew the previous record's `journalctl` argument,
+because `src/games` installs no access log.
 
-The approval is `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY2-2026-12-04`, given by **Vladan Jotov** — approver and operator — at
-**`2026-12-04T08:12:45Z`** for **`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`**, 09:30–10:00 CET; the rollback is
-pre-authorised to the canonical `52111a8c…7578bf` and the matrix is accepted with its `RECORD` rows outside the gate. Fields
-1–10 are recorded in `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md` §8 and agree with this row.
+The approval was `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY2-2026-12-04`, given by **Vladan Jotov** — approver and operator —
+at **`2026-12-04T08:12:45Z`** for **`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`**, 09:30–10:00 CET, with the rollback
+pre-authorised to the canonical `52111a8c…7578bf`. Fields 1–10 are recorded in `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md` §8
+and were used exactly once.
 
-**Approval is not execution.** No verdict exists for G2, no host command has been run for it, and `/api/games/*` still
-answers `404` from the node. The `[2026-12-04T09:15:00Z, 2026-12-04T09:45:00Z)` figure that once appeared as field 4's
-placeholder is **not** a window in force; the approved interval is the one named above, and an approval used after it closes
-is not covered by it.
+**It ran, and it failed on `caps A`.** Eleven of eleven preconditions passed at `08:30:25Z`; the bytes applied cleanly,
+`validate` returned `rc=0` and one reload followed, with `MainPID 117984` unchanged; the file was restored to the baseline at
+`08:32:11Z` with a second reload and no restart. The criterion required an empty body and no service-authored JSON on every
+over-cap request, and three of its four rows returned a `413` carrying the service's own `payload_too_large`. `E3` passed;
+`E1`, `E2` and `E4` did not. Verdict **`ROLLED BACK — NOT PASS`**; evidence `STEP4B-STAGE3-RETRY2-EVIDENCE.md` §5. **That
+approval is spent** and authorises nothing beyond its window.
 
-**Order, stated once: Games Retry 2 first; Records routing only after a recorded `PASS` for the Games retry.** Neither G nor
-G2 has recorded `PASS`, the live file is at the baseline, and the Records change may not be run against it — that would be a
-different change on a different file. No other ordering is authorised anywhere in this package.
+**G3 is proposed and unauthorised.** `STEP4B-STAGE3-RETRY3-PROPOSAL.md` keeps the same `e36983eb…3fb937` bytes and replaces
+the half of the criterion that failed: it distinguishes **which layer refused** — an edge rejection is `413` or `502` with an
+empty body and a matching Caddy log line; a service rejection is `413` carrying exactly `payload_too_large`; an
+`invalid_request` on an over-cap body is a FAIL because it proves the body was parsed. It also stops demanding an edge
+rejection on the verifier route, where the service limit is the lower one and the edge cap cannot be reached. It has no
+reference, no window, and no approval request.
+
+**Order, stated once: the Games retry first; Records routing only after a recorded `PASS` for the Games retry.** None of G,
+G2 or G3 has recorded `PASS`, the live file is at the baseline, and the Records change may not be run against it — that would
+be a different change on a different file. No other ordering is authorised anywhere in this package.
