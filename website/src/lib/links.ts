@@ -16,6 +16,16 @@ export const API_BASE_URL =
 export const GAMES_API_BASE_URL =
   process.env.NEXT_PUBLIC_GAMES_API_BASE_URL ?? API_BASE_URL;
 
+/**
+ * Where the AppChain overview is read from.
+ *
+ * The portal cannot choose a chain without it: the ledger's overview is what says which chains exist
+ * and who owns them. A deployment that proxies the call sets this to the empty string so the read
+ * stays same-origin, exactly like the games base above.
+ */
+export const APPCHAIN_API_BASE_URL =
+  process.env.NEXT_PUBLIC_APPCHAIN_API_BASE_URL ?? API_BASE_URL;
+
 export const SEND_ULTRA_PATH = "/send-ultra" as const;
 export const VALIDATOR_PROPOSAL_PATH = "/#swarm" as const;
 

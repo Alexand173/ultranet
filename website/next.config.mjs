@@ -15,6 +15,9 @@ const nextConfig = {
       // The game routes the portal reads and writes. Same origin for the browser;
       // proxied to the API origin for the service.
       { source: "/api/games/:path*", destination: `${GAMES_API_ORIGIN}/api/games/:path*` },
+      // The one AppChain read the portal depends on: which chains exist and who owns them.
+      // Deliberately this exact path and no other AppChain route.
+      { source: "/api/appchain/overview", destination: `${GAMES_API_ORIGIN}/api/appchain/overview` },
     ];
   },
   images: {
