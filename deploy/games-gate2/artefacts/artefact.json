@@ -1,0 +1,38 @@
+{
+  "pre_image": {
+    "file": "Caddyfile.e36983eb",
+    "sha256": "e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937",
+    "lines": 163,
+    "bytes": 4888
+  },
+  "block": {
+    "file": "records-block.caddyfile",
+    "sha256": "96f4eb312a0c01027f723a36089ebf3d826861620bb75b3702f2b8b36d2c1b53",
+    "lines": 22,
+    "bytes": 657
+  },
+  "post_image": {
+    "file": "Caddyfile.records.eb4f4448",
+    "sha256": "eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6",
+    "lines": 185,
+    "bytes": 5698
+  },
+  "diff": {
+    "added": 22,
+    "removed": 0,
+    "hunks": 1
+  },
+  "tokens": {
+    "@records": 2,
+    "8096": 1
+  },
+  "anchor": {
+    "line": 9,
+    "text": "api.ultranetwork.cc {"
+  },
+  "indentation": {
+    "block_source": "tabs (V2 \u00a72.1)",
+    "expanded_to": "4 spaces",
+    "file_style": "4/8/12/16 spaces, no tabs"
+  }
+}

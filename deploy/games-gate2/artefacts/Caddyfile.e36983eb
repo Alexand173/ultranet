@@ -1,0 +1,163 @@
+# UltraNet reverse-proxy configuration.
+# Cloudflare must proxy api.ultranetwork.cc and faucet.ultranetwork.cc before
+# broad origin web rules are removed from UFW.
+
+(cloudflare-trusted-proxy) {
+    trusted_proxies 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+}
+
+api.ultranetwork.cc {
+    @games_verifier_submit {
+        method POST
+        path /api/games/verifiers
+    }
+    handle @games_verifier_submit {
+        request_body {
+            max_size 3145728
+        }
+        reverse_proxy 127.0.0.1:8095 {
+            import cloudflare-trusted-proxy
+            header_up -Authorization
+            header_up -Cookie
+            header_up -CF-Connecting-IP
+            header_up -Forwarded
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 20s
+            }
+        }
+    }
+
+    # The Games route does not own the records paths. Excluded by their exact three patterns, as the
+    # records handler in api.ultranetwork.cc.games.example defines them: without this, /api/games/*
+    # would take /api/games/g* and /api/games/registry/* away from the catch-all.
+    @games_routes {
+        path /api/games/*
+        not path /api/games/g /api/games/g/* /api/games/registry/*
+    }
+    handle @games_routes {
+        request_body {
+            max_size 65536
+        }
+        reverse_proxy 127.0.0.1:8095 {
+            import cloudflare-trusted-proxy
+            header_up -Authorization
+            header_up -Cookie
+            header_up -CF-Connecting-IP
+            header_up -Forwarded
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 20s
+            }
+        }
+    }
+
+    handle /internal/* {
+        respond 404
+    }
+
+    reverse_proxy 127.0.0.1:8081 {
+        import cloudflare-trusted-proxy
+        # Caddy rebuilds X-Forwarded-For from trusted proxy metadata.
+        # Direct-origin requests cannot choose the client identity.
+        header_up -CF-Connecting-IP
+        header_up -Forwarded
+        header_up -X-Forwarded-For
+        header_up -X-Forwarded-Host
+        header_up -X-Forwarded-Proto
+        header_up -X-Real-IP
+    }
+}
+
+www.ultranetwork.cc, ultranetwork.cc {
+    reverse_proxy 127.0.0.1:3000
+}
+
+dashboard.ultranetwork.cc {
+    reverse_proxy 127.0.0.1:3000
+}
+
+faucet.ultranetwork.cc {
+    request_body {
+        max_size 16KB
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        Cross-Origin-Resource-Policy "same-origin"
+        Cache-Control "no-store"
+        -Server
+    }
+
+    @faucet_create {
+        method POST
+        path /api/faucet/claims
+    }
+
+    @faucet_read {
+        method GET
+        path /api/faucet/status /api/faucet/claims/*
+    }
+
+    handle @faucet_create {
+        reverse_proxy 127.0.0.1:8090 {
+            import cloudflare-trusted-proxy
+            header_up -Authorization
+            header_up -Cookie
+            header_up -X-UltraNet-CSRF
+            header_up -CF-Connecting-IP
+            header_up -Forwarded
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 20s
+            }
+        }
+    }
+
+    handle @faucet_read {
+        reverse_proxy 127.0.0.1:8090 {
+            import cloudflare-trusted-proxy
+            header_up -Authorization
+            header_up -Cookie
+            header_up -X-UltraNet-CSRF
+            header_up -CF-Connecting-IP
+            header_up -Forwarded
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 20s
+            }
+        }
+    }
+
+    # The claim page: the form, its stylesheet and its script. Nothing else is served from disk,
+    # and /internal/* stays unreachable because it matches none of these paths.
+    @faucet_page {
+        method GET HEAD
+        path / /styles.css /app.js
+    }
+
+    handle @faucet_page {
+        root * /var/www/faucet
+        file_server
+    }
+
+    handle {
+        respond "Not found" 404
+    }
+}
