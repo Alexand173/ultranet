@@ -1,12 +1,13 @@
 # Gate 2 — status as at 2026-12-04
 
-**Gate 2 is not complete, but the Games route is live.** The Stage 3 configuration went live under **Retry 4** and **passed** —
-**`EXECUTED — PASS`**, `27/27` matrix rows (`STEP4B-STAGE3-RETRY4-EVIDENCE.md`) — so `/api/games/*` is answered by the Games
-service instead of the node's catch-all. **Records is still running and unrouted.** It remains a separate change with its own
-approval: the ordering rule that held it behind a Games `PASS` is satisfied, the request in force is
-**`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`**, which supersedes V2, and **fields 4–10 of it are granted for
-`[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` — not yet run**. The three earlier Games attempts (G, G2, G3) ran and were
-rolled back; their records are unchanged.
+**Gate 2 is not complete, but both of its routes are live.** The Stage 3 configuration went live under **Retry 4** and
+**passed** — **`EXECUTED — PASS`**, `27/27` matrix rows (`STEP4B-STAGE3-RETRY4-EVIDENCE.md`) — so `/api/games/*` is answered by
+the Games service instead of the node's catch-all. **Records routing ran the same day and passed as well: `EXECUTED — PASS`**,
+`14/14` matrix rows (`RECORDS-ROUTING-EVIDENCE-V3.md`), **one** run inside `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` under
+**`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`**, which supersedes V2 — so `/api/records`, `/api/records/v1/*`, `/api/apps`,
+`/api/games/g` and `/api/games/registry/*` are answered by the Records service at `127.0.0.1:8096`. The three earlier Games
+attempts (G, G2, G3) ran and were rolled back; their records are unchanged. **Gate 2 is still not complete** — routing is not an
+audit of what either service returns.
 
 ## 1. Step by step
 
@@ -29,6 +30,10 @@ rolled back; their records are unchanged.
 | Step 4B Stage 3 **retry** — twelve checks | **11 pass**, **`caps A` failed** — `413` or `502` run to run on the `65 536`-cap route | `STEP4B-STAGE3-RETRY-EVIDENCE.md` §4, §5 |
 | Step 4B Stage 3 **retry** — rollback | **`PASS`** 15:20:26Z — §5 exactly, one reload, baseline restored, `NRestarts 0` | `STEP4B-STAGE3-RETRY-EVIDENCE.md` §6 |
 | Step 4B Stage 3 **retry** — verdict | **`ROLLED BACK — NOT PASS`** | `STEP4B-STAGE3-RETRY-EVIDENCE.md` §10 |
+| **Records routing** — gates `P0`–`P11` | **`PASS`** `13:30:46Z` — all eleven, `1 753` s left in the window | `RECORDS-ROUTING-EVIDENCE-V3.md` §3 |
+| **Records routing** — write and reload | **`EXECUTED`** `13:32:34Z` — `eb4f4448…c725b6`, `5 698` B, `185` lines, `+22/−0`, `validate rc=0`, one reload, `MainPID` unchanged | `RECORDS-ROUTING-EVIDENCE-V3.md` §4 |
+| **Records routing** — matrix `R1`–`R14` | **`14/14` passed**; `R12` `PASS`, no `UNAVAILABLE`, no `Class U` | `RECORDS-ROUTING-EVIDENCE-V3.md` §5 |
+| **Records routing** — verdict | **`EXECUTED — PASS`**, live | `RECORDS-ROUTING-EVIDENCE-V3.md` §6, §7; commit `6ac0754` |
 
 **Enable, in one line each, because it is the step that just changed state:** approved under
 `ULTRANET-GAMES-GATE2-ENABLE-2026-12-03` (approval commit `4f41676`, execution commit `dc4570d`), window
@@ -53,8 +58,10 @@ attempted, and the retry was live for 4 min 44 s.
 
 ## 2. The host, as this document is written
 
-These are the last measured values, not live readings. The Caddy rows, the live file, the in-force configuration and the public
-paths were measured during Retry 4, between `10:03:14Z` and `10:05:12Z` on 2026-12-04; those readings agree with the values below.
+These are the last measured values, not live readings. The Games rows and the `MainPID`/`NRestarts` readings were measured during
+Retry 4, between `10:03:14Z` and `10:05:12Z` on 2026-12-04. **The Caddy rows, the live file, the in-force configuration and the
+public paths were re-measured during the Records-routing run, between `13:30:46Z` and `13:34:45Z` on 2026-12-04**, which is the
+later reading and supersedes Retry 4's for those rows.
 
 | Fact | Value |
 |---|---|
@@ -62,10 +69,11 @@ paths were measured during Retry 4, between `10:03:14Z` and `10:05:12Z` on 2026-
 | `ultranet-records` | `active`; `MainPID 641137` was observed on 2026-12-03 (historical, not current); listening on `127.0.0.1:8096` |
 | `ultranet-faucet` / node | `active`, `127.0.0.1:8090` / `127.0.0.1:8081` |
 | Caddy | `active`, `MainPID 117984`, started 2026-11-15T06:49:01Z, `NRestarts 0` |
-| `/etc/caddy/Caddyfile` | **`e36983eb…3fb937`**, `4 888` B, `163` lines, `root:root 644` — Design A, **live** since 2026-12-04T10:03:14Z. The baseline `52111a8c…7578bf` remains the canonical rollback source **for Step 4B**. For a Records-routing change, the rollback target is `e36983eb…3fb937`, preserving the live Games routing |
-| Configuration in force | **`a6e96315…0541`**, `5 815` B normalised |
-| Public `/api/games/*` | **served by the Games service** — `status` `200`, `explore` `200` with `success:true`, `games:[]`, `economics`; an unknown id `404` |
-| Public `/api/records`, `/api/apps`, `/api/games/g`, `/api/games/registry/*` | `404` — answered by the node's catch-all; Records is not routed |
+| `/etc/caddy/Caddyfile` | **`eb4f4448…c725b6`**, `5 698` B, `185` lines, `root:root 644` — Design A **plus** the `@records` handler, **live** since 2026-12-04T13:32:34Z. Its pre-image `e36983eb…3fb937` is preserved as `/root/gate2-backup/Caddyfile.pre-records.20261204T133300Z` and is **this** change's rollback source. The baseline `52111a8c…7578bf` remains the canonical rollback source **for Step 4B** only — restoring it would revert both routes |
+| Configuration in force | **`ec18a1e3…f07b3`**, `6 762` B normalised — was `a6e96315…0541`, `5 815` B before the Records change |
+| Public `/api/games/*` | **served by the Games service** — `status` `200`, `explore` `200`; `grid/day` `400`, its own refusal; `/api/games/g` `200` from **Records**; an unknown id `404` |
+| Public `/api/records`, `/api/records/v1/*`, `/api/apps`, `/api/games/registry/*` | **served by the Records service** — `status` `200`, `v1/status` `200`; a `GET` on the `POST`-only routes `404` **without** the node's header; `recordsXYZ` and `appsXYZ` still the node |
+| `/internal/v1/anchor` | `404` at the edge — Design A's handler, untouched |
 
 ## 3. Why Gate 2 is not complete
 
@@ -74,12 +82,12 @@ paths were measured during Retry 4, between `10:03:14Z` and `10:05:12Z` on 2026-
    `MainPID 117984` unchanged. Every `caps A` row passed — `27/27` — including `A6`, which is recorded as `Class U`
    (`refused; layer not identified`) rather than being failed for a log line that does not exist. `A10` remains `NOT TESTED`,
    which is a documented limitation, not a pass.
-2. **Records is unrouted.** The service answers on `127.0.0.1:8096`, but the live `api.ultranetwork.cc` block has no
-   `@records` handler and no `8096` upstream, so every Records path is answered by the node and returns `404`.
-3. **Records has its grants and has not run.** The ordering rule — Games first, Records only after a recorded `PASS` — is
-   satisfied, and the request in force, `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`, carries fields 4–10 granted `2026-12-04` for
-   `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`. **Nothing has run:** the window has not been opened, and the live file still
-   has no `@records` handler and no `8096` upstream.
+2. **Records is routed.** The `@records` handler and its `8096` upstream have been in the live `api.ultranetwork.cc` block since
+   `2026-12-04T13:32:34Z`, applied under V3 inside its window, validated `rc=0`, with one reload and `MainPID 117984` unchanged.
+   Every row passed — `14/14`, including `R9`'s two near misses, `R10`'s four must-not-move paths and `R12`'s two body sizes.
+3. **Routing is not an audit of what the services return.** Nothing here establishes that Records' own limits, keys, registry
+   ladder or anchoring behave correctly, or that a day's root was anchored; those are the services', unchanged by routing. And
+   because no CORS header is added at the edge, a browser client still depends on what Records emits itself.
 
 ## 4. What comes next
 
@@ -99,7 +107,7 @@ below is further along the ladder than the table says.
 
 | Change | Documents | State now |
 |---|---|---|
-| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, and the request in force **`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`** — V2 is **superseded** (its grants expired unused), and `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**; neither may be granted against | **`GRANTS 4–10 GIVEN — NOT RUN`** — V3 carries the corrected `R9`/`R10`; fields 4–10 granted `2026-12-04` for `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`; **fields 1–3 not named**, so `APPROVED — NOT RUN` is not claimed; **nothing inherited**; the live Caddyfile is unchanged at `e36983eb…3fb937` |
+| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, the executed request **`RECORDS-ROUTING-APPROVAL-REQUEST-V3.md`** — V2 is **superseded** (its grants expired unused), and `RECORDS-ROUTING-APPROVAL-REQUEST.md` is the **superseded draft**; neither may be granted against — and its evidence, **`RECORDS-ROUTING-EVIDENCE-V3.md`** | **`EXECUTED — PASS`** — one run inside `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`, applied `13:32:34Z`; `14/14` rows, `R12` `PASS`, no `UNAVAILABLE`; **one** of the two authorised reloads used, **no rollback**, **no second run**; the live Caddyfile is `eb4f4448…c725b6`; evidence `RECORDS-ROUTING-EVIDENCE-V3.md`, commit `6ac0754` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
 | **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY2-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `08:30:25Z` → `08:32:11Z` inside `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`; `caps A` failed on body shape |
 | **G3** — Step 4B Stage 3 retry 3, the same Design A bytes, `caps A` distinguished by the layer that refused | `STEP4B-STAGE3-RETRY3-PROPOSAL.md`, `STEP4B-STAGE3-RETRY3-APPROVAL-REQUEST.md`, `STEP4B-STAGE3-RETRY3-EVIDENCE.md` | **`EXECUTED — ROLLED BACK — NOT PASS`** — ran `09:02:38Z` → `09:04:42Z` inside `[2026-12-04T09:00:00Z, 2026-12-04T09:30:00Z)`; `A6` unprovable, the edge logs no chunked abort |
@@ -185,8 +193,23 @@ the approved origin. **The change is live**, one of the two authorised reloads w
 evidence `STEP4B-STAGE3-RETRY4-EVIDENCE.md`. **That approval is spent.**
 
 **Order, stated once: the Games retry first; Records routing only after a recorded `PASS` for the Games retry.** That condition
-is now **met** — G4 records `PASS` — so Records routing is no longer held behind it. It is still **not run**, and **the
-authorisation remains unused**: the grants were given for `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` and **`NOT
-EXECUTED — STOP`** is the outcome recorded against them. The live file now carries Design A, so a Records change would be a
-change on **this** file. **Both now exist:** V3 names the window `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` and holds the
-grants for it — and **nothing has run**, so what this document records is `GRANTS 4–10 GIVEN — NOT RUN`, not a result.
+was **met** by G4, and Records then ran as its own change under its own approval — nothing was inherited, and no byte, field or
+interval of any Games approval applies to it. The earlier Records window, `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`, expired
+unused with **`NOT EXECUTED — STOP`** recorded against it; that is unchanged, and those grants lapsed with the interval.
+
+**Records routing ran, and it passed. One run, one reload, no rollback.** The authorisation was
+`ULTRANET-RECORDS-GATE2-ROUTING-V3-2026-12-04`, V3's fields 4–10 granted for
+`[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)`, with fields 2–3 un-named as V3 records them. All eleven gates `P0`–`P11` passed at
+`13:30:46Z` with `1 753` s left; the pre-write copy `Caddyfile.pre-records.20261204T133300Z` was taken and `cmp`-verified at
+`e36983eb…3fb937`; the artefact `eb4f4448…c725b6` — `5 698` B, `185` lines, `+22/−0` in one hunk — was staged, validated `rc=0`
+from disk, and renamed into place at `13:32:34Z`, with the post-rename hash asserted **before** any reload. **One** reload
+followed, `rc=0`, with `MainPID 117984` unchanged and `NRestarts 0`; the second authorised reload is **unspent**. The matrix ran
+serially with a fresh `?probe=<16 hex>` per request: **`14/14` rows passed** — `R9`'s two near misses still the node with its
+header, `R10`'s four paths `UNCHANGED`, `/internal/v1/anchor` still `404`, and `R12` `PASS` with a service-authored answer at the
+cap, a refusal one byte over, and no over-cap body in the service journal — no row `UNAVAILABLE`, none `Class U`. Verdict
+**`EXECUTED — PASS`**; evidence `RECORDS-ROUTING-EVIDENCE-V3.md`, commit `6ac0754`. **The change is live**, the rollback did not
+run, and **a second run or a rerun after a rollback is not authorised**.
+
+**The live file carries both routes, so either of them can be undone by using the wrong rollback source.** A change to Games
+would roll back to `eb4f4448…c725b6`; a change to Records would roll back to the same file; only a Step 4B rollback returns to
+`52111a8c…7578bf`, and doing that today would take **both** routes down at once.
