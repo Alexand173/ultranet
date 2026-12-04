@@ -20,7 +20,7 @@ this change, whatever it is filled with.
 | Item | Value |
 |---|---|
 | Change reference | `ULTRANET-RECORDS-GATE2-ROUTING-V3-2026-12-04` — V3 field 1 |
-| Approval request | `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md` — blob `2685d1820e81a404fa9eb31441b11a37e2388cbe`, sha256 `e9fbdd1b4a0aea13d15139fb13096d166b2168a652f27b9008bd76072bf213ab`, `197` lines |
+| Approval request | `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md` — blob `167ca3a59c9e5bd0dfee7c1babd77a481339d43b`, sha256 `fd236a6e1b5f2ed80a8effefdc708d5cda9e095512af7c163f90a12b1aee4dad`, `198` lines |
 | Proposal bound to the request | none — V3 carries no proposal anchor |
 | Windows granted | fields 4–10, for `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` |
 | Post-image artefact applied | `artefacts/Caddyfile.records.eb4f4448` — sha256 `eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6`, `5 698` B, `185` lines |
