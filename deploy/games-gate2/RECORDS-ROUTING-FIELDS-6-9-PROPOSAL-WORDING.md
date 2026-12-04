@@ -1,17 +1,18 @@
 # Records routing — proposed wording for fields 6–9
 
-**`PROPOSED — NOT APPROVED`.** This is proposed wording, not an approval. Fields 6, 7, 8 and 9 of
-`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md` are **`NOT GIVEN`**, field 10 is **`NOT GIVEN`**, and every value below is text that
-*would* be entered if the owner granted that field. Nothing here authorises a host command, a window, a write, a reload or a
-rollback, and **V2 is not edited by this document**.
+**`GRANTED` `2026-12-04` — the drafting record of grants that were given and not used.** Fields 6–9 and field 10 of
+`RECORDS-ROUTING-APPROVAL-REQUEST-V2.md` were granted by the owner on 2026-12-04, bound to
+`[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; field 10 is **`UNUSED — NOT EXECUTED`**, because the run stopped at the gates.
+This document stays the record of what each grant means and authorises nothing by itself: no host command was run, and none
+may be.
 
-| # | Field | In force today | Wording below is |
+| # | Field | In force in V2 | In this document |
 |---|---|---|---|
-| 6 | Approval of the exact scope of §2, including the artefact of §2.1 | **`NOT GIVEN`** | proposed text only |
-| 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`NOT GIVEN`** | proposed text only |
-| 8 | Pre-write copy of §6 | **`NOT GIVEN`** | proposed text only |
-| 9 | Rollback pre-authorisation | **`NOT GIVEN`** | proposed text only |
-| 10 | Final acceptance and execution authorisation | **`NOT GIVEN`** | the last gate; a grant of 6–9 does not imply it |
+| 6 | Approval of the exact scope of §2, including the artefact of §2.1 | **`GRANTED` `2026-12-04`** | the granted text, §3 |
+| 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`GRANTED` `2026-12-04`** | the granted text, §4 |
+| 8 | Pre-write copy of §6 | **`GRANTED` `2026-12-04`** | the granted text, §5 |
+| 9 | Rollback pre-authorisation | **`GRANTED` `2026-12-04`** | the granted text, §6 |
+| 10 | Final acceptance and execution authorisation | **`GRANTED` `2026-12-04` — `UNUSED`** | not drafted here; §7 |
 
 ## 1. What this document is, and is not
 
@@ -24,9 +25,9 @@ It is **not** an approval, not an amendment to V2, and not a change to the propo
 | | |
 |---|---|
 | File | `deploy/games-gate2/RECORDS-ROUTING-APPROVAL-REQUEST-V2.md` |
-| Commit | `70ad820` — the last commit; the transposition of these four texts into V2 §9.1 is an **uncommitted** working-tree change on top of it |
-| SHA-256 | `5d5b688756d015f250f42aa43b5f8fbffa81292b9e3b9496a8b80d45fbbdf6ac` at that commit; `01028def4445547c5a17aa3acdd4715d9277bf2800dee0deba6c86a9c7200c53` in the working tree |
-| Lines | `335` at that commit; `402` in the working tree |
+| Commit | `8e4754a` — §9.1 entered in `08a3bba`; the expiry rule added in `8e4754a` |
+| SHA-256 | `b0255471400a7666fe193396b5be33c9ca4ca0c952f38cf6940ae43ebd9071ef` |
+| Lines | `413` |
 | Fields 1–5 | **named** — `ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`, Vladan Jotov ×2, one administrative interval |
 | Fields 6–10 | **`NOT GIVEN`** |
 
@@ -55,6 +56,13 @@ a date.
 **Every `<DATE OF GRANT>` is a real date.** It is the day the owner actually gives that grant — never the window's date, never a
 planned or hypothetical date, and never filled in on the owner's behalf. It must fall **before** the interval of fields 4–5
 opens: a grant dated after the start of the window would authorise a period that had already begun.
+
+**The third rule: expiry ends the authorisations.** Expiry of the interval ends, automatically, every authorisation bound to
+it — the grants of fields 6–9 and the single-run authorisation of field 10 alike. **Expiry is treated exactly as a change to
+fields 4–5:** a new interval requires a new date and **explicit reconfirmation of any grant given earlier**. Nothing carries
+over — there is no retroactive effect, and no authorisation transfers to a later interval. **While no grant has been given
+there is nothing to reconfirm**, and a new interval may be recorded on its own. These are the same three rules as V2 §9.1,
+word for word, so the drafting record and the request cannot drift apart.
 
 ## 3. Field 6 — approval of the exact scope
 
@@ -155,9 +163,10 @@ failure: it removes the Records handler *and* the Games route.
 
 ## 7. Field 10 — not drafted here
 
-Field 10 — **final acceptance and execution authorisation** — has no proposed wording in this document, on purpose. It is the
-owner's own act at the time of execution, after fields 6–9 are in place, and **a grant of 6–9 does not imply it**. Until field
-10 is given, nothing may be run in the interval named by fields 4–5.
+Field 10 — **final acceptance and execution authorisation** — has no proposed wording in this document, on purpose: it is the
+owner's own act, and **a grant of 6–9 did not imply it**. It was granted separately on 2026-12-04 and left **`UNUSED`** — the
+run stopped before it began, because `P9` had no staged, validated artefact and `P7` had no frozen pre-window readings.
+**Nothing was run**, no host write was made and no reload was issued.
 
 ## 8. Consistency review — V2 and the five untracked analyses
 
@@ -204,9 +213,11 @@ and the experiment agree. A reader who assumes `413` would wrongly fail the row.
 
 | Item | Value |
 |---|---|
-| Fields 6–9 | **`NOT GIVEN`** — the wording above is a proposal, not a value |
-| Field 10 | **`NOT GIVEN`** |
-| Change to V2 by this document | **none** — the four texts are now carried in **V2 §9.1** (uncommitted), which is the operative copy; this document stays the drafting record and the description of what each grant would mean |
+| Fields 6–9 | **`GRANTED`** `2026-12-04`, bound to `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` |
+| Field 10 | **`GRANTED`** `2026-12-04` — **`UNUSED`** |
+| Execution | **`NOT EXECUTED — STOP`** — `P7` and `P9` could not pass; no host write, no reload |
+| On expiry of the interval | all five grants lapse; a new interval needs a new date and reconfirmation |
+| Change to V2 by this document | **none** — the four texts are carried in **V2 §9.1** (`08a3bba`), which is the operative copy; V2 carries the same three rules (`8e4754a`), and this document mirrors them so the two cannot describe different rules. This document stays the drafting record and the description of what each grant would mean |
 | Precondition before 6–9 | **met** — fields 4–5 name `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; any grant must still precede that opening (§2) |
 | Host commands in preparing this | **none** |
 | Inherited from any Games grant | **nothing** |

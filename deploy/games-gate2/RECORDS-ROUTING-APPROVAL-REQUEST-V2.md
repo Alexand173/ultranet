@@ -1,9 +1,10 @@
 # Approval request — public routing for the Records Service (`@records` → `127.0.0.1:8096`)
 
-**`PROPOSED — NOT APPROVED`.** Fields 1–5 of §9 are **named** — a reference, two roles and one administrative interval —
-and **grant nothing**; fields 6–10 are `NOT GIVEN`. No pre-write authorisation and no execution authorisation exists, and
-**no host command may be run under this document**. The technical source is `RECORDS-ROUTING-PROPOSAL.md`; this request
-does not extend it, it asks for it.
+**`APPROVED — NOT RUN`.** All ten fields of §9 were given by the owner on **2026-12-04**, bound to the interval recorded in
+fields 4–5: 6–9 as grants, 10 as the separate, single-use execution authorisation. **The run did not happen — `NOT EXECUTED —
+STOP`**: `P9` had no staged, validated artefact and `P7` had no frozen pre-window readings, so the gates of §5.2 could not pass
+and no host write was made. Field 10 is therefore **`GRANTED — UNUSED`**. Every authorisation here **lapses when the interval
+expires**. The technical source is `RECORDS-ROUTING-PROPOSAL.md`; this request does not extend it, it asks for it.
 
 **This file is the effective request.** `RECORDS-ROUTING-APPROVAL-REQUEST.md` — blob
 `3d0b9a6b50321ffa0a365b543cf5b7c71eec057d`, sha256 `303132b4f2128283e633ce5b1468a9d31f56e62470f1316f173f9c7c133c6005`,
@@ -44,7 +45,7 @@ Measured state, as at the close of Retry 4 on **2026-12-04T10:05:12Z** — the l
 | Caddy | `active`, `MainPID 117984`, `NRestarts 0`, one reload in Retry 4's window |
 | `ultranet-records` | `active`, `127.0.0.1:8096`, binary version **`3.0.0`**. `MainPID` is **recorded in the window, never asserted**: `641137` in `GATE2-STATUS.md` §2 is a 2026-12-03 reading, and at `10:21:14Z` the unit was `1107576` with `NRestarts 0` |
 | Public Records paths today | **`404` from the node's catch-all**; re-measured unchanged in Retry 4's retained checks, and the node's own `access-control-allow-credentials` header recorded on 2026-12-03 |
-| Records documents | **this request** — `PROPOSED — NOT APPROVED`; the proposal anchored above |
+| Records documents | **this request** — **`APPROVED — NOT RUN`**; the proposal anchored above |
 | Inherited from any Games approval | **nothing** — no reference, no window, no grant, no pre-authorisation |
 
 **The ordering rule is satisfied, and that is all it does.** Records routing was held behind a recorded Games `PASS`;
@@ -297,11 +298,10 @@ unable to use these routes, and that is the service's decision, not this change'
 
 ## 9. Approval fields — 1–5 named, 6–10 outstanding
 
-**Fields 1–5 are named administrative data and a proposed interval; fields 6–10 are grants and are `NOT GIVEN`.** The
-**wording** of fields 6–9 was accepted by the owner on 2026-12-04 and is recorded verbatim in §9.1 — **that acceptance is not a
-grant**, and each of those four cells still reads `NOT GIVEN`. Naming a reference, two people and a time authorises nothing:
-the rows that could authorise anything are 6–10, and none is filled. The interval of fields 4–5 **schedules nothing** — no run
-may occur in it while field 10 is unfilled.
+**All ten fields are filled as of `2026-12-04`:** 1–5 named, 6–9 granted, and 10 granted as the separate, single-use
+authorisation for one run. Every grant binds to the interval recorded in fields 4–5, **expires with it**, and does not travel to
+a new one (§9.1, third rule). **Field 10 was given and not used:** the run stopped at the gates, so the authorisation is
+`GRANTED — UNUSED` rather than spent.
 
 | # | Field | State |
 |---|---|---|
@@ -310,23 +310,23 @@ may occur in it while field 10 is unfilled.
 | 3 | Production operator | **Vladan Jotov** — named; the same person as field 2, recorded rather than assumed |
 | 4 | Date, and execution window `[UTC start, UTC end)` | **`2026-12-04 11:15–11:45 UTC`** — `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`, **30 minutes**, opened and closed by the **host's** clock; **administrative only** — nothing may run in it while fields 6–10 are `NOT GIVEN`; not derived from any Games window |
 | 5 | The same window in Europe/Belgrade | **`2026-12-04 12:15–12:45 CET`** — the same interval, Europe/Belgrade (UTC+1), not a second interval |
-| 6 | Approval of the exact scope of §2, including the artefact of §2.1 | **`NOT GIVEN`** — must name the `+22/−0` block, the insertion point, the cap, `Authorization` preservation and the single reload. **Wording accepted 2026-12-04, §9.1; not granted** |
-| 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`NOT GIVEN`** — including that `R12` accepts a refusal rather than a status, that `R9`'s near misses must stay on the node, that `R8` may be `NOT TESTED` on probe evidence, and that **no result is re-judged after the run**. **Wording accepted 2026-12-04, §9.1; not granted** |
-| 8 | Pre-write copy of §6 | **`NOT GIVEN`** — `Caddyfile.pre-records.<STAMP>`, inside the window, `cmp`-verified, hashing `e36983eb…3fb937`, preserved after the run, never promoted to canon. **Wording accepted 2026-12-04, §9.1; not granted** |
-| 9 | Rollback pre-authorisation | **`NOT GIVEN`** — restoring `e36983eb…3fb937` **from the in-window copy**, never `52111a8c…7578bf`; triggered by validate `rc=0` failing, the hash assertion failing, `MainPID` changing, `NRestarts` rising, any `R` row failing, the window expiring, or an out-of-scope command becoming necessary. **Wording accepted 2026-12-04, §9.1; not granted** |
-| 10 | Final acceptance and execution authorisation | **`NOT GIVEN`** — one run, inside the granted interval only; no Games change and no other production change |
+| 6 | Approval of the exact scope of §2, including the artefact of §2.1 | **`GRANTED`** **2026-12-04** — exactly the text of §9.1 (field 6), bound to `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`; expires with that interval |
+| 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`GRANTED`** **2026-12-04** — exactly the text of §9.1 (field 7), including the gates `P0`–`P11` of §5.2 as mandatory preconditions; bound to the same interval |
+| 8 | Pre-write copy of §6 | **`GRANTED`** **2026-12-04** — exactly the text of §9.1 (field 8), `Caddyfile.pre-records.<STAMP>`, required to hash `e36983eb…3fb937`; bound to the same interval |
+| 9 | Rollback pre-authorisation | **`GRANTED`** **2026-12-04** — exactly the text of §9.1 (field 9), restoring `e36983eb…3fb937` **from the in-window copy**, never `52111a8c…7578bf`; bound to the same interval, one reload of a budget of two |
+| 10 | Final acceptance and execution authorisation | **`GRANTED`** **2026-12-04** — one run, inside `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` only; no Games change and no other production change. **`UNUSED — NOT EXECUTED`**; lapses with the interval |
 
-### 9.1 Wording accepted by the owner — **not a grant**
+### 9.1 The granted text of fields 6–9
 
-The four texts below were accepted **as wording** on 2026-12-04, so that a grant is a decision about known words. **None of
-them is in force.** Each field's cell in §9 still reads `NOT GIVEN`; the word `GRANTED` / `ACCEPTED` / `PRE-AUTHORISED`
-appears here only as the token the field carries **at the moment of grant**, and **`<DATE OF GRANT>` stays empty until the
-grant is actually given** — never filled in advance, never filled on the owner's behalf, and always a date **before** the
-interval of fields 4–5 opens.
+The four texts below were **granted by the owner on 2026-12-04** — the real date of the grant, given **before** the interval of
+fields 4–5 opened — and they are the operative content of §9 rows 6–9. **They are not an execution authorisation:** field 10 is
+the separate grant, was given on the same date, and was **not used** (§10). They bind to
+`[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` and **lapse when that interval expires**, or if fields 4–5 change (third rule
+below), at which point reconfirmation is required.
 
-**Field 6 — on grant, the cell reads:**
+**Field 6 — granted `2026-12-04`:**
 
-> **`GRANTED`** `<DATE OF GRANT>` — the exact scope of §2: one `@records` matcher and one `handle @records` block of **`22`
+> **`GRANTED`** `2026-12-04` — the exact scope of §2: one `@records` matcher and one `handle @records` block of **`22`
 > lines exactly as §2.1**, inserted immediately after the `api.ultranetwork.cc {` opening brace, routing `/api/games/g`,
 > `/api/games/g/*`, `/api/games/registry/*`, `/api/records`, `/api/records/*`, `/api/apps` and `/api/apps/*` to
 > `127.0.0.1:8096`, with `request_body { max_size 32768 }`, `Authorization` **preserved**, the six listed suppressions, and
@@ -336,9 +336,9 @@ interval of fields 4–5 opens.
 > **No post-change hash is approved** — none exists until the file is generated — and the artefact's SHA-256 is recorded in the
 > evidence form. Nothing outside §2 is included.
 
-**Field 7 — on grant, the cell reads:**
+**Field 7 — granted `2026-12-04`:**
 
-> **`ACCEPTED`** `<DATE OF GRANT>` — the matrix `R1`–`R14` of §4 exactly as written; the attribution rules of §3, including
+> **`ACCEPTED`** `2026-12-04` — the matrix `R1`–`R14` of §4 exactly as written; the attribution rules of §3, including
 > that **a `404` alone proves nothing**, that the node's `access-control-allow-credentials` is the discriminator, that every
 > routed path is judged against a same-window loopback reading, and that the `Authorization` claim is proven by the three
 > captures rather than asserted; the exclusions of §7; and the following four points, which are the ones a reader might
@@ -350,18 +350,18 @@ interval of fields 4–5 opens.
 > `MainPID` recorded rather than asserted, none waivable inside the window, and any failure a STOP with no change**; and **no
 > result is re-judged after the run**.
 
-**Field 8 — on grant, the cell reads:**
+**Field 8 — granted `2026-12-04`:**
 
-> **`GRANTED`** `<DATE OF GRANT>` — the pre-write copy `/root/gate2-backup/Caddyfile.pre-records.<STAMP>`, taken **inside** the
+> **`GRANTED`** `2026-12-04` — the pre-write copy `/root/gate2-backup/Caddyfile.pre-records.<STAMP>`, taken **inside** the
 > window and **before** anything is written, with `cp -a /etc/caddy/Caddyfile`, verified by `cmp -s` against the source, with
 > its SHA-256 recorded in the evidence form and **required to equal**
 > `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`. A copy that hashes to anything else **stops the run
 > before a byte is written**. It is this change's **rollback source** and is preserved after the run; it never replaces the
 > canonical `/root/gate2-backup/Caddyfile.20261203T110339Z`, is never promoted to canon, and is never deleted.
 
-**Field 9 — on grant, the cell reads:**
+**Field 9 — granted `2026-12-04`:**
 
-> **`PRE-AUTHORISED`** `<DATE OF GRANT>` — rollback to
+> **`PRE-AUTHORISED`** `2026-12-04` — rollback to
 > `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937` **from the in-window copy**
 > `Caddyfile.pre-records.<STAMP>`, inside the same window, triggered by **any** of: `caddy validate` returning non-zero; the
 > installed file failing §2.2's assertions (`+22/−0`, `185` lines, `@records` `2`, `8096` `1`); `MainPID` changing; `NRestarts`
@@ -379,30 +379,34 @@ interval of fields 4–5 opens.
 > Any subsequent change to either field 4 or field 5 requires explicit reconfirmation of grants 6–9; the grants do not
 > transfer automatically to the new interval.
 
-The second rule: **`<DATE OF GRANT>` must precede the interval's opening**, because a grant dated after the start of the
-window would authorise a period that had already begun.
+The second rule: **the date of a grant must precede the interval's opening**, because a grant dated after the start of the
+window would authorise a period that had already begun. The grants above carry `2026-12-04`, entered while the interval was
+still in the future.
 
 **The third rule: expiry ends the authorisations.** Expiry of the interval ends, automatically, every authorisation bound to
 it — the grants of fields 6–9 and the single-run authorisation of field 10 alike. **Expiry is treated exactly as a change to
 fields 4–5:** a new interval requires a new date and **explicit reconfirmation of any grant given earlier**. Nothing carries
-over — there is no retroactive effect, and no authorisation transfers to a later interval. **While no grant has been given
-there is nothing to reconfirm**, and a new interval may be recorded on its own; that is the state this request is in today,
-with fields 6–10 unfilled.
+over — there is no retroactive effect, and no authorisation transfers to a later interval. Where no grant has been given there
+is nothing to reconfirm, and a new interval may be recorded on its own. **That is no longer this request's position:** grants
+6–9 were given on `2026-12-04`, so if this interval expires or changes, those four grants **must be reconfirmed** with a new
+date before anything runs.
 
-**Nothing in §9.1 is a value.** A field becomes granted only when its cell in §9 is replaced, with a real date, by the owner's
-instruction — and that act is not implied by the acceptance recorded here.
+**The four grants above are the value of §9 rows 6–9** — entered on the owner's instruction, with the real date of the grant.
+**Field 10 is not among them:** it is the separate, single-use authorisation for one run, granted on the same date and **left
+unused** — granting 6–9 did not imply it, and using it required the gates of §5.2 to pass.
 
 ## 10. Status
 
 | Item | Value |
 |---|---|
-| State | **`PROPOSED — NOT APPROVED`** |
+| State | **`APPROVED — NOT RUN`** — all ten fields given `2026-12-04`; **nothing has run**, and every authorisation lapses when the interval expires |
 | Reference (field 1) | **`ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`** — named |
 | Approver (field 2) | **Vladan Jotov** — named |
 | Operator (field 3) | **Vladan Jotov** — named |
-| Window (fields 4, 5) | **named, not granted** — `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`, 30 min, host clock; nothing runs in it |
-| Scope, criteria, pre-write copy, rollback (fields 6–9) | **`NOT GIVEN`** — wording accepted 2026-12-04 (§9.1), **no grant given** |
-| Execution authorisation (field 10) | **`NOT GIVEN`** |
+| Window (fields 4, 5) | **named, and the grants are bound to it** — `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)`, 30 min, host clock; **nothing ran in it**, and every authorisation lapses when it expires |
+| Scope, criteria, pre-write copy, rollback (fields 6–9) | **`GRANTED`** **2026-12-04**, bound to `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` — text of §9.1 |
+| Execution authorisation (field 10) | **`GRANTED`** **2026-12-04** — **`UNUSED`**; one run authorised, none made |
+| Execution | **`NOT EXECUTED — STOP`** — the run did not begin: `P9` had no staged, validated artefact and `P7` had no frozen pre-window readings; field 8's copy and the `R1`–`R14` harness were not in place. **No host write, no reload, no restart**, and the live file is unchanged at `e36983eb…3fb937` |
 | Blocker before approval | **cleared** — the §5.1 probe ran `2026-12-04T10:21:14Z`; all four families present, `0` paths narrowed |
 | Dependency | Games `PASS` — **satisfied** by Retry 4; it unblocks, it does not authorise |
 | The change | one `@records` handler → `127.0.0.1:8096`, cap `32768`, `Authorization` preserved, `+22/−0`, one reload |
