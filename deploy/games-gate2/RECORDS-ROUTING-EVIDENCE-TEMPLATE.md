@@ -85,7 +85,7 @@ Every request carries a fresh `?probe=<16 hex>`; requests are serial. The record
 **`R9` carries a known defect of wording.** V2 §4 asks for all three near misses to be "still the **node**, with its header".
 `/api/games/registryXYZ` is not, and was not before the change either: it matches `@games_routes`' `/api/games/*` because the
 three-path negation names `/api/games/registry/*`, which that path does not match. Measured, not assumed —
-`artefacts/route-map.txt` and the `--state pre` run both put it on Games, edge `404` **without** the node header. Until V2 is
+`artefacts/route-map.md` and the `--state pre` run both put it on Games, edge `404` **without** the node header. Until V2 is
 corrected, this row is filled against **the measured behaviour**, and the deviation is recorded in §9, not silently re-judged.
 
 **`R12` is a refusal row**, and the status is not stable on 2.6.2: `413` or `502`, either shape, with

@@ -17,7 +17,7 @@ not reasoned:
 
 | Evidence | What it shows |
 |---|---|
-| `artefacts/route-map.txt` | `GET /api/games/registryXYZ` → `reverse_proxy 127.0.0.1:8095` in **both** the pre-image and the post-image |
+| `artefacts/route-map.md` | `GET /api/games/registryXYZ` → `reverse_proxy 127.0.0.1:8095` in **both** the pre-image and the post-image |
 | `records-gate.mjs --state pre` on the host | edge `404`, **without** `access-control-allow-credentials` — so not the node |
 | `RECORDS-ROUTING-PREP-REPORT.md` §4 F1 | the full finding and its consequence |
 
