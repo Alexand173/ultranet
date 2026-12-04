@@ -1,8 +1,9 @@
 # Approval request — public routing for the Records Service (`@records` → `127.0.0.1:8096`)
 
-**`PROPOSED — NOT APPROVED`.** Every field of §9 is `NOT GIVEN`, the change reference included. No window, no
-pre-write authorisation and no execution authorisation exists, and **no host command may be run under this
-document**. The technical source is `RECORDS-ROUTING-PROPOSAL.md`; this request does not extend it, it asks for it.
+**`PROPOSED — NOT APPROVED`.** Fields 1–5 of §9 are **named** — a reference, two roles and one administrative interval —
+and **grant nothing**; fields 6–10 are `NOT GIVEN`. No pre-write authorisation and no execution authorisation exists, and
+**no host command may be run under this document**. The technical source is `RECORDS-ROUTING-PROPOSAL.md`; this request
+does not extend it, it asks for it.
 
 **This file is the effective request.** `RECORDS-ROUTING-APPROVAL-REQUEST.md` — blob
 `3d0b9a6b50321ffa0a365b543cf5b7c71eec057d`, sha256 `303132b4f2128283e633ce5b1468a9d31f56e62470f1316f173f9c7c133c6005`,
@@ -294,18 +295,19 @@ unable to use these routes, and that is the service's decision, not this change'
   chunked one, so the row accepts **a refusal**, not a code;
 * that Gate 2 completes — this closes the routing half; the service, its limits and its anchoring are a separate subject.
 
-## 9. Approval fields — all outstanding
+## 9. Approval fields — 1–5 named, 6–10 outstanding
 
-**Administrative data and grants alike are `NOT GIVEN`. Nothing below is a proposal of a value; the rows marked *form*
-name the shape a value must take, and are not values.**
+**Fields 1–5 are named administrative data and a proposed interval; fields 6–10 are grants and are `NOT GIVEN`.** Naming a
+reference, two people and a time authorises nothing: the rows that could authorise anything are 6–10, and none is filled.
+The interval of fields 4–5 **schedules nothing** — no run may occur in it while field 10 is unfilled.
 
 | # | Field | State |
 |---|---|---|
-| 1 | Change reference for **this** change | **`NOT GIVEN`** — it must be Records-specific and must **not** be derived from `ULTRANET-GAMES-GATE2-…`; *form only*: `ULTRANET-RECORDS-GATE2-ROUTING-<YYYY-MM-DD>` |
-| 2 | Platform Owner / approver | **`NOT GIVEN`** — naming a role grants nothing |
-| 3 | Production operator | **`NOT GIVEN`** |
-| 4 | Date, and execution window `[UTC start, UTC end)` | **`NOT GIVEN`** — no interval is proposed here, and none may be inferred from Games windows |
-| 5 | The same window in Europe/Belgrade | **`NOT GIVEN`** |
+| 1 | Change reference for **this** change | **`ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`** — administrative; the date is the **execution day**, never the approval day; Records-specific, not derived from `ULTRANET-GAMES-GATE2-…` |
+| 2 | Platform Owner / approver | **Vladan Jotov** — named; **grants nothing by being named** |
+| 3 | Production operator | **Vladan Jotov** — named; the same person as field 2, recorded rather than assumed |
+| 4 | Date, and execution window `[UTC start, UTC end)` | **`2026-12-04 11:00–11:30 UTC`** — `[2026-12-04T11:00:00Z, 2026-12-04T11:30:00Z)`, **30 minutes**, opened and closed by the **host's** clock; **administrative only** — nothing may run in it while fields 6–10 are `NOT GIVEN`; not derived from any Games window |
+| 5 | The same window in Europe/Belgrade | **`2026-12-04 12:00–12:30 CET`** — the same interval, Europe/Belgrade (UTC+1), not a second interval |
 | 6 | Approval of the exact scope of §2, including the artefact of §2.1 | **`NOT GIVEN`** — must name the `+22/−0` block, the insertion point, the cap, `Authorization` preservation and the single reload |
 | 7 | Acceptance of the matrix of §4 and the exclusions of §7 | **`NOT GIVEN`** — including that `R12` accepts a refusal rather than a status, that `R9`'s near misses must stay on the node, that `R8` may be `NOT TESTED` on probe evidence, and that **no result is re-judged after the run** |
 | 8 | Pre-write copy of §6 | **`NOT GIVEN`** — `Caddyfile.pre-records.<STAMP>`, inside the window, `cmp`-verified, hashing `e36983eb…3fb937`, preserved after the run, never promoted to canon |
@@ -317,10 +319,10 @@ name the shape a value must take, and are not values.**
 | Item | Value |
 |---|---|
 | State | **`PROPOSED — NOT APPROVED`** |
-| Reference (field 1) | **`NOT GIVEN`** |
-| Approver (field 2) | **`NOT GIVEN`** |
-| Operator (field 3) | **`NOT GIVEN`** |
-| Window (fields 4, 5) | **`NOT GIVEN`** |
+| Reference (field 1) | **`ULTRANET-RECORDS-GATE2-ROUTING-2026-12-04`** — named |
+| Approver (field 2) | **Vladan Jotov** — named |
+| Operator (field 3) | **Vladan Jotov** — named |
+| Window (fields 4, 5) | **named, not granted** — `[2026-12-04T11:00:00Z, 2026-12-04T11:30:00Z)`, 30 min, host clock; nothing runs in it |
 | Scope, criteria, pre-write copy, rollback (fields 6–9) | **`NOT GIVEN`** |
 | Execution authorisation (field 10) | **`NOT GIVEN`** |
 | Blocker before approval | **cleared** — the §5.1 probe ran `2026-12-04T10:21:14Z`; all four families present, `0` paths narrowed |
