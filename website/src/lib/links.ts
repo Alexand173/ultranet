@@ -6,6 +6,16 @@ export const EXPLORER_URL =
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? DEFAULT_API_BASE_URL;
 
+/**
+ * Where the Games catalog is read from.
+ *
+ * The games service is a separate process from the node, but the deployment publishes it under the same
+ * API origin (`/api/games/*`). It falls back to that origin, so nothing has to be configured twice; set
+ * `NEXT_PUBLIC_GAMES_API_BASE_URL` only if a deployment ever publishes the catalog somewhere else.
+ */
+export const GAMES_API_BASE_URL =
+  process.env.NEXT_PUBLIC_GAMES_API_BASE_URL ?? API_BASE_URL;
+
 export const SEND_ULTRA_PATH = "/send-ultra" as const;
 export const VALIDATOR_PROPOSAL_PATH = "/#swarm" as const;
 
