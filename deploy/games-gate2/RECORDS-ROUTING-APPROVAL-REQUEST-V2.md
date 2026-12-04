@@ -373,7 +373,7 @@ interval of fields 4–5 opens.
 > would undo Design A and take `/api/games/*` down with it. Correct end state: `e36983eb…3fb937` live, `@records=0`, `8096=0`,
 > `/api/records` `404` from the node **with its header again**, and `/api/games/*` still served by Games.
 
-**Two rules bind any grant made against these texts.**
+**Three rules bind any grant made against these texts.**
 
 > Grants for fields 6–9 apply only to the execution interval recorded in fields 4–5 at the moment those grants are given.
 > Any subsequent change to either field 4 or field 5 requires explicit reconfirmation of grants 6–9; the grants do not
@@ -381,6 +381,13 @@ interval of fields 4–5 opens.
 
 The second rule: **`<DATE OF GRANT>` must precede the interval's opening**, because a grant dated after the start of the
 window would authorise a period that had already begun.
+
+**The third rule: expiry ends the authorisations.** Expiry of the interval ends, automatically, every authorisation bound to
+it — the grants of fields 6–9 and the single-run authorisation of field 10 alike. **Expiry is treated exactly as a change to
+fields 4–5:** a new interval requires a new date and **explicit reconfirmation of any grant given earlier**. Nothing carries
+over — there is no retroactive effect, and no authorisation transfers to a later interval. **While no grant has been given
+there is nothing to reconfirm**, and a new interval may be recorded on its own; that is the state this request is in today,
+with fields 6–10 unfilled.
 
 **Nothing in §9.1 is a value.** A field becomes granted only when its cell in §9 is replaced, with a real date, by the owner's
 instruction — and that act is not implied by the acceptance recorded here.
