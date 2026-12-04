@@ -6,26 +6,20 @@
 > grants of `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md` fields 4–10 stand exactly as given, and nothing here extends, renews or
 > narrows them.
 >
-> **It is unfilled.** Every `⌷` is written while the window is open — with one exception, stated in §1: the change reference must
-> exist **before** it. A form that carries a result before the run is not a form.
+> **It is unfilled.** Every `⌷` is written while the window is open. A form that carries a result before the run is not a form.
+> The identity values that V3 already fixes — the reference, the request anchor, the artefact — are stated in §1 and are not
+> slots: this form records them, and asks nothing of them.
 
 **No earlier form is used.** This one binds to V3, and to nothing else; a form bound to a superseded request is not a record of
 this change, whatever it is filled with.
 
 ## 1. Identity
 
-**The change reference is a precondition, not a slot.** It must be assigned **before** the window opens. It is never written
-afterwards, never filled with a provisional or invented value, and never left as an empty field waiting to be completed:
-
-| Rule | Consequence if broken |
-|---|---|
-| the reference exists before the window opens | **no reference ⇒ the run does not start.** This is a rule of this form, not an addition to V3's conditions |
-| the reference is never filled after the window | a later value is **not** this run's reference, and the form is void as a record of it |
-| no provisional or invented value | `TBD`, `NOT ASSIGNED` and similar are not references; writing one makes the field a deviation, not a value |
+**The change reference is already named.** V3 field 1 carries it; this form records that value and imposes nothing on it.
 
 | Item | Value |
 |---|---|
-| Change reference | ⌷ — **written before the window opens**, never after |
+| Change reference | `ULTRANET-RECORDS-GATE2-ROUTING-V3-2026-12-04` — V3 field 1 |
 | Approval request | `RECORDS-ROUTING-APPROVAL-REQUEST-V3.md` — blob `2685d1820e81a404fa9eb31441b11a37e2388cbe`, sha256 `e9fbdd1b4a0aea13d15139fb13096d166b2168a652f27b9008bd76072bf213ab`, `197` lines |
 | Proposal bound to the request | none — V3 carries no proposal anchor |
 | Windows granted | fields 4–10, for `[2026-12-04T13:30:00Z, 2026-12-04T14:00:00Z)` |
@@ -52,7 +46,7 @@ Carried unchanged from V3 §5.
 
 | Gate | What it asserts | Value read | Time | Pass |
 |---|---|---|---|---|
-| `P0` | the Games route records `PASS`; `/api/games/status` answers `200` at the edge | ⌷ | ⌷ | ⌷ |
+| `P0` | `STEP4B-STAGE3-RETRY4-EVIDENCE.md` records **`PASS`**; `/api/games/status` answers `200` at the edge | ⌷ | ⌷ | ⌷ |
 | `P1` | live file `e36983eb…3fb937`, `163` lines, `4 888` B, `root:root 644`, `@records=0`, `8096=0` | ⌷ | ⌷ | ⌷ |
 | `P2` | `/root/gate2-backup/Caddyfile.20261203T110339Z` present, hashes `52111a8c…7578bf` — **not this change's rollback source**, only evidence it was never consumed as one | ⌷ | ⌷ | ⌷ |
 | `P3` | Caddy `active`, `MainPID 117984`, `NRestarts 0` | ⌷ | ⌷ | ⌷ |
@@ -98,7 +92,9 @@ host**, with `run.json`, `run.tsv` and `r12.json` attached.
 | `R14` | `caddy adapt` of the installed file — static, §6 | — | — | — | — | — | ⌷ |
 
 **`R10` is a comparison, not a memory.** `status`, origin and content type are compared to `artefacts/r10-baseline.json`;
-`UNCHANGED` passes, `MOVED` fails, `UNAVAILABLE` and `NO-BASELINE` are `INCOMPLETE`. Body length is recorded, not compared.
+`UNCHANGED` passes the row, `MOVED` fails it, and an observation that did not reach a process is `UNAVAILABLE`, which is not a
+pass. Where the frozen reading is absent the comparison cannot be made, and the row cannot pass. Body length is recorded, not
+compared.
 
 **`R12`, exactly as granted.** Three conditions, and all three are required for `PASS`:
 
@@ -153,31 +149,49 @@ Static, not harness rows.
 | Which row failed, and what it showed | ⌷ |
 | Was any expectation changed after the run | ⌷ — the answer is `no` |
 
-**`PASS`** requires every row passed, `R12` `PASS`, and no `UNAVAILABLE`, `NO-BASELINE` or recorded deviation left open.
+**`PASS`** requires every row to have passed and `R12` to be `PASS` — V3's conditions, and no others. A run containing an
+`UNAVAILABLE` observation **cannot end in `PASS`**, and an `INCOMPLETE` `R12` makes the whole run `INCOMPLETE`.
 
 **`INCOMPLETE`** is the verdict when the change was applied and the matrix could not prove a criterion — typically `R12`
 `INCOMPLETE`, or an `UNAVAILABLE` observation. It is **not** a pass and **not** a failure of the change: it means the evidence
 does not close. **`R12` `INCOMPLETE` therefore makes the whole run `INCOMPLETE`, never `PASS`** — the cap was not shown to
-refuse above the limit, so the criterion it carries is unproven, however well the other thirteen rows behaved.
+refuse above the limit, so the criterion it carries is unproven, however well the other rows behaved.
 
-**`INCOMPLETE` is not, by itself, a rollback trigger.** Field 9 enumerates the triggers; if the `INCOMPLETE` arose from an
-`UNAVAILABLE` observation, that trigger is met, and if it did not, the rollback decision stays with the owner. Deciding to keep a
-live change on an `INCOMPLETE` record is a decision about risk, and it is recorded in §9 with its consequence, not folded into
-the verdict.
+**`INCOMPLETE` is not, by itself, a rollback trigger.** Rollback is pre-authorised by V3 field 9 for the triggers enumerated
+there and for nothing else; where an `INCOMPLETE` arose from an `UNAVAILABLE` observation, that trigger is met. This form adds
+no other ground for rollback and no discretion over one.
 
 **`ROLLED BACK — NOT PASS`** is the verdict when a rollback ran, with the trigger named.
 
 ## 8. Rollback record
 
-| Item | Value |
+**Rollback is pre-authorised by V3 field 9, for these triggers and no others:** `caddy validate` returning non-zero; the
+installed file hashing to anything other than `eb4f4448…c725b6`; `MainPID` changing; `NRestarts` rising above `0`; any matrix
+row failing, including a `MOVED` `R10` row, an `UNAVAILABLE` observation or an ambiguous nonce correlation; the window expiring
+before the run completes; or a step requiring a command outside V3 §2.
+
+**The target is the live file at the time of writing, and nothing else:**
+
+| | |
 |---|---|
-| Was rollback needed | ⌷ |
-| Trigger (from field 9) | ⌷ |
-| Source restored from | ⌷ — must be `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937` |
-| Hash after restore | ⌷ |
-| Reloads issued | ⌷ of `2` |
-| `MainPID` and `NRestarts` after | ⌷ |
-| State of the edge after restore | ⌷ |
+| Restored to | **`e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`** |
+| **Not** the target | **`52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`** — expressly excluded, because restoring it would silently remove the live Games routing, which is a different change and is not authorised here |
+
+| Step, in order | Value | Pass |
+|---|---|---|
+| trigger that fired, from the list above | ⌷ | — |
+| staged rollback file `/etc/caddy/.Caddyfile.rollback.<STAMP>.<PID>` | ⌷ | ⌷ |
+| owner and mode `root:root 0644` echoed | ⌷ | ⌷ |
+| hash echoed and verified **before** the replacement | ⌷ | ⌷ |
+| `mv -f` naming **both** operands | ⌷ | ⌷ |
+| hash asserted **after** the rename and **before** any reload | ⌷ | ⌷ |
+| `caddy validate` | ⌷ | ⌷ |
+| reload — exactly one | ⌷ | ⌷ |
+| reloads issued in the window, of `2` total | ⌷ of `2` | ⌷ |
+| `MainPID` and `NRestarts` after | ⌷ | ⌷ |
+| state of the edge after restore | ⌷ | ⌷ |
+
+**The window's reload budget is two in total** — one for the write, one for the rollback — and **neither is a restart**.
 
 A rollback that was not needed is recorded as `not required, not run`, **never left blank**.
 
@@ -185,7 +199,10 @@ A rollback that was not needed is recorded as `not required, not run`, **never l
 
 **Five states, never merged into one another.** Recording one as another is itself a deviation.
 
-| State | What it asserts | Consequence for the verdict |
+The right-hand column is a **convention of this form** for writing the verdict down; it is **not an additional requirement and
+not a grant** from V3. V3's own conditions are the ones §7 states.
+
+| State | What it asserts | Consequence for the verdict (form convention) |
 |---|---|---|
 | **`PASS`** | the row was executed and met its criterion | contributes to `PASS`; none on its own |
 | **`FAIL`** | the row was executed and did not meet its criterion | **`FAIL`** as a row. Whether the run rolls back depends on field 9's triggers |
