@@ -3,7 +3,8 @@
 **Gate 2 is not complete.** The service is installed, running and enabled, but the public Games route is **not live**: the
 edge answers `404` for `/api/games/*` because the Stage 3 configuration was rolled back, and its retry ran on 2026-12-03 and
 was rolled back as well — **`ROLLED BACK — NOT PASS`** (`STEP4B-STAGE3-RETRY-EVIDENCE.md`). Records is running and unrouted.
-Both are separate changes with their own approvals, and neither is authorised today.
+Both are separate changes with their own approvals, and neither is authorised today. A second Games attempt, G2, is
+prepared and equally unauthorised (§4).
 
 ## 1. Step by step
 
@@ -78,14 +79,28 @@ readings agree with the values below.
 
 ## 4. What comes next
 
-| Change | Document | State |
+**Four states, and one order they can be reached in.** Every change below is recorded in exactly one of them, and a later
+state is never written before it is reached:
+
+| State | What it means | Where it is recorded |
 |---|---|---|
-| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md` | **`PROPOSED — NOT APPROVED`** |
+| `PROPOSED — NOT APPROVED` | a proposal and a request exist; **no** field of the request is filled | the proposal and its approval request |
+| `APPROVED — NOT RUN` | fields 1–10 are filled, including an approved window; nothing has run | the approval request's status section |
+| `EXECUTED — <outcome>` | it ran inside its window; `<outcome>` is what the run produced | that run's evidence form |
+| `PASS` / `ROLLED BACK — NOT PASS` | the verification verdict, recorded after the run | the evidence form's status section |
+
+This is a vocabulary, not a schedule: naming `APPROVED — NOT RUN` here does not mean anything is approved, and no change
+below is further along the ladder than the table says.
+
+| Change | Documents | State now |
+|---|---|---|
+| **R** — public routing for the Records Service | `RECORDS-ROUTING-PROPOSAL.md`, `RECORDS-ROUTING-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — every field of its request is `NOT GIVEN` |
 | **G** — Step 4B Stage 3 retry, Design A unchanged, corrected expectations | `STEP4B-STAGE3-RETRY-PROPOSAL.md`, `STEP4B-STAGE3-RETRY-APPROVAL-REQUEST.md` | **`ROLLED BACK — NOT PASS`** — executed `15:15:42Z`, restored `15:20:26Z` |
-| **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — no reference, no window, no pre-authorisation |
+| **G2** — Step 4B Stage 3 retry 2, the same Design A bytes, `caps A` restated as a refusal | `STEP4B-STAGE3-RETRY2-PROPOSAL.md`, `STEP4B-STAGE3-RETRY2-APPROVAL-REQUEST.md` | **`PROPOSED — NOT APPROVED`** — no reference, no approved window, no pre-authorisation |
 
 **R is untouched and remains `PROPOSED — NOT APPROVED`.** It needs its own reference, window, acceptance of exclusions and
-rollback pre-authorisation; its request is `RECORDS-ROUTING-APPROVAL-REQUEST.md`.
+rollback pre-authorisation; its request is `RECORDS-ROUTING-APPROVAL-REQUEST.md`. **Records routing has not been run**, and
+the Games window is not its authorisation — nothing in this section and nothing in any Games approval grants it one.
 
 **G has been spent, and it stays in the record.** Its approval was used inside its window on 2026-12-03 and the change is
 not live. `STEP4B-STAGE3-RETRY-EVIDENCE.md` is unchanged by G2: the failed retry is history, not a draft.
@@ -96,8 +111,11 @@ limit (`49 152` B on `/api/games/events`, `2 162 688` B on the verifier route, `
 replace the service's explanatory JSON `413` with an empty refusal. What G2 does change is the `caps A` criterion: from "a
 `413`" to "a refusal with a recorded representation", which admits `502` on stated conditions and is named as a changed
 criterion rather than a re-reading of the old one. It also withdraws the previous record's `journalctl` argument, because
-`src/games` installs no access log. It needs its own reference, window and approval, and none is granted here.
+`src/games` installs no access log. **Fields 1–10 of its approval request are all `NOT GIVEN`**, and the window printed in
+field 4 — `[2026-12-04T09:15:00Z, 2026-12-04T09:45:00Z)` — is a **suggestion, not an approved window**: an approved window
+exists only once field 4 is filled and field 10 carries the approval timestamp. G2 needs its own reference, window and
+approval, and none is granted here.
 
-**Agreed order stands: the Games route first, R only after it records `PASS`.** Neither G nor G2 has recorded `PASS`, the
-file is at the baseline, and the Records change is not run against it — that would be a different change on a different
-file.
+**Order, stated once: Games Retry 2 first; Records routing only after a recorded `PASS` for the Games retry.** Neither G nor
+G2 has recorded `PASS`, the live file is at the baseline, and the Records change may not be run against it — that would be a
+different change on a different file. No other ordering is authorised anywhere in this package.
