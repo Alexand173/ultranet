@@ -16,7 +16,7 @@
  * Usage: node records-gate.mjs --state pre --out /tmp/records-run
  */
 
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, readFileSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
@@ -33,6 +33,24 @@ const flag = (name, fallback) => {
 const state = flag("--state", "pre");
 const out = flag("--out", "/tmp/records-run");
 const only = flag("--rows", null);
+
+// R10 is a comparison against a frozen reading, not a memory: --capture takes the reading (that is
+// P7's job, before the window), and every later run compares against the same file. Without the
+// file the rows are INCOMPLETE — "unchanged" cannot be asserted against nothing.
+const baselinePath = flag("--baseline", "artefacts/r10-baseline.json");
+const captureMode = args.includes("--capture");
+let baseline = null;
+if (!captureMode) {
+  try {
+    baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+  } catch {
+    baseline = null;
+  }
+}
+
+/** Status, origin and content type — not body length, which legitimately varies between requests. */
+const signature = (observation) =>
+  `${observation.code}|${observation.node ? "node" : "not-node"}|${observation.contentType || "-"}`;
 
 const nonce = () => randomBytes(8).toString("hex");
 
@@ -83,6 +101,7 @@ function request({ base, method = "GET", path, body = null, headers = {}, resolv
     code: reachable ? code : "UNAVAILABLE",
     bytes: Number(size),
     node: new RegExp(`^${NODE_HDR}:`, "im").test(hdr),
+    contentType: (hdr.match(/^content-type:\s*(.+)$/im) || [])[1]?.trim() || null,
     body: bodyText.replace(/\s+/g, " ").trim(),
   };
 }
@@ -189,9 +208,12 @@ const ROWS = [
   { id: "R8", method: "GET", path: "/api/records/v1/status", records: true },
   { id: "R9a", method: "GET", path: "/api/recordsXYZ", records: false },
   { id: "R9b", method: "GET", path: "/api/appsXYZ", records: false },
-  { id: "R9c", method: "GET", path: "/api/games/registryXYZ", records: false },
+  // R10 is V3 §4's four must-not-move paths. `registryXYZ` used to be probed as `R9c`; after V3 it
+  // belongs here — one path, one row, so it cannot be counted under two criteria.
   { id: "R10a", method: "GET", path: "/api/games/status", records: false },
   { id: "R10b", method: "GET", path: "/api/games/explore", records: false },
+  { id: "R10c", method: "GET", path: "/api/games/grid/day", records: false },
+  { id: "R10d", method: "GET", path: "/api/games/registryXYZ", records: false },
   { id: "R11", method: "GET", path: "/internal/v1/anchor", records: false },
 ];
 
@@ -202,12 +224,48 @@ for (const row of ROWS) {
   const options = { body: row.body ?? null };
   const atEdge = row.method === "GET" ? edgeGet(row.path, options) : edgeCall(row.method, row.path, options);
   const onLoop = row.method === "GET" ? loop("GET", row.path, options) : loop(row.method, row.path, options);
-  rows.push({ ...row, edge: atEdge, loopback: onLoop });
+  // R10 rows are judged only against the frozen baseline. An unreachable observation stays
+  // UNAVAILABLE, a missing baseline stays NO-BASELINE, and neither is ever reported as unchanged.
+  let r10 = null;
+  if (row.id.startsWith("R10")) {
+    if (captureMode) {
+      r10 = atEdge.reachable ? "CAPTURED" : "UNAVAILABLE";
+    } else if (!atEdge.reachable || !onLoop.reachable) {
+      r10 = "UNAVAILABLE";
+    } else if (!baseline || !baseline.rows || !baseline.rows[row.id]) {
+      r10 = "NO-BASELINE";
+    } else {
+      r10 = signature(atEdge) === signature(baseline.rows[row.id]) ? "UNCHANGED" : "MOVED";
+    }
+  }
+
+  rows.push({ ...row, edge: atEdge, loopback: onLoop, r10 });
   const cell = (observation) =>
     observation.reachable
-      ? `${observation.code}/${observation.bytes}B node=${observation.node ? "y" : "n"}`
+      ? `${observation.code}/${observation.bytes}B node=${observation.node ? "y" : "n"} ${observation.contentType || "-"}`
       : "UNAVAILABLE";
-  console.log(`${row.id.padEnd(4)} ${row.method.padEnd(5)} ${row.path.padEnd(40)} edge ${cell(atEdge)}  ·  loop ${cell(onLoop)}`);
+  console.log(
+    `${row.id.padEnd(4)} ${row.method.padEnd(5)} ${row.path.padEnd(32)} edge ${cell(atEdge)}  ·  loop ${cell(onLoop)}` +
+      (r10 ? `  ·  ${r10}` : ""),
+  );
+}
+
+if (captureMode) {
+  const captured = {};
+  for (const row of rows.filter((candidate) => candidate.id.startsWith("R10"))) {
+    if (!row.edge.reachable) continue;
+    captured[row.id] = {
+      path: row.path,
+      code: row.edge.code,
+      node: row.edge.node,
+      contentType: row.edge.contentType,
+      bytes: row.edge.bytes,
+      loopCode: row.loopback.reachable ? row.loopback.code : "UNAVAILABLE",
+    };
+  }
+  mkdirSync(baselinePath.slice(0, baselinePath.lastIndexOf("/")) || ".", { recursive: true });
+  writeFileSync(baselinePath, JSON.stringify({ capturedAt: new Date().toISOString(), state, rows: captured }, null, 2) + "\n");
+  console.log(`\nbaseline: wrote ${Object.keys(captured).length} R10 row(s) to ${baselinePath}`);
 }
 
 // R12 is not a GET row: it needs two bodies of an exact size and a journal read, so it runs after
@@ -229,9 +287,23 @@ const unavailable = rows.filter((r) => !r.edge.reachable || !r.loopback.reachabl
 const routed = rows.filter((r) => r.records && r.edge.reachable && !r.edge.node);
 const expected = rows.filter((r) => r.records).length;
 
+const r10Rows = rows.filter((r) => r.id.startsWith("R10"));
+const r10Moved = r10Rows.filter((r) => r.r10 === "MOVED");
+const r10NoBaseline = r10Rows.filter((r) => r.r10 === "NO-BASELINE");
+
 const verdict = (() => {
   if (r12 && r12.state === "FAIL") {
     return `FAIL — R12: ${r12.why.join("; ")}`;
+  }
+  if (r10Moved.length > 0) {
+    return `FAIL — R10 moved against the frozen baseline: ${r10Moved.map((r) => `${r.id} (${r.path})`).join(", ")}`;
+  }
+  if (captureMode) {
+    return `BASELINE — ${r10Rows.filter((r) => r.r10 === "CAPTURED").length} R10 row(s) frozen to ${baselinePath}; ` +
+      "this is a reading, not a verdict and not a pass";
+  }
+  if (r10NoBaseline.length > 0) {
+    return `INCOMPLETE — no frozen baseline for ${r10NoBaseline.map((r) => r.id).join(", ")}; "unchanged" cannot be asserted against nothing`;
   }
   if (unavailable.length > 0) {
     return `INCOMPLETE — ${unavailable.length} row(s) UNAVAILABLE (${unavailable.map((r) => r.id).join(", ")}); ` +

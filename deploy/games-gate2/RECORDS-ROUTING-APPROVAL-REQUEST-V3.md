@@ -43,7 +43,7 @@ untouched.
 | Games routing | **live** since `2026-12-04T10:03:14Z` under Retry 4 (`EXECUTED — PASS`, `27/27`); `/api/games/*` is answered by the Games service |
 | Records service | `active`, listening `127.0.0.1:8096`, **unrouted** — every Records path is answered by the node's catch-all `404` |
 | The earlier Records window | `[2026-12-04T11:15:00Z, 2026-12-04T11:45:00Z)` — **expired, and `NOT EXECUTED — STOP`** is its recorded outcome |
-| This draft | carries **nothing** from that window: not the interval, not a grant, not a partial approval |
+| This request | carries **nothing** from that window: not the interval, not a grant, not a partial approval |
 
 ## 2. Exact scope — and nothing else
 
@@ -97,13 +97,18 @@ change must **not disturb**, which is what `R10` is for. Putting it in `R9` aske
 becoming true. In `R10` it is a comparison against a pre-window reading, and the reading is available: it was measured before
 and after during preparation, on both sides of the change.
 
-**Why `R10` is a comparison, not a memory.** `P7` freezes the pre-window readings. `registryXYZ` has a frozen reading already,
-from preparation, and `P7` re-takes it in-window; the row compares the two and does not rely on either alone.
+**What the harness actually implements, stated exactly.** `records-gate.mjs` covers `R1`–`R11` as request rows — `R9`×2
+(`/api/recordsXYZ`, `/api/appsXYZ`) and `R10`×4 (`status`, `explore`, `grid/day`, `registryXYZ`) — **plus `R12` as a separate
+step, `runR12()`**. `R12` posts a body of exactly `32 768` B and then exactly `32 769` B; requires a **service-authored** answer
+at the cap, a **refusal** (`413` or `502`, empty body) above it, and reads `journalctl -u ultranet-records` for both nonces. It
+returns `PASS`, `FAIL` or `INCOMPLETE`, and an `INCOMPLETE` `R12` makes the whole run `INCOMPLETE`, never `PASS`. `R13` and `R14`
+are static and are covered by `gen_records_artefact.py`, `git diff --numstat` and `route_map.py`, not by the harness.
 
-**Known limitation, stated rather than hidden.** `records-gate.mjs` implements the request rows `R1`–`R11` (with `R9`×2 and
-`R10`×3 as sub-rows). **`R12` is not implemented in it** and must be run separately; `R13` and `R14` are static and are covered
-by `gen_records_artefact.py`, `git diff --numstat` and `route_map.py`. A run claiming `R12` without its own harness step is not
-evidence for `R12`.
+**`R10` is a comparison against a frozen reading, not a memory.** `artefacts/r10-baseline.json` holds the pre-window values,
+captured by `records-gate.mjs --capture` — which is `P7`'s job — and every later run compares against that same file. Each row
+is `UNCHANGED`, `MOVED`, `UNAVAILABLE` or `NO-BASELINE`: `MOVED` fails the run, while an unreachable row or a missing baseline
+leaves it `INCOMPLETE`. Comparison uses status, origin and content type; body length is recorded but not compared, because it
+varies legitimately between requests.
 
 **`grid/answers` is probed and recorded, but it is not a criterion in this request.** It is an extra observation, and an
 unexpected answer there is a finding to investigate, not a failing row.
@@ -134,7 +139,7 @@ Games routing, which is a different change and is not authorised here.
 no deletion of any artefact in `/root/gate2-backup`; no `git push` or merge; no Records routing beyond the exact artefact of §2;
 no change to any Games route, cap or matcher.
 
-## 8. What this draft does not establish
+## 8. What this request does not establish
 
 * that any field will be granted, or that a window will be chosen — **nothing here is scheduled**;
 * that the artefact still applies to the host's file when a window opens — `P1` re-reads it, and a drift is a STOP;
@@ -166,7 +171,7 @@ about the corrected `R9`/`R10`, not a renewal of the old text. **Field 10 is not
 exercised.
 
 A grant of 6–9 would authorise no execution. A window named in 4–5 would authorise nothing until 10 is granted for that exact
-interval. **None of that has happened, and this draft does not ask for it.**
+interval. **None of that has happened, and this request does not ask for it.**
 
 ## 10. Status
 
@@ -180,7 +185,7 @@ interval. **None of that has happened, and this draft does not ask for it.**
 | Supersedes | `RECORDS-ROUTING-APPROVAL-REQUEST-V2.md` (blob `1b8fdd1a…`, sha256 `24ad9c14…`), **which stays byte-identical** |
 | Superseded by | — |
 | Preparation behind it | `RECORDS-ROUTING-PREP-REPORT.md`; artefacts under `deploy/games-gate2/artefacts/` |
-| Live file today | **`e36983eb…3fb937`**, `163` lines, `@records=0`, `8096=0` — unchanged by this draft |
+| Live file today | **`e36983eb…3fb937`**, `163` lines, `@records=0`, `8096=0` — unchanged by this request |
 
 **A request in force is not an approval.** Reading it is not granting it, and naming a field's value here would be a claim on
 someone's decision. Every field stays a slot until the owner fills it, and this document stops at the point where that decision
