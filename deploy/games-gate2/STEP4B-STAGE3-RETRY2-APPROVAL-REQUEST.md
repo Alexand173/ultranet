@@ -1,8 +1,11 @@
 # Approval request — Step 4B Stage 3 retry 2 (`caps A` as a refusal)
 
-**`PROPOSED — NOT APPROVED`.** Every field of §8 is `NOT GIVEN`. No reference, no window and no pre-authorisation exists,
-and **no host command may be run under this document.** The technical source is `STEP4B-STAGE3-RETRY2-PROPOSAL.md`; this
-request does not add to it, it asks for it.
+**`APPROVED — NOT RUN`.** Fields 1–10 of §8 are filled by the owner at **`2026-12-04T08:12:45Z`** — the time the confirmation
+was received, recorded as received and not reconstructed — for the window
+**`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`**, local **09:30–10:00 Europe/Belgrade (CET)**. **Nothing has run:** no host
+command was issued in preparing this, and the design, the bytes, the criterion and the matrix are exactly as published under
+`78cdf7e`. The approval authorises this scope in that window and nothing else. The technical source is
+`STEP4B-STAGE3-RETRY2-PROPOSAL.md`; this request does not add to it, it asks for it.
 
 **What is being requested.** One window in which the reviewed Design A bytes —
 `e36983eb5df9ec45b2d8c7d860945a510946ccacf06e0af78aba4be0bf3fb937`, additions only, `+55/−0`, no `@records`, nothing
@@ -135,36 +138,42 @@ Records routing is a separate change with its own approval (`RECORDS-ROUTING-APP
 * that Gate 2 completes — the route becomes live, Records stays unrouted, and the gate row moves only on recorded answers;
 * that the public edge behaves as the origin — which is why the cap rows are measured directly against Caddy.
 
-## 8. Approval fields — all outstanding
+## 8. Approval fields — recorded
 
 | # | Field | State |
 |---|---|---|
-| 1 | Change reference for this retry | **`NOT GIVEN`** — proposed: `ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY2-2026-12-04` |
-| 2 | Platform Owner / approver | **`NOT GIVEN`** |
-| 3 | Production operator | **`NOT GIVEN`** |
-| 4 | Date, and execution window `[UTC start, UTC end)` with its Europe/Belgrade equivalent | **`NOT GIVEN`** — a suggestion only: `[2026-12-04T09:15:00Z, 2026-12-04T09:45:00Z)`, 10:15–10:45 CET |
-| 5 | Explicit approval of §2 **and of the changed `caps A` criterion of §3** | **`NOT GIVEN`** |
-| 6 | Acceptance of the exclusions of §6 | **`NOT GIVEN`** |
-| 7 | Acceptance of the pre-write copy of §5 | **`NOT GIVEN`** |
-| 8 | Rollback pre-authorised inside the window | **`NOT GIVEN`** |
-| 9 | Acceptance of the matrix of the proposal's §5, including the `RECORD` rows | **`NOT GIVEN`** |
-| 10 | Approval timestamp (UTC) | **`NOT GIVEN`** — to be recorded as stated when given, never reconstructed |
+| 1 | Change reference for this retry | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY2-2026-12-04`** — the reference this approval is recorded under |
+| 2 | Platform Owner / approver | **Vladan Jotov** — approving; fields 5–9 carry the grant |
+| 3 | Production operator | **Vladan Jotov** — named. The operator's presence in the window is a precondition of §4, not something this line asserts |
+| 4 | Date, and execution window `[UTC start, UTC end)` with its Europe/Belgrade equivalent | **2026-12-04**, window **`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`** — local **09:30–10:00 Europe/Belgrade (CET)**. The host's own clock decides when it opens |
+| 5 | Explicit approval of §2 **and of the changed `caps A` criterion of §3** | **`APPROVED`** — `413` or `502` accepted **only** under the proposal's conditions; `502` is **not** `413` and is acceptable only with an empty body, no service-authored JSON, and the matching Caddy log line. The criterion is not changed |
+| 6 | Acceptance of the exclusions of §6 | **`ACCEPTED`** — all of §6 |
+| 7 | Acceptance of the pre-write copy of §5 | **`ACCEPTED`** — `Caddyfile.pre-retry2.<STAMP>`, `cp -a`, `cmp` and hash before anything is written |
+| 8 | Rollback pre-authorised inside the window | **`PRE-AUTHORISED`** — to the canonical baseline `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf`, by §5, with one reload |
+| 9 | Acceptance of the matrix of the proposal's §5, including the `RECORD` rows | **`ACCEPTED`** — `ASSERT`, `REFUSAL` and `RECORD` as defined; the `RECORD` rows are not a gate |
+| 10 | Approval timestamp (UTC) | **`2026-12-04T08:12:45Z`** — the time the confirmation was received; not reconstructed |
 
-**Field 5 is not a formality.** Approving it approves a criterion that differs from the one the previous retry was judged
-by, including the admission of `502` as a refusal on the stated conditions. Approving §2 alone would not be enough.
+**What field 5 granted, in one line.** It approved a criterion that differs from the one the previous retry was judged by:
+`caps A` passes on a **refusal** — status ∈ `{413, 502}`, empty body, no service-authored JSON, not `2xx`/`3xx` — with the
+observed status set recorded and never collapsed into one code. `502` is admitted on those conditions and is **not** a `413`
+under another name. Approving §2 alone would not have been enough, and the criterion itself was not altered to fit a result.
 
 ## 9. Status
 
 | Item | Value |
 |---|---|
-| State | **`PROPOSED — NOT APPROVED`** |
-| Reference (field 1) | **`NOT GIVEN`** |
-| Approver (field 2) | **`NOT GIVEN`** |
-| Operator (field 3) | **`NOT GIVEN`** |
-| Window (field 4) | **`NOT GIVEN`** |
-| Rollback (field 8) | **`NOT GIVEN`** |
+| State | **`APPROVED — NOT RUN`** |
+| Reference (field 1) | **`ULTRANET-GAMES-GATE2-STEP4B-STAGE3-RETRY2-2026-12-04`** |
+| Approver (field 2) | **Vladan Jotov** — approving, field 5 `APPROVED` |
+| Operator (field 3) | **Vladan Jotov** |
+| Window (field 4) | **`[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)`** — 09:30–10:00 CET |
+| Rollback (field 8) | **`PRE-AUTHORISED`** inside the window, to `52111a8c…7578bf` |
+| Approved (field 10) | **`2026-12-04T08:12:45Z`** — as received, not reconstructed |
 | The change | the reviewed `e36983eb…3fb937` bytes, `+55/−0`, one reload |
-| The criterion | refusal with a recorded representation — §3 |
+| The criterion | refusal with a recorded representation — §3, unchanged by the approval |
 | Dependency | none; this retry goes first, Records waits on its `PASS` |
 
-**Nothing here has run, nothing is authorised, and the host has not been contacted in preparing it.**
+**Approved at `2026-12-04T08:12:45Z` for `[2026-12-04T08:30:00Z, 2026-12-04T09:00:00Z)` — and not run.** Filling these fields
+executes nothing: the state is `APPROVED — NOT RUN`, no verdict is written, and `/api/games/*` still answers `404` from the
+node. Execution is a separate step inside that window, and it is the run's own evidence — not this request — that records
+what happened.
