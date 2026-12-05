@@ -1,4 +1,4 @@
-import { API_BASE_URL } from "@/lib/links";
+import { APPCHAIN_API_BASE_URL } from "@/lib/links";
 import { isUltraAddress } from "@/lib/transaction-format";
 import type {
   AppChainAnchorAvailability,
@@ -164,7 +164,7 @@ async function readResponse<T>(response: Response, fallback: string): Promise<T>
 }
 
 export async function fetchAppChainOverview(signal?: AbortSignal): Promise<AppChainOverview> {
-  const response = await fetch(`${API_BASE_URL}/api/appchain/overview`, {
+  const response = await fetch(`${APPCHAIN_API_BASE_URL}/api/appchain/overview`, {
     signal,
     credentials: "omit",
     cache: "no-store",
