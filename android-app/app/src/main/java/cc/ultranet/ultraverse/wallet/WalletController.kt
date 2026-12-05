@@ -364,6 +364,35 @@ internal class WalletController(
      * Signs a validator join proposal locally. It carries zero value, so it deliberately does not
      * touch the fee estimate or the unresolved-transfer guard that protects value transfers.
      */
+    /**
+     * Signs exactly the bytes given — the games service's challenge digest — with the wallet's own key, and nothing
+     * else. This is the only place outside a transaction where the seed is used, so it follows the same rules: a
+     * locked wallet signs nothing (`null`), the seed is wiped afterwards, and neither the seed nor the private key
+     * ever leaves this class.
+     *
+     * The digest is signed **as given**. The service has already hashed what it wants signed; hashing again here
+     * would produce a signature it cannot verify.
+     */
+    fun signDigest(digest: ByteArray): ByteArray? {
+        if (digest.isEmpty()) return null
+        // The same generation check every other signer in this class makes: a wallet that locked while the signature
+        // was being produced must not hand one out. Returning it would outlive the authorisation it was made under.
+        val generation = operationGeneration
+        val seed = activeSeed?.copyOf() ?: return null
+        val signature = try {
+            NativeDilithium.sign(seed, digest)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            seed.fill(0)
+        }
+        if (generation != operationGeneration) {
+            signature?.fill(0)
+            return null
+        }
+        return signature
+    }
+
     suspend fun signValidatorProposal(alias: String, proposalPublicKeyHex: String): ValidatorProposalPayload? {
         state = state.copy(isBusy = true, error = null)
         return try {
