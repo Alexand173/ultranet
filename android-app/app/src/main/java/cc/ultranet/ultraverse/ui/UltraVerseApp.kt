@@ -57,6 +57,7 @@ import cc.ultranet.ultraverse.ui.appchains.AppChainsScreen
 import cc.ultranet.ultraverse.ui.chess.ChessScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
+import cc.ultranet.ultraverse.ui.games.GamesSigner
 import cc.ultranet.ultraverse.ui.games.GameCatalog
 import cc.ultranet.ultraverse.ui.games.submitChessReward
 import cc.ultranet.ultraverse.ui.games.GamesScreen
@@ -408,7 +409,14 @@ internal fun UltraVerseApp(
                 onPlayerWin = { win ->
                     scope.launch {
                         chessRewardNote = "Sending your win to the games service…"
-                        chessRewardNote = submitChessReward(gamesApi, controller.state.storedWallet?.address, win).text
+                        val wallet = controller.state.storedWallet
+                        chessRewardNote = submitChessReward(
+                            api = gamesApi,
+                            address = wallet?.address,
+                            win = win,
+                            // The wallet signs the challenge digest; a locked one refuses, and then nothing is sent.
+                            signer = wallet?.let { held -> GamesSigner(held.publicKeyHex) { digest -> controller.signDigest(digest) } },
+                        ).text
                     }
                 },
             )
