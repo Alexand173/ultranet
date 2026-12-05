@@ -338,6 +338,79 @@ the runtime accepts it.
 | Reproduced on another machine by | `.github/workflows/adapter-reproducibility.yml` |
 | Pinned by | `src/games/tests.rs::the_shipped_grid_verifier_is_a_module_the_runtime_accepts` |
 
+The Chess referee is the same kind of module over a different engine:
+
+| Module | UltraChess deterministic referee |
+|---|---|
+| File | `src/games/adapters/chess-referee.wasm` |
+| Source | `adapters/chess-referee` — it includes `src/chess/mod.rs`, the same referee the intake uses |
+| ABI / adapter version | 1 |
+| Size | 50,191 bytes |
+| SHA3-256 | `75c0087f390bc1871e385e6ff6c27ea6f7655ce6aa7449c09aea913e0c67db5e` |
+| Rebuilt by | `ADAPTERS=chess-referee ./scripts/build-adapters.sh` — one adapter at a time, so working on Chess cannot move UltraGrid's bytes; `--verify` then runs its tests |
+| Pinned by | `src/games/tests.rs::shipped_chess_verifier` |
+| Payload | `u8 version ‖ u32le expected chain ‖ u8 claimed result ‖ u16le claimed plies ‖ u32le envelope length`, then the canonical `chess/v1` envelope |
+| Verdict | `invalid` when the replay is refused **or** the claim does not hold; `win`/`loss`/`tie` only when the replay and the claim agree. Score is the plies actually replayed; the digest is `chess::state_digest` |
+| Proved by the test | the pin; that the runtime accepts it; that host and module agree on every pinned vector; that two runs agree in output **and fuel**; that a tampered payload is never a win; that a payload over the host ceiling is refused before it runs |
+
+### Registering a game on an AppChain — procedure for a future approval, not executed
+
+Registering UltraChess on **AppChain #3** is an *owner* action, not an operator one: the service asks the ledger who
+owns the chain and then verifies a signature by that owner. **The two approvals are separate acts and must not be
+combined** — the chain owner's signature registers the game, and an operator separately names the verifier; neither
+implies the other, and each is recorded under its own actor. None of this has been run.
+
+| | |
+|---|---|
+| Prerequisite | chain 3 exists on the ledger, and the chain's owner holds the key whose address the node reports as its owner |
+| Endpoint | `POST https://api.ultranetwork.cc/api/games/catalog` |
+| Body | `{"chain_id":3,"name":"UltraChess","description":"…","nonce":"<16 random hex>","timestamp":<unix seconds>,"public_key":"<hex>","signature":"<hex>"}` |
+| What is signed | the service's canonical admin message for action `register` over chain 3, the name and the description — the digest `authorize_admin` verifies, not an AppChain transaction |
+| Success | `200` with a 32-hex `game_id`, `chain_id: 3`, `validation_scheme: "record_only"` and `created_by` equal to the chain-3 owner |
+| Then check | `GET /api/games/catalog/{game_id}/history` shows exactly one `register` row, with `actor` and `chain_owner` both the owner |
+| Refusals to expect | `proof_invalid` for a wrong key, a reused nonce, or a stale/future timestamp; `forbidden` for a valid signature by a wallet that does not own chain 3; `not_found` for a chain the ledger does not know |
+
+Keep the `game_id`: the approval below addresses the game by it, and a second registration creates a second game.
+
+### Registering an adapter — procedure for a future approval, not executed
+
+There is **no CLI command and no HTTP route** for this today. `ultranet-games adapter-register`, which an earlier
+comment in `src/games/adapters.rs` named, does not exist: the binary's commands are `serve`, `check-config`, `status`,
+`audit`, `disable`, `enable`, `payouts`, `payout-resolve`, `close-day` and `backup`. The only approval surface is the
+service method:
+
+```rust
+// src/games/pools.rs
+pub fn platform_approve_adapter(
+    &self,
+    game_id: &str,          // the catalogue game: for UltraChess, the row on chain 3
+    module_hash: [u8; 32],  // the SHA3-256 of the exact bytes above — not a filename and not a version
+    adapter_version: u32,   // 1, for ABI v1
+    operator: &str,         // who takes the action; the audit row is written under this name
+) -> Result<CatalogGame, GamesError>
+```
+
+The command, once the game exists (it names the database, because `GAMES_DB_PATH` is deliberately not read):
+
+```bash
+ultranet-games approve-adapter \
+  --game <game_id> \
+  --module /opt/ultranet/games/adapters/chess-referee.wasm \
+  --operator <operator address> \
+  --database /var/lib/ultranet-games/games.db
+```
+
+Expected: `sha3-256 75c0087f390bc1871e385e6ff6c27ea6f7655ce6aa7449c09aea913e0c67db5e`, `scheme verified_adapter`.
+Success is checked, not assumed: `GET /api/games/catalog/{game_id}` returns that `validation_scheme` and that
+`adapter_ref`, and the history carries one `adapter-approve` row under the operator's actor. A module whose bytes
+differ produces a different hash, and the reward path refuses it.
+
+Two prerequisites do not exist yet, and this document does not create them: a caller for that method (a route or a
+command, with its own approval), and the UltraChess row in `platform_games` bound to chain 3. The reward path is
+separate again — `reserve_in` refuses anything whose `validation_scheme` is not `verified_adapter` or whose
+`adapter_ref` is not this hash, and it has no non-test caller today, so approving the module would still not pay a
+verified win. `GAMES_CHESS_PAYS` stays `false` until that is decided separately.
+
 **A copy registered on a host must match that hash.** A host holding a different digest is running different
 bytes, and no game should be allowed to pay out against it.
 

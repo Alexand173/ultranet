@@ -558,6 +558,7 @@ impl Harness {
             result: "player_win".into(),
             plies: 40,
             app: Some("0.1.0".into()),
+            replay: None,
         }
     }
 
@@ -573,6 +574,28 @@ impl Harness {
 
 const GAME_ID_1: &str = "game-aaaaaaaa-0001";
 const GAME_ID_2: &str = "game-aaaaaaaa-0002";
+
+/// Four knight shuffles and the scholar's mate: eleven plies, so it clears the service's ten-ply floor, and it is a
+/// real mate rather than a claimed one.
+const MATE_MOVES: [&str; 11] = [
+    "g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7",
+];
+
+/// A canonical `chess/v1` replay, built through the wire format so `deny_unknown_fields` and the optional field are
+/// exercised exactly as a client would hit them.
+fn chess_replay(player: &str, moves: &[&str], result: &str, plies: u32) -> crate::chess::Replay {
+    serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "rules": "chess/v1",
+        "chain_id": CHESS_CHAIN,
+        "mode": "classic",
+        "player": player,
+        "start": { "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" },
+        "moves": moves,
+        "claimed": { "result": result, "plies": plies },
+    }))
+    .expect("a canonical chess/v1 replay")
+}
 
 // --- UltraGrid -------------------------------------------------------------------------------
 
@@ -878,6 +901,118 @@ async fn a_chess_game_id_pays_once_and_cannot_be_claimed_by_two_addresses() {
         .unwrap_err();
     assert!(matches!(error, GamesError::Conflict));
     assert_eq!(error.status(), 409);
+}
+
+// --- Ultra Chess, the deterministic replay ----------------------------------------------------
+
+#[tokio::test]
+async fn a_replayed_mate_is_the_only_way_a_chess_win_becomes_verified() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.plies = MATE_MOVES.len() as u32;
+    request.replay = Some(chess_replay(A, &MATE_MOVES, "player_win", request.plies));
+
+    let response = h.service.submit_chess_result(request, None).await.unwrap();
+    assert!(response.verified, "the referee replayed the mate and agreed");
+
+    let wins = h.service.store().wins_for_day("chess", DAY).unwrap();
+    assert_eq!(wins.len(), 1);
+    assert!(wins[0].verified, "the record carries the verdict, not the phone's");
+
+    // The evidence a reviewer needs is in the record: the roots, the final position and the verdict.
+    let detail: serde_json::Value = serde_json::from_str(&wins[0].detail).unwrap();
+    assert_eq!(detail["replay"]["rules"], "chess/v1");
+    assert_eq!(detail["replay"]["result"], "white_win");
+    assert_eq!(detail["replay"]["claim_matches"], true);
+    assert_eq!(detail["replay"]["plies"], 11);
+    assert_eq!(
+        detail["replay"]["replay_root"].as_str().map(str::len),
+        Some(64),
+        "a SHA3-256 root, written as hex"
+    );
+    assert!(detail["replay"]["final_fen"]
+        .as_str()
+        .is_some_and(|fen| fen.contains("Q")));
+}
+
+#[tokio::test]
+async fn a_claim_the_replay_contradicts_is_recorded_but_never_verified() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.plies = MATE_MOVES.len() as u32;
+    // The moves are a mate for White; the phone claims a draw.
+    request.replay = Some(chess_replay(A, &MATE_MOVES, "draw", request.plies));
+
+    let response = h.service.submit_chess_result(request, None).await.unwrap();
+    assert!(!response.verified, "a claim the replay contradicts is not a verified win");
+
+    let wins = h.service.store().wins_for_day("chess", DAY).unwrap();
+    assert!(!wins[0].verified);
+    let detail: serde_json::Value = serde_json::from_str(&wins[0].detail).unwrap();
+    assert_eq!(detail["replay"]["result"], "white_win", "the replay found the mate anyway");
+    assert_eq!(detail["replay"]["claim_matches"], false);
+}
+
+#[tokio::test]
+async fn an_illegal_replay_is_refused_with_a_stable_code_and_records_nothing() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.plies = 11;
+    // e1g1 with the f1 bishop still at home: the move the referee must never accept.
+    request.replay = Some(chess_replay(A, &["e2e4", "e7e5", "e1g1"], "player_win", 11));
+
+    let error = h.service.submit_chess_result(request, None).await.unwrap_err();
+    assert!(matches!(error, GamesError::InvalidReplay(_)), "got {error:?}");
+    assert_eq!(error.code(), "invalid_replay");
+    assert_eq!(error.status(), 400);
+    assert!(
+        h.service.store().wins_for_day("chess", DAY).unwrap().is_empty(),
+        "a refused replay is not a recorded win"
+    );
+}
+
+#[tokio::test]
+async fn a_replay_that_stops_before_the_game_is_decided_is_refused() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.plies = 11;
+    request.replay = Some(chess_replay(A, &["e2e4"], "player_win", 11));
+
+    let error = h.service.submit_chess_result(request, None).await.unwrap_err();
+    assert!(matches!(error, GamesError::IncompleteReplay(_)), "got {error:?}");
+    assert_eq!(error.code(), "incomplete_replay");
+    assert_eq!(error.status(), 400);
+}
+
+#[tokio::test]
+async fn a_replay_for_another_wallet_is_refused() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.plies = MATE_MOVES.len() as u32;
+    // The replay is genuine and complete, but it belongs to B, not to the address submitting it.
+    request.replay = Some(chess_replay(B, &MATE_MOVES, "player_win", request.plies));
+
+    let error = h.service.submit_chess_result(request, None).await.unwrap_err();
+    assert!(matches!(error, GamesError::InvalidReplay(_)), "got {error:?}");
+    assert_eq!(error.code(), "invalid_replay");
+}
+
+#[tokio::test]
+async fn verification_changes_the_record_and_not_what_the_win_is_worth() {
+    let h = harness(Options::default());
+    let mut verified = h.chess(A, GAME_ID_1);
+    verified.plies = MATE_MOVES.len() as u32;
+    verified.replay = Some(chess_replay(A, &MATE_MOVES, "player_win", verified.plies));
+    let first = h.service.submit_chess_result(verified, None).await.unwrap();
+
+    let plain = h.service.submit_chess_result(h.chess(B, GAME_ID_2), None).await.unwrap();
+
+    assert!(first.verified && !plain.verified);
+    assert_eq!(
+        first.reward_units, plain.reward_units,
+        "verification is not an economy change: the reward is the same either way"
+    );
+    assert_eq!(first.outcome, plain.outcome);
 }
 
 #[tokio::test]
@@ -6440,6 +6575,256 @@ mod platform_catalog {
         h.service.catalog_set_status(&game.game_id, status, proof).await
     }
 
+    /// The CLI approves through the store and the service approves through its own method. Both must leave the same
+    /// evidence: an operator reading the audit trail cannot be expected to know which one was used.
+    #[tokio::test]
+    async fn the_store_path_and_the_service_path_write_the_same_approval_record() {
+        use crate::games::adapters::{approve_module, CHESS_REFEREE, CHESS_REFEREE_VERSION};
+
+        let h = harness(Options::default());
+        let (keys, _) = owner_of(&h, 3);
+        let by_store = register(&h, &keys, 3, "Approved by the CLI").await.unwrap();
+        let by_service = register(&h, &keys, 3, "Approved by the service").await.unwrap();
+
+        let hash = <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(CHESS_REFEREE));
+        approve_module(
+            h.service.store(),
+            &by_store.game_id,
+            CHESS_REFEREE,
+            CHESS_REFEREE_VERSION,
+            A,
+            h.service.now(),
+        )
+        .expect("the store path approves the shipped module");
+        h.service
+            .platform_approve_adapter(&by_service.game_id, hash, CHESS_REFEREE_VERSION, A)
+            .expect("the service path approves the same hash");
+
+        let approval = |game_id: &str| {
+            h.service
+                .store()
+                .catalog_history(game_id)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.action == "adapter-approve")
+                .expect("an approval was recorded")
+        };
+        let left = approval(&by_store.game_id);
+        let right = approval(&by_service.game_id);
+        assert_eq!(left.actor, right.actor, "the same operator, the same actor");
+        assert_eq!(left.chain_owner, right.chain_owner);
+        let left_detail: serde_json::Value = serde_json::from_str(&left.detail).unwrap();
+        let right_detail: serde_json::Value = serde_json::from_str(&right.detail).unwrap();
+        assert_eq!(left_detail, right_detail, "the same decision, the same detail");
+        assert_eq!(left_detail["module_hash"], hex::encode(hash));
+    }
+
+    // --- UltraChess, end to end on an isolated chain 3 -------------------------------------------
+
+    /// The whole chain a game has to travel to be paid for a verified result: an owner registers it on chain 3, the
+    /// module that ships is approved for that row, and a real game is replayed by the server. The evidence record is
+    /// the thing being checked: `verified: true` is written only after the replay, and it is written there.
+    #[tokio::test]
+    async fn a_registered_and_approved_chess_game_records_a_verified_replay() {
+        use crate::games::adapters::{approve_module, CHESS_REFEREE, CHESS_REFEREE_VERSION};
+        use crate::games::pools::SCHEME_VERIFIED_ADAPTER;
+
+        // The harness's Chess AppChain is #3 here, so the catalogue row and the replay name one chain.
+        let h = harness(Options {
+            policy: crate::games::rules::Policy::standard(3).with_chess_paying(),
+            ..Options::default()
+        });
+
+        let (keys, owner) = owner_of(&h, 3);
+        let game = register(&h, &keys, 3, "UltraChess")
+            .await
+            .expect("the owner registers their game on chain 3");
+        assert_eq!((game.chain_id, game.status.as_str()), (3, "active"));
+        assert_eq!(game.created_by, owner);
+        assert_eq!(game.validation_scheme, "record_only", "a new game pays nothing");
+        assert_eq!(game.adapter_ref, None);
+
+        // Approve the bytes that ship, through the same call the CLI makes.
+        let (approved, hash) = approve_module(
+            h.service.store(),
+            &game.game_id,
+            CHESS_REFEREE,
+            CHESS_REFEREE_VERSION,
+            A,
+            h.service.now(),
+        )
+        .expect("the shipped module is accepted and approved");
+        assert_eq!(
+            hash,
+            <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(CHESS_REFEREE)),
+            "the approved identity is the SHA3-256 of the bytes that were read"
+        );
+        assert_eq!(approved.validation_scheme, SCHEME_VERIFIED_ADAPTER);
+        let expected_ref = hex::encode(hash);
+        assert_eq!(approved.adapter_ref.as_deref(), Some(expected_ref.as_str()));
+
+        // A real game, replayed by the server.
+        let mut request = h.chess(A, GAME_ID_1);
+        request.plies = MATE_MOVES.len() as u32;
+        request.replay = Some(chess_replay(A, &MATE_MOVES, "player_win", request.plies));
+        let response = h
+            .service
+            .submit_chess_result(request, None)
+            .await
+            .expect("the replay is accepted");
+        assert!(response.verified, "the server replayed the mate");
+
+        let wins = h.service.store().wins_for_day("chess", DAY).unwrap();
+        assert!(wins[0].verified, "the evidence record carries the verdict");
+        let detail: serde_json::Value = serde_json::from_str(&wins[0].detail).unwrap();
+        assert_eq!(detail["replay"]["rules"], "chess/v1");
+        assert_eq!(detail["replay"]["claim_matches"], true);
+        assert_eq!(detail["replay"]["result"], "white_win");
+        assert_eq!(
+            detail["replay"]["replay_root"].as_str().map(str::len),
+            Some(64)
+        );
+    }
+
+    /// What the same path refuses: a stranger's signature, a file the runtime will not load, another module's bytes,
+    /// and each kind of bad replay. Every one of them leaves the evidence record untouched or unverified.
+    #[tokio::test]
+    async fn the_chess_path_refuses_forged_evidence_at_every_step() {
+        use crate::games::adapters::{
+            approve_module, CHESS_REFEREE, CHESS_REFEREE_VERSION, GRID_VERIFIER,
+        };
+        use crate::games::pools::PoolError;
+
+        let h = harness(Options {
+            policy: crate::games::rules::Policy::standard(3).with_chess_paying(),
+            ..Options::default()
+        });
+
+        // Chain 3 exists and has an owner: without that, a stranger's request is `NotFound`, not a refusal.
+        let (keys, _) = owner_of(&h, 3);
+
+        // 1. A perfect signature by a wallet that does not own chain 3.
+        let (stranger, _) = wallet();
+        assert!(
+            matches!(
+                register(&h, &stranger, 3, "Not Mine").await,
+                Err(GamesError::Forbidden(_))
+            ),
+            "the chain owner is the ledger's answer, not the signer's claim"
+        );
+
+        let game = register(&h, &keys, 3, "UltraChess").await.unwrap();
+
+        // 2. Bytes the runtime will not load are never approved, whatever they are called.
+        assert!(matches!(
+            approve_module(
+                h.service.store(),
+                &game.game_id,
+                b"not a module",
+                CHESS_REFEREE_VERSION,
+                A,
+                h.service.now()
+            ),
+            Err(PoolError::Invalid(_))
+        ));
+
+        // 3. A module the runtime accepts, but not this game's: the recorded identity is that module's.
+        let chess_pin = <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(CHESS_REFEREE));
+        let (approved, grid_hash) = approve_module(
+            h.service.store(),
+            &game.game_id,
+            GRID_VERIFIER,
+            1,
+            A,
+            h.service.now(),
+        )
+        .expect("UltraGrid's module is a module the runtime accepts");
+        assert_ne!(grid_hash, chess_pin, "another module's bytes are another identity");
+        assert_eq!(
+            approved.adapter_ref.as_deref(),
+            Some(hex::encode(grid_hash).as_str()),
+            "the row would name the wrong verifier, which is exactly what an operator must not do"
+        );
+        // Put the right one back, so the rest of the test is about the replay and not about the module.
+        approve_module(
+            h.service.store(),
+            &game.game_id,
+            CHESS_REFEREE,
+            CHESS_REFEREE_VERSION,
+            A,
+            h.service.now(),
+        )
+        .expect("the shipped module is approved");
+
+        // 4. Replays the referee refuses, with the code each one answers.
+        let refused = |moves: &'static [&'static str], result: &'static str, plies: u32| {
+            let mut request = h.chess(A, GAME_ID_1);
+            request.plies = 11;
+            request.replay = Some(chess_replay(A, moves, result, plies));
+            request
+        };
+        let illegal = refused(&["e2e4", "e7e5", "e1g1"], "player_win", 3);
+        let error = h
+            .service
+            .submit_chess_result(illegal, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, GamesError::InvalidReplay(_)), "got {error:?}");
+        assert_eq!(error.code(), "invalid_replay");
+
+        let unfinished = refused(&["e2e4"], "player_win", 1);
+        let error = h
+            .service
+            .submit_chess_result(unfinished, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, GamesError::IncompleteReplay(_)), "got {error:?}");
+        assert_eq!(error.code(), "incomplete_replay");
+
+        // 5. A false win: the mate, claimed as a draw. Recorded, never verified.
+        let mut forged = h.chess(A, GAME_ID_2);
+        forged.plies = MATE_MOVES.len() as u32;
+        forged.replay = Some(chess_replay(A, &MATE_MOVES, "draw", forged.plies));
+        let response = h
+            .service
+            .submit_chess_result(forged, None)
+            .await
+            .expect("the moves are legal");
+        assert!(!response.verified, "a claim the replay contradicts is not a win");
+        assert!(
+            h.service
+                .store()
+                .wins_for_day("chess", DAY)
+                .unwrap()
+                .iter()
+                .all(|win| !win.verified),
+            "nothing false was marked verified"
+        );
+
+        // 6. The same genuine game, submitted for another wallet, and for another chain.
+        let mut other_player = h.chess(A, "game-cccccccc-0003");
+        other_player.plies = MATE_MOVES.len() as u32;
+        other_player.replay = Some(chess_replay(B, &MATE_MOVES, "player_win", other_player.plies));
+        let error = h
+            .service
+            .submit_chess_result(other_player, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, GamesError::InvalidReplay(_)));
+
+        let mut other_chain = h.chess(A, "game-cccccccc-0004");
+        other_chain.plies = MATE_MOVES.len() as u32;
+        let mut replay = chess_replay(A, &MATE_MOVES, "player_win", other_chain.plies);
+        replay.chain_id = 99;
+        other_chain.replay = Some(replay);
+        let error = h
+            .service
+            .submit_chess_result(other_chain, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, GamesError::InvalidReplay(_)));
+    }
+
     #[tokio::test]
     async fn the_owner_of_a_chain_registers_a_game_on_it() {
         let h = harness(Options::default());
@@ -7723,8 +8108,222 @@ mod reward_pools {
 // pipeline that gives them meaning, because they need `service.play`, which this branch does not
 // carry. Splitting them this way keeps the byte-identity claim provable here and the behaviour
 // claim where the behaviour lives.
+/// UltraChess's verifier module, proven against the host referee it ships beside. The Grid module's test is about
+/// bytes; this one is also about behaviour, because this module's whole job is a verdict.
+mod shipped_chess_verifier {
+    use crate::chess::{self, Expected, Mode, Outcome};
+    use crate::games::adapter::{AdapterError, AdapterModule, Outcome as Verdict, RuntimeLimits};
+    use crate::games::adapters::{CHESS_REFEREE, CHESS_REFEREE_VERSION};
+
+    /// Pinned: a changed module must change this hash deliberately, in a commit that says so.
+    const PINNED_SHA3: &str = "75c0087f390bc1871e385e6ff6c27ea6f7655ce6aa7449c09aea913e0c67db5e";
+    /// Read by `.github/workflows/adapter-reproducibility.yml`: which crate builds this module, and what the committed
+    /// file is called. The test that pins a module also names it, so the workflow never guesses from the block name.
+    #[allow(dead_code)]
+    const ADAPTER: &str = "chess-referee";
+    #[allow(dead_code)]
+    const ARTIFACT: &str = "chess_referee.wasm";
+    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+    fn module() -> AdapterModule {
+        AdapterModule::compile(CHESS_REFEREE, RuntimeLimits::default())
+            .expect("the shipped module compiles")
+    }
+
+    fn player() -> [u8; 32] {
+        hex::decode(super::A)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    fn payload(fen: &str, mode: &str, moves: &[&str], result: &str, plies: u32) -> Vec<u8> {
+        let replay: chess::Replay = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "rules": "chess/v1",
+            "chain_id": super::CHESS_CHAIN,
+            "mode": mode,
+            "player": super::A,
+            "start": { "fen": fen },
+            "moves": moves,
+            "claimed": { "result": result, "plies": plies },
+        }))
+        .expect("a canonical replay");
+        let expected = Expected {
+            chain_id: super::CHESS_CHAIN,
+            player: super::A,
+            mode: Mode::from_name(mode).expect("a mode"),
+        };
+        chess::payload_for(&replay, &expected).expect("a payload")
+    }
+
+    fn verdict(outcome: Outcome) -> Verdict {
+        match outcome {
+            Outcome::Win(side) if side == chess::PLAYER_SIDE => Verdict::Win,
+            Outcome::Win(_) => Verdict::Loss,
+            Outcome::Draw => Verdict::Tie,
+            Outcome::Ongoing => Verdict::Invalid,
+        }
+    }
+
+    /// The one comparison every case below makes: what the host decided, the module decides.
+    fn agree(payload: &[u8]) {
+        let host = chess::verify_canonical(payload, &player());
+        let run = module()
+            .validate_result(&player(), payload)
+            .expect("the module runs twice and agrees with itself");
+        match host {
+            Ok(game) => {
+                let expected = if game.claim_matches {
+                    verdict(game.outcome)
+                } else {
+                    Verdict::Invalid
+                };
+                assert_eq!(run.output.outcome, expected);
+                assert_eq!(run.output.score, game.plies as u32);
+                assert_eq!(run.output.result_digest, game.state_digest);
+            }
+            Err(error) => {
+                assert_eq!(run.output.outcome, Verdict::Invalid, "host refused: {error:?}");
+                assert_eq!(run.output.score, 0);
+                assert_eq!(run.output.result_digest, [0u8; 32]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_shipped_chess_referee_is_a_module_the_runtime_accepts() {
+        let module = module();
+        assert_eq!(CHESS_REFEREE_VERSION, 1);
+        assert_eq!(
+            hex::encode(module.hash()),
+            PINNED_SHA3,
+            "the shipped Chess referee's bytes changed: rebuild with `ADAPTERS=chess-referee \
+             ./scripts/build-adapters.sh` and update this pin deliberately"
+        );
+        assert_eq!(
+            module.hash(),
+            <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(CHESS_REFEREE)),
+            "the pin is the SHA3-256 of the bytes in the repository, recomputed"
+        );
+    }
+
+    #[test]
+    fn the_module_and_the_host_agree_on_every_pinned_vector() {
+        // Castling that is legal (both sides, ten plies) but leaves the game undecided.
+        agree(&payload(
+            START,
+            "classic",
+            &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "g8f6", "d2d3", "e8g8"],
+            "player_win",
+            10,
+        ));
+        // A real mate.
+        let mate = ["g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"];
+        agree(&payload(START, "classic", &mate, "player_win", 11));
+        // Promotion, from a position.
+        agree(&payload("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "classic", &["a7a8q"], "player_win", 1));
+        // En passant.
+        agree(&payload(
+            START,
+            "classic",
+            &["e2e4", "a7a6", "e4e5", "d7d5", "e5d6"],
+            "player_win",
+            5,
+        ));
+        // Anti-Chess: the player wins by losing every piece, which is the rule and not a bug.
+        agree(&payload("7k/6q1/8/8/8/8/8/K7 b - - 0 1", "anti", &["g7a1"], "player_win", 1));
+        // An illegal move: e1g1 while the f1 bishop is still at home.
+        agree(&payload(START, "classic", &["e2e4", "e7e5", "e1g1"], "player_win", 3));
+        // A claim the replay contradicts: the mate, claimed as a draw.
+        agree(&payload(START, "classic", &mate, "draw", 11));
+        // A replay that stops before the game is decided.
+        agree(&payload(START, "classic", &["e2e4"], "player_win", 1));
+    }
+
+    #[test]
+    fn the_module_never_turns_a_false_claim_into_a_win() {
+        let mate = ["g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"];
+        let run = module()
+            .validate_result(&player(), &payload(START, "classic", &mate, "draw", 11))
+            .expect("the module runs");
+        assert_eq!(
+            run.output.outcome,
+            Verdict::Invalid,
+            "the referee found a win, but the phone claimed a draw: the module must not report a win"
+        );
+        // The digest still witnesses what the referee found, so a reviewer can tell the two apart.
+        assert_ne!(run.output.result_digest, [0u8; 32]);
+    }
+
+    #[test]
+    fn two_runs_of_the_module_agree_byte_for_byte_and_in_fuel() {
+        let once = module();
+        let bytes = payload(
+            START,
+            "classic",
+            &["g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"],
+            "player_win",
+            11,
+        );
+        let first = once.run_once(&player(), &bytes).expect("a run");
+        let second = once.run_once(&player(), &bytes).expect("a run");
+        assert_eq!(first.output, second.output);
+        assert_eq!(first.fuel_used, second.fuel_used);
+    }
+
+    #[test]
+    fn a_tampered_payload_is_refused_and_never_reads_as_a_win() {
+        let mate = payload(
+            START,
+            "classic",
+            &["g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"],
+            "player_win",
+            11,
+        );
+        // The claimed result byte, alone.
+        let mut forged = mate.clone();
+        forged[5] = 3;
+        assert_eq!(
+            module().run_once(&player(), &forged).expect("a run").output.outcome,
+            Verdict::Invalid,
+            "a claim changed in the payload cannot turn a loss into a win"
+        );
+        // Another chain.
+        let mut other_chain = mate.clone();
+        other_chain[1] = other_chain[1].wrapping_add(1);
+        assert_eq!(
+            module().run_once(&player(), &other_chain).expect("a run").output.outcome,
+            Verdict::Invalid
+        );
+        // An unknown payload version.
+        let mut other_version = mate.clone();
+        other_version[0] = 2;
+        assert_eq!(
+            module().run_once(&player(), &other_version).expect("a run").output.outcome,
+            Verdict::Invalid
+        );
+    }
+
+    #[test]
+    fn a_payload_over_the_runtime_ceiling_is_refused_before_it_runs() {
+        let oversize = vec![0u8; RuntimeLimits::default().max_payload_bytes + 1];
+        let error = module()
+            .run_once(&player(), &oversize)
+            .expect_err("the host refuses it, not the module");
+        assert!(matches!(error, AdapterError::InputTooLarge), "got {error:?}");
+    }
+}
+
 mod shipped_grid_verifier {
     use crate::games::adapter::{AdapterModule, RuntimeLimits};
+
+    /// Read by `.github/workflows/adapter-reproducibility.yml`: which crate builds this module, and what the committed
+    /// file is called. The test that pins a module also names it, so the workflow never guesses from the block name.
+    #[allow(dead_code)]
+    const ADAPTER: &str = "grid-verifier";
+    #[allow(dead_code)]
+    const ARTIFACT: &str = "grid_verifier.wasm";
 
     #[test]
     fn the_shipped_grid_verifier_is_a_module_the_runtime_accepts() {

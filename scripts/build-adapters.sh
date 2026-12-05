@@ -36,6 +36,20 @@ step() { printf '\n── %s\n' "$*"; }
 TARGET=wasm32-unknown-unknown
 OUT=$ROOT/src/games/adapters
 
+# Which modules to rebuild. A change to one adapter should not have to rebuild the other, and rebuilding
+# UltraGrid's module to work on Chess's would put its pinned bytes at risk for no reason:
+#   ./scripts/build-adapters.sh                        # every module
+#   ADAPTERS=chess-referee ./scripts/build-adapters.sh  # one of them
+SELECTED=${ADAPTERS:-"grid-verifier chess-referee"}
+want() {
+    for candidate in $SELECTED; do
+        if [ "$candidate" = "$1" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 rustup target list --installed 2>/dev/null | grep -qx "$TARGET" \
     || { echo "the $TARGET target is not installed for this toolchain; run: rustup target add $TARGET" >&2; exit 1; }
 
@@ -66,7 +80,15 @@ CARGO_HOME_DIR=${CARGO_HOME:-$HOME/.cargo}
 # source would produce different bytes on a cold runner than on a warm workstation. Fetching first
 # makes the mapping set identical on both; it also fails early, and honestly, if the lockfile cannot
 # be satisfied.
-( cd "$ROOT/adapters/grid-verifier" && cargo fetch --locked --target "$TARGET" )
+for name in $SELECTED; do
+    [ -d "$ROOT/adapters/$name" ] || { echo "no such adapter: adapters/$name" >&2; exit 1; }
+    if [ -f "$ROOT/adapters/$name/Cargo.lock" ]; then
+        ( cd "$ROOT/adapters/$name" && cargo fetch --locked --target "$TARGET" )
+    else
+        # A new adapter has no lockfile yet. The fetch writes one; the build below then holds it with --locked.
+        ( cd "$ROOT/adapters/$name" && cargo fetch --target "$TARGET" )
+    fi
+done
 # A cargo home or checkout that is reached through a symlink has two spellings, and rustc records
 # whichever one it was given. Both are mapped, so a symlinked cache directory (common on CI images,
 # Nix, and anywhere CARGO_HOME is a link) cannot smuggle the real path into the module.
@@ -111,9 +133,13 @@ export RUSTC_WRAPPER ADAPTER_REMAP_PAIRS
 step "path normalisation"
 printf '%s\n' "${REMAP_PAIRS[@]}" | sed 's/^/  /'
 
-step "grid-verifier"
+build_adapter() {
+name=$1
+artifact=$2
+filter=$3
+step "$name"
 (
-    cd "$ROOT/adapters/grid-verifier"
+    cd "$ROOT/adapters/$name"
     # Cold by construction. Cargo does not invalidate cached units when the rustc wrapper changes, so
     # an incremental build can reuse dependency artifacts compiled *before* the remapping existed and
     # silently produce a different module than a fresh checkout would. That is the same class of bug
@@ -122,12 +148,12 @@ step "grid-verifier"
     rm -rf target
     cargo build --release --locked --target "$TARGET"
 )
-BUILT=$ROOT/adapters/grid-verifier/target/$TARGET/release/grid_verifier.wasm
+BUILT=$ROOT/adapters/$name/target/$TARGET/release/$artifact
 [ -f "$BUILT" ] || { echo "build produced no module at $BUILT" >&2; exit 1; }
 
 # Checked *before* it is copied into the repository: a build that still carries a builder path must
 # not be able to overwrite the committed module on its way to being refused.
-python3 - "$BUILT" "$OUT/grid-verifier.wasm" "${BUILDER_PREFIXES[@]}" <<'PY'
+python3 - "$BUILT" "$OUT/$name.wasm" "${BUILDER_PREFIXES[@]}" <<'PY'
 import hashlib
 import sys
 
@@ -149,14 +175,22 @@ print("  path check  : no builder paths in the module")
 PY
 
 mkdir -p "$OUT"
-cp "$BUILT" "$OUT/grid-verifier.wasm"
-chmod 0644 "$OUT/grid-verifier.wasm"
+cp "$BUILT" "$OUT/$name.wasm"
+chmod 0644 "$OUT/$name.wasm"
 
 if [ "$VERIFY" -eq 1 ]; then
     step "the service must accept the module it ships"
-    cargo test --locked -j 1 --lib the_shipped_grid_verifier -- --test-threads=1
+    cargo test --locked -j 1 --lib "$filter" -- --test-threads=1
+fi
+}
+
+if want grid-verifier; then
+    build_adapter grid-verifier grid_verifier.wasm the_shipped_grid_verifier
+fi
+if want chess-referee; then
+    build_adapter chess-referee chess_referee.wasm the_shipped_chess_verifier
 fi
 
 say ""
-say "Pin the sha3-256 above in src/games/tests.rs (the_shipped_grid_verifier_is_a_module_the_runtime_accepts)"
-say "if it changed — a module whose bytes changed for an unchanged reason is a bug, not a rebuild."
+say "Pin the sha3-256 above in src/games/tests.rs (the_shipped_*_verifier pin) if it changed —"
+say "a module whose bytes changed for an unchanged reason is a bug, not a rebuild."

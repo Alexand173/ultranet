@@ -1,0 +1,24 @@
+[package]
+name = "chess-referee"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: this crate is not built by the node's cargo invocation, only by
+# scripts/build-adapters.sh, which produces the .wasm bytes the Games service stores.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The included engine (src/chess/mod.rs) reads its wire replay through serde and hashes with SHA3. Both are the
+# same crates the node already uses; nothing else is added.
+serde = { version = "1", features = ["derive"] }
+sha3 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
