@@ -43,6 +43,7 @@ function createRenderer() {
   const defaultTable = renderer.table.bind(renderer);
   const defaultListItem = renderer.listitem.bind(renderer);
   let diagramCount = 0;
+  let tableCount = 0;
 
   renderer.heading = function heading({ tokens, depth }) {
     const text = this.parser.parseInline(tokens);
@@ -82,7 +83,12 @@ function createRenderer() {
   };
 
   renderer.table = function table(token) {
-    return `<div class="table-scroll">${defaultTable(token)}</div>\n`;
+    // A wide table overflows its column, and a container that scrolls is unreachable by keyboard
+    // unless it is focusable itself — axe reports every one of these as
+    // `scrollable-region-focusable` without this. The label says which table, so a reader that lands
+    // on the region with the keyboard knows what it is looking at.
+    const tableNumber = ++tableCount;
+    return `<div class="table-scroll" tabindex="0" role="region" aria-label="Table ${tableNumber}, scrollable horizontally">${defaultTable(token)}</div>\n`;
   };
 
   return renderer;
@@ -251,6 +257,8 @@ function documentTemplate(renderedMarkdown) {
       }
 
       .table-scroll { max-width: 100%; margin: 1.25rem 0 1.5rem; overflow-x: auto; }
+      /* The region is focusable so a keyboard can reach it; it has to show that it is. */
+      .table-scroll:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
       .document-body table { width: 100%; min-width: 38rem; border-collapse: collapse; font-size: 0.92rem; }
       .document-body th, .document-body td { padding: 0.7rem 0.8rem; border: 1px solid var(--line); text-align: left; vertical-align: top; }
       .document-body th { background: var(--paper-muted); color: #08141c; font-weight: 700; }
