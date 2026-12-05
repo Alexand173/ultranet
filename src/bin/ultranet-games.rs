@@ -13,6 +13,7 @@
 //! ultranet-games payout-resolve --id <id> (--confirmed | --failed) --note "..."
 //! ultranet-games close-day --game grid|chess --date YYYY-MM-DD    (asks the Records Service to anchor)
 //! ultranet-games backup --to /var/backups/ultranet-games/games-YYYYMMDD.db
+//! ultranet-games approve-adapter --game <game_id> --module <file.wasm> --operator <address> --database <path>
 //! ```
 //!
 //! Only `serve`, `check-config` and `close-day` read credentials or touch the network. The rest open
@@ -56,7 +57,8 @@ async fn main() {
         "payout-resolve" => payout_resolve(&args[1..]),
         "close-day" => close_day(&args[1..]).await,
         "backup" => backup(&args[1..]),
-        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, close-day or backup".into()),
+        "approve-adapter" => approve_adapter(&args[1..]),
+        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, close-day, backup or approve-adapter".into()),
     };
     if let Err(error) = result {
         eprintln!("ultranet-games: {error}");
@@ -73,6 +75,15 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
+}
+
+/// A flag that must be present and must not be blank: `--game ""` names nothing, and an actor hashed from an empty
+/// label would be a valid-looking audit entry for nobody.
+fn required_flag(args: &[String], name: &str) -> Result<String, String> {
+    match flag(args, name) {
+        Some(value) if !value.trim().is_empty() => Ok(value),
+        _ => Err(format!("{name} is required and may not be empty")),
+    }
 }
 
 /// The database path without the full configuration, so inspecting a service never needs its secrets.
@@ -345,6 +356,78 @@ fn set_switches(args: &[String], value: bool) -> Result<(), String> {
         "accepting results: {} · paying out: {}",
         state.accepting, state.paying
     );
+    Ok(())
+}
+
+/// `approve-adapter --game <game_id> --module <file.wasm> [--adapter-version 1] --operator <address>
+///                  --database <path>`
+///
+/// Names the verifier whose verdicts may earn rewards for one game. It runs against one explicitly named database
+/// file: this command refuses to fall back to the service's configured path, because an approval is a decision about
+/// a game's money and it must say which database it lands in. The module is validated before anything is written, and
+/// the hash that is recorded is the hash of the bytes that were read.
+fn approve_adapter(args: &[String]) -> Result<(), String> {
+    let game_id = required_flag(args, "--game")?;
+    let module_path = required_flag(args, "--module")?;
+    let operator = required_flag(args, "--operator")?;
+    // The version that is recorded is the version the runtime validated: this host runs one ABI, and a row that
+    // claimed another would be a record of a module nobody can execute.
+    let adapter_version = match flag(args, "--adapter-version") {
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| format!("--adapter-version must be a number, not \"{value}\""))?,
+        None => u32::from(UltraNet::games::adapter::ABI_VERSION),
+    };
+    if adapter_version != u32::from(UltraNet::games::adapter::ABI_VERSION) {
+        return Err(format!(
+            "this runtime runs adapter ABI {}, so no other version can be approved",
+            UltraNet::games::adapter::ABI_VERSION
+        ));
+    }
+    // Deliberately **not** `GAMES_DB_PATH`: that is the variable the running service is configured with, so a shell
+    // that inherits the unit's environment could approve into the production database by accident. An approval names
+    // the database it lands in.
+    let database = match flag(args, "--database") {
+        Some(path) if !path.trim().is_empty() => PathBuf::from(path),
+        _ => {
+            return Err("approve-adapter needs --database <path>: GAMES_DB_PATH is not read here, so the service's \
+                        configured database cannot be reached by inheriting its environment"
+                .into())
+        }
+    };
+    // `GamesStore::open` creates a database and its directories when they are missing. An approval must land in a
+    // database that already holds the game, so a mistyped path is refused here instead of leaving an empty file
+    // behind and failing a step later.
+    if !database.exists() {
+        return Err(format!(
+            "no database at {}: approve-adapter will not create one",
+            database.display()
+        ));
+    }
+    let module = fs::read(&module_path).map_err(|e| format!("cannot read {module_path}: {e}"))?;
+    let store = GamesStore::open(&database).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let (game, hash) = UltraNet::games::adapters::approve_module(
+        &store,
+        &game_id,
+        &module,
+        adapter_version,
+        &operator,
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    println!("approved a verifier for {}", game.game_id);
+    println!("  database   : {}", database.display());
+    println!("  module     : {module_path}");
+    println!("  sha3-256   : {}", hex::encode(hash));
+    println!("  version    : {adapter_version}");
+    println!("  scheme     : {}", game.validation_scheme);
+    if let Some(reference) = game.adapter_ref.as_deref() {
+        println!("  adapter    : {reference}");
+    }
     Ok(())
 }
 
