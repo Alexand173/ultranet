@@ -1379,6 +1379,8 @@ mod tests {
                     detail: "{\"puzzle\":\"p1\"}".to_string(),
                     verified,
                     client_digest: None,
+                    match_id: None,
+                    chain_id: None,
                 },
                 &policy(),
                 true,
@@ -2057,6 +2059,8 @@ mod tests {
                 detail: "{\"puzzle\":\"p1\"}".to_string(),
                 verified: true,
                 client_digest: None,
+                match_id: None,
+                chain_id: None,
             },
             &policy(),
             true,
@@ -2112,6 +2116,8 @@ mod tests {
                     detail: "{\"mode\":\"classic\"}".to_string(),
                     verified: false,
                     client_digest: None,
+                    match_id: None,
+                    chain_id: None,
                 },
                 &policy(),
                 true,
@@ -2163,7 +2169,7 @@ mod tests {
         let version: String = connection
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, "21");
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string());
     }
 
     #[test]
@@ -2268,7 +2274,11 @@ mod tests {
         }
 
         let store = GamesStore::open(&fixture.path).unwrap();
-        assert_eq!(schema_version(&store), "21");
+        assert_eq!(
+            schema_version(&store),
+            crate::games::store::SCHEMA_VERSION.to_string(),
+            "every step between 17 and this build ran"
+        );
         // The data that was already there is still there, and still coherent.
         let connection = store.lock().unwrap();
         let wins: i64 = connection
@@ -2315,14 +2325,14 @@ mod tests {
             set_schema_version(&store, "17");
         }
         let store = GamesStore::open(&fixture.path).unwrap();
-        assert_eq!(schema_version(&store), "21");
+        assert_eq!(schema_version(&store), crate::games::store::SCHEMA_VERSION.to_string());
         {
             // Marker at 18: reopening runs 19 alone over an existing table.
             set_schema_version(&store, "18");
         }
         drop(store);
         let store = GamesStore::open(&fixture.path).unwrap();
-        assert_eq!(schema_version(&store), "21");
+        assert_eq!(schema_version(&store), crate::games::store::SCHEMA_VERSION.to_string());
         {
             let connection = store.lock().unwrap();
             let tables: i64 = connection
@@ -2341,19 +2351,23 @@ mod tests {
     }
 
     /// A database from a *newer* build is refused rather than read hopefully. This is the behaviour every step
-    /// in the chain preserves, and adding two steps must not weaken it.
+    /// in the chain preserves, and adding a step must not weaken it.
     #[test]
     fn a_database_from_a_newer_build_is_still_refused() {
         let fixture = Fixture::new("newer");
+        let newer = (crate::games::store::SCHEMA_VERSION + 1).to_string();
         {
             let store = GamesStore::open(&fixture.path).unwrap();
-            set_schema_version(&store, "22");
+            set_schema_version(&store, &newer);
         }
         let error = match GamesStore::open(&fixture.path) {
             Ok(_) => panic!("a database from a newer build was opened"),
             Err(error) => error.to_string(),
         };
         assert!(error.contains("not understood by this build"), "{error}");
-        assert!(error.contains("21"), "{error}");
+        assert!(
+            error.contains(&crate::games::store::SCHEMA_VERSION.to_string()),
+            "the refusal names the version this build reads: {error}"
+        );
     }
 }

@@ -181,6 +181,9 @@ pub enum GamesError {
     /// The position already has a result, so an event cannot give it another one.
     #[error("the position already has a result; an event cannot change it")]
     BoardAlreadyDecided,
+    /// The position has no result, so a reported result has nothing behind it.
+    #[error("{0}")]
+    BoardUndecided(String),
     /// No referee is shipped for this game, so an event cannot be checked against a position.
     #[error("{0}")]
     NoReferee(String),
@@ -236,6 +239,7 @@ impl GamesError {
             GamesError::EventProofInvalid(_) => "event_proof_invalid",
             GamesError::EventAlreadyRecorded => "event_already_recorded",
             GamesError::BoardAlreadyDecided => "board_already_decided",
+            GamesError::BoardUndecided(_) => "board_undecided",
             GamesError::NoReferee(_) => "no_referee",
             GamesError::UnknownMatch => "unknown_match",
             GamesError::MatchNotActive(_) => "match_not_active",
@@ -251,6 +255,7 @@ impl GamesError {
             | GamesError::DateMismatch { .. }
             | GamesError::AnswerRefused(_)
             | GamesError::EventProofInvalid(_)
+            | GamesError::BoardUndecided(_)
             | GamesError::NoReferee(_) => 400,
             GamesError::Conflict
             | GamesError::ResultConflict
@@ -440,7 +445,8 @@ pub struct EventProofBody {
     pub signature: String,
 }
 
-/// A signed resignation or a mutually agreed draw, submitted with the position it is about.
+/// A signed resignation, a mutually agreed draw, or a reported result, submitted with the position it is
+/// about.
 ///
 /// The payload travels with the event because the event is bound to it: the service recomputes the state
 /// commitment from these exact bytes and refuses an event whose commitment is anything else.
@@ -450,9 +456,10 @@ pub struct SignedEventRequest {
     pub game_id: String,
     pub chain_id: u32,
     pub match_id: String,
-    /// `resign` or `draw_agreed`.
+    /// `resign`, `draw_agreed` or `result`.
     pub kind: String,
-    /// The resigning side: 0 white, 1 black. Unused — and required to be 0 — for a draw.
+    /// The side that acts: the resigning side, or the reporting side. 0 white, 1 black. Unused — and required
+    /// to be 0 — for a draw, which both players sign.
     #[serde(default)]
     pub side: u8,
     /// The `result/v1` payload, hex: the exact bytes the referee replays.
@@ -466,8 +473,8 @@ pub struct SignedEventRequest {
     pub proofs: Vec<EventProofBody>,
 }
 
-/// What an authenticated event decided. `verified` is false and stays false: no approved verifier judges
-/// chess, and an event authenticates *who said so*, never a payout.
+/// What an authenticated event decided. `verified` is true only for a `result` an **approved** verifier
+/// judged; a resignation or an agreement authenticates *who said so*, never a payout, and says so here.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct SignedEventResponse {
     pub game: String,
@@ -478,13 +485,21 @@ pub struct SignedEventResponse {
     /// The addresses the signatures proved, derived from the keys.
     pub signers: Vec<String>,
     /// What this answer establishes, so a client does not have to infer it from a 200: the signatures verified,
-    /// the match is the registered one and open, and the referee read the position as undecided. All three hold
-    /// whenever this answer is returned — that is what returning it means.
+    /// the match is the registered one and open, and the referee read the position. All three hold whenever
+    /// this answer is returned — that is what returning it means.
     pub authenticated: bool,
-    /// The referee's reading of the position, `undecided`: a decided board is refused, never recorded.
+    /// The referee's reading of the position: `undecided` for a resignation or an agreement (a decided board
+    /// is refused there), and the decided result as `win`, `loss` or `draw` seen from the reporting side for
+    /// a `result`.
     pub board: String,
-    /// No approved verifier judges chess, so nothing about this is payable. False, and it stays false.
+    /// Whether an approved verifier judged this result. False for every kind but `result`, and false for a
+    /// `result` with no approved verifier — the receipt is still written, and pays nothing.
     pub verified: bool,
+    /// The `wins` row this result became. That row's id **is** the evidence id a verification binds to.
+    /// `None` for a resignation or an agreement, which produce a receipt and not a win.
+    pub evidence_id: Option<u64>,
+    /// The units this result credited, if any. Zero whenever nothing was judged.
+    pub reward_units: u64,
     pub recorded_at: u64,
 }
 
@@ -862,6 +877,58 @@ fn match_view(row: &super::store::MatchRow, signer: &str) -> MatchResponse {
 /// The header is what an event is bound to, so it is checked before the referee runs: a payload that is not a
 /// `result/v1` of this game, or whose chain or side disagrees with the event, is refused without spending a
 /// module run. Every other field is the referee's business, not this function's.
+/// What a `result` adds beside its receipt, for the answer a client reads.
+struct ResultReceipt {
+    /// The `wins` row the result became. Its id is the evidence id a verification binds to.
+    evidence_id: u64,
+    verified: bool,
+    reward_units: u64,
+}
+
+/// A 64-hex address as the 32 bytes a module takes as its player.
+fn player_bytes(address: &str) -> Result<[u8; 32], GamesError> {
+    hex::decode(address)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| GamesError::Invalid("a player address is not 32 bytes".into()))
+}
+
+/// The board's verdict as a match records it, seen from the side that reported the game.
+///
+/// The referee always answers about the player it was given, so the same `Win` is White's win when White
+/// reported and Black's when Black did.
+fn result_of(side: u8, outcome: super::adapter::Outcome) -> crate::games::event::EventOutcome {
+    use super::adapter::Outcome;
+    use crate::games::event::EventOutcome;
+    match (side, outcome) {
+        (0, Outcome::Win) | (1, Outcome::Loss) => EventOutcome::WhiteWins,
+        (0, Outcome::Loss) | (1, Outcome::Win) => EventOutcome::BlackWins,
+        _ => EventOutcome::Draw,
+    }
+}
+
+/// How many plies a `result/v1` payload says were played, for the receipt's `moves` column.
+fn chess_payload_plies(payload: &[u8]) -> Result<u32, GamesError> {
+    // `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`: the count is at 13.
+    let count = payload
+        .get(13..15)
+        .ok_or_else(|| GamesError::Invalid("the payload is shorter than its header".into()))?;
+    Ok(u32::from(u16::from_le_bytes([count[0], count[1]])))
+}
+
+/// The referee's reading of a position, in the one word the answer uses.
+fn board_word(outcome: super::adapter::Outcome) -> String {
+    use super::adapter::Outcome;
+    match outcome {
+        Outcome::Win => "win",
+        Outcome::Loss => "loss",
+        Outcome::Tie => "draw",
+        Outcome::Cancelled => "undecided",
+        Outcome::Invalid => "refused",
+    }
+    .to_string()
+}
+
 fn chess_payload_identity(payload: &[u8]) -> Result<(u32, u8), GamesError> {
     /// `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`.
     const HEADER: usize = 15;
@@ -2020,6 +2087,9 @@ impl GamesService {
             .to_string(),
             verified: true,
             client_digest: abuse::client_digest(&self.abuse_key, client),
+            // A Grid day is ten levels, not a match: there is nothing to name and no match to be one of.
+            match_id: None,
+            chain_id: None,
         };
         let recorded = self
             .store
@@ -2168,11 +2238,18 @@ impl GamesService {
 
     /// Record a chess win the phone reports. The server cannot replay it: the opponent runs on the phone.
     /// The receipt is therefore marked unverified, and the caps are the only protection, as documented.
-    /// Authenticate one resignation or agreed draw, check it against the position, and record it.
+    /// Authenticate one resignation, agreed draw or reported result, check it against the position, and
+    /// record it.
     ///
     /// The order is the rule: shape, then the commitment (recomputed here, never taken from the client),
-    /// then the signatures, then the board. A position that already has a result refuses the event before
-    /// anything is written, so a mate cannot be turned into a draw and a decided match cannot be resigned.
+    /// then the signatures, then the board. A position that already has a result refuses a resignation or an
+    /// agreement before anything is written, so a mate cannot be turned into a draw; a `result` is the one
+    /// kind that needs a decided board, and it records the win the board decided.
+    ///
+    /// A `result` also settles the match it names and writes the receipt for the side the board decided for,
+    /// with the match and chain in `wins`. Whether that receipt is *verified* and pays is a question for the
+    /// verifier registry, answered by [`GamesService::board_record`] plus the approval it names — never by
+    /// the report alone.
     pub async fn submit_signed_event(
         &self,
         request: SignedEventRequest,
@@ -2238,10 +2315,13 @@ impl GamesService {
         if payload_chain != request.chain_id {
             return Err(GamesError::Invalid("the payload names a different chain".into()));
         }
-        if kind == event::EventKind::Resign && payload_side != request.side {
+        // A resignation and a result both name a side, and the payload says which side it is written for.
+        // They have to be the same side: otherwise the signature is over one player's report while the board
+        // it commits to is the other player's.
+        if kind.carries_side() && payload_side != request.side {
             let side_name = |side: u8| if side == 0 { "white" } else { "black" };
             return Err(GamesError::Invalid(format!(
-                "the payload is written for {} and the resigning side is {}",
+                "the payload is written for {} and the event names {}",
                 side_name(payload_side),
                 side_name(request.side),
             )));
@@ -2269,42 +2349,184 @@ impl GamesService {
         let now = self.now();
         let verified =
             event::verify(&fields, &proofs, now).map_err(|error| GamesError::EventProofInvalid(error.to_string()))?;
-        // The referee judges the position as the player who declared it over, which is the resigning side for a
-        // resignation and White for an agreement (the verdict of an undecided board is the same either way).
-        let player = match (kind, request.side) {
-            (event::EventKind::Resign, 0) => &request.white,
-            (event::EventKind::Resign, _) => &request.black,
-            (event::EventKind::DrawAgreed, _) => &request.white,
+        // The position is judged as the side the message names. That is the resigning side for a resignation,
+        // White for an agreement (an undecided board reads the same either way), and the reporting side for a
+        // result, because the reporter is whose result it is.
+        let reporter = if request.side == 0 { request.white.clone() } else { request.black.clone() };
+        let reporter_bytes = player_bytes(&reporter)?;
+        let board = self.board_record(&request.game_id, &payload, &reporter_bytes)?;
+        let outcome = match kind {
+            event::EventKind::Result => match board.output.outcome {
+                super::adapter::Outcome::Win
+                | super::adapter::Outcome::Loss
+                | super::adapter::Outcome::Tie => result_of(request.side, board.output.outcome),
+                super::adapter::Outcome::Cancelled => {
+                    return Err(GamesError::BoardUndecided(
+                        "the position has no result, so there is no result to report".into(),
+                    ))
+                }
+                super::adapter::Outcome::Invalid => {
+                    return Err(GamesError::Invalid(
+                        "the referee refused the payload's board outcome".into(),
+                    ))
+                }
+            },
+            // A resignation or an agreement is about a position that is still open: a decided board has a
+            // better claim to say how the game ended than a wallet does.
+            _ => {
+                if board.output.outcome != super::adapter::Outcome::Cancelled {
+                    return Err(GamesError::BoardAlreadyDecided);
+                }
+                verified.outcome.ok_or_else(|| {
+                    GamesError::Internal("an event that is not a result must decide an outcome".into())
+                })?
+            }
         };
-        let board = self.board_verdict(&request.game_id, &payload, player)?;
-        if board != super::adapter::Outcome::Cancelled {
-            return Err(GamesError::BoardAlreadyDecided);
-        }
         let input = super::store::SignedEventInput {
             game: request.game_id.clone(),
             chain_id: request.chain_id,
             match_id: request.match_id.clone(),
             kind: kind.as_str().to_string(),
             state_commitment: commitment,
-            payload,
-            board_outcome: board as u8,
-            outcome: verified.outcome.as_str().to_string(),
+            payload: payload.clone(),
+            board_outcome: board.output.outcome as u8,
+            outcome: outcome.as_str().to_string(),
             digest: verified.digest,
             nonce: request.nonce.clone(),
             timestamp: request.timestamp,
             proofs: serde_json::to_string(&request.proofs)
                 .map_err(|error| GamesError::Internal(error.to_string()))?,
         };
-        let recorded = match self.store.record_signed_event(&input, now) {
-            Ok(recorded) => recorded,
-            Err(super::store::StoreError::AlreadyRecorded) => return Err(GamesError::EventAlreadyRecorded),
-            // The registration was checked above, so these can only be a race: the match settled between the
-            // check and the write. The write is refused rather than the two facts disagreeing afterwards.
-            Err(super::store::StoreError::MatchMissing) => return Err(GamesError::UnknownMatch),
-            Err(super::store::StoreError::MatchNotOpen(state)) => {
-                return Err(GamesError::MatchNotActive(state))
+        let (recorded, receipt) = match kind {
+            event::EventKind::Result => {
+                // The address the result is recorded for: the side the board decided for, and the reporter on
+                // a draw, because a draw is nobody's win.
+                let credited_to = match outcome {
+                    event::EventOutcome::WhiteWins => request.white.clone(),
+                    event::EventOutcome::BlackWins => request.black.clone(),
+                    event::EventOutcome::Draw => reporter.clone(),
+                };
+                // An approved verifier is what turns a report into a verified result, and the approval names
+                // the exact module it authorises — the referee this service runs, on this game's chain.
+                let module_hash = super::verifier::sha3(super::adapters::CHESS_REFEREE);
+                let approved = self
+                    .store
+                    .approved_verifier_for(GAME_CHESS)
+                    .map_err(|error| GamesError::Internal(error.to_string()))?
+                    .filter(|verifier| {
+                        verifier.authorises(
+                            crate::games::identity::CHESS_REGISTRY_ID,
+                            &module_hash,
+                            verifier.version,
+                        ) && verifier.chain_id == request.chain_id
+                    });
+                // Chess pays for a result only when an approved verifier judged it. "Pays" is the policy's
+                // own flag, so switching it off for this one call says exactly that without inventing a
+                // second reward formula: the rules still decide the amount and the caps.
+                let mut policy = self.policy.clone();
+                if approved.is_none() {
+                    policy.chess.pays = false;
+                }
+                let on_chain = self.on_chain(&policy.chess, &credited_to).await?;
+                let pool = self.pool_units(&policy.chess).await?;
+                let win_input = super::store::WinInput {
+                    game: GAME_CHESS,
+                    address: credited_to,
+                    day: self.today(),
+                    item: request.match_id.clone(),
+                    moves: chess_payload_plies(&payload)?,
+                    detail: serde_json::json!({
+                        "kind": "result",
+                        "board": outcome.as_str(),
+                        "reported_by": reporter,
+                        "payload_sha3": hex::encode(super::verifier::sha3(&payload)),
+                    })
+                    .to_string(),
+                    verified: approved.is_some(),
+                    // This route carries no client identity, so the per-client flood limit cannot apply to
+                    // it; the per-address and per-game caps still do.
+                    client_digest: None,
+                    match_id: Some(request.match_id.clone()),
+                    chain_id: Some(request.chain_id),
+                };
+                // The event, the match it settles and the win it produced are one transaction: a crash
+                // cannot leave a settled match with no receipt or a receipt for a match nobody settled.
+                let (recorded, win) = match self.store.record_signed_event_and_win(
+                    &input,
+                    &win_input,
+                    &policy,
+                    on_chain,
+                    pool,
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    // A second event for this match, or a second win for it, is one refusal either way: the
+                    // match already has a result, and a result is not a stream.
+                    Err(super::store::StoreError::AlreadyRecorded)
+                    | Err(super::store::StoreError::MatchResultExists) => {
+                        return Err(GamesError::EventAlreadyRecorded)
+                    }
+                    Err(super::store::StoreError::MatchMissing) => return Err(GamesError::UnknownMatch),
+                    Err(super::store::StoreError::MatchNotOpen(state)) => {
+                        return Err(GamesError::MatchNotActive(state))
+                    }
+                    Err(super::store::StoreError::EvidenceDeleted) => {
+                        return Err(GamesError::Forbidden(
+                            "that result's evidence was deleted and its key cannot be used again".into(),
+                        ))
+                    }
+                    Err(error) => return Err(GamesError::Internal(error.to_string())),
+                };
+                // The binding names the row that was just committed: `wins.id` **is** the evidence id, so a
+                // verification cannot be attached to a result that does not exist. Its absence — no approved
+                // verifier, or a failure here — is a state the deletion guard already reads as "not
+                // verified", which is why this write is deliberately outside the transaction above.
+                if let Some(verifier) = &approved {
+                    self.store
+                        .record_verification(&super::evidence::VerificationRecord {
+                            evidence_id: u64::try_from(win.win.id).map_err(|_| {
+                                GamesError::Internal("a win id outside the integer range".into())
+                            })?,
+                            game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                            chain_id: request.chain_id,
+                            verifier_id: verifier.verifier_id.clone(),
+                            verifier_version: verifier.version,
+                            module_hash: verifier.module_hash,
+                            abi_version: u32::from(super::adapter::ABI_VERSION),
+                            verified: true,
+                            sufficient: true,
+                            input: super::adapter::transcript_input(&reporter_bytes, &payload),
+                            output: board.raw_output.clone(),
+                            fuel_used: board.fuel_used,
+                            verified_at: now,
+                        })
+                        .map_err(|error| GamesError::Internal(error.to_string()))?;
+                }
+                let receipt = ResultReceipt {
+                    evidence_id: u64::try_from(win.win.id)
+                        .map_err(|_| GamesError::Internal("a win id outside the integer range".into()))?,
+                    verified: win.win.verified,
+                    reward_units: win.win.reward_units,
+                };
+                (recorded, Some(receipt))
             }
-            Err(error) => return Err(GamesError::Internal(error.to_string())),
+            _ => {
+                let recorded = match self.store.record_signed_event(&input, now) {
+                    Ok(recorded) => recorded,
+                    Err(super::store::StoreError::AlreadyRecorded) => {
+                        return Err(GamesError::EventAlreadyRecorded)
+                    }
+                    // The registration was checked above, so these can only be a race: the match settled
+                    // between the check and the write. The write is refused rather than the two facts
+                    // disagreeing afterwards.
+                    Err(super::store::StoreError::MatchMissing) => return Err(GamesError::UnknownMatch),
+                    Err(super::store::StoreError::MatchNotOpen(state)) => {
+                        return Err(GamesError::MatchNotActive(state))
+                    }
+                    Err(error) => return Err(GamesError::Internal(error.to_string())),
+                };
+                (recorded, None)
+            }
         };
         Ok(SignedEventResponse {
             game: input.game,
@@ -2314,42 +2536,54 @@ impl GamesService {
             digest: hex::encode(recorded.digest),
             signers: verified.signers,
             authenticated: true,
-            board: "undecided".to_string(),
-            verified: false,
+            board: board_word(board.output.outcome),
+            verified: receipt.as_ref().is_some_and(|receipt| receipt.verified),
+            evidence_id: receipt.as_ref().map(|receipt| receipt.evidence_id),
+            reward_units: receipt.map(|receipt| receipt.reward_units).unwrap_or(0),
             recorded_at: recorded.created_at,
+        })
+    }
+
+    /// One run of the shipped chess referee over a `result/v1` payload, as the player it names.
+    ///
+    /// The run is the same one the verdict comes from, and the record it returns is what a verification binds
+    /// to: returning the outcome alone would leave the hook rebuilding a transcript and calling it "the input
+    /// the module was fed". Running a module is **not** an approval — the registry decides whether any module
+    /// may authorise a result, and the hook asks it separately.
+    fn board_record(
+        &self,
+        game_id: &str,
+        payload: &[u8],
+        player: &[u8; 32],
+    ) -> Result<super::adapter::RunRecord, GamesError> {
+        if game_id != crate::games::identity::CHESS_REGISTRY_ID {
+            return Err(GamesError::NoReferee(
+                "this game ships no referee, so a payload cannot be checked against a position".into(),
+            ));
+        }
+        let module = super::adapter::AdapterModule::compile(
+            super::adapters::CHESS_REFEREE,
+            super::adapter::RuntimeLimits::default(),
+        )
+        .map_err(|error| GamesError::Internal(format!("the chess referee did not load: {error}")))?;
+        module.run_once(player, payload).map_err(|error| {
+            GamesError::Invalid(format!("the payload is not a game the referee can read: {error}"))
         })
     }
 
     /// The referee's verdict for a `result/v1` payload, asked of the module the platform ships.
     ///
-    /// The answer is used in two places and both can only ever *refuse*: an event is accepted only when the
+    /// Used where only the verdict matters: an event about an unfinished position is accepted only when the
     /// board is `cancelled` (undecided), and a reported win is recorded as board-verified only when the
-    /// referee agrees it is one. This is not an approval of the module — no row in the registry names it,
-    /// nothing here marks a receipt `verified`, and chess pays nothing — so the answer never authorises money.
+    /// referee agrees it is one.
     fn board_verdict(
         &self,
         game_id: &str,
         payload: &[u8],
         player_hex: &str,
     ) -> Result<super::adapter::Outcome, GamesError> {
-        if game_id != crate::games::identity::CHESS_REGISTRY_ID {
-            return Err(GamesError::NoReferee(
-                "this game ships no referee, so a payload cannot be checked against a position".into(),
-            ));
-        }
-        let player: [u8; 32] = hex::decode(player_hex)
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .ok_or_else(|| GamesError::Invalid("a player address is not 32 bytes".into()))?;
-        let module = super::adapter::AdapterModule::compile(
-            super::adapters::CHESS_REFEREE,
-            super::adapter::RuntimeLimits::default(),
-        )
-        .map_err(|error| GamesError::Internal(format!("the chess referee did not load: {error}")))?;
-        let record = module.run_once(&player, payload).map_err(|error| {
-            GamesError::Invalid(format!("the payload is not a game the referee can read: {error}"))
-        })?;
-        Ok(record.output.outcome)
+        let player = player_bytes(player_hex)?;
+        Ok(self.board_record(game_id, payload, &player)?.output.outcome)
     }
 
     pub async fn submit_chess_result(
@@ -2448,6 +2682,10 @@ impl GamesService {
             // receipt says what is true — this is a claim, with the referee's answer written next to it.
             verified: false,
             client_digest: abuse::client_digest(&self.abuse_key, client),
+            // The report endpoint predates matches: it names the game, not the match it was played in. A
+            // result that arrives as a signed event carries the match, and only that path sets these.
+            match_id: None,
+            chain_id: None,
         };
         let recorded = self
             .store

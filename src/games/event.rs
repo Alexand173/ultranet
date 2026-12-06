@@ -20,14 +20,14 @@
 //! ```text
 //! digest = SHA3-256(
 //!     "UltraNet/game-event/v1"
-//!   || u32le(len) || kind                     "resign" | "draw_agreed"
+//!   || u32le(len) || kind                     "resign" | "draw_agreed" | "result"
 //!   || u32le(len) || game_id                  the registry game id, 32 hex characters
 //!   || u32le(chain_id)
 //!   || u32le(len) || match_id                 this game, 16..64 of [a-z0-9_-]
 //!   || state_commitment                       (32 raw bytes, see below)
 //!   || u32le(len) || white                    the white player's address, 64 hex characters
 //!   || u32le(len) || black                    the black player's address, 64 hex characters
-//!   || u8(resigning_side)                     0 white, 1 black — "resign" only; absent for a draw
+//!   || u8(side)                               0 white, 1 black — "resign" and "result"; absent for a draw
 //!   || u32le(len) || nonce                    (16..64 lowercase hex characters)
 //!   || u64le(timestamp))
 //! ```
@@ -44,6 +44,11 @@
 //! **The resignation message names the side, not the signer.** The side is what the game needs to know; the
 //! signer is established by the cryptography, not by a claim: the signature must verify against the address
 //! the message names for that side, so a client cannot submit a resignation on its opponent's behalf.
+//!
+//! **A result names the side that reports it, and nothing about the outcome.** The board decides whether the
+//! game was won, lost or drawn; an event that also carried an outcome would be a second, unverified claim
+//! about the same fact. It carries the same `side` byte as a resignation, for the same reason: the reporter
+//! is part of the bytes it signed, so a signature cannot be moved from one participant to the other.
 //!
 //! # The state commitment
 //!
@@ -98,6 +103,8 @@ pub enum EventKind {
     Resign,
     /// Both players agree a draw.
     DrawAgreed,
+    /// One player reports the finished game. The board, not the message, says who won.
+    Result,
 }
 
 impl EventKind {
@@ -105,6 +112,7 @@ impl EventKind {
         match self {
             EventKind::Resign => "resign",
             EventKind::DrawAgreed => "draw_agreed",
+            EventKind::Result => "result",
         }
     }
 
@@ -112,15 +120,26 @@ impl EventKind {
         match value {
             "resign" => Some(EventKind::Resign),
             "draw_agreed" => Some(EventKind::DrawAgreed),
+            "result" => Some(EventKind::Result),
             _ => None,
         }
     }
 
-    /// How many signatures this event needs, and from whom: a resigner alone, or both players.
+    /// How many signatures this event needs, and from whom: the one player who is acting, or both players.
     pub fn signatures(self) -> usize {
         match self {
-            EventKind::Resign => 1,
+            EventKind::Resign | EventKind::Result => 1,
             EventKind::DrawAgreed => 2,
+        }
+    }
+
+    /// Whether the message carries the `side` byte: the side that resigns, or the side that reports.
+    ///
+    /// A draw carries none, because both players sign the same bytes whatever colour they play.
+    pub fn carries_side(self) -> bool {
+        match self {
+            EventKind::Resign | EventKind::Result => true,
+            EventKind::DrawAgreed => false,
         }
     }
 }
@@ -174,7 +193,9 @@ pub struct EventProof {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedEvent {
     pub digest: [u8; 32],
-    pub outcome: EventOutcome,
+    /// What this event decides, when the message itself decides it. `None` for a `result`: an authenticated
+    /// report says who reported the game, and the board says how it ended.
+    pub outcome: Option<EventOutcome>,
     /// The addresses the signatures proved, in the order the proofs were given — derived, never claimed.
     pub signers: Vec<String>,
 }
@@ -219,7 +240,7 @@ pub fn event_preimage(fields: &EventFields<'_>) -> Vec<u8> {
         hasher_bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
         hasher_bytes.extend_from_slice(part.as_bytes());
     }
-    if fields.kind == EventKind::Resign {
+    if fields.kind.carries_side() {
         hasher_bytes.push(fields.side);
     }
     hasher_bytes.extend_from_slice(&(fields.nonce.len() as u32).to_le_bytes());
@@ -283,8 +304,9 @@ pub fn check_shape(fields: &EventFields<'_>) -> Result<(), EventError> {
         return Err(EventError::Invalid("the two players are the same address"));
     }
     match fields.kind {
-        EventKind::Resign if fields.side > 1 => {
-            return Err(EventError::Invalid("the resigning side is neither white nor black"))
+        // Resign and result both name the side that acts, so the byte must be one of the two.
+        EventKind::Resign | EventKind::Result if fields.side > 1 => {
+            return Err(EventError::Invalid("the side is neither white nor black"))
         }
         // A draw message has no side: two players signing it must sign the same bytes whatever they play.
         EventKind::DrawAgreed if fields.side != 0 => {
@@ -344,7 +366,17 @@ pub fn verify(
                 return Err(EventError::WrongSigner);
             }
             let outcome = if fields.side == 0 { EventOutcome::BlackWins } else { EventOutcome::WhiteWins };
-            Ok(VerifiedEvent { digest, outcome, signers: vec![resigned_by] })
+            Ok(VerifiedEvent { digest, outcome: Some(outcome), signers: vec![resigned_by] })
+        }
+        // The bytes name the side that reports; the signature must be that side's, for the same reason a
+        // resignation must be. The outcome is not in this message at all.
+        EventKind::Result => {
+            let reported_by = address_of(&proofs[0], &digest)?;
+            let reporter = if fields.side == 0 { fields.white } else { fields.black };
+            if reported_by != reporter {
+                return Err(EventError::WrongSigner);
+            }
+            Ok(VerifiedEvent { digest, outcome: None, signers: vec![reported_by] })
         }
         EventKind::DrawAgreed => {
             let first = address_of(&proofs[0], &digest)?;
@@ -359,7 +391,11 @@ pub fn verify(
                     return Err(EventError::SignersNotThePlayers);
                 }
             }
-            Ok(VerifiedEvent { digest, outcome: EventOutcome::Draw, signers: vec![first, second] })
+            Ok(VerifiedEvent {
+                digest,
+                outcome: Some(EventOutcome::Draw),
+                signers: vec![first, second],
+            })
         }
     }
 }
@@ -433,6 +469,21 @@ mod tests {
         }
     }
 
+    fn result<'a>(pair: &'a Pair, side: u8, commitment: [u8; 32]) -> EventFields<'a> {
+        EventFields {
+            kind: EventKind::Result,
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: MATCH,
+            state_commitment: commitment,
+            white: &pair.white_address,
+            black: &pair.black_address,
+            side,
+            nonce: NONCE,
+            timestamp: NOW,
+        }
+    }
+
     fn draw<'a>(pair: &'a Pair, commitment: [u8; 32]) -> EventFields<'a> {
         EventFields {
             kind: EventKind::DrawAgreed,
@@ -453,7 +504,11 @@ mod tests {
         let pair = pair();
         let fields = resign(&pair, 0, pair.commitment);
         let verified = verify(&fields, &[proof(&pair.white, &fields)], NOW).expect("white resigned");
-        assert_eq!(verified.outcome, EventOutcome::BlackWins, "white resigned, so black won");
+        assert_eq!(
+            verified.outcome,
+            Some(EventOutcome::BlackWins),
+            "white resigned, so black won"
+        );
         assert_eq!(verified.signers, vec![pair.white_address.clone()]);
         assert_eq!(verified.digest, event_digest(&fields));
     }
@@ -463,7 +518,11 @@ mod tests {
         let pair = pair();
         let fields = resign(&pair, 1, pair.commitment);
         let verified = verify(&fields, &[proof(&pair.black, &fields)], NOW).expect("black resigned");
-        assert_eq!(verified.outcome, EventOutcome::WhiteWins, "black resigned, so white won");
+        assert_eq!(
+            verified.outcome,
+            Some(EventOutcome::WhiteWins),
+            "black resigned, so white won"
+        );
         assert_eq!(verified.signers, vec![pair.black_address.clone()]);
     }
 
@@ -517,7 +576,11 @@ mod tests {
         fields.black = "0000000000000000000000000000000000000000000000000000000000000000";
         // The human (white) resigns: one real signature, and it is the one the message asks for.
         let verified = verify(&fields, &[proof(&pair.white, &fields)], NOW).expect("white resigned");
-        assert_eq!(verified.outcome, EventOutcome::BlackWins, "black won, though black has no wallet");
+        assert_eq!(
+            verified.outcome,
+            Some(EventOutcome::BlackWins),
+            "black won, though black has no wallet"
+        );
         // Nobody can resign *for* the machine: the resigning side's address is the zero address, and no key
         // hashes to it.
         let mut machine_resigns = fields.clone();
@@ -544,7 +607,7 @@ mod tests {
         let fields = draw(&pair, pair.commitment);
         let both = [proof(&pair.black, &fields), proof(&pair.white, &fields)];
         let verified = verify(&fields, &both, NOW).expect("both agreed");
-        assert_eq!(verified.outcome, EventOutcome::Draw);
+        assert_eq!(verified.outcome, Some(EventOutcome::Draw));
         assert_eq!(verified.signers.len(), 2, "two wallets proved it");
         assert!(verified.signers.contains(&pair.white_address));
         assert!(verified.signers.contains(&pair.black_address));
@@ -610,11 +673,67 @@ mod tests {
     }
 
     #[test]
+    fn a_result_is_reported_by_the_side_it_names_and_carries_no_outcome() {
+        let pair = pair();
+        let fields = result(&pair, 1, pair.commitment);
+        let verified = verify(&fields, &[proof(&pair.black, &fields)], NOW).expect("black reported");
+        assert_eq!(verified.outcome, None, "the board decides, not the message");
+        assert_eq!(verified.signers, vec![pair.black_address.clone()]);
+        // The reporter is part of the bytes: the opponent's signature is not a report by black.
+        assert_eq!(
+            verify(&fields, &[proof(&pair.white, &fields)], NOW).unwrap_err(),
+            EventError::WrongSigner
+        );
+        // Two signatures are not one report, and neither is none.
+        let both = [proof(&pair.white, &fields), proof(&pair.black, &fields)];
+        assert_eq!(
+            verify(&fields, &both, NOW).unwrap_err(),
+            EventError::WrongSignatureCount { expected: 1, found: 2 }
+        );
+        assert_eq!(
+            verify(&fields, &[], NOW).unwrap_err(),
+            EventError::WrongSignatureCount { expected: 1, found: 0 }
+        );
+    }
+
+    #[test]
+    fn a_result_and_a_resignation_over_the_same_fields_are_different_messages() {
+        // Both kind names are six characters, so the two preimages are the same length and differ only in
+        // the domain-separated kind bytes — which is exactly the collision a section separator prevents.
+        let pair = pair();
+        let resigned = resign(&pair, 1, pair.commitment);
+        let reported = result(&pair, 1, pair.commitment);
+        assert_eq!(EventKind::Resign.as_str().len(), EventKind::Result.as_str().len());
+        assert_eq!(event_preimage(&resigned).len(), event_preimage(&reported).len());
+        assert_ne!(event_digest(&resigned), event_digest(&reported));
+        // And a signature over the resignation is not a signature over the report.
+        let signature = proof(&pair.black, &resigned);
+        assert_eq!(verify(&reported, &[signature], NOW).unwrap_err(), EventError::BadProof);
+    }
+
+    #[test]
+    fn the_kind_table_is_the_one_the_service_and_its_clients_use() {
+        assert_eq!(EventKind::parse("resign"), Some(EventKind::Resign));
+        assert_eq!(EventKind::parse("draw_agreed"), Some(EventKind::DrawAgreed));
+        assert_eq!(EventKind::parse("result"), Some(EventKind::Result));
+        assert_eq!(EventKind::parse("Result"), None, "the kind is lowercase");
+        assert_eq!(EventKind::Resign.signatures(), 1);
+        assert_eq!(EventKind::Result.signatures(), 1);
+        assert_eq!(EventKind::DrawAgreed.signatures(), 2);
+        assert!(EventKind::Resign.carries_side());
+        assert!(EventKind::Result.carries_side());
+        assert!(!EventKind::DrawAgreed.carries_side());
+    }
+
+    #[test]
     fn an_event_outside_the_window_is_refused_before_any_signature_work() {
         let pair = pair();
         let fields = draw(&pair, pair.commitment);
         let both = [proof(&pair.white, &fields), proof(&pair.black, &fields)];
-        assert_eq!(verify(&fields, &both, NOW + PROOF_WINDOW_SECONDS).expect("at the edge").outcome, EventOutcome::Draw);
+        assert_eq!(
+            verify(&fields, &both, NOW + PROOF_WINDOW_SECONDS).expect("at the edge").outcome,
+            Some(EventOutcome::Draw)
+        );
         assert_eq!(verify(&fields, &both, NOW + PROOF_WINDOW_SECONDS + 1).unwrap_err(), EventError::StaleTimestamp);
         assert_eq!(verify(&fields, &both, NOW - PROOF_WINDOW_SECONDS - 1).unwrap_err(), EventError::StaleTimestamp);
     }

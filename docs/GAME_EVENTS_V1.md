@@ -1,4 +1,4 @@
-# UltraNet game events — a signed resignation and an agreed draw (v1)
+# UltraNet game events — a signed resignation, an agreed draw and a reported result (v1)
 
 **Status:** implemented in `src/games/event.rs` (encoding and verification), `src/games/service.rs`
 (`submit_signed_event`), `src/games/store.rs` (schema 14, `signed_events`) and the HTTP route
@@ -78,14 +78,14 @@ Both players, and the service, must build identical bytes. SHA3-256 over:
 
 ```text
 "UltraNet/game-event/v1"
-  || u32le(len) || kind          "resign" | "draw_agreed"
+  || u32le(len) || kind          "resign" | "draw_agreed" | "result"
   || u32le(len) || game_id       the registry game id: 32 lowercase hex characters
   || u32le(chain_id)             3 for Ultra Chess
   || u32le(len) || match_id      16..64 of [a-z0-9_-] — this match, not the game
   || state_commitment            32 raw bytes (§3)
   || u32le(len) || white         the white player's address, 64 lowercase hex
   || u32le(len) || black         the black player's address, 64 lowercase hex
-  || u8(side)                    "resign" only: 0 white, 1 black — absent for a draw
+  || u8(side)                    "resign" and "result": 0 white, 1 black — absent for a draw
   || u32le(len) || nonce         16..64 lowercase hex characters
   || u64le(timestamp)            seconds since the epoch
 ```
@@ -103,6 +103,10 @@ Two properties are deliberate:
 * **The resignation message names the side, not the signer.** The side is what the game needs; the signer
   is established by cryptography, because the signature must verify against the address the message names
   for the resigning side. A client cannot resign on its opponent's behalf: it has no key for that address.
+* **A result names the side that reports it and says nothing about the outcome.** The board decides whether
+  the game was won, lost or drawn (§4a); an event that also carried an outcome would be a second, weaker
+  claim about the same fact. The `side` byte is there for the same reason it is on a resignation: the
+  reporter is inside the bytes, so a signature cannot be moved from one participant to the other.
 
 A side may be the **zero address**, meaning *no wallet on that side* — a computer opponent. No key hashes
 to it, so a resignation naming it as the *resigning* side can never be signed, and a draw naming it can
@@ -127,8 +131,9 @@ used with another position.
 
 The commitment binds the event to the payload bytes. The payload's own header is checked as well: its
 `version` must be 1, its game byte must be Ultra Chess's (2), its `chain_id` must be the event's, and — for a
-resignation — its `player_side` must be the side that is resigning. Without the last rule a resignation could
-be attached to a position in which the *opponent* is to move, which is not a resignation of anything.
+resignation or a result — its `player_side` must be the side the event names. Without the last rule a
+resignation could be attached to a position in which the *opponent* is to move, which is not a resignation of
+anything, and a result could be attached to a game its reporter did not play.
 
 ## 4. Verification, and what the answer means
 
@@ -138,16 +143,39 @@ be attached to a position in which the *opponent* is to move, which is not a res
 |---|---|---|---|
 | `resign` | exactly 1 | it must verify against the address named for the resigning side, which must not be the opponent | that side loses: `white_wins` / `black_wins` |
 | `draw_agreed` | exactly 2 | one must verify against each named player, and the two must be different addresses | `draw` |
+| `result` | exactly 1 | it must verify against the address named for the reporting side | none — the board decides (§4a) |
 
 Every refusal is the same shape of answer — which rule failed, never which byte. A proof carries **no
 address field**: the address is derived from the public key (`hex(SHA3-256(pk))`), so a client cannot
 claim to be a player it holds no key for.
 
-The service then asks one more question of the shipped referee: **is the position still undecided?** Only
-`cancelled` (unfinished) may be resigned or agreed drawn. A mate on the board is refused
-(`board_already_decided`) before anything is written, so an agreement cannot overrule checkmate and a
-resignation cannot replace a result the board already has. This is not an approval of the module: the
-result stays `verified: false`, chess pays nothing, and the referee's answer can only ever *refuse*.
+For a resignation or an agreement the service then asks one more question of the shipped referee: **is the
+position still undecided?** Only `cancelled` (unfinished) may be resigned or agreed drawn. A mate on the
+board is refused (`board_already_decided`) before anything is written, so an agreement cannot overrule
+checkmate and a resignation cannot replace a result the board already has.
+
+## 4a. A result, and what it becomes
+
+A `result` asks the referee the opposite question: the position must be **decided**, and its verdict — read
+from the reporting side — is the outcome. An unfinished board is refused with `board_undecided`. The payload
+must carry the same `player_side` as the event, because the reporter is whose report it is.
+
+The event becomes more than a receipt. In one transaction the service stores the event, settles the match and
+writes the `wins` row the result earned:
+
+* the row belongs to the side the board decided for, and to the reporter on a draw, which is nobody's win;
+* `wins.match_id` and `wins.chain_id` name the match and the AppChain, and `UNIQUE (game, chain_id, match_id)`
+  makes one result per match a fact about the database, not a convention;
+* `wins.id` **is** the evidence id, so the verification binding is written against the row that was just
+  committed — a binding can never name a result that does not exist.
+
+Whether that result is `verified` and pays is the registry's answer, not the report's: the row is written
+`verified` only when an **approved** verifier exists for chess on this chain and its module hash is the
+referee this service ran, in which case the transcript (input, output, fuel) is recorded through
+`record_verification`. With no approved verifier the receipt is still written, says `verified: false`, and
+pays nothing — the policy's `pays` flag is switched off for that one call rather than a second reward
+formula being invented. Rows written before schema 22 keep `match_id` and `chain_id` NULL; nothing is
+backfilled.
 
 ## 5. Replay protection
 
@@ -162,8 +190,10 @@ A repeat is answered `event_already_recorded`, asked *before* the lifecycle, bec
 is actually true — the match having settled is the consequence, not the cause.
 
 The answer to a recorded event says what it established, so a client does not infer it from a 200:
-`authenticated` (signatures verified, registered match, open state), `board` (the referee read the position as
-`undecided`), and `verified: false` (no approved verifier judges chess, so nothing here is payable).
+`authenticated` (signatures verified, registered match, open state), `board` (`undecided` for a resignation
+or an agreement; `win`, `loss` or `draw` for a result, read from the reporting side), `verified` (true only
+for a result an approved verifier judged), and — for a result — `evidence_id`, the `wins` row it became, and
+`reward_units`, what it credited.
 
 ## 6. THE HTTP route
 
@@ -183,9 +213,10 @@ wrong about who is asking.
 
 ## 7. What this does not do
 
-It does not make chess payable, does not mark anything `verified`, and does not anchor the event (the
-`wins`/roots path is unchanged). It records an authenticated fact with its evidence, which is what a
-future payout gate would need and none of what a payout is.
+A resignation or an agreement still pays nothing and marks nothing `verified`: those two kinds authenticate
+*who said so*. A result pays only when an approved verifier judged it (§4a), and with the shipped default —
+chess record-only — even a judged result is recorded and anchored rather than paid. Nothing here anchors an
+event by itself; the `wins`/roots path is unchanged.
 
 ## 8. What a client does
 

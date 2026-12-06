@@ -1671,6 +1671,8 @@ async fn a_finished_days_root_is_fixed_even_if_a_late_win_somehow_appears() {
                 detail: "{\"puzzle_id\":\"00\"}".to_string(),
                 verified: true,
                 client_digest: None,
+                match_id: None,
+                chain_id: None,
             },
             &Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID),
             true,
@@ -1929,6 +1931,8 @@ async fn a_payout_somehow_addressed_to_the_wallet_is_released_without_pausing_an
         detail: "{\"mode\":\"classic\",\"plies\":40}".to_string(),
         verified: false,
         client_digest: None,
+        match_id: None,
+        chain_id: None,
     };
     // Chess paying, so the forged row really does carry a balance the payout can be made against.
     let paying = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying();
@@ -12658,7 +12662,8 @@ fn signed_event(
         signature: hex::encode(key.sign(&digest)),
     };
     let proofs = match kind {
-        crate::games::event::EventKind::Resign => {
+        // A resignation and a result are each signed by the one side that acts.
+        crate::games::event::EventKind::Resign | crate::games::event::EventKind::Result => {
             vec![if side == 0 { sign(white) } else { sign(black) }]
         }
         crate::games::event::EventKind::DrawAgreed => vec![sign(white), sign(black)],
@@ -12774,6 +12779,71 @@ fn mated_board(side: u8) -> Vec<u8> {
     chess_payload_for(side, &[(13, 21, 0), (52, 36, 0), (14, 30, 0), (59, 31, 0)])
 }
 
+/// A finished game the referee agrees with: `claim` is the result the payload declares, in the ABI's own
+/// codes (1 a win for the player, 2 a loss, 3 a draw). A terminal position that claims anything else is a
+/// refusal, which is the rule that makes a reported result checkable rather than merely stated.
+fn finished_board(side: u8, claim: u8, moves: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut payload = chess_payload_for(side, moves);
+    payload[12] = claim;
+    payload
+}
+
+/// White's scholar's mate, reported by White: seven plies, a claimed win, which is what the referee reads.
+fn scholar_mate_board() -> Vec<u8> {
+    finished_board(
+        0,
+        1,
+        &[
+            (12, 28, 0),
+            (52, 36, 0),
+            (3, 39, 0),
+            (57, 42, 0),
+            (5, 26, 0),
+            (62, 45, 0),
+            (39, 53, 0),
+        ],
+    )
+}
+
+/// An approved replay verifier for Ultra Chess that names the referee bytes this service actually runs.
+///
+/// Written directly because approving through `verifier_submit` would have to publish and execute a vector
+/// set for a module this file did not author; what the tests below are about is the *effect* of an approval
+/// on the result path, and the registry's own approval rules are proved in `verifier.rs`.
+fn approve_chess_referee(h: &Harness, chain: u32) -> String {
+    let verifier_id = hex::encode([0x77u8; 16]);
+    let module_hash = crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE);
+    let now = h.service.now();
+    let guard = h.service.store().lock().unwrap();
+    guard
+        .execute(
+            "INSERT INTO verifier_registry
+                 (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                  input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                  submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'chess.result', 'chess.verdict', 5000000, 2, 4096, 50,
+                     'approved', ?5, ?6, ?7, ?8, ?7, ?7)",
+            rusqlite::params![
+                verifier_id,
+                crate::games::identity::CHESS_REGISTRY_ID,
+                i64::from(chain),
+                module_hash.as_slice(),
+                "a".repeat(64),
+                "b".repeat(64),
+                (now - 100) as i64,
+                [0u8; 32].as_slice(),
+            ],
+        )
+        .unwrap();
+    verifier_id
+}
+
+/// How many rows a statement finds, for assertions about records the service does not expose.
+fn rows(h: &Harness, sql: &str, arguments: &[&dyn rusqlite::ToSql]) -> i64 {
+    let guard = h.service.store().lock().unwrap();
+    guard.query_row(sql, arguments, |row| row.get(0)).unwrap()
+}
+
 #[tokio::test]
 async fn one_player_resigning_is_recorded_with_the_evidence_that_proves_it() {
     use crate::games::event::EventKind;
@@ -12811,6 +12881,183 @@ async fn two_players_signing_the_same_message_record_a_draw() {
     let response = h.service.submit_signed_event(request).await.unwrap();
     assert_eq!(response.outcome, "draw");
     assert_eq!(response.signers.len(), 2);
+}
+
+#[tokio::test]
+async fn a_result_is_recorded_for_the_side_the_board_decided_for_and_bound_to_its_match() {
+    use crate::games::event::EventKind;
+    use crate::games::identity::CHESS_REGISTRY_ID;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+    let request = signed_event(
+        EventKind::Result,
+        0,
+        EVENT_MATCH,
+        &scholar_mate_board(),
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.expect("the board is a mate");
+
+    assert_eq!(response.kind, "result");
+    assert_eq!(response.outcome, "white_wins");
+    assert_eq!(response.board, "win", "the board decided for the side that reported");
+    assert_eq!(response.signers, vec![white.address()], "the reporting side signed it");
+    assert!(response.verified, "an approved verifier judged it");
+    assert_eq!(response.reward_units, 100, "chess pays its standard reward when judged");
+
+    // The receipt belongs to the side the board decided for, and it names the match and the chain.
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, one receipt");
+    let win = &wins[0];
+    assert_eq!(win.address, white.address(), "White won, so White holds the receipt");
+    assert_eq!(win.match_id.as_deref(), Some(EVENT_MATCH));
+    assert_eq!(win.chain_id, Some(CHESS_CHAIN));
+    assert!(win.verified, "the approved verifier judged it");
+    assert_eq!(response.evidence_id, Some(win.id as u64), "wins.id is the evidence id");
+
+    // The binding names that row — not a row the service happened to have open.
+    let (bound_verifier, bound_chain) = {
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .query_row(
+                "SELECT verifier_id, chain_id FROM evidence WHERE evidence_id = ?1",
+                rusqlite::params![win.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .expect("a verification is bound to the receipt")
+    };
+    assert_eq!(bound_verifier, verifier_id);
+    assert_eq!(bound_chain, i64::from(CHESS_CHAIN));
+    assert_eq!(
+        h.service
+            .store()
+            .signed_event(CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .expect("the event is recorded")
+            .outcome,
+        "white_wins"
+    );
+}
+
+#[tokio::test]
+async fn a_result_cannot_be_moved_to_another_match_and_two_matches_get_two_receipts() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_match(&h, OTHER_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let payload = scholar_mate_board();
+    let now = h.service.now();
+
+    // The same signature, re-pointed at another match, is not a report about that match: the commitment and
+    // the signed bytes both name the match the signature was made for.
+    let mut moved = signed_event(EventKind::Result, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    moved.match_id = OTHER_MATCH.to_string();
+    assert!(
+        matches!(h.service.submit_signed_event(moved).await, Err(GamesError::Invalid(_))),
+        "a result signed for one match cannot settle another"
+    );
+
+    // A genuine report about the first match, and then about the second: two receipts, each with its match.
+    let first = signed_event(EventKind::Result, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    let first_evidence = h.service.submit_signed_event(first).await.unwrap().evidence_id.expect("a receipt");
+    let second = signed_event(EventKind::Result, 0, OTHER_MATCH, &payload, &white, &black, "fedcba9876543210", now);
+    let second_evidence =
+        h.service.submit_signed_event(second).await.unwrap().evidence_id.expect("a receipt");
+    assert_ne!(first_evidence, second_evidence, "two matches are two results");
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 2, "two matches, two receipts");
+    let by_id = |id: u64| wins.iter().find(|win| win.id as u64 == id).expect("the receipt").clone();
+    assert_eq!(by_id(first_evidence).match_id.as_deref(), Some(EVENT_MATCH));
+    assert_eq!(by_id(second_evidence).match_id.as_deref(), Some(OTHER_MATCH));
+}
+
+#[tokio::test]
+async fn a_result_naming_another_appchain_is_refused() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let mut request =
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
+    request.chain_id = CHESS_CHAIN + 1;
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(what)) => {
+            assert!(what.contains("chain"), "the refusal must name the chain: {what}")
+        }
+        other => panic!("a result on a chain the game does not play on must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let now = h.service.now();
+    let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now);
+    let first = h.service.submit_signed_event(request).await.expect("the first delivery");
+
+    // The identical event again: same match, same bytes, same nonce.
+    let replay = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now);
+    assert!(matches!(
+        h.service.submit_signed_event(replay).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+    // A re-signed result for the same match is the same refusal: a match has one result, whatever its nonce.
+    let resigned = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "fedcba9876543210", now);
+    assert!(matches!(
+        h.service.submit_signed_event(resigned).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, one receipt");
+    assert_eq!(wins[0].reward_units, 100, "and one reward, not three");
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100);
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
+    assert_eq!(Some(wins[0].id as u64), first.evidence_id);
+}
+
+#[tokio::test]
+async fn a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_nothing() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    // Chess is paying in this harness, so "pays nothing" is a statement about the approval and not about the
+    // shipped default.
+    let h = harness(Options::default());
+    assert!(h.service.policy().chess.pays, "the harness must be the paying one");
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
+    let response = h.service.submit_signed_event(request).await.expect("the result is still recorded");
+
+    assert!(!response.verified, "no approval, so nothing judged it");
+    assert_eq!(response.reward_units, 0, "and nothing was paid");
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "the receipt exists: a result with no judge is a result, not an absence");
+    assert_eq!(wins[0].match_id.as_deref(), Some(EVENT_MATCH));
+    assert_eq!(wins[0].chain_id, Some(CHESS_CHAIN));
+    assert!(!wins[0].verified);
+    assert_eq!(wins[0].reward_units, 0);
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 0);
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 0);
+    assert_eq!(Some(wins[0].id as u64), response.evidence_id, "the receipt is named either way");
 }
 
 #[tokio::test]

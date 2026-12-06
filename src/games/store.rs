@@ -25,8 +25,12 @@ use thiserror::Error;
 /// game events a resignation or an agreed draw is proved by; 15 adds the match registrations those events
 /// are bound to; 16 adds the per-player Grid boards a v2 day is played on, and the version and aggregate
 /// columns that let a day say which derivation it was opened under; 17 adds the index the board retention
-/// pass deletes by. No step deletes a row: pruning is the service's job, on the service's clock.
-pub(crate) const SCHEMA_VERSION: i64 = 21;
+/// pass deletes by; 18 adds the per-row verification binding; 19 adds the lifecycle record beside it; 20
+/// adds the immutable link from a reward obligation to the evidence that justified it; 21 adds entry
+/// charges; 22 adds the match a result belongs to — `wins.match_id` and `wins.chain_id`, unique per match
+/// while set — and widens the event kinds a match may be settled by to include `result`. No step deletes a
+/// row: pruning is the service's job, on the service's clock.
+pub(crate) const SCHEMA_VERSION: i64 = 22;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -53,6 +57,9 @@ pub enum StoreError {
     /// A signed event is already recorded for this match, or this exact event was recorded before.
     #[error("this match already has that event recorded")]
     AlreadyRecorded,
+    /// A win is already recorded for this match. `(game, chain_id, match_id)` names one result, not a stream.
+    #[error("this match already has a recorded result")]
+    MatchResultExists,
     /// A match with that identity is already registered. Registrations are declarations, not upserts.
     #[error("that match is already registered")]
     MatchExists,
@@ -124,6 +131,13 @@ pub struct WinInput {
     /// Whether the server replayed and proved this win. Grid yes, chess no, and the record says so.
     pub verified: bool,
     pub client_digest: Option<[u8; 32]>,
+    /// The match this result belongs to, for a result that arrived as a signed event. `None` for the
+    /// ingestion paths that predate matches, and for Grid, whose wins are a level and not a match.
+    ///
+    /// The pair is set together or not at all: a match id without its chain would name a match on no
+    /// particular AppChain, which is not what the event said.
+    pub match_id: Option<String>,
+    pub chain_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +154,9 @@ pub struct WinRecord {
     pub outcome: Outcome,
     pub reason: Option<RecordedReason>,
     pub created_at: u64,
+    /// The match this result settles, when it arrived as a signed event. See [`WinInput::match_id`].
+    pub match_id: Option<String>,
+    pub chain_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -295,8 +312,8 @@ pub struct GamesStore {
     pub(super) path: Option<std::path::PathBuf>,
 }
 
-const WIN_COLUMNS: &str =
-    "id, game, address, day, item, moves, detail, verified, reward_units, outcome, reason, created_at";
+const WIN_COLUMNS: &str = "id, game, address, day, item, moves, detail, verified, reward_units, outcome, \
+     reason, created_at, match_id, chain_id";
 
 fn win_from_row(row: &rusqlite::Row<'_>) -> Result<WinRecord, StoreError> {
     let reason: Option<String> = row.get(10)?;
@@ -313,6 +330,11 @@ fn win_from_row(row: &rusqlite::Row<'_>) -> Result<WinRecord, StoreError> {
         outcome: Outcome::parse(&row.get::<_, String>(9)?)?,
         reason: reason.as_deref().and_then(RecordedReason::from_code),
         created_at: to_u64(row.get(11)?)?,
+        match_id: row.get(12)?,
+        chain_id: row
+            .get::<_, Option<i64>>(13)?
+            .map(|value| u32::try_from(value).map_err(|_| StoreError::NumericRange))
+            .transpose()?,
     })
 }
 
@@ -516,11 +538,43 @@ impl GamesStore {
         pool_units: u64,
         now: u64,
     ) -> Result<Recorded, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = Self::record_win_in_transaction(&tx, input, policy, on_chain, pool_units, now)?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    /// The body of [`GamesStore::record_win`], written against a caller's transaction.
+    ///
+    /// It exists so a result that arrives as a signed event can be stored **with** the event that proves it:
+    /// one transaction writes the event, closes the match and inserts the win, so a crash cannot leave a
+    /// settled match with no receipt or a receipt for a match nobody settled. Everything the reward rests on
+    /// is read inside that same transaction, exactly as the standalone path reads it.
+    fn record_win_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        input: &WinInput,
+        policy: &Policy,
+        on_chain: bool,
+        pool_units: u64,
+        now: u64,
+    ) -> Result<Recorded, StoreError> {
         let game = policy
             .game(input.game)
             .ok_or_else(|| StoreError::Malformed(format!("unknown game {}", input.game)))?;
-        let mut guard = self.lock()?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A match binding is a pair or nothing: half of it would name a match on no chain, and a chain with
+        // no match would be a claim about where a level was played rather than which game it settled.
+        match (&input.match_id, input.chain_id) {
+            (Some(_), Some(0)) => {
+                return Err(StoreError::Malformed("a match binding names chain 0".into()))
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => {
+                return Err(StoreError::Malformed(
+                    "a win names a match id and a chain id, or neither".into(),
+                ))
+            }
+        }
 
         // A deleted result must not be able to come back. The tombstone carries the same key the lookups below
         // would use, and it is consulted first: after a deletion there is no row to echo, so "duplicate" cannot
@@ -618,9 +672,14 @@ impl GamesStore {
             Verdict::Recorded(reason) => (Outcome::Recorded, 0, Some(reason)),
         };
 
-        tx.execute(
-            "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome, reason, client, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        // `wins_by_match` is `UNIQUE (game, chain_id, match_id) WHERE match_id IS NOT NULL`, so a second win
+        // for a match is refused by the database rather than by a check the caller could skip. It is a
+        // separate answer from a duplicate key: a duplicate is the same result again, this is a different one
+        // for a match that already has a result.
+        let inserted = tx.execute(
+            "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome, reason, \
+             client, created_at, match_id, chain_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 input.game,
                 input.address,
@@ -634,8 +693,16 @@ impl GamesStore {
                 reason.map(|r| r.code()),
                 input.client_digest.as_ref().map(|d| d.as_slice()),
                 to_i64(now)?,
+                input.match_id,
+                input.chain_id.map(|chain| i64::from(chain)),
             ],
-        )?;
+        );
+        if let Err(rusqlite::Error::SqliteFailure(error, _)) = &inserted {
+            if error.code == rusqlite::ErrorCode::ConstraintViolation && input.match_id.is_some() {
+                return Err(StoreError::MatchResultExists);
+            }
+        }
+        inserted?;
         let id = tx.last_insert_rowid();
         if reward > 0 {
             tx.execute(
@@ -644,7 +711,6 @@ impl GamesStore {
                 params![input.address, to_i64(reward)?],
             )?;
         }
-        tx.commit()?;
         Ok(Recorded {
             win: WinRecord {
                 id,
@@ -659,6 +725,8 @@ impl GamesStore {
                 outcome,
                 reason,
                 created_at: now,
+                match_id: input.match_id.clone(),
+                chain_id: input.chain_id,
             },
             duplicate: false,
         })
@@ -1482,6 +1550,21 @@ impl GamesStore {
     ) -> Result<RecordedSignedEvent, StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = Self::write_signed_event_in_transaction(&tx, input, now)?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    /// The body of [`GamesStore::record_signed_event`], written against a caller's transaction.
+    ///
+    /// It exists so a result can be stored **with** the receipt it produced — see
+    /// [`GamesStore::record_signed_event_and_win`]. The transaction stays the caller's, so a refusal here
+    /// refuses everything the caller was about to write, not only this row.
+    fn write_signed_event_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        input: &SignedEventInput,
+        now: u64,
+    ) -> Result<RecordedSignedEvent, StoreError> {
         // A match has one event, whatever that event is. Asked before the lifecycle so the answer names the
         // reason that is actually true — "this match already has its event" — rather than the state that
         // recording it produced.
@@ -1538,7 +1621,6 @@ impl GamesStore {
                         Some(state) => Err(StoreError::MatchNotOpen(state)),
                     };
                 }
-                tx.commit()?;
                 Ok(RecordedSignedEvent {
                     outcome: input.outcome.clone(),
                     digest: input.digest,
@@ -1552,6 +1634,43 @@ impl GamesStore {
             }
             Err(other) => Err(other.into()),
         }
+    }
+
+    /// Record one authenticated result event **and** the win it produces, in one transaction.
+    ///
+    /// A result is the one event kind that both settles a match and pays for it, so the two writes have to
+    /// be one write: a crash between them would otherwise leave either a settled match with no receipt or a
+    /// receipt for a match nobody settled, and both are states no operator could reconcile afterwards.
+    ///
+    /// The win is the *result*, not the event: it is stored for the address the result was decided for, with
+    /// the match it belongs to in the two columns migration 22 added. `wins_by_match` refuses a second one for
+    /// the same match, which is the database's answer to a replay the service has not seen yet.
+    ///
+    /// The verification that may follow is deliberately **not** in this transaction. It needs the row id this
+    /// call returns, and its absence is a state the deletion guard already reads as "not verified".
+    pub fn record_signed_event_and_win(
+        &self,
+        event: &SignedEventInput,
+        win: &WinInput,
+        policy: &Policy,
+        on_chain: bool,
+        pool_units: u64,
+        now: u64,
+    ) -> Result<(RecordedSignedEvent, Recorded), StoreError> {
+        if win.match_id.as_deref() != Some(event.match_id.as_str())
+            || win.chain_id != Some(event.chain_id)
+        {
+            return Err(StoreError::Malformed(
+                "a result win must name the match and chain its event did".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded_event = Self::write_signed_event_in_transaction(&tx, event, now)?;
+        let recorded_win =
+            Self::record_win_in_transaction(&tx, win, policy, on_chain, pool_units, now)?;
+        tx.commit()?;
+        Ok((recorded_event, recorded_win))
     }
 
     /// The event recorded for one match, if any. Used by tests and by the operator's report.
@@ -1672,7 +1791,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 20] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 21] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1693,6 +1812,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (19, upgrade_to_verified_state),
         (20, upgrade_to_pool_evidence_link),
         (21, upgrade_to_entry_charges),
+        (22, upgrade_to_result_evidence),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1885,7 +2005,7 @@ const SIGNED_EVENTS_SCHEMA: &str = "
         game TEXT NOT NULL,
         chain_id INTEGER NOT NULL,
         match_id TEXT NOT NULL,
-        kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed')),
+        kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed','result')),
         state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
         payload BLOB NOT NULL,
         board_outcome INTEGER NOT NULL,
@@ -2031,6 +2151,84 @@ fn upgrade_to_entry_charges(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, super::entry_payments::ENTRY_CHARGES_SCHEMA, 21)
 }
 
+/// The unique key a result's match gives it: one result per match, and only for rows that name one.
+const WINS_MATCH_SCHEMA: &str = "
+    CREATE UNIQUE INDEX IF NOT EXISTS wins_by_match ON wins (game, chain_id, match_id)
+        WHERE match_id IS NOT NULL;
+";
+
+/// Step 22: which match a result belongs to.
+///
+/// The two columns are nullable on purpose. A `wins` row written before this step came from an ingestion path
+/// that knew no match — Grid has levels, not matches, and chess reported a game id, not the match it was
+/// played in — and NULL says exactly that. A backfilled value would be a fabricated link, which is the one
+/// thing the column exists to prevent.
+///
+/// The index covers only rows that name a match: "no match" is not a match two rows may share.
+///
+/// `signed_events` is rebuilt because SQLite cannot widen a `CHECK`. The rebuild is skipped when the table
+/// already admits `result` — a fresh database runs step 14 with the widened definition and then this step, so
+/// the condition is what makes the step re-runnable instead of a second copy of the table.
+fn upgrade_to_result_evidence(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 22, |connection| {
+        add_column_if_missing(connection, "wins", "match_id", "TEXT")?;
+        add_column_if_missing(connection, "wins", "chain_id", "INTEGER")?;
+        connection.execute_batch(WINS_MATCH_SCHEMA)?;
+        widen_signed_event_kinds(connection)?;
+        Ok(())
+    })
+}
+
+/// Rebuild `signed_events` with `result` among the kinds a match may be settled by.
+///
+/// Every row, both anti-replay constraints (`digest` and `(game, match_id)`) and the `AUTOINCREMENT` sequence
+/// carry over: the ids are copied explicitly, so a later insert continues after the highest one recorded
+/// rather than starting again at one. Nothing is dropped but the table's old definition.
+fn widen_signed_event_kinds(connection: &Connection) -> Result<(), StoreError> {
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'signed_events'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if existing.contains("'result'") {
+        return Ok(());
+    }
+    connection.execute_batch(
+        "CREATE TABLE signed_events_v22 (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             game TEXT NOT NULL,
+             chain_id INTEGER NOT NULL,
+             match_id TEXT NOT NULL,
+             kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed','result')),
+             state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
+             payload BLOB NOT NULL,
+             board_outcome INTEGER NOT NULL,
+             outcome TEXT NOT NULL CHECK (outcome IN ('white_wins','black_wins','draw')),
+             digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+             nonce TEXT NOT NULL,
+             timestamp INTEGER NOT NULL,
+             proofs TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             UNIQUE (game, match_id)
+         );
+         INSERT INTO signed_events_v22
+             (id, game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+              digest, nonce, timestamp, proofs, created_at)
+             SELECT id, game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+                    digest, nonce, timestamp, proofs, created_at
+               FROM signed_events;
+         DROP TABLE signed_events;
+         ALTER TABLE signed_events_v22 RENAME TO signed_events;
+         CREATE INDEX IF NOT EXISTS signed_events_by_created ON signed_events (created_at);",
+    )?;
+    Ok(())
+}
+
 /// Add a column only when the table does not already have it, so a step can run twice.
 pub(super) fn add_column_if_missing(
     connection: &Connection,
@@ -2119,6 +2317,8 @@ mod tests {
             detail: format!("{{\"puzzle\":\"p{level}\"}}"),
             verified: true,
             client_digest: None,
+            match_id: None,
+            chain_id: None,
         }
     }
 
@@ -2132,6 +2332,8 @@ mod tests {
             detail: "{\"mode\":\"classic\",\"plies\":40}".to_string(),
             verified: false,
             client_digest: None,
+            match_id: None,
+            chain_id: None,
         }
     }
 
@@ -2931,6 +3133,85 @@ mod tests {
             0,
             "an earlier clock deletes nothing rather than everything"
         );
+    }
+
+    /// Step 22 rebuilds a table SQLite cannot alter in place, so the question worth asking is what the rebuild
+    /// keeps: every row, its id, both anti-replay constraints — and that the new columns behave.
+    #[test]
+    fn step_22_rebuilds_signed_events_keeping_rows_constraints_and_ids() {
+        let store = store();
+        let connection = store.lock().unwrap();
+        // A schema-21 table with one event in it, exactly as a database from the previous build has it.
+        connection
+            .execute_batch(
+                "DROP TABLE signed_events;
+                 CREATE TABLE signed_events (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     game TEXT NOT NULL,
+                     chain_id INTEGER NOT NULL,
+                     match_id TEXT NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed')),
+                     state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
+                     payload BLOB NOT NULL,
+                     board_outcome INTEGER NOT NULL,
+                     outcome TEXT NOT NULL CHECK (outcome IN ('white_wins','black_wins','draw')),
+                     digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+                     nonce TEXT NOT NULL,
+                     timestamp INTEGER NOT NULL,
+                     proofs TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE (game, match_id)
+                 );
+                 INSERT INTO signed_events
+                     (id, game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+                      digest, nonce, timestamp, proofs, created_at)
+                     VALUES (7, 'chess', 3, 'match-a', 'resign', zeroblob(32), x'00', 4, 'white_wins',
+                             randomblob(32), '0123456789abcdef', 1, '[]', 2);
+                 UPDATE meta SET value = '21' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        upgrade_to_result_evidence(&connection).unwrap();
+
+        // The row is the same row.
+        let (id, kind): (i64, String) = connection
+            .query_row(
+                "SELECT id, kind FROM signed_events WHERE match_id = 'match-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((id, kind.as_str()), (7, "resign"), "the rebuild kept the event");
+
+        // The widened kind is accepted, and the id sequence continued rather than restarting at one.
+        let insert = "INSERT INTO signed_events
+                          (game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+                           digest, nonce, timestamp, proofs, created_at)
+                      VALUES ('chess', 3, ?1, ?2, zeroblob(32), x'00', 1, 'white_wins', randomblob(32),
+                              '0123456789abcdef', 1, '[]', 2)";
+        connection.execute(insert, rusqlite::params!["match-b", "result"]).unwrap();
+        let next: i64 = connection
+            .query_row("SELECT id FROM signed_events WHERE match_id = 'match-b'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(next, 8, "the sequence continued");
+        // One match, one event is still the rule after the rebuild.
+        assert!(
+            connection.execute(insert, rusqlite::params!["match-b", "resign"]).is_err(),
+            "the match key survived the rebuild"
+        );
+
+        // And the receipt columns: nullable, set together, unique per match while set.
+        let receipt = "INSERT INTO wins
+                           (game, address, day, item, moves, detail, verified, reward_units, outcome, created_at,
+                            match_id, chain_id)
+                       VALUES ('chess', ?1, '2026-11-16', ?2, 5, '{}', 0, 0, 'recorded', 1, ?3, 3)";
+        connection.execute(receipt, rusqlite::params![A, "item-1", "match-b"]).unwrap();
+        assert!(
+            connection.execute(receipt, rusqlite::params![B, "item-2", "match-b"]).is_err(),
+            "one result per match"
+        );
+        // Rows that name no match are not covered by that key, which is what keeps every earlier row valid.
+        connection.execute(receipt, rusqlite::params![A, "item-3", rusqlite::types::Null]).unwrap();
+        connection.execute(receipt, rusqlite::params![B, "item-4", rusqlite::types::Null]).unwrap();
     }
 
     /// Only `grid_boards` rows are deleted. The day a board was played for, and the wins that named it, are

@@ -1821,6 +1821,8 @@ mod tests {
                         detail: "{}".to_string(),
                         verified: false,
                         client_digest: None,
+                        match_id: None,
+                        chain_id: None,
                     },
                     &super::super::rules::Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying(),
                     true,
