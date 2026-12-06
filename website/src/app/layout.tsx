@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import Script from "next/script";
 
-// @ts-expect-error CSS is loaded by Next.js; TypeScript may not resolve side-effect CSS imports.
 import "@/styles/globals.css";
 
 export const metadata: Metadata = {
