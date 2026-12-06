@@ -22,6 +22,12 @@ pub enum Verification {
     /// The engine compiled into this binary decides the result. UltraGrid: `ultragrid::verify` re-derives
     /// the day's puzzle set from the anchor and replays the submitted answer against it, so every recorded
     /// result has a proof whether or not any registry row exists.
+    ///
+    /// A grid module does exist — `adapters::GRID_VERIFIER`, with its own `GRID_REGISTRY_ID` — but it is wired
+    /// to the *shadow* gate, which runs a second opinion beside the engine and compares the two. That gate is
+    /// not active (`shadow::GAMES_GRID_SHADOW_CAPABLE` is `false` and no producer exists), and even when it is,
+    /// the engine's answer is the one recorded and paid: an approval for the grid identity can neither create
+    /// nor withdraw the proof this variant names.
     NativeEngine,
     /// A WASM module judged the result, and the Verifier Registry has to have approved that module for this
     /// game's chain before its verdict counts. Ultra Chess.
@@ -87,7 +93,8 @@ impl Policy {
             grid: GamePolicy {
                 game: GAME_GRID,
                 chain_id: 1,
-                // UltraGrid's answers are decided in this binary; there is no adapter to approve.
+                // UltraGrid's recorded answers are decided by the engine in this binary. The grid module that
+                // exists serves the shadow gate, which only compares a second opinion against it.
                 verification: Verification::NativeEngine,
                 reward_units: 10,
                 rewarded_per_address_per_day: 3,

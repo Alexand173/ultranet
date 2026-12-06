@@ -2847,14 +2847,16 @@ impl GamesService {
     /// Whether this service can prove a result for this game, asked of the source that decides it.
     ///
     /// The two answers are deliberately not symmetrical. A native engine needs no permission, so UltraGrid's
-    /// flag cannot depend on a registry row that names no grid module; an adapter needs approval, so Ultra
-    /// Chess's flag cannot ignore the registry. Reading `policy.verification` here is what keeps a third game
-    /// from silently inheriting either answer.
+    /// flag does not consult the registry at all: rows for the grid identity can exist, and one may even be
+    /// approved for the shadow gate, without changing what the result path decides. An adapter does need
+    /// approval, so Ultra Chess's flag cannot ignore the registry. Reading `policy.verification` here is what
+    /// keeps a third game from silently inheriting either answer.
     fn can_prove(&self, policy: &rules::GamePolicy) -> Result<bool, GamesError> {
         match policy.verification {
-            // `ultragrid::verify` is in this binary and the day's anchor commits to the puzzle set, so a
-            // recorded grid result is reproducible without asking anyone. Nothing here reads the registry:
-            // a row could not add a proof that already exists, nor take one away.
+            // `ultragrid::verify` is in this binary and the anchored day root binds the puzzle set
+            // (`roots::grid_day_root` takes `ultragrid::set_commitment`), so a recorded grid result is
+            // reproducible without asking anyone. Nothing here reads the registry: no row could add a proof
+            // that already exists, nor take one away.
             rules::Verification::NativeEngine => Ok(true),
             rules::Verification::AdapterRegistry => self.approved_verifier_available(policy),
         }

@@ -14416,8 +14416,11 @@ mod portal_http {
 /// (`a_result_no_approved_verifier_judged_…`).
 ///
 /// The answer is per game, because the proof is. UltraGrid's is the engine in this binary, so no registry row
-/// can add or remove it; Ultra Chess's is an adapter, so its flag moves exactly with the registry rows and
-/// nothing else. `a_game_declares_the_source_that_proves_its_results` pins the declaration both of these read.
+/// can add or remove it — a grid module exists (`adapters::GRID_VERIFIER`), but it serves the *shadow* gate,
+/// which compares a second opinion and is not active, so `no_registry_row_moves_grids_flag` approves and then
+/// revokes a grid row and shows the flag unchanged. Ultra Chess's is an adapter, so its flag moves exactly with
+/// the registry rows and nothing else. `a_game_declares_the_source_that_proves_its_results` pins the
+/// declaration both of these read.
 ///
 /// Rows are written directly because what is under test is the *read* path; the registry's own approval rules
 /// (module hash, vector execution, self-approval) are proved in `verifier.rs`.
@@ -14613,7 +14616,7 @@ mod status_registry {
         let verifier_id = approved_row(&h, GRID_ID, GRID_CHAIN, 0x66);
         assert!(
             verified(&h.service.status().unwrap(), GAME_GRID),
-            "an approval adds nothing to a proof that does not come from an adapter"
+            "an approval adds nothing: the shadow gate compares a second opinion, the result path decides in the engine"
         );
         revoke_row(&h, &verifier_id, "grid rows cannot withdraw the engine either");
         let status = h.service.status().expect("the status reads");
