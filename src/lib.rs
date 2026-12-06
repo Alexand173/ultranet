@@ -79,6 +79,7 @@ use block_stm::BlockSTM; // ← OVAKO!
 pub mod platform;
 pub mod appchain;
 pub mod ultragrid;
+pub mod chess;
 pub mod games;
 use appchain::AppChainRegistry;
 mod move_vm;

@@ -109,6 +109,10 @@ pub enum GamesError {
     DateMismatch { server_date: String },
     #[error("the answer was refused: {0}")]
     AnswerRefused(String),
+    #[error("the replay was refused: {0}")]
+    InvalidReplay(String),
+    #[error("the replay does not decide the game: {0}")]
+    IncompleteReplay(String),
     #[error("the chain could not be reached")]
     ChainUnavailable,
     #[error("that game id belongs to a different result")]
@@ -167,6 +171,8 @@ impl GamesError {
             GamesError::Invalid(_) => "invalid_request",
             GamesError::DateMismatch { .. } => "date_mismatch",
             GamesError::AnswerRefused(_) => "answer_refused",
+            GamesError::InvalidReplay(_) => "invalid_replay",
+            GamesError::IncompleteReplay(_) => "incomplete_replay",
             GamesError::ChainUnavailable => "chain_unavailable",
             GamesError::Conflict => "game_id_conflict",
             GamesError::BelowMinimum { .. } => "below_minimum",
@@ -198,7 +204,9 @@ impl GamesError {
         match self {
             GamesError::Invalid(_)
             | GamesError::DateMismatch { .. }
-            | GamesError::AnswerRefused(_) => 400,
+            | GamesError::AnswerRefused(_)
+            | GamesError::InvalidReplay(_)
+            | GamesError::IncompleteReplay(_) => 400,
             GamesError::Conflict | GamesError::ResultConflict => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -321,6 +329,11 @@ pub struct ChessResultRequest {
     pub plies: u32,
     #[serde(default)]
     pub app: Option<String>,
+    /// A canonical `chess/v1` replay. Absent is the old contract, unchanged: the result is recorded unverified.
+    /// Present is replayed by the referee before anything is recorded, and only a replay the referee agrees with
+    /// can make the record verified.
+    #[serde(default)]
+    pub replay: Option<crate::chess::Replay>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -1174,11 +1187,11 @@ impl GamesService {
             return Err(GamesError::Invalid("only wins are reported".into()));
         }
         let mode = request.mode.as_str();
-        if roots::chess_mode_code(mode).is_none() {
-            return Err(GamesError::Invalid(
-                "mode must be classic, random or anti".into(),
-            ));
-        }
+        // The same three names `roots::chess_mode_code` writes into a v1 record, parsed once here so the replay and
+        // the record cannot disagree about which mode was played.
+        let chess_mode = crate::chess::Mode::from_name(mode).ok_or_else(|| {
+            GamesError::Invalid("mode must be classic, random or anti".into())
+        })?;
         if request.plies < self.policy.chess_min_plies
             || request.plies > self.policy.chess_max_plies
         {
@@ -1195,17 +1208,56 @@ impl GamesService {
         if request.app.as_ref().is_some_and(|app| app.len() > 32) {
             return Err(GamesError::Invalid("app is too long".into()));
         }
+        // The replay is checked here, before the ledger is touched: a submission the referee cannot replay never
+        // reaches `on_chain` or the pool. A refusal is about the evidence, not about the player losing.
+        let replayed = match request.replay.as_ref() {
+            None => None,
+            Some(replay) => Some(
+                crate::chess::verify(
+                    replay,
+                    &crate::chess::Expected {
+                        chain_id: self.policy.chess.chain_id,
+                        player: &address,
+                        mode: chess_mode,
+                    },
+                )
+                .map_err(|error| match error.code() {
+                    "incomplete_replay" => GamesError::IncompleteReplay(error.message()),
+                    _ => GamesError::InvalidReplay(error.message()),
+                })?,
+            ),
+        };
+        // `verified` has exactly one source: the referee replaying the game and agreeing with the claim. The client
+        // cannot set it, and an absent replay cannot imply it.
+        let verified = replayed
+            .as_ref()
+            .is_some_and(crate::chess::VerifiedGame::proves_player_win);
         let today = self.today();
         let on_chain = self.on_chain(&self.policy.chess, &address).await?;
         let pool = self.pool_units(&self.policy.chess).await?;
+        let mut detail = serde_json::json!({ "mode": mode, "plies": request.plies });
+        if let Some(game) = replayed.as_ref() {
+            // Evidence, not a summary: the roots are what a reviewer recomputes from the replay in the request.
+            detail["replay"] = serde_json::json!({
+                "rules": crate::chess::RULES_V1,
+                "replay_root": hex::encode(game.replay_root),
+                "moves_root": hex::encode(game.moves_root),
+                "state_digest": hex::encode(game.state_digest),
+                "final_fen": game.final_fen,
+                "result": game.outcome.name(),
+                "plies": game.plies,
+                "claim_matches": game.claim_matches,
+                "verified": verified,
+            });
+        }
         let input = WinInput {
             game: GAME_CHESS,
             address: address.clone(),
             day: today.clone(),
             item: request.game_id.clone(),
             moves: request.plies,
-            detail: serde_json::json!({ "mode": mode, "plies": request.plies }).to_string(),
-            verified: false,
+            detail: detail.to_string(),
+            verified,
             client_digest: abuse::client_digest(&self.abuse_key, client),
         };
         let recorded = self
@@ -1214,7 +1266,7 @@ impl GamesService {
         Ok(WinResponse {
             game: GAME_CHESS,
             win: true,
-            verified: false,
+            verified,
             outcome: Some(match recorded.win.outcome {
                 WinOutcome::Rewarded => "rewarded",
                 WinOutcome::Recorded => "recorded",
