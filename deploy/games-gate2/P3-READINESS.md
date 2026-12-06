@@ -9,13 +9,47 @@ exact commands P3 would use, so the execution window starts from facts rather th
 |---|---|
 | Path in the repository | `src/games/adapters/chess-referee.wasm` |
 | Size | 40 597 bytes |
-| SHA-256 of the file | `9ac5e69ec0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5` |
+| SHA-256 of the file (checksum) | `9ac5e69ec0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5` |
+| SHA3-256 of the file (**the registry identity**) | `4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a` |
 | How the service uses it | embedded at build time (`src/games/adapters.rs`, `CHESS_REFEREE`), loaded by `adapter::AdapterModule::compile` per run |
-| Module identity the registry must name | `sha3(module bytes)` — the same value `AdapterModule::compile` computes and `verifier_approve` compares |
 
-The file must be taken from the deployed commit `d8f12fc599bc872492c0dcdd6a9d6813e522aef0`
-(`git show d8f12fc:src/games/adapters/chess-referee.wasm`). The module on `main` is a **different
-implementation** (different blob, `f53f214d…`); approving it here would name a judge the service does not run.
+**`4d238586…` and `9ac5e69e…` are the same 40 597 bytes, not two versions.** The registry stores the module as a
+SHA3-256 digest (`module_hash`), because `verifier_approve` compares `sha3(module)` with the submitted hash; the file
+checksum quoted in this document is SHA-256. Measured on the deployed commit:
+
+```
+sha256   9ac5e69ec0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5   40 597 bytes
+sha3    4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a
+```
+
+**Provenance.** The file is byte-identical at `45094dc` (the commit the previous deployed binary was built from),
+`3fd4091` (`feat/games-marketplace`), `53f587a` (test-only oracle) and `d8f12fc` (deployed release), and P1 changed
+no file under `adapters/`. The referee therefore did not change in P1, and the earlier-recorded `4d238586…` and the
+current `9ac5e69e…` describe one artefact.
+
+**It is the module inside the running binary.** The release artefact (`sha256 862fd470…`) contains these 40 597
+bytes verbatim at offset 2 071 648 — the installed file is byte-identical to the artefact, so the referee the
+service executes is this exact file.
+
+**Which module is for the registry:** this one, and only this one. The approval CLI takes a path to the exact
+bytes and compares `sha3`; the expected value in the row is `4d238586…`. The module on `main` is a **different
+implementation** (different blob, `f53f214d…`); approving it would name a judge the service does not run.
+
+## 1a. What the registry controls, and what it does not
+
+This is the part that must not be overstated:
+
+* `verifier_registry` stores **`module_hash` and `test_vectors_hash`, not module bytes**. No column holds a module.
+* At result time the service compiles `adapters::CHESS_REFEREE` — a compile-time constant — and asks the registry
+  only whether that identity may authorise the result (`approved_verifier_for`, then
+  `Verifier::authorises(CHESS_REGISTRY_ID, sha3(CHESS_REFEREE), version)` and `chain_id`).
+* So **approval gates whether the embedded module's verdict counts; it cannot substitute different bytes.**
+  Replacing the referee requires a new binary and a new approval; it is not an operational step.
+* The approval run still proves something real: `verifier_approve` executes **every submitted vector** against the
+  supplied bytes under the row's limits, so the approved digest is the digest of a module that reproduces the
+  published answers.
+* If P3 expects the registry to supply the bytes that run, that capability does not exist in this codebase. It
+  would be an implementation change, not a window step, and it must be decided before P3 is scheduled.
 
 ## 2. ABI and input/output schema
 
@@ -106,7 +140,7 @@ ultranet-games verifier-revoke --id <verifier id> --reason "..."
 POST /api/games/verifiers/{game_id}/revoke      # same operator token
 ```
 
-## 7. How it is proved that production runs the approved module
+## 7. How it is proved that the verdict is the approved identity's
 
 1. `verifier_approve` refuses a module whose `sha3` is not the `module_hash` the submission named, and then
    **executes every published vector** against those bytes under the row's fuel and memory; the row becomes
@@ -146,3 +180,6 @@ POST /api/games/verifiers/{game_id}/revoke      # same operator token
    never be deleted under the retention policy.
 5. **Approver identity.** `verifier_approve` refuses self-approval and needs `--operator` as a 64-hex address
    distinct from the submitter's; that pair has not been designated.
+6. **The registry does not supply the executed module.** It authorises an identity; the bytes that run are the ones
+   compiled into the binary (§1a). If P3 is meant to prove "the registry decides *which* module runs", that is not
+   what this code does, and the expectation has to be settled before the window rather than discovered inside it.

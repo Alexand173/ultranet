@@ -9,6 +9,23 @@ migrated from schema 21 to schema 22 on the new build's first start, and the ser
 
 P2 implementation is included in this release. **P3 — verifier registration and approval — was not executed.**
 
+## How to read this record
+
+Three limits are stated up front, because a closeout that blurs them reads as more than it is:
+
+1. **There is no consolidated deployment transcript.** The deployment's per-step artefacts are on the host and are
+   listed below; the operator console output was not saved as a single file. A transcript is a **missing**
+   artefact, not an archived one.
+2. **The rehearsal copies are not retained.** The results of the migration rehearsal (production copy, populated
+   schema-21 copy) are recorded here; the database bytes were working copies on a workstation and no longer exist.
+   Test **results** are archived; the **artefacts** they came from are not.
+3. **P3 is not part of P1's success.** Chess is `record-only` (`pays:false`), the verifier registry is empty, and
+   no verifier was registered or approved. P1 succeeded with no verifier, and does not imply one.
+
+One fact that matters for P3 and belongs here: the referee module did **not** change in this release. Its 40 597
+bytes are identical in the previous and the current binary (SHA-256 `9ac5e69e…`, SHA3-256 `4d238586…`), so P1 moved
+the schema and the result path, not the judge.
+
 ## Release identity
 
 | What | Value |
@@ -101,6 +118,25 @@ status-before.txt        2 231 B
 
 The archive is 45 746 bytes because the database it snapshots is an empty schema-21 file: the 914 672-byte WAL is
 mostly the schema-creation pages, which compress to almost nothing.
+
+## Chat session evidence — P1 closeout
+
+Session purpose: P1 production deployment, deployment backup identity verification, P1 closeout documentation and P3 readiness assessment.
+
+Recorded decisions and evidence:
+- P1 production deployment authorized and reported successful on 2026-12-06.
+- Old running binary and backup SHA-256 matched.
+- New binary SHA-256: 862fd470f463d2f5cb237f6b5000958cfc2ee221017cb1b659a339679d6428d8.
+- Database migration completed: schema 21 → 22.
+- Database integrity check: ok.
+- Service readiness: HTTP 200; systemd active.
+- Chess remains record-only; pays:false.
+- No verifier registration or approval was performed.
+- P3 readiness blockers and required preparation were documented.
+
+Session status: P1 deployment closeout reported complete. P3 remains pending separate authorization.
+
+Evidence limitation: This chat transcript is a supporting decision and review record. It does not replace host-generated deployment logs, backup files, checksums or database verification artifacts.
 
 ## Evidence that is missing or not persisted
 
