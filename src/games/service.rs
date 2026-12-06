@@ -2806,26 +2806,85 @@ impl GamesService {
         shadow::gate(&self.store, requested)
     }
 
+    /// The public status: the rules, the wallet floor, and — per game — whether this service can prove that
+    /// game's results, answered by whichever source decides it for that game.
+    ///
+    /// **What `verified` means here.** "Can this service prove a result for this game?" — *capability*, not the
+    /// verification of a particular result. The other question, "was *this* match judged?", is answered by the
+    /// `verified` field on that result's receipt and by its `evidence_id`, and is never derived from here: a
+    /// game with an approved verifier can still record an unverified receipt (a payload the referee refused, a
+    /// report that fails a proof).
+    ///
+    /// **Where each answer comes from.** `GamePolicy::verification` names the source per game, so this endpoint
+    /// is not the place a game's capability is decided: UltraGrid reports its engine (`ultragrid::verify`), Ultra
+    /// Chess reports the registry. `can_prove` reads that declaration, so adding a game means listing it here with
+    /// the source it declares — never teaching this function a new special case.
+    ///
+    /// A store error from the registry is returned, not swallowed: a status page that said `verified: true`
+    /// because it could not read the registry would be the one lie this field must never tell.
     pub fn status(&self) -> Result<StatusResponse, GamesError> {
         let state = self.store.state()?;
-        let game = |policy: &rules::GamePolicy, verified: bool| GamePolicyView {
-            game: policy.game,
-            chain_id: policy.chain_id,
-            pays: policy.pays,
-            reward_units: policy.reward_units,
-            rewarded_per_address_per_day: policy.rewarded_per_address_per_day,
-            verified,
-        };
+        let mut games = Vec::with_capacity(2);
+        for policy in [&self.policy.grid, &self.policy.chess] {
+            games.push(GamePolicyView {
+                game: policy.game,
+                chain_id: policy.chain_id,
+                pays: policy.pays,
+                reward_units: policy.reward_units,
+                rewarded_per_address_per_day: policy.rewarded_per_address_per_day,
+                verified: self.can_prove(policy)?,
+            });
+        }
         Ok(StatusResponse {
             accepting: state.accepting,
             paying: state.paying,
             date: self.today(),
             withdraw_min_units: self.policy.withdraw_min_units,
-            games: vec![
-                game(&self.policy.grid, true),
-                game(&self.policy.chess, false),
-            ],
+            games,
         })
+    }
+
+    /// Whether this service can prove a result for this game, asked of the source that decides it.
+    ///
+    /// The two answers are deliberately not symmetrical. A native engine needs no permission, so UltraGrid's
+    /// flag cannot depend on a registry row that names no grid module; an adapter needs approval, so Ultra
+    /// Chess's flag cannot ignore the registry. Reading `policy.verification` here is what keeps a third game
+    /// from silently inheriting either answer.
+    fn can_prove(&self, policy: &rules::GamePolicy) -> Result<bool, GamesError> {
+        match policy.verification {
+            // `ultragrid::verify` is in this binary and the day's anchor commits to the puzzle set, so a
+            // recorded grid result is reproducible without asking anyone. Nothing here reads the registry:
+            // a row could not add a proof that already exists, nor take one away.
+            rules::Verification::NativeEngine => Ok(true),
+            rules::Verification::AdapterRegistry => self.approved_verifier_available(policy),
+        }
+    }
+
+    /// Whether the registry holds an approved verifier for this game **on this game's chain**.
+    ///
+    /// Three narrowings, and each is a way this could otherwise say `true` wrongly:
+    ///
+    /// * `approved_verifier_for` answers only for `status = 'approved'` — a submitted, revoked or absent row
+    ///   may judge nothing, and returning one here would publish a verifier that authorises no result;
+    /// * the row's `chain_id` must be this game's chain: a chess approval on another AppChain authorises
+    ///   nothing here, because the result hook requires the chains to match;
+    /// * a game with no registry identity (`identity::registry_game_id` answers none) has no verifier, rather
+    ///   than being looked up under a name the registry could not hold.
+    ///
+    /// The module is deliberately *not* compared against `adapters::CHESS_REFEREE` here. A row naming a
+    /// different module is an approval the result hook will decline per result; answering `false` for it would
+    /// conflate "the registry holds no approved verifier" with "the approval names something else", and the
+    /// registry is the record of what was approved. The two are separated by `verifier-list` and by the row's
+    /// own `module_hash`.
+    fn approved_verifier_available(&self, policy: &rules::GamePolicy) -> Result<bool, GamesError> {
+        if crate::games::identity::registry_game_id(policy.game).is_none() {
+            return Ok(false);
+        }
+        let approved = self
+            .store
+            .approved_verifier_for(policy.game)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        Ok(approved.is_some_and(|verifier| verifier.chain_id == policy.chain_id))
     }
 
     // --- the payout worker -----------------------------------------------------------------

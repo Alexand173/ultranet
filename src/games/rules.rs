@@ -13,12 +13,29 @@ use crate::UltraBlockchain;
 pub const GAME_GRID: &str = "grid";
 pub const GAME_CHESS: &str = "chess";
 
+/// Where a game's proof comes from, which is what `/api/games/status` publishes as `verified`.
+///
+/// It is a property of the game, not of the deployment: no environment variable chooses it, because an
+/// operator cannot make a proof exist that the code does not carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verification {
+    /// The engine compiled into this binary decides the result. UltraGrid: `ultragrid::verify` re-derives
+    /// the day's puzzle set from the anchor and replays the submitted answer against it, so every recorded
+    /// result has a proof whether or not any registry row exists.
+    NativeEngine,
+    /// A WASM module judged the result, and the Verifier Registry has to have approved that module for this
+    /// game's chain before its verdict counts. Ultra Chess.
+    AdapterRegistry,
+}
+
 /// One game's reward terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GamePolicy {
     pub game: &'static str,
     /// The AppChain this game's days are anchored to.
     pub chain_id: u32,
+    /// Which source decides whether a result for this game is proved. See [`Verification`].
+    pub verification: Verification,
     /// Base units credited for one rewarded win.
     pub reward_units: u64,
     /// Rewarded wins one address may collect per game per UTC day. Wins beyond it are still recorded.
@@ -70,6 +87,8 @@ impl Policy {
             grid: GamePolicy {
                 game: GAME_GRID,
                 chain_id: 1,
+                // UltraGrid's answers are decided in this binary; there is no adapter to approve.
+                verification: Verification::NativeEngine,
                 reward_units: 10,
                 rewarded_per_address_per_day: 3,
                 rewarded_per_day: 2_000,
@@ -78,6 +97,8 @@ impl Policy {
             chess: GamePolicy {
                 game: GAME_CHESS,
                 chain_id: chess_chain_id,
+                // The referee's verdict counts only once the registry has approved that module on this chain.
+                verification: Verification::AdapterRegistry,
                 reward_units: 100,
                 rewarded_per_address_per_day: 3,
                 // The review's recommended ceiling for the game nobody can verify (§6, P1), not V2's

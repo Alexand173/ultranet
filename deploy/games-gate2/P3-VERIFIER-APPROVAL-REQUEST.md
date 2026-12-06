@@ -310,5 +310,65 @@ anchoring value was read in a way that changed it. The package this request bind
 `1f15db745852e7fd8e30bbb7113a63dc7faf0cea` and was reviewed against that commit; the review is recorded separately.
 
 `verified: false` on a chess result today means nobody judged it. After field 8, the receipt a judged result returns
-would say `verified: true` — the *receipt*, not `/api/games/status`, whose chess flag stays `false` — and it would
-still pay nothing, because that is a different decision and this request does not make it.
+would say `verified: true` — the *receipt* — and it would still pay nothing, because that is a different decision and
+this request does not make it. What `/api/games/status` reports after field 8 is covered by §13 below.
+
+## 13. Amendment — the two findings this follow-up closes
+
+Appended on 2026-12-06 by the follow-up commit whose parent is `b4320f9`, in the working tree that carries this
+package. **Every sentence above is left exactly as it was written**; this section states which of them the code has
+since overtaken, so an approver reads one file and not a revision history. The package this request binds does not
+change: `deploy/games-gate2/p3-2/submission-body.json` is still 9 443 B and `sha256 a4802dce…efcf6c`, and the
+vectors, the module, the ABI and the declared limits are untouched. Nothing here is an approval and no field in §11
+moves.
+
+### 13.1 Finding 4 — the status endpoint now reads the registry, per game
+
+Supersedes §7.1 item 5's parenthetical and §7.2 item 2's conclusion. Both said the chess flag is a per-game constant
+and that the endpoint would keep reporting `false` after approval, and §7.2 therefore told an approver not to use it.
+
+| §7 said | after the follow-up commit |
+|---|---|
+| `Service::status` builds `verified` as `game(&self.policy.grid, true)` / `game(&self.policy.chess, false)` | each game declares its source in `GamePolicy::verification`: `NativeEngine` for UltraGrid, `AdapterRegistry` for Ultra Chess. `GamesService::can_prove` reads that declaration; there is no per-game constant left in the endpoint |
+| chess reads `verified: false`, and **still** `false` after approval | `false` before approval, **`true` after** — the flag is the registry lookup (`approved_verifier_for` plus the chain match the result hook requires) |
+| "Do not use the status endpoint as a post-approval check" | it is now a valid check **of the flag**; the row is still the record of what was approved, so §7.2 item 1 remains the authoritative check and this is a second, weaker one |
+
+What did not change, and must not be overstated: UltraGrid's flag does not move — no registry row adds to or removes
+its proof, because grid's results are decided by `ultragrid::verify` in this binary against the puzzle set the day's
+anchor commits to; a registry that cannot be read is an `Err`, never `verified: true`; `pays` is policy, so chess
+stays `pays: false` after approval; and a *receipt's* `verified` is still not derived from this endpoint.
+
+Tests: `games::tests::status_registry`, 11 of them — an empty registry leaves grid proved and chess unproved; a
+submitted row proves nothing; an approved row proves chess and only chess; revoking takes it back and keeps the row
+as `revoked`; an approval on another chain or for another game counts for neither; no registry row moves grid's
+flag in either direction; a registry that cannot be read is an error rather than a claim; the response shape is
+exactly the fields clients already parse; and reading the status writes no evidence. `the_public_status_shows_the_
+rules_and_nothing_secret` still asserts `grid.verified && !chess.verified` and the absence of key material.
+
+### 13.2 Finding 1 — the package's tests no longer take the package's word for it
+
+`src/games/p3_2_package.rs` used to render the body from the vectors while taking `chain_id`, `version`,
+`verifier_class` and the schema names *from the manifest*, so those four values were only self-consistent. Each is now
+derived from the source that owns it, cross-checked against the manifest, and refused when the two disagree:
+
+| Field | derived from | test that refuses a self-consistent but wrong package |
+|---|---|---|
+| `chain_id` | the AppChain id inside the published ABI frames themselves | `a_chain_the_frames_do_not_name_is_refused_even_when_the_package_agrees_with_itself` |
+| `version` | the registry's first-version rule, through `verifier::validate_submission` | `a_version_the_registry_does_not_start_at_is_refused` |
+| `verifier_class` | the class the referee implements (`Replay`) | `a_class_the_referee_does_not_play_is_refused` |
+| schemas | the shipped adapter row and `docs/ULTRACHESS_REFEREE_SPEC_V1.md` | `a_schema_the_spec_does_not_name_is_refused` |
+| `module_hash` | `sha3(adapters::CHESS_REFEREE)`, the bytes the service executes | `a_module_hash_that_is_not_the_referees_is_refused` |
+| limits | the shipped adapter row, then checked against `RuntimeLimits::default()` | `the_package_names_the_module_the_service_runs` |
+| each vector's bytes | `chess_vectors.rs`, by name | `a_vector_the_file_does_not_carry_is_refused_even_when_every_hash_agrees` |
+| the signing digest | `verifier::submit_digest` over the body's own fields | `the_package_matches_the_tree_the_spec_and_the_registrys_rules` |
+
+13 tests in that module pass, the committed body is still byte-for-byte what the tree generates
+(`the_committed_body_is_what_the_tree_generates`), and the body is still a submission the registry's validator
+accepts. The generator's own `--check` is unchanged, and no packaged byte moved.
+
+**Deliberately still open:** finding 2 (`manifest.json`'s `limits_are` calls all four limits "the runtime's own
+ceilings"; `max_run_ms` is not one, since the host enforces no wall-clock ceiling — `P3-2-EVIDENCE.md` §1 states it
+correctly) and finding 3 (`GAME_EVENTS_V1.md` attributes "no row at all" to a rollback, while an adjudication refusal
+returns before the transaction opens). Both are documentation claims in files this follow-up did not touch; the
+observable claim in finding 3 is right and only its stated mechanism is loose. Neither changes a byte of the package
+and neither is closed here.

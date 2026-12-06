@@ -1,10 +1,22 @@
-//! The P3.2 submission package, checked against the tree it was generated from.
+//! The P3.2 submission package, checked against the sources it claims to derive from.
 //!
 //! The generator (`scripts/p32-chess-package.py`) renders the package from `src/games/chess_vectors.rs`. These
-//! tests are the other implementation: they rebuild the same bytes in Rust, so a package that drifted from the
-//! vectors — or a vectors file edited after the package was built — fails here rather than in an operator's
-//! submission. Nothing in this module executes the module for the purpose of deciding what it should answer;
-//! `AdapterModule::compile` loads it under the host's limits and is never asked to run.
+//! tests are the other implementation, and they take **no expected value from the package itself**:
+//!
+//! * the chain comes from the frames, at the offset the ABI puts it at;
+//! * the version comes from the registry's own validator, which is asked what it accepts;
+//! * the class comes from `VerifierClass`, and the schema names from the shipped referee's declaration in
+//!   `adapters.rs`, cross-checked against the spec's payload section;
+//! * the limits come from `RuntimeLimits::default()` and the in-tree row's own run-time budget;
+//! * the vectors come from `chess_vectors`, and the module from `adapters::CHESS_REFEREE`.
+//!
+//! That matters because a generator and a manifest can agree with each other about a wrong value. Each
+//! negative test below edits **both** of them consistently and requires the check to fail anyway: the point is
+//! that the package is not its own source of truth.
+//!
+//! Nothing in this module executes the module to decide what it should answer.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::games::adapter::{AdapterModule, RuntimeLimits, ABI_VERSION, OUTPUT_BYTES};
 use crate::games::adapters::CHESS_REFEREE;
@@ -22,54 +34,418 @@ const MANIFEST: &str = include_str!("../../deploy/games-gate2/p3-2/manifest.json
 const EVIDENCE: &str = include_str!("../../deploy/games-gate2/p3-2/P3-2-EVIDENCE.md");
 /// The route's own body struct, which the package must match field for field and in order.
 const API: &str = include_str!("api.rs");
+/// The document the chess payload and the referee's contract are defined by.
+const SPEC: &str = include_str!("../../docs/ULTRACHESS_REFEREE_SPEC_V1.md");
+/// This module's shipped verifier declarations. The chess row there describes the referee's ABI contract.
+const ADAPTERS: &str = include_str!("adapters.rs");
 
-fn manifest() -> Value {
-    serde_json::from_str(MANIFEST).expect("the manifest is JSON")
+// --- what the sources say -----------------------------------------------------------------------
+
+/// The chain one frame names: the payload is `version(1) game(1) chain(u32le) day(u32le) …` and the frame
+/// prefixes `u8 abi ‖ player[32] ‖ u32le(len)`, so the chain sits at frame offset 39.
+fn frame_chain(input: &[u8]) -> Result<u32, String> {
+    let bytes = input.get(39..43).ok_or_else(|| {
+        format!("a frame of {} bytes cannot carry the chain id the ABI puts at offset 39", input.len())
+    })?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn body() -> Value {
-    serde_json::from_str(BODY).expect("the submission body is JSON")
+/// The one chain every published vector names — read from the frames, not from any summary of them.
+fn chain_from_vectors() -> u32 {
+    let chains: BTreeSet<u32> = VECTORS
+        .iter()
+        .map(|vector| {
+            let input = hex::decode(vector.input).expect("the vector's input is hex");
+            frame_chain(&input).unwrap_or_else(|why| panic!("`{}`: {why}", vector.name))
+        })
+        .collect();
+    assert_eq!(chains.len(), 1, "the vectors name more than one chain: {chains:?}");
+    *chains.iter().next().expect("a chain")
 }
 
-fn hex_bytes(value: &Value, field: &str) -> Vec<u8> {
-    hex::decode(value[field].as_str().expect("a hex field")).expect("valid hex")
+/// The tree's vectors, in the order the registry requires: ascending name.
+fn tree_vectors() -> Vec<TestVector> {
+    let mut vectors: Vec<TestVector> = VECTORS
+        .iter()
+        .map(|vector| TestVector {
+            name: vector.name.to_string(),
+            input_hash: verifier::sha3(&hex::decode(vector.input).expect("hex")),
+            expected_output_hash: verifier::sha3(&hex::decode(vector.expected_output).expect("hex")),
+            input: Some(hex::decode(vector.input).expect("hex")),
+            expected_output: Some(hex::decode(vector.expected_output).expect("hex")),
+        })
+        .collect();
+    vectors.sort_by(|left, right| left.name.cmp(&right.name));
+    vectors
 }
 
-fn hash(value: &Value, field: &str) -> [u8; 32] {
-    hex_bytes(value, field).try_into().expect("a 32-byte digest")
-}
-
-fn limits() -> Limits {
-    let manifest = manifest();
-    let submission = &manifest["submission"];
-    Limits {
-        fuel: submission["fuel"].as_u64().expect("fuel"),
-        memory_pages: submission["memory_pages"].as_u64().expect("memory pages") as u32,
-        max_input_bytes: submission["max_input_bytes"].as_u64().expect("input bytes") as u32,
-        max_run_ms: submission["max_run_ms"].as_u64().expect("run ms"),
+/// A submission the registry's validator will look at, for probing what it accepts.
+fn probe_submission(version: u32) -> Submission {
+    let (input_schema, output_schema) = declared_schemas().expect("the shipped schemas are declared");
+    Submission {
+        game_id: CHESS_REGISTRY_ID.to_string(),
+        chain_id: chain_from_vectors(),
+        version,
+        module_hash: verifier::sha3(CHESS_REFEREE),
+        abi_version: u32::from(ABI_VERSION),
+        class: VerifierClass::Replay,
+        input_schema,
+        output_schema,
+        limits: declared_limits().expect("the shipped limits are declared"),
+        submitted_by: "a".repeat(64),
+        vectors: tree_vectors(),
     }
 }
 
-/// The vectors as the package lists them, in the package's order.
-fn package_vectors() -> Vec<TestVector> {
-    body()["test_vectors"]
+/// The lowest version the registry accepts, established by asking `validate_submission` rather than by
+/// quoting a number: the version below it must be refused for that reason, and it must be accepted.
+fn registry_first_version() -> u32 {
+    let version = (0..=8)
+        .find(|version| verifier::validate_submission(&probe_submission(*version)).is_ok())
+        .expect("the registry accepts some version");
+    assert_eq!(version, 1, "a verifier version starts at one");
+    assert_eq!(
+        verifier::validate_submission(&probe_submission(version - 1)),
+        Err(verifier::VerifierError::Invalid("a verifier version starts at 1".into())),
+        "the version below the first must be refused for that reason"
+    );
+    version
+}
+
+/// The class the referee plays. `VerifierClass::Replay` is defined as "replay an initial state and ordered
+/// actions; derive the result", which is what replaying a move list from a FEN is.
+fn replay_class() -> &'static str {
+    VerifierClass::Replay.as_str()
+}
+
+/// The init of an error: what was being read, and why it could not be.
+fn missing(what: &str, needle: &str) -> String {
+    format!("{what}: `{needle}` is not declared in the source")
+}
+
+/// The first string literal after `needle`, which must appear exactly once in `source`.
+fn quoted_once(source: &str, needle: &str, what: &str) -> Result<String, String> {
+    let mut starts = source.match_indices(needle);
+    let (at, _) = starts.next().ok_or_else(|| missing(what, needle))?;
+    if starts.next().is_some() {
+        return Err(format!("{what}: `{needle}` appears more than once, so which one is meant is unclear"));
+    }
+    let rest = &source[at + needle.len()..];
+    let open = rest.find('"').ok_or_else(|| format!("{what}: no string literal follows `{needle}`"))?;
+    let tail = &rest[open + 1..];
+    let close = tail.find('"').ok_or_else(|| format!("{what}: the literal after `{needle}` is unterminated"))?;
+    Ok(tail[..close].to_string())
+}
+
+/// The first integer after `needle`, with `_` separators allowed, which must appear exactly once.
+fn integer_once(source: &str, needle: &str, what: &str) -> Result<u64, String> {
+    let mut starts = source.match_indices(needle);
+    let (at, _) = starts.next().ok_or_else(|| missing(what, needle))?;
+    if starts.next().is_some() {
+        return Err(format!("{what}: `{needle}` appears more than once, so which one is meant is unclear"));
+    }
+    let digits: String = source[at + needle.len()..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '_')
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().map_err(|_| format!("{what}: no integer follows `{needle}`"))
+}
+
+/// The schema names the shipped referee is declared with, from `adapters.rs`, with the input name checked
+/// against the spec's own payload section — two definitions, neither of them the package.
+fn declared_schemas() -> Result<(String, String), String> {
+    let input = quoted_once(ADAPTERS, "input_schema:", "the chess verifier row's input schema")?;
+    let output = quoted_once(ADAPTERS, "output_schema:", "the chess verifier row's output schema")?;
+    if !SPEC.contains(&format!("`{input}`")) {
+        return Err(format!("the spec does not name the payload `{input}` the chess verifier row declares"));
+    }
+    if input == output {
+        return Err("a verifier cannot read and write the same schema name".into());
+    }
+    Ok((input, output))
+}
+
+/// The limits the shipped referee is declared with: the host's own ceilings, and the run-time budget the
+/// in-tree row names — the only one of the four the host does not enforce itself.
+fn declared_limits() -> Result<Limits, String> {
+    let host = RuntimeLimits::default();
+    Ok(Limits {
+        fuel: host.fuel_per_run,
+        memory_pages: host.max_memory_pages,
+        max_input_bytes: u32::try_from(host.max_payload_bytes)
+            .map_err(|_| "the host's payload bound does not fit a u32".to_string())?,
+        max_run_ms: integer_once(ADAPTERS, "max_run_ms:", "the chess verifier row's run-time budget")?,
+    })
+}
+
+// --- the package, read back ---------------------------------------------------------------------
+
+fn body_value() -> Value {
+    serde_json::from_str(BODY).expect("the submission body is JSON")
+}
+
+fn manifest_value() -> Value {
+    serde_json::from_str(MANIFEST).expect("the manifest is JSON")
+}
+
+fn hex_bytes(value: &Value, field: &str) -> Result<Vec<u8>, String> {
+    let text = value[field].as_str().ok_or_else(|| format!("`{field}` is not a string"))?;
+    hex::decode(text).map_err(|_| format!("`{field}` is not hex"))
+}
+
+fn digest(value: &Value, field: &str) -> Result<[u8; 32], String> {
+    hex_bytes(value, field)?
+        .try_into()
+        .map_err(|_| format!("`{field}` is not 32 bytes"))
+}
+
+/// The vectors a package body publishes, in the order it publishes them.
+fn package_vectors(body: &Value) -> Result<Vec<TestVector>, String> {
+    let array = body["test_vectors"]
         .as_array()
-        .expect("an array of vectors")
+        .ok_or_else(|| "`test_vectors` is not an array".to_string())?;
+    array
         .iter()
-        .map(|vector| TestVector {
-            name: vector["name"].as_str().expect("a name").to_string(),
-            input_hash: hash(vector, "input_hash"),
-            expected_output_hash: hash(vector, "expected_output_hash"),
-            input: Some(hex_bytes(vector, "input")),
-            expected_output: Some(hex_bytes(vector, "expected_output")),
+        .map(|vector| {
+            Ok(TestVector {
+                name: vector["name"]
+                    .as_str()
+                    .ok_or_else(|| "a vector has no name".to_string())?
+                    .to_string(),
+                input_hash: digest(vector, "input_hash")?,
+                expected_output_hash: digest(vector, "expected_output_hash")?,
+                input: Some(hex_bytes(vector, "input")?),
+                expected_output: Some(hex_bytes(vector, "expected_output")?),
+            })
         })
         .collect()
 }
 
+fn require(condition: bool, message: impl FnOnce() -> String) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(message())
+    }
+}
+
+/// Every fact the package asserts, checked against the source that owns it.
+///
+/// The body and the manifest are checked against the tree independently of each other: an agreement between
+/// them is not evidence, and the negative tests below rely on exactly that.
+fn check_package(body: &Value, manifest: &Value) -> Result<(), String> {
+    let module_hash = verifier::sha3(CHESS_REFEREE);
+    let chain = chain_from_vectors();
+    let version = registry_first_version();
+    let (input_schema, output_schema) = declared_schemas()?;
+    let limits = declared_limits()?;
+
+    // The module the submission names is the one the service embeds.
+    require(
+        manifest["wasm"]["size"].as_u64() == Some(CHESS_REFEREE.len() as u64),
+        || format!("the manifest's module size is not {}", CHESS_REFEREE.len()),
+    )?;
+    require(
+        manifest["wasm"]["sha3_256"].as_str() == Some(hex::encode(module_hash).as_str()),
+        || "the manifest's module identity is not sha3 of the embedded referee".to_string(),
+    )?;
+
+    // The fields a submitter chooses, each against the source that decides it.
+    require(
+        body["game_id"].as_str() == Some(CHESS_REGISTRY_ID),
+        || format!("`game_id` is not chess's registry identity {CHESS_REGISTRY_ID}"),
+    )?;
+    require(
+        body["chain_id"].as_u64() == Some(u64::from(chain)),
+        || format!("`chain_id` is not the {chain} every published frame names"),
+    )?;
+    require(
+        body["version"].as_u64() == Some(u64::from(version)),
+        || format!("`version` is not the {version} the registry starts at"),
+    )?;
+    require(
+        body["abi_version"].as_u64() == Some(u64::from(ABI_VERSION)),
+        || format!("`abi_version` is not the adapter ABI {ABI_VERSION} the host runs"),
+    )?;
+    require(
+        body["verifier_class"].as_str() == Some(replay_class()),
+        || format!("`verifier_class` is not `{}`, the class the referee plays", replay_class()),
+    )?;
+    require(
+        body["input_schema"].as_str() == Some(input_schema.as_str()),
+        || format!("`input_schema` is not `{input_schema}`"),
+    )?;
+    require(
+        body["output_schema"].as_str() == Some(output_schema.as_str()),
+        || format!("`output_schema` is not `{output_schema}`"),
+    )?;
+    require(
+        body["module_hash"].as_str() == Some(hex::encode(module_hash).as_str()),
+        || "`module_hash` is not sha3 of the embedded referee".to_string(),
+    )?;
+    for (field, expected, actual) in [
+        ("fuel", limits.fuel, body["fuel"].as_u64().unwrap_or(0)),
+        ("memory_pages", u64::from(limits.memory_pages), body["memory_pages"].as_u64().unwrap_or(0)),
+        (
+            "max_input_bytes",
+            u64::from(limits.max_input_bytes),
+            body["max_input_bytes"].as_u64().unwrap_or(0),
+        ),
+        ("max_run_ms", limits.max_run_ms, body["max_run_ms"].as_u64().unwrap_or(0)),
+    ] {
+        require(actual == expected, || format!("`{field}` is {actual}, not the declared {expected}"))?;
+    }
+    require(
+        limits.validate().is_ok(),
+        || "the declared limits are outside the registry's own bounds".to_string(),
+    )?;
+
+    // The manifest's own summary of the submission has to agree with the body it describes.
+    for field in [
+        "game_id",
+        "chain_id",
+        "version",
+        "module_hash",
+        "abi_version",
+        "verifier_class",
+        "input_schema",
+        "output_schema",
+        "fuel",
+        "memory_pages",
+        "max_input_bytes",
+        "max_run_ms",
+    ] {
+        require(
+            manifest["submission"][field] == body[field],
+            || format!("the manifest's `{field}` disagrees with the body's"),
+        )?;
+    }
+
+    // The vectors, against the file that generated them.
+    let vectors = package_vectors(body)?;
+    let tree = tree_vectors();
+    require(
+        vectors.len() == tree.len(),
+        || format!("the package publishes {} vectors; the tree has {}", vectors.len(), tree.len()),
+    )?;
+    let by_name: BTreeMap<&str, &TestVector> = tree.iter().map(|vector| (vector.name.as_str(), vector)).collect();
+    let mut previous: Option<String> = None;
+    for vector in &vectors {
+        if let Some(previous) = previous.as_deref() {
+            require(vector.name.as_str() > previous, || {
+                format!("`{}` does not follow `{previous}`: the commitment is over this order", vector.name)
+            })?;
+        }
+        previous = Some(vector.name.clone());
+        let source = by_name
+            .get(vector.name.as_str())
+            .ok_or_else(|| format!("`{}` is not a vector in `chess_vectors.rs`", vector.name))?;
+        require(
+            vector.input.as_deref() == source.input.as_deref(),
+            || format!("`{}` publishes input bytes the vector file does not carry", vector.name),
+        )?;
+        require(
+            vector.expected_output.as_deref() == source.expected_output.as_deref(),
+            || format!("`{}` publishes an expected output the vector file does not carry", vector.name),
+        )?;
+        // The service re-derives these, so a package that only restated its own hashes would be refused there.
+        let input = vector.input.as_deref().unwrap_or_default();
+        let expected = vector.expected_output.as_deref().unwrap_or_default();
+        require(
+            vector.input_hash == verifier::sha3(input),
+            || format!("`{}`'s input does not hash to its own `input_hash`", vector.name),
+        )?;
+        require(
+            vector.expected_output_hash == verifier::sha3(expected),
+            || format!("`{}`'s expected output does not hash to its own `expected_output_hash`", vector.name),
+        )?;
+        require(
+            expected.len() == OUTPUT_BYTES,
+            || format!("`{}` publishes a verdict that is not {OUTPUT_BYTES} bytes", vector.name),
+        )?;
+        require(
+            frame_chain(input) == Ok(chain),
+            || format!("`{}` does not name the chain the submission declares", vector.name),
+        )?;
+    }
+
+    // The commitment, over the body's own order.
+    let commitment = hex::encode(verifier::vectors_hash(&vectors));
+    require(
+        manifest["submission"]["test_vectors_hash"].as_str() == Some(commitment.as_str()),
+        || format!("the manifest's `test_vectors_hash` is not the body's {commitment}"),
+    )?;
+
+    // The manifest's audit view of each vector, against the bytes it is describing.
+    let listed = manifest["vectors"]
+        .as_array()
+        .ok_or_else(|| "the manifest's `vectors` is not an array".to_string())?;
+    require(
+        listed.len() == vectors.len(),
+        || format!("the manifest lists {} vectors for {} published", listed.len(), vectors.len()),
+    )?;
+    for (entry, vector) in listed.iter().zip(&vectors) {
+        require(entry["id"].as_str() == Some(vector.name.as_str()), || {
+            format!("the manifest's entry for `{}` names a different id", vector.name)
+        })?;
+        require(
+            entry["input"]["sha3_256"].as_str() == Some(hex::encode(vector.input_hash).as_str()),
+            || format!("the manifest's input digest for `{}` is not sha3 of its bytes", vector.name),
+        )?;
+        require(
+            entry["input"]["bytes"].as_u64() == Some(vector.input.as_deref().unwrap_or_default().len() as u64),
+            || format!("the manifest's input length for `{}` is wrong", vector.name),
+        )?;
+        require(
+            entry["expected_output"]["sha3_256"].as_str() == Some(hex::encode(vector.expected_output_hash).as_str()),
+            || format!("the manifest's output digest for `{}` is not sha3 of its bytes", vector.name),
+        )?;
+    }
+
+    // The signature covers these fields, so the digest the generator documents has to be the service's own.
+    let example = &manifest["submission"]["submit_digest_example"];
+    let nonce = example["nonce"].as_str().ok_or_else(|| "the example has no nonce".to_string())?;
+    let timestamp = example["timestamp"].as_u64().ok_or_else(|| "the example has no timestamp".to_string())?;
+    let commitment_bytes: [u8; 32] = hex::decode(&commitment)
+        .map_err(|_| "the commitment is not hex".to_string())?
+        .try_into()
+        .map_err(|_| "the commitment is not 32 bytes".to_string())?;
+    let fields = SignedSubmission {
+        action: ACTION_SUBMIT,
+        game_id: CHESS_REGISTRY_ID,
+        chain_id: chain,
+        version,
+        module_hash: &module_hash,
+        abi_version: u32::from(ABI_VERSION),
+        class: VerifierClass::Replay,
+        input_schema: &input_schema,
+        output_schema: &output_schema,
+        limits,
+        test_vectors_hash: &commitment_bytes,
+        nonce,
+        timestamp,
+    };
+    require(
+        example["digest"].as_str() == Some(hex::encode(verifier::submit_digest(&fields)).as_str()),
+        || "the documented signing digest is not `verifier::submit_digest` over these fields".to_string(),
+    )?;
+
+    // And the whole thing is a submission the registry's validator accepts.
+    let mut submission = probe_submission(version);
+    submission.vectors = vectors;
+    verifier::validate_submission(&submission)
+        .map_err(|error| format!("the registry refuses the package: {error}"))?;
+    Ok(())
+}
+
+// --- the canonical rendering, written out by hand -------------------------------------------------
+
 /// The canonical body text: `api::VerifierSubmitBody`'s fields, in its order, two-space indent, LF.
 ///
-/// Written out by hand rather than serialised, because the point is to compare two independent renderings of
-/// the same submission byte for byte. A serialiser shared with the generator would compare it with itself.
+/// Written out rather than serialised, because the point is to compare two independent renderings of the
+/// same submission byte for byte. Every value comes from a source, none from the manifest.
 fn canonical_body(vectors: &[TestVector], module_hash: &[u8; 32]) -> String {
     fn string(value: &str) -> String {
         assert!(
@@ -78,37 +454,27 @@ fn canonical_body(vectors: &[TestVector], module_hash: &[u8; 32]) -> String {
         );
         format!("\"{value}\"")
     }
+    let limits = declared_limits().expect("the shipped limits are declared");
+    let (input_schema, output_schema) = declared_schemas().expect("the shipped schemas are declared");
     let mut text = String::new();
     text.push_str("{\n");
     text.push_str(&format!("  \"game_id\": {},\n", string(CHESS_REGISTRY_ID)));
-    text.push_str(&format!("  \"chain_id\": {},\n", manifest()["submission"]["chain_id"]));
-    text.push_str(&format!("  \"version\": {},\n", manifest()["submission"]["version"]));
+    text.push_str(&format!("  \"chain_id\": {},\n", chain_from_vectors()));
+    text.push_str(&format!("  \"version\": {},\n", registry_first_version()));
     text.push_str(&format!("  \"module_hash\": {},\n", string(&hex::encode(module_hash))));
     text.push_str(&format!("  \"abi_version\": {},\n", ABI_VERSION));
-    text.push_str(&format!(
-        "  \"verifier_class\": {},\n",
-        string(manifest()["submission"]["verifier_class"].as_str().expect("a class"))
-    ));
-    text.push_str(&format!(
-        "  \"input_schema\": {},\n",
-        string(manifest()["submission"]["input_schema"].as_str().expect("a schema"))
-    ));
-    text.push_str(&format!(
-        "  \"output_schema\": {},\n",
-        string(manifest()["submission"]["output_schema"].as_str().expect("a schema"))
-    ));
-    text.push_str(&format!("  \"fuel\": {},\n", limits().fuel));
-    text.push_str(&format!("  \"memory_pages\": {},\n", limits().memory_pages));
-    text.push_str(&format!("  \"max_input_bytes\": {},\n", limits().max_input_bytes));
-    text.push_str(&format!("  \"max_run_ms\": {},\n", limits().max_run_ms));
+    text.push_str(&format!("  \"verifier_class\": {},\n", string(replay_class())));
+    text.push_str(&format!("  \"input_schema\": {},\n", string(&input_schema)));
+    text.push_str(&format!("  \"output_schema\": {},\n", string(&output_schema)));
+    text.push_str(&format!("  \"fuel\": {},\n", limits.fuel));
+    text.push_str(&format!("  \"memory_pages\": {},\n", limits.memory_pages));
+    text.push_str(&format!("  \"max_input_bytes\": {},\n", limits.max_input_bytes));
+    text.push_str(&format!("  \"max_run_ms\": {},\n", limits.max_run_ms));
     text.push_str("  \"test_vectors\": [\n");
     for (index, vector) in vectors.iter().enumerate() {
         text.push_str("    {\n");
         text.push_str(&format!("      \"name\": {},\n", string(&vector.name)));
-        text.push_str(&format!(
-            "      \"input_hash\": {},\n",
-            string(&hex::encode(vector.input_hash))
-        ));
+        text.push_str(&format!("      \"input_hash\": {},\n", string(&hex::encode(vector.input_hash))));
         text.push_str(&format!(
             "      \"expected_output_hash\": {},\n",
             string(&hex::encode(vector.expected_output_hash))
@@ -134,127 +500,177 @@ fn canonical_body(vectors: &[TestVector], module_hash: &[u8; 32]) -> String {
     text
 }
 
-/// The tree's vectors, in the order the registry requires: ascending name.
-fn sorted_vectors() -> Vec<TestVector> {
-    // Built from the vector file itself, not from the package.
-    let mut out: Vec<TestVector> = VECTORS
-        .iter()
-        .map(|vector| TestVector {
-            name: vector.name.to_string(),
-            input_hash: verifier::sha3(&hex::decode(vector.input).expect("hex")),
-            expected_output_hash: verifier::sha3(&hex::decode(vector.expected_output).expect("hex")),
-            input: Some(hex::decode(vector.input).expect("hex")),
-            expected_output: Some(hex::decode(vector.expected_output).expect("hex")),
+/// The keys of a JSON text at one indentation level, in the order the file writes them.
+///
+/// Read from the text rather than from a parsed value: `serde_json`'s default map sorts keys, so a parse would
+/// report an order the file does not have and could not prove anything about what a signer reads.
+fn keys_at_indent(text: &str, indent: usize) -> Vec<String> {
+    let prefix = " ".repeat(indent);
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix(&prefix)?.strip_prefix('"')?;
+            let (name, _) = rest.split_once('"')?;
+            Some(name.to_string())
         })
-        .collect();
-    out.sort_by(|left, right| left.name.cmp(&right.name));
-    out
+        .collect()
 }
 
-/// The package is what this tree generates: rebuilt here from the vectors, byte for byte.
+// --- the tests ----------------------------------------------------------------------------------
+
+/// The package is what this tree generates: rebuilt here from the vectors and the sources, byte for byte.
 #[test]
 fn the_committed_body_is_what_the_tree_generates() {
     assert!(!VECTORS.is_empty(), "the vector file is generated; run scripts/chess-vectors.py");
-    let rebuilt = canonical_body(&sorted_vectors(), &verifier::sha3(CHESS_REFEREE));
+    let rebuilt = canonical_body(&tree_vectors(), &verifier::sha3(CHESS_REFEREE));
     assert_eq!(
         rebuilt, BODY,
         "the committed package is not what this tree generates: run scripts/p32-chess-package.py"
     );
 }
 
-/// The package's vectors are the tree's, in the one order an approval can re-derive.
+/// Every asserted fact, against the source that owns it — not against the manifest's opinion of it.
 #[test]
-fn the_package_lists_every_vector_once_in_ascending_name_order() {
-    let vectors = package_vectors();
-    assert_eq!(vectors.len(), VECTORS.len(), "every vector is published");
-    let names: Vec<&str> = vectors.iter().map(|vector| vector.name.as_str()).collect();
-    let mut sorted = names.clone();
-    sorted.sort_unstable();
-    assert_eq!(names, sorted, "ascending name order, as `validate_submission` requires");
-    let mut unique = names.clone();
-    unique.dedup();
-    assert_eq!(unique.len(), names.len(), "no vector is published twice");
-    // And each is the tree's own bytes: a vector edited in the file and not in the package fails here.
-    for vector in &vectors {
-        let source = VECTORS
-            .iter()
-            .find(|candidate| candidate.name == vector.name)
-            .expect("the package publishes a vector the tree does not have");
-        assert_eq!(hex::encode(vector.input.as_deref().unwrap()), source.input, "`{}`", vector.name);
-        assert_eq!(
-            hex::encode(vector.expected_output.as_deref().unwrap()),
-            source.expected_output,
-            "`{}`",
-            vector.name
-        );
-        assert_eq!(vector.expected_output.as_deref().unwrap().len(), OUTPUT_BYTES);
-    }
-    // The manifest's audit view names the same set.
-    let manifest = manifest();
-    let listed = manifest["vectors"].as_array().expect("vectors");
-    assert_eq!(listed.len(), vectors.len());
-    for (entry, vector) in listed.iter().zip(&vectors) {
-        assert_eq!(entry["id"], vector.name, "the stable id is the name the registry stores");
-        assert_eq!(entry["name"], vector.name);
-    }
+fn the_package_matches_the_tree_the_spec_and_the_registrys_rules() {
+    check_package(&body_value(), &manifest_value()).expect("the committed package is consistent with the tree");
 }
 
-/// The body is a submission the registry's own validator accepts — the same code `POST /verifiers` runs.
+/// A chain the frames do not name is refused even when the generator and the manifest agree on it.
+#[test]
+fn a_chain_the_frames_do_not_name_is_refused_even_when_the_package_agrees_with_itself() {
+    let mut body = body_value();
+    let mut manifest = manifest_value();
+    body["chain_id"] = 4.into();
+    manifest["submission"]["chain_id"] = 4.into();
+    let error = check_package(&body, &manifest).expect_err("a self-consistent wrong chain must be refused");
+    assert!(error.contains("chain_id"), "{error}");
+}
+
+/// A version that is not the registry's first is refused, however consistent the package is with itself.
+#[test]
+fn a_version_the_registry_does_not_start_at_is_refused() {
+    let mut body = body_value();
+    let mut manifest = manifest_value();
+    body["version"] = 2.into();
+    manifest["submission"]["version"] = 2.into();
+    let error = check_package(&body, &manifest).expect_err("a first submission cannot be version 2");
+    assert!(error.contains("version"), "{error}");
+}
+
+/// A class the referee does not play is refused: chess results are decided by replay, and nothing else.
+#[test]
+fn a_class_the_referee_does_not_play_is_refused() {
+    let mut body = body_value();
+    let mut manifest = manifest_value();
+    body["verifier_class"] = "event_state".into();
+    manifest["submission"]["verifier_class"] = "event_state".into();
+    let error = check_package(&body, &manifest).expect_err("the referee is not an event-state verifier");
+    assert!(error.contains("verifier_class"), "{error}");
+}
+
+/// A schema name neither the shipped row nor the spec uses is refused.
+#[test]
+fn a_schema_the_spec_does_not_name_is_refused() {
+    let mut body = body_value();
+    let mut manifest = manifest_value();
+    body["input_schema"] = "result/v2".into();
+    manifest["submission"]["input_schema"] = "result/v2".into();
+    let error = check_package(&body, &manifest).expect_err("the spec names the payload result/v1");
+    assert!(error.contains("input_schema"), "{error}");
+}
+
+/// A module hash that is not sha3 of the embedded referee is refused — this is the self-approval shape.
+#[test]
+fn a_module_hash_that_is_not_the_referees_is_refused() {
+    let mut body = body_value();
+    let mut manifest = manifest_value();
+    let wrong = hex::encode([0u8; 32]);
+    body["module_hash"] = wrong.clone().into();
+    manifest["submission"]["module_hash"] = wrong.into();
+    let error = check_package(&body, &manifest).expect_err("approving a module the service does not run");
+    assert!(error.contains("module_hash"), "{error}");
+}
+
+/// A commitment that no longer matches the vectors is refused: the manifest cannot outvote the body.
+#[test]
+fn a_commitment_that_does_not_match_the_vectors_is_refused() {
+    let mut manifest = manifest_value();
+    let mut flipped = manifest["submission"]["test_vectors_hash"]
+        .as_str()
+        .expect("a commitment")
+        .to_string();
+    let last = flipped.pop().expect("hex");
+    flipped.push(if last == 'a' { 'b' } else { 'a' });
+    manifest["submission"]["test_vectors_hash"] = flipped.into();
+    let error = check_package(&body_value(), &manifest).expect_err("a commitment must match the vectors");
+    assert!(error.contains("test_vectors_hash"), "{error}");
+}
+
+/// A vector the file does not carry is refused even when the package re-hashes it consistently throughout:
+/// the anchor is `chess_vectors.rs`, not the package's own bookkeeping.
+#[test]
+fn a_vector_the_file_does_not_carry_is_refused_even_when_every_hash_agrees() {
+    let mut body = body_value();
+    let mut manifest = manifest_value();
+    let mut fabricated = vec![0u8; OUTPUT_BYTES];
+    fabricated[0] = ABI_VERSION;
+    let hexed = hex::encode(&fabricated);
+    let hashed = hex::encode(verifier::sha3(&fabricated));
+    body["test_vectors"][0]["expected_output"] = hexed.clone().into();
+    body["test_vectors"][0]["expected_output_hash"] = hashed.clone().into();
+    manifest["vectors"][0]["expected_output"]["hex"] = hexed.into();
+    manifest["vectors"][0]["expected_output"]["sha3_256"] = hashed.into();
+    // And the commitment recomputed over the altered body, so nothing in the package disagrees with anything.
+    let commitment = hex::encode(verifier::vectors_hash(&package_vectors(&body).expect("vectors")));
+    manifest["submission"]["test_vectors_hash"] = commitment.into();
+    let error = check_package(&body, &manifest).expect_err("a fabricated verdict is not the file's");
+    assert!(error.contains("vector file"), "{error}");
+}
+
+/// The body is a submission the registry's own validator accepts, and its commitment is the one it computes.
 #[test]
 fn the_package_is_a_submission_the_registry_accepts() {
-    let vectors = package_vectors();
-    let submission = Submission {
-        game_id: body()["game_id"].as_str().expect("game id").to_string(),
-        chain_id: body()["chain_id"].as_u64().expect("chain") as u32,
-        version: body()["version"].as_u64().expect("version") as u32,
-        module_hash: hash(&body(), "module_hash"),
-        abi_version: body()["abi_version"].as_u64().expect("abi") as u32,
-        class: VerifierClass::parse(body()["verifier_class"].as_str().expect("class"))
-            .expect("a class the registry parses"),
-        input_schema: body()["input_schema"].as_str().expect("input schema").to_string(),
-        output_schema: body()["output_schema"].as_str().expect("output schema").to_string(),
-        limits: limits(),
-        // The route fills this from the signature; the validator only requires its shape.
-        submitted_by: "a".repeat(64),
-        vectors,
+    let body = body_value();
+    let mut submission = probe_submission(body["version"].as_u64().expect("version") as u32);
+    submission.chain_id = body["chain_id"].as_u64().expect("chain") as u32;
+    submission.module_hash = digest(&body, "module_hash").expect("module hash");
+    submission.abi_version = body["abi_version"].as_u64().expect("abi") as u32;
+    submission.class = VerifierClass::parse(body["verifier_class"].as_str().expect("class")).expect("a class");
+    submission.input_schema = body["input_schema"].as_str().expect("input schema").to_string();
+    submission.output_schema = body["output_schema"].as_str().expect("output schema").to_string();
+    submission.limits = Limits {
+        fuel: body["fuel"].as_u64().expect("fuel"),
+        memory_pages: body["memory_pages"].as_u64().expect("pages") as u32,
+        max_input_bytes: body["max_input_bytes"].as_u64().expect("input bound") as u32,
+        max_run_ms: body["max_run_ms"].as_u64().expect("run budget"),
     };
+    submission.vectors = package_vectors(&body).expect("vectors");
     verifier::validate_submission(&submission).expect("the package is a valid submission");
-    // The commitment an approval re-derives from the stored vectors is the one the manifest records.
-    let commitment = hex::encode(verifier::vectors_hash(&submission.vectors));
-    assert_eq!(commitment, manifest()["submission"]["test_vectors_hash"], "test_vectors_hash");
+    assert_eq!(
+        hex::encode(verifier::vectors_hash(&submission.vectors)),
+        manifest_value()["submission"]["test_vectors_hash"],
+        "the commitment an approval re-derives and the one the package publishes"
+    );
     assert_eq!(submission.game_id, CHESS_REGISTRY_ID, "the registry identity of chess");
 }
 
-/// The module the package names is the module the running service executes, under the declared limits.
+/// The module the package names is the module the service executes, under the limits it declares.
 #[test]
 fn the_package_names_the_module_the_service_runs() {
-    let manifest = manifest();
-    let wasm = &manifest["wasm"];
-    assert_eq!(wasm["size"].as_u64().expect("size"), CHESS_REFEREE.len() as u64);
     assert_eq!(
-        wasm["sha3_256"].as_str().expect("sha3"),
         hex::encode(verifier::sha3(CHESS_REFEREE)),
-        "the registry identity of the module"
+        body_value()["module_hash"].as_str().expect("module hash"),
+        "the submission names the embedded module"
     );
-    assert_eq!(
-        body()["module_hash"].as_str().expect("module hash"),
-        wasm["sha3_256"].as_str().expect("sha3"),
-        "the submission names the same bytes as the manifest"
-    );
-    // The declared limits are the host's own ceilings, not numbers a submitter chose to be generous with.
     let host = RuntimeLimits::default();
-    let declared = limits();
+    let declared = declared_limits().expect("the shipped limits are declared");
     assert_eq!(declared.fuel, host.fuel_per_run);
     assert_eq!(declared.memory_pages, host.max_memory_pages);
     assert_eq!(declared.max_input_bytes as usize, host.max_payload_bytes);
     assert!(declared.validate().is_ok());
-    // And the host loads it under exactly those limits: a declaration it would refuse is a package nobody
-    // could approve. Loading is not executing; no vector is run here.
-    AdapterModule::compile(CHESS_REFEREE, host)
-        .expect("the production runtime accepts the module the package names");
-    // Every published frame is an ABI frame the runner accepts, and every verdict is a refusal or a
-    // verdict of the declared length and ABI byte.
-    for vector in package_vectors() {
+    // Loading is not executing; no vector is run here.
+    AdapterModule::compile(CHESS_REFEREE, host).expect("the production runtime accepts the module the package names");
+    let chain = body_value()["chain_id"].as_u64().expect("chain") as u32;
+    for vector in package_vectors(&body_value()).expect("vectors") {
         let input = vector.input.as_deref().unwrap();
         let expected = vector.expected_output.as_deref().unwrap();
         assert_eq!(input[0], ABI_VERSION, "`{}`", vector.name);
@@ -264,24 +680,13 @@ fn the_package_names_the_module_the_service_runs() {
             "`{}` fits the input bound this submission declares",
             vector.name
         );
+        assert_eq!(
+            frame_chain(input).expect("a chain"),
+            chain,
+            "`{}` names the chain the submission declares",
+            vector.name
+        );
     }
-}
-
-/// The keys of the committed body at one indentation level, in the order the file writes them.
-///
-/// Read from the text rather than from a parsed value: `serde_json`'s default map sorts keys, so a parse would
-/// report an order the file does not have and could not prove anything about what a signer reads.
-fn keys_at_indent(text: &str, indent: usize) -> Vec<String> {
-    let prefix = " ".repeat(indent);
-    text.lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix(&prefix)?;
-            // A key line is `"name": …`; a nested object or array element starts with a brace or a space.
-            let rest = rest.strip_prefix('"')?;
-            let (name, _) = rest.split_once('"')?;
-            Some(name.to_string())
-        })
-        .collect()
 }
 
 /// The body's fields are the route's fields, in the route's order — the package cannot be silently reshaped.
@@ -304,89 +709,39 @@ fn the_body_matches_the_routes_own_structs() {
                 let (name, _) = line.split_once(':')?;
                 let name = name.trim();
                 let field = !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
                 field.then(|| name.to_string())
             })
             .collect()
     }
-    assert_eq!(
-        keys_at_indent(BODY, 2),
-        fields(API, "VerifierSubmitBody"),
-        "the body's field order"
-    );
+    assert_eq!(keys_at_indent(BODY, 2), fields(API, "VerifierSubmitBody"), "the body's field order");
     // The first vector object sits one level deeper: its keys are the `VerifierVectorBody` fields.
+    let vector_fields = fields(API, "VerifierVectorBody");
     let vector: Vec<String> = keys_at_indent(BODY, 6);
-    assert_eq!(
-        vector.len(),
-        fields(API, "VerifierVectorBody").len() * VECTORS.len(),
-        "every vector publishes the same field set"
-    );
-    for (index, chunk) in vector.chunks(fields(API, "VerifierVectorBody").len()).enumerate() {
-        assert_eq!(
-            chunk,
-            fields(API, "VerifierVectorBody").as_slice(),
-            "vector {index}'s field order"
-        );
+    assert_eq!(vector.len(), vector_fields.len() * VECTORS.len(), "every vector publishes the same field set");
+    for (index, chunk) in vector.chunks(vector_fields.len()).enumerate() {
+        assert_eq!(chunk, vector_fields.as_slice(), "vector {index}'s field order");
     }
-}
-
-/// The canonical digest the package documents is the digest the service checks a signature against.
-#[test]
-fn the_documented_signing_digest_is_the_services_own() {
-    let manifest = manifest();
-    let submission = &manifest["submission"];
-    let example = &submission["submit_digest_example"];
-    let nonce = example["nonce"].as_str().expect("a nonce").to_string();
-    let timestamp = example["timestamp"].as_u64().expect("a timestamp");
-    let commitment = hash(submission, "test_vectors_hash");
-    let fields = SignedSubmission {
-        action: ACTION_SUBMIT,
-        game_id: submission["game_id"].as_str().expect("game id"),
-        chain_id: submission["chain_id"].as_u64().expect("chain") as u32,
-        version: submission["version"].as_u64().expect("version") as u32,
-        module_hash: &hash(submission, "module_hash"),
-        abi_version: submission["abi_version"].as_u64().expect("abi") as u32,
-        class: VerifierClass::parse(submission["verifier_class"].as_str().expect("class")).expect("a class"),
-        input_schema: submission["input_schema"].as_str().expect("input schema"),
-        output_schema: submission["output_schema"].as_str().expect("output schema"),
-        limits: limits(),
-        test_vectors_hash: &commitment,
-        nonce: &nonce,
-        timestamp,
-    };
-    assert_eq!(
-        hex::encode(verifier::submit_digest(&fields)),
-        example["digest"].as_str().expect("a digest"),
-        "the generator's canonical encoding agrees with `verifier::submit_digest`"
-    );
 }
 
 /// The package does not claim what it cannot support.
 #[test]
 fn the_package_states_its_provenance_and_claims_no_second_oracle() {
-    let manifest = manifest();
+    let manifest = manifest_value();
     let provenance = &manifest["provenance"];
     assert_eq!(provenance["independent_oracles"].as_u64(), Some(1));
     assert_eq!(provenance["independently_verified_as_a_package"], Value::Bool(false));
-    assert_eq!(
-        manifest["source"]["expectations_generated_by_running_the_module"],
-        Value::Bool(false)
-    );
-    let no_oracle: Vec<&Value> = manifest["vectors"]
+    assert_eq!(manifest["source"]["expectations_generated_by_running_the_module"], Value::Bool(false));
+    let no_oracle = manifest["vectors"]
         .as_array()
         .expect("vectors")
         .iter()
         .filter(|vector| vector["provenance"] == "frame-decoder-only")
-        .collect();
-    assert_eq!(no_oracle.len(), 2, "the two malformed vectors carry no adjudicator");
+        .count();
+    assert_eq!(no_oracle, 2, "the two malformed vectors carry no adjudicator");
     // The report an operator reads quotes the package it describes.
     let commitment = manifest["submission"]["test_vectors_hash"].as_str().expect("hash");
-    assert!(
-        EVIDENCE.contains(commitment),
-        "the evidence report must quote the package's `test_vectors_hash`"
-    );
+    assert!(EVIDENCE.contains(commitment), "the evidence report must quote the package's `test_vectors_hash`");
     assert!(
         EVIDENCE.contains(&format!("{} vectors", VECTORS.len())),
         "the evidence report must state the vector count"

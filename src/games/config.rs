@@ -209,6 +209,9 @@ impl GamesConfig {
         let game = |prefix: &str, base: &GamePolicy| -> Result<GamePolicy, String> {
             Ok(GamePolicy {
                 game: base.game,
+                // Not configurable: which source proves a game's results is a property of the code
+                // (UltraGrid's engine, or the adapter the registry must approve), never of a deployment.
+                verification: base.verification,
                 chain_id: small(&format!("GAMES_{prefix}_CHAIN_ID"), base.chain_id)?,
                 reward_units: number(&format!("GAMES_{prefix}_REWARD_UNITS"), base.reward_units)?,
                 rewarded_per_address_per_day: small(

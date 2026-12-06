@@ -1716,7 +1716,9 @@ async fn the_public_status_shows_the_rules_and_nothing_secret() {
     let chess = status.games.iter().find(|g| g.game == "chess").unwrap();
     assert!(
         grid.verified && !chess.verified,
-        "the status says which game the server can prove"
+        "the two flags come from different sources: grid's proof is the engine in this binary, chess's is an \
+         adapter no registry row has approved yet. `mod status_registry` proves each one; this test is about \
+         what the endpoint shows and never shows"
     );
     assert_eq!((grid.reward_units, chess.reward_units), (10, 100));
     assert!(
@@ -14405,4 +14407,281 @@ mod portal_http {
         assert_eq!(body["name"], "Neon Drift");
     }
 
+}
+
+/// `GET /api/games/status` — the per-game `verified` flag, each answered by the source that decides it.
+///
+/// The flag answers one question: **can this service prove a result for this game?** It is not the
+/// verification of a particular match — a receipt's own `verified` answers that, and the two are tested apart
+/// (`a_result_no_approved_verifier_judged_…`).
+///
+/// The answer is per game, because the proof is. UltraGrid's is the engine in this binary, so no registry row
+/// can add or remove it; Ultra Chess's is an adapter, so its flag moves exactly with the registry rows and
+/// nothing else. `a_game_declares_the_source_that_proves_its_results` pins the declaration both of these read.
+///
+/// Rows are written directly because what is under test is the *read* path; the registry's own approval rules
+/// (module hash, vector execution, self-approval) are proved in `verifier.rs`.
+mod status_registry {
+    use super::*;
+
+    fn verified(status: &crate::games::service::StatusResponse, game: &str) -> bool {
+        status
+            .games
+            .iter()
+            .find(|view| view.game == game)
+            .unwrap_or_else(|| panic!("the status lists {game}"))
+            .verified
+    }
+
+    /// One `verifier_registry` row, in the shape `verifier::decode` reads back.
+    fn write_row(
+        h: &Harness,
+        game_id: &str,
+        chain: u32,
+        status: &str,
+        approved_by: Option<&str>,
+        tag: u8,
+    ) -> String {
+        let verifier_id = hex::encode([tag; 16]);
+        let now = h.service.now() as i64;
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'result/v1', 'judgement/v1', 5000000, 16, 4096, 2000,
+                         ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                rusqlite::params![
+                    verifier_id,
+                    game_id,
+                    i64::from(chain),
+                    crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE).as_slice(),
+                    status,
+                    "a".repeat(64),
+                    approved_by,
+                    approved_by.map(|_| now - 60),
+                    [0u8; 32].as_slice(),
+                    now,
+                ],
+            )
+            .expect("the fixture writes a registry row the store can read back");
+        verifier_id
+    }
+
+    fn approved_row(h: &Harness, game_id: &str, chain: u32, tag: u8) -> String {
+        let approver = "b".repeat(64);
+        write_row(h, game_id, chain, "approved", Some(&approver), tag)
+    }
+
+    fn submitted_row(h: &Harness, game_id: &str, chain: u32, tag: u8) -> String {
+        write_row(h, game_id, chain, "submitted", None, tag)
+    }
+
+    fn revoke_row(h: &Harness, verifier_id: &str, reason: &str) {
+        let guard = h.service.store().lock().unwrap();
+        let changed = guard
+            .execute(
+                "UPDATE verifier_registry SET status = 'revoked', revoked_at = 1, revoked_reason = ?2
+                 WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id, reason],
+            )
+            .expect("the fixture revokes the row");
+        assert_eq!(changed, 1, "the fixture must actually change a row");
+    }
+
+    /// A JSON object's keys, in the order `serde_json` writes them (sorted), as a comparable list.
+    fn keys(value: &serde_json::Value) -> Vec<String> {
+        value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn stored_status(h: &Harness, verifier_id: &str) -> String {
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .query_row(
+                "SELECT status FROM verifier_registry WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id],
+                |row| row.get(0),
+            )
+            .expect("the row is still there: revocation is not deletion")
+    }
+
+    const CHESS_ID: &str = crate::games::identity::CHESS_REGISTRY_ID;
+    const GRID_ID: &str = crate::games::identity::GRID_REGISTRY_ID;
+
+    #[tokio::test]
+    async fn an_empty_registry_leaves_grid_proved_and_chess_unproved() {
+        let h = harness(Options::default());
+        let status = h.service.status().expect("the status reads");
+        assert!(
+            verified(&status, GAME_GRID),
+            "grid's proof is `ultragrid::verify` in this binary; an empty registry neither creates nor removes it"
+        );
+        assert!(!verified(&status, GAME_CHESS), "chess has no approved verifier, so no result can be judged");
+    }
+
+    /// The declaration is the contract: a game that says `NativeEngine` never asks the registry, and a game
+    /// that says `AdapterRegistry` always does. Adding a third game forces this choice rather than inheriting
+    /// one, and the endpoint's answer has to agree with the declaration.
+    #[tokio::test]
+    async fn a_game_declares_the_source_that_proves_its_results() {
+        let h = harness(Options::default());
+        let policy = h.service.policy();
+        assert_eq!(
+            policy.grid.verification,
+            crate::games::rules::Verification::NativeEngine,
+            "grid is decided by the engine in this binary"
+        );
+        assert_eq!(
+            policy.chess.verification,
+            crate::games::rules::Verification::AdapterRegistry,
+            "chess is decided by a module the registry must approve"
+        );
+        // And the two answers this declaration produces, with the registry still empty.
+        let status = h.service.status().expect("the status reads");
+        assert!(verified(&status, GAME_GRID));
+        assert!(!verified(&status, GAME_CHESS));
+    }
+
+    #[tokio::test]
+    async fn a_submitted_verifier_verifies_nothing_until_it_is_approved() {
+        let h = harness(Options::default());
+        submitted_row(&h, CHESS_ID, CHESS_CHAIN, 0x11);
+        let status = h.service.status().expect("the status reads");
+        assert!(
+            !verified(&status, GAME_CHESS),
+            "a submission awaiting review may judge nothing, so it may be reported as nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_is_what_makes_chess_verified() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x22);
+        let status = h.service.status().expect("the status reads");
+        assert!(verified(&status, GAME_CHESS), "the registry holds an approved verifier for chess");
+        assert!(verified(&status, GAME_GRID), "and grid's own proof is untouched by a chess approval");
+    }
+
+    #[tokio::test]
+    async fn revoking_the_verifier_takes_the_status_back_without_a_code_change() {
+        let h = harness(Options::default());
+        let verifier_id = approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x33);
+        assert!(verified(&h.service.status().unwrap(), GAME_CHESS));
+        revoke_row(&h, &verifier_id, "withdrawn during review");
+        let status = h.service.status().expect("the status reads");
+        assert!(!verified(&status, GAME_CHESS), "a revoked verifier authorises no new result");
+        assert_eq!(stored_status(&h, &verifier_id), "revoked", "the row is kept, and says what happened");
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_on_another_chain_does_not_count() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN + 1, 0x44);
+        let status = h.service.status().expect("the status reads");
+        assert!(
+            !verified(&status, GAME_CHESS),
+            "the result hook requires the row's chain to be the game's chain, so this approval authorises nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_for_another_game_does_not_count() {
+        let h = harness(Options::default());
+        // A grid identity row on chess's chain: the game is wrong, and so is the chain.
+        approved_row(&h, GRID_ID, CHESS_CHAIN, 0x55);
+        let status = h.service.status().expect("the status reads");
+        assert!(!verified(&status, GAME_CHESS), "another game's approval is not chess's");
+        assert!(
+            verified(&status, GAME_GRID),
+            "grid's flag is its engine's, so a grid row — approveable or not — has no vote"
+        );
+    }
+
+    /// Grid's flag must not be movable by the registry at all, in either direction: a native proof is not
+    /// something an approval can grant or a revocation can withdraw.
+    #[tokio::test]
+    async fn no_registry_row_moves_grids_flag() {
+        let h = harness(Options::default());
+        assert!(verified(&h.service.status().unwrap(), GAME_GRID), "proved to begin with");
+        let verifier_id = approved_row(&h, GRID_ID, GRID_CHAIN, 0x66);
+        assert!(
+            verified(&h.service.status().unwrap(), GAME_GRID),
+            "an approval adds nothing to a proof that does not come from an adapter"
+        );
+        revoke_row(&h, &verifier_id, "grid rows cannot withdraw the engine either");
+        let status = h.service.status().expect("the status reads");
+        assert!(verified(&status, GAME_GRID), "and a revocation takes nothing away");
+        assert!(!verified(&status, GAME_CHESS), "while chess, which does depend on the registry, is unaffected");
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_read_is_an_error_not_a_claim() {
+        let h = harness(Options::default());
+        {
+            let guard = h.service.store().lock().unwrap();
+            guard.execute("DROP TABLE verifier_registry", rusqlite::params![]).expect("the fixture breaks the registry");
+        }
+        let outcome = h.service.status();
+        assert!(
+            matches!(outcome, Err(GamesError::Internal(_))),
+            "a status that cannot read the registry must fail rather than claim a verifier: {outcome:?}"
+        );
+    }
+
+    /// The endpoint's shape is what clients already parse. `verified` keeps its name and its place; what
+    /// changed is where its value comes from.
+    #[tokio::test]
+    async fn the_response_shape_is_unchanged() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x77);
+        let value = serde_json::to_value(h.service.status().expect("the status reads")).expect("the status is JSON");
+        let as_strings = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            keys(&value),
+            as_strings(&["accepting", "date", "games", "paying", "withdraw_min_units"]),
+            "the top-level shape"
+        );
+        let games = value["games"].as_array().expect("games is an array");
+        assert_eq!(games.len(), 2);
+        for game in games {
+            assert_eq!(
+                keys(game),
+                as_strings(&[
+                    "chain_id",
+                    "game",
+                    "pays",
+                    "reward_units",
+                    "rewarded_per_address_per_day",
+                    "verified",
+                ]),
+                "a game entry keeps its fields"
+            );
+            assert!(game["verified"].is_boolean(), "verified is still a boolean");
+        }
+    }
+
+    /// The flag is about this game's verifier, not about any match: recording an unverified result while an
+    /// approved verifier exists must not flip a receipt's `verified`, and the endpoint must not read receipts.
+    #[tokio::test]
+    async fn the_flag_does_not_claim_a_match_was_verified() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x88);
+        let before: i64 = {
+            let guard = h.service.store().lock().unwrap();
+            guard.query_row("SELECT COUNT(*) FROM evidence", rusqlite::params![], |row| row.get(0)).unwrap()
+        };
+        assert!(verified(&h.service.status().unwrap(), GAME_CHESS));
+        let after: i64 = {
+            let guard = h.service.store().lock().unwrap();
+            guard.query_row("SELECT COUNT(*) FROM evidence", rusqlite::params![], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(before, after, "reading the status writes no evidence: availability is not an adjudication");
+    }
 }
