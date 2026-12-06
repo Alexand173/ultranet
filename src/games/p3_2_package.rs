@@ -186,6 +186,17 @@ fn body_value() -> Value {
     serde_json::from_str(BODY).expect("the submission body is JSON")
 }
 
+/// The committed body as text, with a checkout's line endings taken out of the comparison.
+///
+/// `BODY` is embedded with `include_str!`, so it is whatever the checkout put on disk. On Windows
+/// `core.autocrlf` rewrites the LF the generator writes into CRLF, and this repository sets no `eol=lf`
+/// attribute, so comparing generated text with `BODY` verbatim fails there while every field is identical.
+/// Line endings are not part of the package — the generator, the signed bytes and the manifest digests all
+/// speak LF — so the comparison is made on LF text. On a Linux checkout this is the identity.
+fn committed_body() -> String {
+    BODY.replace("\r\n", "\n")
+}
+
 fn manifest_value() -> Value {
     serde_json::from_str(MANIFEST).expect("the manifest is JSON")
 }
@@ -517,13 +528,15 @@ fn keys_at_indent(text: &str, indent: usize) -> Vec<String> {
 
 // --- the tests ----------------------------------------------------------------------------------
 
-/// The package is what this tree generates: rebuilt here from the vectors and the sources, byte for byte.
+/// The package is what this tree generates: rebuilt here from the vectors and the sources, byte for byte —
+/// with the checkout's line endings held apart, which `committed_body` explains.
 #[test]
 fn the_committed_body_is_what_the_tree_generates() {
     assert!(!VECTORS.is_empty(), "the vector file is generated; run scripts/chess-vectors.py");
     let rebuilt = canonical_body(&tree_vectors(), &verifier::sha3(CHESS_REFEREE));
     assert_eq!(
-        rebuilt, BODY,
+        rebuilt,
+        committed_body(),
         "the committed package is not what this tree generates: run scripts/p32-chess-package.py"
     );
 }
