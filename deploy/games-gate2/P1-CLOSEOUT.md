@@ -96,7 +96,8 @@ repository (it is a database snapshot, and the repository is not a backup tier).
 | Readiness | 200 before/after body | `…/games-status-before.json`, `…/games-status-after.json` |
 | systemd state | `status-before.txt`; final state read after the deployment | host `systemctl status`, §3 above |
 | Deployment procedure | scripts | `deploy/games-gate2/deploy.sh`, `deploy/games-gate2/rollback.sh` at commit `93da7f4` |
-| Migration rehearsal on a copy of the production database | schema 21 → 22, `integrity ok`, 36 tables before and after, 0 rows preserved | recorded in this document; the copy itself was a local working copy and is not retained |
+| Migration rehearsal on a copy of the production database | schema 21 → 22, `integrity ok`, 36 tables before and after, 0 rows (the production copy holds none) | recorded in this document; the copy itself was a local working copy and is not retained |
+| Migration rehearsal on a **populated** schema-21 copy | schema 21 → 22, `integrity ok`; 2 `wins` preserved (ids 1–2, still `match_id`/`chain_id` NULL), 1 `signed_events` preserved (id 1, `resign`), 1 `balances` (credited 100); the new `result` kind accepted and the event id continued at 2; duplicate `(game, chain_id, match_id)` and a second event per match both refused | recorded in this document; that copy was a local working copy and is not retained |
 
 ## Evidence read-back (2026-12-06, after the deployment)
 
