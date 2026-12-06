@@ -2449,14 +2449,38 @@ impl GamesService {
                     match_id: Some(request.match_id.clone()),
                     chain_id: Some(request.chain_id),
                 };
-                // The event, the match it settles and the win it produced are one transaction: a crash
-                // cannot leave a settled match with no receipt or a receipt for a match nobody settled.
-                let (recorded, win) = match self.store.record_signed_event_and_win(
+                // What a judged result will be bound to. `evidence_id` is left at zero on purpose: the row it
+                // names is the one the transaction is about to insert, and the store assigns it there rather
+                // than trusting a caller to know an id that does not exist yet.
+                let verification = approved.as_ref().map(|verifier| {
+                    super::evidence::VerificationRecord {
+                        evidence_id: 0,
+                        game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                        chain_id: request.chain_id,
+                        verifier_id: verifier.verifier_id.clone(),
+                        verifier_version: verifier.version,
+                        module_hash: verifier.module_hash,
+                        abi_version: u32::from(super::adapter::ABI_VERSION),
+                        verified: true,
+                        sufficient: true,
+                        input: super::adapter::transcript_input(&reporter_bytes, &payload),
+                        output: board.raw_output.clone(),
+                        fuel_used: board.fuel_used,
+                        verified_at: now,
+                    }
+                });
+                // The event, the match it settles, the receipt, the binding that proves the receipt and the
+                // money the receipt earned are one transaction. A refusal anywhere leaves none of it behind:
+                // there is never a `verified` row without its evidence, and never a credit without a
+                // judgment. `wins.id` is assigned inside that transaction, which is why it is the only id a
+                // binding can name.
+                let (recorded, win) = match self.store.record_signed_result(
                     &input,
                     &win_input,
                     &policy,
                     on_chain,
                     pool,
+                    verification,
                     now,
                 ) {
                     Ok(pair) => pair,
@@ -2477,31 +2501,6 @@ impl GamesService {
                     }
                     Err(error) => return Err(GamesError::Internal(error.to_string())),
                 };
-                // The binding names the row that was just committed: `wins.id` **is** the evidence id, so a
-                // verification cannot be attached to a result that does not exist. Its absence — no approved
-                // verifier, or a failure here — is a state the deletion guard already reads as "not
-                // verified", which is why this write is deliberately outside the transaction above.
-                if let Some(verifier) = &approved {
-                    self.store
-                        .record_verification(&super::evidence::VerificationRecord {
-                            evidence_id: u64::try_from(win.win.id).map_err(|_| {
-                                GamesError::Internal("a win id outside the integer range".into())
-                            })?,
-                            game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
-                            chain_id: request.chain_id,
-                            verifier_id: verifier.verifier_id.clone(),
-                            verifier_version: verifier.version,
-                            module_hash: verifier.module_hash,
-                            abi_version: u32::from(super::adapter::ABI_VERSION),
-                            verified: true,
-                            sufficient: true,
-                            input: super::adapter::transcript_input(&reporter_bytes, &payload),
-                            output: board.raw_output.clone(),
-                            fuel_used: board.fuel_used,
-                            verified_at: now,
-                        })
-                        .map_err(|error| GamesError::Internal(error.to_string()))?;
-                }
                 let receipt = ResultReceipt {
                     evidence_id: u64::try_from(win.win.id)
                         .map_err(|_| GamesError::Internal("a win id outside the integer range".into()))?,

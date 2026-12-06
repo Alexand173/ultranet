@@ -13060,6 +13060,244 @@ async fn a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_no
     assert_eq!(Some(wins[0].id as u64), response.evidence_id, "the receipt is named either way");
 }
 
+// --- a result is one transaction -----------------------------------------------------------------
+//
+// The failure injection below is SQLite's own: a `BEFORE` trigger that aborts every write to one table.
+// Nothing in the service knows it is there, so what these tests observe is the real path refusing a write
+// in the middle of the transaction, not a test hook standing in for one.
+
+/// Make one table refuse every write, so a rollback can be observed rather than argued about.
+fn refuse_writes(h: &Harness, table: &str) {
+    let guard = h.service.store().lock().unwrap();
+    guard
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_{table}_insert BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;
+             CREATE TRIGGER refuse_{table}_update BEFORE UPDATE ON {table}
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+        ))
+        .unwrap();
+}
+
+fn allow_writes(h: &Harness, table: &str) {
+    let guard = h.service.store().lock().unwrap();
+    guard
+        .execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS refuse_{table}_insert;
+             DROP TRIGGER IF EXISTS refuse_{table}_update;"
+        ))
+        .unwrap();
+}
+
+/// Nothing of a refused result may survive: not the receipt, not the event, not the match's settlement.
+fn assert_nothing_was_written(h: &Harness, white: &str) {
+    use crate::games::identity::CHESS_REGISTRY_ID;
+    use crate::games::rules::GAME_CHESS;
+    assert!(
+        h.service
+            .store()
+            .signed_event(CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .is_none(),
+        "the event rolled back with the rest"
+    );
+    assert!(h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap().is_empty());
+    assert_eq!(rows(h, "SELECT COUNT(*) FROM evidence", &[]), 0);
+    assert_eq!(rows(h, "SELECT COUNT(*) FROM verified_state", &[]), 0);
+    assert_eq!(h.service.store().wallet(white, DAY).unwrap().credited, 0);
+    assert_eq!(
+        h.service
+            .store()
+            .match_row(CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .expect("the registration is untouched")
+            .state
+            .code(),
+        "active",
+        "a refused result does not settle the match"
+    );
+}
+
+#[tokio::test]
+async fn a_result_rolls_back_when_the_evidence_binding_cannot_be_written() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+    refuse_writes(&h, "evidence");
+    assert!(
+        h.service.submit_signed_event(request(h.service.now())).await.is_err(),
+        "a result whose binding cannot be written is refused"
+    );
+    assert_nothing_was_written(&h, &white.address());
+}
+
+#[tokio::test]
+async fn a_result_rolls_back_when_the_lifecycle_row_cannot_be_written() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+    refuse_writes(&h, "verified_state");
+    assert!(
+        h.service.submit_signed_event(request(h.service.now())).await.is_err(),
+        "a verification without its lifecycle record is not a verification"
+    );
+    assert_nothing_was_written(&h, &white.address());
+}
+
+#[tokio::test]
+async fn a_result_rolls_back_when_the_reward_cannot_be_credited() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+    refuse_writes(&h, "balances");
+    assert!(
+        h.service.submit_signed_event(request(h.service.now())).await.is_err(),
+        "a result that cannot be paid is not recorded as if it had been"
+    );
+    assert_nothing_was_written(&h, &white.address());
+}
+
+#[tokio::test]
+async fn a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_judgement() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+    let request = signed_event(
+        EventKind::Result,
+        0,
+        EVENT_MATCH,
+        &scholar_mate_board(),
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert!(response.verified);
+    assert_eq!(response.reward_units, 100);
+
+    // The two invariants the transaction exists for, asked of the database rather than of the answer.
+    let unbacked = rows(
+        &h,
+        "SELECT COUNT(*) FROM wins w
+          WHERE w.verified = 1 AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.evidence_id = w.id)",
+        &[],
+    );
+    assert_eq!(unbacked, 0, "no receipt claims a verification nothing supports");
+    let unpaid_judgement = rows(
+        &h,
+        "SELECT COUNT(*) FROM balances b
+          WHERE b.credited > 0
+            AND NOT EXISTS (SELECT 1 FROM evidence e JOIN wins w ON w.id = e.evidence_id
+                             WHERE w.address = b.address)",
+        &[],
+    );
+    assert_eq!(unpaid_judgement, 0, "no credit exists without a judgement behind it");
+
+    let wins = h.service.store().wins_for_day(crate::games::rules::GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1);
+    assert!(wins[0].verified);
+    let (bound, bound_verifier) = {
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .query_row(
+                "SELECT COUNT(*), MAX(verifier_id) FROM evidence WHERE evidence_id = ?1",
+                rusqlite::params![wins[0].id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(bound, 1);
+    assert_eq!(bound_verifier, verifier_id);
+}
+
+#[tokio::test]
+async fn a_result_can_be_resubmitted_after_a_failed_attempt() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+
+    refuse_writes(&h, "evidence");
+    assert!(h.service.submit_signed_event(request(h.service.now())).await.is_err());
+    assert_nothing_was_written(&h, &white.address());
+
+    // The same bytes again, once the database accepts them: a failed attempt left nothing to collide with,
+    // so the player's retry is a first attempt as far as every lock in the path is concerned.
+    allow_writes(&h, "evidence");
+    let response = h.service.submit_signed_event(request(h.service.now())).await.expect("the retry works");
+    assert!(response.verified);
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, not two");
+    assert_eq!(response.evidence_id, Some(wins[0].id as u64));
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100, "one reward");
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
+}
+
+#[tokio::test]
+async fn concurrent_results_for_one_match_produce_one_receipt() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let now = h.service.now();
+    let request = |nonce: &str| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, nonce, now)
+    };
+
+    // Two deliveries of the same result at once: one event and one nonce-identical copy, so whatever the
+    // scheduler does, both are answered by the same locks.
+    let (first, second) = tokio::join!(
+        h.service.submit_signed_event(request("0123456789abcdef")),
+        h.service.submit_signed_event(request("0123456789abcdef")),
+    );
+    let accepted = [&first, &second].iter().filter(|answer| answer.is_ok()).count();
+    assert_eq!(accepted, 1, "one of the two is the delivery, the other the replay");
+    for answer in [&first, &second] {
+        if let Err(error) = answer {
+            assert!(
+                matches!(error, GamesError::EventAlreadyRecorded),
+                "the loser is refused as a replay, not as an accident: {error:?}"
+            );
+        }
+    }
+
+    // A different event for the same match, submitted afterwards, is the same refusal.
+    assert!(matches!(
+        h.service.submit_signed_event(request("fedcba9876543210")).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, one receipt");
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100, "one reward");
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
+}
+
 #[tokio::test]
 async fn a_signature_from_a_wallet_that_is_not_a_player_is_refused() {
     use crate::games::event::EventKind;

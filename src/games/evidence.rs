@@ -456,15 +456,29 @@ impl GamesStore {
         &self,
         record: &VerificationRecord,
     ) -> Result<(), EvidenceError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::record_verification_in(&tx, record)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The binding and lifecycle rows, written against a caller's transaction.
+    ///
+    /// Separate from [`GamesStore::record_verification`] so a result can be stored **with** the verification
+    /// that justifies it: the row a binding names is the row the same transaction is inserting, and a failure
+    /// here has to take the receipt and the reward with it rather than leaving a claim nothing supports.
+    pub(super) fn record_verification_in(
+        tx: &rusqlite::Transaction<'_>,
+        record: &VerificationRecord,
+    ) -> Result<(), EvidenceError> {
         if record.input.is_empty() || record.output.is_empty() {
             return Err(EvidenceError::Invalid(
                 "a verification without the input it ran and the output it produced is not evidence".into(),
             ));
         }
-        let mut guard = self.lock()?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let live = live_row(&tx, record.evidence_id)?
+        let live = live_row(tx, record.evidence_id)?
             .ok_or(EvidenceError::NotFound(record.evidence_id))?;
         let leaf = leaf_for_row(record.evidence_id, &live)?;
         let input_commitment = input_hash(&record.input);
@@ -523,7 +537,6 @@ impl GamesStore {
                 to_i64(record.verified_at)?,
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
 

@@ -6,6 +6,7 @@
 //! source of truth. [`GamesStore::audit`] re-derives every balance from `wins` and `payouts` and
 //! reports any disagreement, which is what an operator should run before trusting a restored backup.
 
+use super::evidence::VerificationRecord;
 use super::rules::{self, Counters, Policy, RecordedReason, Solvency, Verdict, GAME_CHESS};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -60,6 +61,10 @@ pub enum StoreError {
     /// A win is already recorded for this match. `(game, chain_id, match_id)` names one result, not a stream.
     #[error("this match already has a recorded result")]
     MatchResultExists,
+    /// The verification binding could not be written. The whole result is refused rather than committing a
+    /// receipt that claims a verification nothing supports.
+    #[error("the verification binding was refused: {0}")]
+    Verification(String),
     /// A match with that identity is already registered. Registrations are declarations, not upserts.
     #[error("that match is already registered")]
     MatchExists,
@@ -540,25 +545,31 @@ impl GamesStore {
     ) -> Result<Recorded, StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let recorded = Self::record_win_in_transaction(&tx, input, policy, on_chain, pool_units, now)?;
+        let (recorded, reward) =
+            Self::insert_win_in_transaction(&tx, input, policy, on_chain, pool_units, now, input.verified)?;
+        Self::credit_in_transaction(&tx, &input.address, reward)?;
         tx.commit()?;
         Ok(recorded)
     }
 
-    /// The body of [`GamesStore::record_win`], written against a caller's transaction.
+    /// The insert half of [`GamesStore::record_win`], written against a caller's transaction.
     ///
-    /// It exists so a result that arrives as a signed event can be stored **with** the event that proves it:
-    /// one transaction writes the event, closes the match and inserts the win, so a crash cannot leave a
-    /// settled match with no receipt or a receipt for a match nobody settled. Everything the reward rests on
-    /// is read inside that same transaction, exactly as the standalone path reads it.
-    fn record_win_in_transaction(
+    /// It exists so a result that arrives as a signed event can be stored **with** the event that proves it,
+    /// and with the binding that proves a verifier judged it, in one transaction: a crash cannot leave a
+    /// settled match with no receipt, a receipt for a match nobody settled, or a receipt that says
+    /// `verified` with nothing behind it.
+    ///
+    /// `verified` is the column the row is written with, and the reward is returned rather than credited:
+    /// the caller credits it only once everything the receipt claims has been written.
+    fn insert_win_in_transaction(
         tx: &rusqlite::Transaction<'_>,
         input: &WinInput,
         policy: &Policy,
         on_chain: bool,
         pool_units: u64,
         now: u64,
-    ) -> Result<Recorded, StoreError> {
+        verified: bool,
+    ) -> Result<(Recorded, u64), StoreError> {
         let game = policy
             .game(input.game)
             .ok_or_else(|| StoreError::Malformed(format!("unknown game {}", input.game)))?;
@@ -624,10 +635,13 @@ impl GamesStore {
             if win.address != input.address || win.day != input.day {
                 return Err(StoreError::Conflict);
             }
-            return Ok(Recorded {
-                win,
-                duplicate: true,
-            });
+            return Ok((
+                Recorded {
+                    win,
+                    duplicate: true,
+                },
+                0,
+            ));
         }
 
         let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
@@ -687,7 +701,7 @@ impl GamesStore {
                 input.item,
                 input.moves as i64,
                 input.detail,
-                input.verified as i64,
+                verified as i64,
                 to_i64(reward)?,
                 outcome.code(),
                 reason.map(|r| r.code()),
@@ -704,32 +718,49 @@ impl GamesStore {
         }
         inserted?;
         let id = tx.last_insert_rowid();
-        if reward > 0 {
-            tx.execute(
-                "INSERT INTO balances (address, credited) VALUES (?1, ?2)
-                 ON CONFLICT(address) DO UPDATE SET credited = credited + ?2",
-                params![input.address, to_i64(reward)?],
-            )?;
-        }
-        Ok(Recorded {
-            win: WinRecord {
-                id,
-                game: input.game.to_string(),
-                address: input.address.clone(),
-                day: input.day.clone(),
-                item: input.item.clone(),
-                moves: input.moves,
-                detail: input.detail.clone(),
-                verified: input.verified,
-                reward_units: reward,
-                outcome,
-                reason,
-                created_at: now,
-                match_id: input.match_id.clone(),
-                chain_id: input.chain_id,
+        Ok((
+            Recorded {
+                win: WinRecord {
+                    id,
+                    game: input.game.to_string(),
+                    address: input.address.clone(),
+                    day: input.day.clone(),
+                    item: input.item.clone(),
+                    moves: input.moves,
+                    detail: input.detail.clone(),
+                    verified,
+                    reward_units: reward,
+                    outcome,
+                    reason,
+                    created_at: now,
+                    match_id: input.match_id.clone(),
+                    chain_id: input.chain_id,
+                },
+                duplicate: false,
             },
-            duplicate: false,
-        })
+            reward,
+        ))
+    }
+
+    /// Credit a reward that has already been decided, inside the caller's transaction.
+    ///
+    /// Separate from [`GamesStore::insert_win_in_transaction`] on purpose: a receipt may claim `verified`
+    /// only once the binding exists, and a balance may be credited only once the receipt is complete. A
+    /// zero reward writes nothing, which is how a result nothing judged leaves no balance row at all.
+    fn credit_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        address: &str,
+        reward: u64,
+    ) -> Result<(), StoreError> {
+        if reward == 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO balances (address, credited) VALUES (?1, ?2)
+             ON CONFLICT(address) DO UPDATE SET credited = credited + ?2",
+            params![address, to_i64(reward)?],
+        )?;
+        Ok(())
     }
 
     /// For tests of every rule other than solvency: a pool so large it never limits anything.
@@ -1636,25 +1667,29 @@ impl GamesStore {
         }
     }
 
-    /// Record one authenticated result event **and** the win it produces, in one transaction.
+    /// Record one authenticated result event, the win it produces and — when a verifier judged it — the
+    /// binding behind that claim, in one transaction.
     ///
-    /// A result is the one event kind that both settles a match and pays for it, so the two writes have to
-    /// be one write: a crash between them would otherwise leave either a settled match with no receipt or a
-    /// receipt for a match nobody settled, and both are states no operator could reconcile afterwards.
+    /// A result is the one event kind that both settles a match and pays for it, so the writes have to be one
+    /// write: a crash between them would otherwise leave a settled match with no receipt, a receipt for a
+    /// match nobody settled, a receipt that says `verified` with no evidence behind it, or a balance credited
+    /// for a verification that never happened. Any failure rolls back all of it, and a client that retries
+    /// gets a clean attempt because nothing of the failed one survives.
     ///
     /// The win is the *result*, not the event: it is stored for the address the result was decided for, with
     /// the match it belongs to in the two columns migration 22 added. `wins_by_match` refuses a second one for
     /// the same match, which is the database's answer to a replay the service has not seen yet.
     ///
-    /// The verification that may follow is deliberately **not** in this transaction. It needs the row id this
-    /// call returns, and its absence is a state the deletion guard already reads as "not verified".
-    pub fn record_signed_event_and_win(
+    /// Without a `verification` the receipt is still written — unverified, and paying only what a policy that
+    /// does not require one would pay — which is the shape a game with no approved verifier has.
+    pub fn record_signed_result(
         &self,
         event: &SignedEventInput,
         win: &WinInput,
         policy: &Policy,
         on_chain: bool,
         pool_units: u64,
+        verification: Option<VerificationRecord>,
         now: u64,
     ) -> Result<(RecordedSignedEvent, Recorded), StoreError> {
         if win.match_id.as_deref() != Some(event.match_id.as_str())
@@ -1664,13 +1699,38 @@ impl GamesStore {
                 "a result win must name the match and chain its event did".into(),
             ));
         }
+        if verification.is_some() && !win.verified {
+            return Err(StoreError::Malformed(
+                "a verification cannot be bound to a receipt that does not claim one".into(),
+            ));
+        }
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let recorded_event = Self::write_signed_event_in_transaction(&tx, event, now)?;
-        let recorded_win =
-            Self::record_win_in_transaction(&tx, win, policy, on_chain, pool_units, now)?;
+        // Written **unverified** whenever a binding follows. `verified` is a claim, and the claim is made true
+        // below only after the evidence that supports it has been written.
+        let (mut recorded, reward) = Self::insert_win_in_transaction(
+            &tx,
+            win,
+            policy,
+            on_chain,
+            pool_units,
+            now,
+            win.verified && verification.is_none(),
+        )?;
+        if let Some(mut record) = verification {
+            // The id is the row this transaction just inserted, not anything a caller could name: a
+            // verification cannot be bound to a result that does not exist, or to somebody else's.
+            record.evidence_id = to_u64(recorded.win.id)?;
+            Self::record_verification_in(&tx, &record)
+                .map_err(|error| StoreError::Verification(error.to_string()))?;
+            tx.execute("UPDATE wins SET verified = 1 WHERE id = ?1", params![recorded.win.id])?;
+            recorded.win.verified = true;
+        }
+        // The money moves last: everything the receipt claims is written, and the balance follows it.
+        Self::credit_in_transaction(&tx, &win.address, reward)?;
         tx.commit()?;
-        Ok((recorded_event, recorded_win))
+        Ok((recorded_event, recorded))
     }
 
     /// The event recorded for one match, if any. Used by tests and by the operator's report.
