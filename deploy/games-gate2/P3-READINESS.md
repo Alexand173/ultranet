@@ -81,14 +81,25 @@ A submission may declare tighter limits; approval executes the vectors under the
 
 ## 4. Test vectors
 
-`src/games/chess_vectors.rs` holds **17** pinned vectors (perft-adjacent positions, mate, stalemate, promotion,
-en passant, repetition, fifty-move, malformed inputs), each with `input`, `expected_output` and both hashes.
+`src/games/chess_vectors.rs` holds **16** pinned vectors — 14 adjudicated scenarios (mate read from each side, a
+draw by each rule that has one, an undecided board, two illegal requests, castling, en passant, promotion, one
+120-ply game) and 2 hand-built malformed frames — each with `input`, `expected_output` and both hashes:
+
+```bash
+python3 scripts/chess-vectors.py --check
+# src/games/chess_vectors.rs matches the generator (16 vectors)
+```
 
 The set is behind `#[cfg(test)]`, so it is **not** part of the shipped binary and there is **no stored
 `test_vectors_hash`** anywhere: the commitment is computed by `verifier::vectors_hash` over the exact submitted
-set at submission time and re-checked at approval. A P3 submitter must therefore produce the vector set (run the
-module to obtain `input`/`expected_output` bytes, as `testkit::vectors_from_module` does in tests) and sign the
-submission that commits to it. No such artefact exists today.
+set at submission time and re-checked at approval.
+
+The bytes are in that file, so nothing has to be measured from the module to obtain them. What was missing was the
+submission body — the fields, the vector order and the commitment. It now exists, built from the vector file
+without running the referee: [`p3-2/`](p3-2/), whose `submission-body.json` is what an owner signs
+(`P3-2-EVIDENCE.md` §8) and whose `manifest.json` records every vector's bytes, both digests and its provenance.
+That provenance is one independent rules engine, not two, and two vectors have no oracle at all — see
+`P3-2-EVIDENCE.md` §6 before describing the package as verified.
 
 ## 5. Registry state in production (read-only, 2026-12-06)
 
@@ -168,8 +179,10 @@ POST /api/games/verifiers/{game_id}/revoke      # same operator token
 
 ## Blockers before P3 can run
 
-1. **No submission artefact exists.** The 17 vectors are test-only and unsigned; the module is in the repository
-   but no submission body with vector bytes and a signature has ever been produced. Submission must come first.
+1. **The submission is unsigned.** The body, its 16 vectors and the commitment exist as of P3.2
+   ([`p3-2/`](p3-2/)), but no wallet has signed it: `nonce`, `timestamp`, `public_key` and `signature` are empty,
+   and the submitter's address is the address that signature proves. Submission must come first, and before that
+   a key must be designated.
 2. **HTTP approve/revoke are closed on this deployment.** `GAMES_OPERATOR_TOKEN` is not set, so the operator
    routes answer `404` by design (an unconfigured service hides them). Approval is possible only through the CLI
    on the host, or by setting the token — a production configuration change with its own approval.

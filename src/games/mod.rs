@@ -47,6 +47,9 @@ pub mod verifier;
 /// evidence for a verifier nobody has registered, not something the service needs at runtime.
 #[cfg(test)]
 mod chess_vectors;
+/// The P3.2 submission package, rebuilt from the vectors so the committed package cannot drift from them.
+#[cfg(test)]
+mod p3_2_package;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]

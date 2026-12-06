@@ -174,8 +174,11 @@ Whether that result is `verified` and pays is the registry's answer, not the rep
 referee this service ran, in which case the transcript (input, output, fuel) is recorded through
 `record_verification`. With no approved verifier the receipt is still written, says `verified: false`, and
 pays nothing — the policy's `pays` flag is switched off for that one call rather than a second reward
-formula being invented. Rows written before schema 22 keep `match_id` and `chain_id` NULL; nothing is
-backfilled.
+formula being invented. No `evidence` row and no `verification_ref` are written in that case: the binding
+records which module judged the result, and nothing did. The two paths are otherwise the same transaction —
+event, match, receipt — so `verified: false` means "nobody judged this", not "a judgement failed"; the latter
+has no row at all, because a refusal rolls the whole transaction back. Rows written before schema 22 keep
+`match_id` and `chain_id` NULL; nothing is backfilled.
 
 ## 5. Replay protection
 
