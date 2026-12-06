@@ -79,6 +79,8 @@ use block_stm::BlockSTM; // ← OVAKO!
 pub mod platform;
 pub mod appchain;
 pub mod ultragrid;
+#[cfg(any(test, feature = "chess-oracle"))]
+pub mod chess;
 pub mod games;
 use appchain::AppChainRegistry;
 mod move_vm;
