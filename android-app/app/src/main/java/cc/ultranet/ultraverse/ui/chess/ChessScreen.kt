@@ -72,6 +72,12 @@ internal fun ChessScreen(
     // One id per game, so a win can be rewarded once however many times it is reported.
     var gameId by remember { mutableStateOf(newChessGameId()) }
     var history by remember { mutableStateOf(listOf<ChessPosition>()) }
+    // The moves themselves, in order. `history` holds the position each move was played from, so the two lists stay
+    // the same length — Undo trims both — and a replay needs the moves, not the snapshots.
+    var moves by remember { mutableStateOf(listOf<Move>()) }
+    // The position the game began from, which is what a replay names as its start: for `random` that is the shuffled
+    // back rank, for the other two the standard position.
+    var startFen by remember { mutableStateOf(position.toFen()) }
     var lastMove by remember { mutableStateOf<Move?>(null) }
     var lastMoveLabel by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<Int?>(null) }
@@ -88,7 +94,9 @@ internal fun ChessScreen(
         mode = next
         gameId = newChessGameId()
         position = newPosition(next)
+        startFen = position.toFen()
         history = emptyList()
+        moves = emptyList()
         lastMove = null
         lastMoveLabel = null
         selected = null
@@ -100,6 +108,7 @@ internal fun ChessScreen(
         // The label must be read against the position the move was played from.
         lastMoveLabel = moveLabel(position, move)
         history = history + position
+        moves = moves + move
         lastMove = move
         position = ChessRules.apply(position, move)
         selected = null
@@ -108,7 +117,17 @@ internal fun ChessScreen(
     // A win by the player is reported once per game: the effect is keyed on the game and the result.
     val playerWon = (outcome as? ChessOutcome.Win)?.side == Side.White
     LaunchedEffect(gameId, playerWon) {
-        if (playerWon) onPlayerWin(ChessWin(gameId = gameId, mode = mode, plies = history.size))
+        if (playerWon) {
+            onPlayerWin(
+                ChessWin(
+                    gameId = gameId,
+                    mode = mode,
+                    plies = moves.size,
+                    startFen = startFen,
+                    moves = moves,
+                ),
+            )
+        }
     }
 
     // The computer only ever moves when it is its turn and the game is still running; keying on the
@@ -188,6 +207,9 @@ internal fun ChessScreen(
                             val steps = if (history.size >= 2) 2 else 1
                             position = history[history.size - steps]
                             history = history.dropLast(steps)
+                            // The moves go back with the snapshots they produced, so a replay can never describe
+                            // a game that was taken back.
+                            moves = moves.dropLast(minOf(steps, moves.size))
                             lastMove = null
                             lastMoveLabel = null
                             selected = null
@@ -243,8 +265,19 @@ internal fun ChessScreen(
 private fun newPosition(mode: ChessMode): ChessPosition =
     if (mode == ChessMode.Random) ChessPosition.random(Random.Default) else ChessPosition.standard()
 
-/** A win by the player: what the app reports to the games service. */
-internal data class ChessWin(val gameId: String, val mode: ChessMode, val plies: Int)
+/**
+ * A win by the player: what the app reports to the games service.
+ *
+ * It carries the evidence the service needs to check the claim — the position the game began from and the moves in
+ * order — so a replay is assembled from what was played rather than from a summary of it.
+ */
+internal data class ChessWin(
+    val gameId: String,
+    val mode: ChessMode,
+    val plies: Int,
+    val startFen: String,
+    val moves: List<Move>,
+)
 
 /** The mode as the games service names it. */
 internal fun ChessMode.serverCode(): String = when (this) {

@@ -80,10 +80,38 @@ internal data class WalletReport(
 /** One answer entry: turn tile [cell] clockwise [turns] times. */
 internal data class AnswerTurn(val cell: Int, val turns: Int)
 
+/**
+ * The chess result body, as the service documents it.
+ *
+ * `replay` is the canonical `chess/v1` JSON the server replays; when it is absent the request is exactly the one the
+ * app has always sent, and the service records the result unverified. The replay is parsed rather than spliced in, so
+ * a malformed string can only cost the replay — never the request, and never a crash on the way to the service.
+ */
+internal fun chessResultBody(
+    address: String,
+    gameId: String,
+    mode: String,
+    plies: Int,
+    replay: String?,
+): JSONObject = JSONObject()
+    .put("address", address)
+    .put("game_id", gameId)
+    .put("mode", mode)
+    .put("result", "player_win")
+    .put("plies", plies)
+    .put("app", "android")
+    .apply {
+        if (replay != null) {
+            runCatching { JSONObject(replay) }.getOrNull()?.let { put("replay", it) }
+        }
+    }
+
 internal class UltraNetGamesApi(
     private val baseUrl: String = GAMES_API_BASE_URL,
     private val connectTimeoutMillis: Int = 10_000,
     private val readTimeoutMillis: Int = 20_000,
+    /** The wallet's session, if it has one; the token rides on every request. */
+    val session: GamesSession = GamesSession(),
 ) {
     suspend fun submitGridAnswer(
         address: String,
@@ -104,15 +132,46 @@ internal class UltraNetGamesApi(
         return call("POST", "/grid/answers", body, ::parseWin)
     }
 
-    suspend fun submitChessResult(address: String, gameId: String, mode: String, plies: Int): GamesResult<WinReport> {
-        val body = JSONObject()
-            .put("address", address)
-            .put("game_id", gameId)
-            .put("mode", mode)
-            .put("result", "player_win")
-            .put("plies", plies)
-            .put("app", "android")
-        return call("POST", "/chess/results", body, ::parseWin)
+    suspend fun submitChessResult(
+        address: String,
+        gameId: String,
+        mode: String,
+        plies: Int,
+        replay: String? = null,
+    ): GamesResult<WinReport> =
+        call("POST", "/chess/results", chessResultBody(address, gameId, mode, plies, replay), ::parseWin)
+
+    /**
+     * The one-time challenge for this wallet and the 32 bytes it must sign. `purpose` is the service's own word for
+     * playing; any other is refused.
+     */
+    suspend fun authChallenge(address: String): GamesResult<ChallengeReport> =
+        call("POST", "/auth/challenge", JSONObject().put("address", address).put("purpose", "play"), ::parseChallenge)
+
+    /** Verifies the wallet's signature and, when it holds, keeps the session every later request carries. */
+    suspend fun authVerify(
+        challengeId: String,
+        publicKeyHex: String,
+        signatureHex: String,
+    ): GamesResult<SessionReport> {
+        val result = call(
+            "POST",
+            "/auth/verify",
+            JSONObject()
+                .put("challenge_id", challengeId)
+                .put("public_key", publicKeyHex)
+                .put("signature", signatureHex),
+            ::parseSession,
+        )
+        if (result is GamesResult.Ok) session.adopt(result.value.token, result.value.expiresAt)
+        return result
+    }
+
+    /** Ends the session on the service, and keeps nothing afterwards whatever the answer. */
+    suspend fun authLogout(): GamesResult<Boolean> {
+        val result = call("POST", "/auth/logout", JSONObject(), { json -> json.optBoolean("signed_out", false) })
+        session.clear()
+        return result
     }
 
     suspend fun wallet(address: String): GamesResult<WalletReport> =
@@ -135,6 +194,9 @@ internal class UltraNetGamesApi(
                 connectTimeout = connectTimeoutMillis
                 readTimeout = readTimeoutMillis
                 setRequestProperty("Accept", "application/json")
+                // The session, when there is one. Without it the request is the anonymous one the service accepts
+                // only where it does not demand a sign-in.
+                session.current()?.let { setRequestProperty("X-Wallet-Session", it) }
                 instanceFollowRedirects = false
                 if (body != null) {
                     doOutput = true
@@ -155,6 +217,8 @@ internal class UltraNetGamesApi(
                 runCatching { GamesResult.Ok(parse(json)) }
                     .getOrElse { GamesResult.Unavailable("The games service sent an answer this app does not understand.") }
             } else {
+                // A token the service will not accept is dropped, not retried: the next attempt is a fresh sign-in.
+                if (json.optString("code") == "auth_required") session.clear()
                 GamesResult.Refused(
                     code = json.optString("code", "refused"),
                     message = json.optString("message", "The games service refused the request."),
@@ -174,6 +238,21 @@ internal class UltraNetGamesApi(
 
     private fun JSONObject.optStringOrNull(name: String): String? =
         if (has(name) && !isNull(name)) optString(name).takeIf { it.isNotEmpty() } else null
+
+    internal fun parseChallenge(json: JSONObject): ChallengeReport = ChallengeReport(
+        challengeId = json.getString("challenge_id"),
+        address = json.getString("address"),
+        purpose = json.getString("purpose"),
+        issuedAt = json.getLong("issued_at"),
+        expiresAt = json.getLong("expires_at"),
+        digestHex = json.getString("digest"),
+    )
+
+    internal fun parseSession(json: JSONObject): SessionReport = SessionReport(
+        token = json.getString("token"),
+        address = json.getString("address"),
+        expiresAt = json.getLong("expires_at"),
+    )
 
     internal fun parseWin(json: JSONObject): WinReport = WinReport(
         game = json.getString("game"),
