@@ -246,3 +246,29 @@ body and for a chunked one. The host's **2.6.2** answers **`502`** for a `Conten
 chunked one, with `Expect: 100-continue` making no difference. With a known length the upstream receives the request
 plus exactly cap-many bytes before the abort; for a chunked body the byte count is **NOT VERIFIED**. Measured, both
 versions, both framings: `deploy/games-gate2/STEP4B-EVIDENCE.md` §A.5.
+
+### P1 release, 2026-12-06 — the deployed binary, the schema and the edge
+
+**The service now runs the P1 release, and the edge reaches it.** Deployed inside the approved window on
+2026-12-06: binary commit `d8f12fc599bc872492c0dcdd6a9d6813e522aef0`, SHA-256
+`862fd470f463d2f5cb237f6b5000958cfc2ee221017cb1b659a339679d6428d8`, installed over
+`3553058842686e94738b8350ca9dfab3295aa4deb70e7416e7d47a8a830103c1` (kept as the rollback copy under
+`/root/gate2-backup/20261206T112617Z`). The new build's first start migrated the database **21 → 22**;
+`PRAGMA integrity_check` answers `ok` on the live file, and the unit is `active`, `enabled`, `NRestarts=0`.
+
+**Corrected against the host, 2026-12-06:** the Gate 2 website row above still carries two sentences that are no
+longer true — that the origin answers `404` for `/api/games/*`, and that the host has no `ultranet-games` unit.
+Measured from outside on 2026-12-06: `GET https://api.ultranetwork.cc/api/games/status` → **200** with the rules in
+force, and `GET /api/games/explore` → **200**. The unit has been enabled since the enable step, so a reboot keeps
+the service up. What the website gate still waits for is the storefront reading those routes, not the routes
+existing.
+
+**What the release does and does not change.** It carries the P2 implementation: signed `result` events,
+`EventKind::Result`, schema 22's `wins.match_id`/`chain_id`, and the single transaction that writes a receipt, its
+`evidence` binding and its reward together. Chess remains **record-only** — `/api/games/status` reports
+`"pays": false` for it, the verifier registry holds **0** rows, and no reward or payout setting was edited. P3
+(verifier registration and approval) has not been executed; `deploy/games-gate2/P3-READINESS.md` records what it
+would need.
+
+The full record, including every hash, the evidence index and the evidence that is deliberately not persisted, is
+`deploy/games-gate2/P1-CLOSEOUT.md`.

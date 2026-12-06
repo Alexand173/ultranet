@@ -1,20 +1,21 @@
 # Gate 2 — deploying the Games Reward Service behind the reverse proxy
 
-**Status: PARTIALLY EXECUTED — Steps 1, 2 and 3 done, Gate 2 is still not PASS.** The unit is installed, `loaded` /
-`disabled`, and **running on `127.0.0.1:8095`** since Step 3; it is not enabled, so a reboot takes it down. **Step 2 ran on 2026-12-02 inside
-`[19:00Z, 20:00Z)`** — first host action 19:01:11Z, last 19:04:44Z — under `ULTRANET-GAMES-GATE2-STEP2-2026-12-02`,
-approved by Vladan Jotov (UltraNet Platform Owner) and using `STEP2-CREDENTIALS.md` as the procedure: the four
-credentials and `/etc/ultranet-games/games.env` are installed and verified, and the result — **PASS** — is recorded
-in `STEP2-EVIDENCE.md` (commit `1604714`). There is still no proxy route and no running process, so every command
-below that touches the service or the edge is for an authorized operator to run later, in its own window.
-**Step 3 executed and passed** on 2026-12-03: approved 08:57:18Z for `[09:00:00Z, 10:00:00Z)`, started 09:20:51Z,
-all five stages verified and recorded in `STEP3-EVIDENCE.md`. Steps 4–5 still each need their own approval.
+**Status: EXECUTED — the unit is installed, `enabled` and `active`, and the P1 release is deployed on schema 22.**
+**Step 2 ran on 2026-12-02 inside `[19:00Z, 20:00Z)`** — first host action 19:01:11Z, last 19:04:44Z — under
+`ULTRANET-GAMES-GATE2-STEP2-2026-12-02`, approved by Vladan Jotov (UltraNet Platform Owner) and using
+`STEP2-CREDENTIALS.md` as the procedure: the four credentials and `/etc/ultranet-games/games.env` are installed and
+verified, and the result — **PASS** — is recorded in `STEP2-EVIDENCE.md` (commit `1604714`). **Step 3 executed and
+passed** on 2026-12-03: approved 08:57:18Z for `[09:00:00Z, 10:00:00Z)`, started 09:20:51Z, all five stages verified
+and recorded in `STEP3-EVIDENCE.md`. The unit has since been enabled, and the release that runs now was deployed on
+**2026-12-06** (binary `d8f12fc`, SHA-256 `862fd470…428d8`, database migrated 21 → 22) — see
+[`P1-CLOSEOUT.md`](./P1-CLOSEOUT.md), which is the authoritative record of that deployment. P3 (verifier
+registration and approval) has not been executed; see [`P3-READINESS.md`](./P3-READINESS.md).
 
-Website gate 2 asks only one question: does `https://api.ultranetwork.cc/api/games/*` reach a running
-games service? Today it returns `404` — `/api/*` falls through to the node, because the reverse proxy has no
-`/api/games/*` handler. The `ultranet-games` unit exists (Step 1) and is **running on 8095** (Step 3), but it is
-not enabled and the proxy has no games route, so the edge still answers `404`. This package is what closes the rest
-of that gap.
+Website gate 2 asks only one question: does `https://api.ultranetwork.cc/api/games/*` reach a running games
+service? **Measured 2026-12-06: yes — `GET /api/games/status` and `GET /api/games/explore` both answer `200` at the
+edge.** That supersedes the `404` this paragraph carried while the proxy had no `/api/games/*` handler; the routing
+itself was executed after Step 3 (the Games handlers are in the installed `Caddyfile`). What remains for the
+website gate is the storefront reading those routes, not reaching them.
 
 ## What already existed, and what this task changed
 
@@ -38,6 +39,8 @@ that is not the one it looks like.
 | File | What it is |
 |---|---|
 | `README.md` | this |
+| `P1-CLOSEOUT.md` | the authoritative record of the 2026-12-06 release: release identity and hashes, what was executed, post-deployment state, evidence index, what evidence is not persisted, and what P1 did not do |
+| `P3-READINESS.md` | read-only assessment for verifier registration and approval: module identity, ABI, limits, vectors, live registry state, the exact commands this branch implements, how the approved module is proved, why an unapproved verification cannot pay, and the blockers that precede P3 |
 | `../ultranet-games.service` | the unit to install (one source of truth; the changed comment is the review diff) |
 | `../caddy/api.ultranetwork.cc.games.example` | the production-shaped site block, corrected and validated |
 | `games.env.proposed` | the values to install, with the decision points called out — the `GAMES_CORS_ORIGINS` block is the one still open |

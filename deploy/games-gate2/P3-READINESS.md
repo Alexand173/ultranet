@@ -1,0 +1,148 @@
+# P3 readiness — verifier registration and approval (read-only assessment, 2026-12-06)
+
+Nothing in this document was executed against the registry. It records what exists, what is missing, and the
+exact commands P3 would use, so the execution window starts from facts rather than from rediscovery.
+
+## 1. The Chess verifier module
+
+| | |
+|---|---|
+| Path in the repository | `src/games/adapters/chess-referee.wasm` |
+| Size | 40 597 bytes |
+| SHA-256 of the file | `9ac5e69ec0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5` |
+| How the service uses it | embedded at build time (`src/games/adapters.rs`, `CHESS_REFEREE`), loaded by `adapter::AdapterModule::compile` per run |
+| Module identity the registry must name | `sha3(module bytes)` — the same value `AdapterModule::compile` computes and `verifier_approve` compares |
+
+The file must be taken from the deployed commit `d8f12fc599bc872492c0dcdd6a9d6813e522aef0`
+(`git show d8f12fc:src/games/adapters/chess-referee.wasm`). The module on `main` is a **different
+implementation** (different blob, `f53f214d…`); approving it here would name a judge the service does not run.
+
+## 2. ABI and input/output schema
+
+Adapter ABI **1**. The module must export `memory`, `adapter_abi_version`, `input_buffer`, `input_capacity`,
+`output_buffer`, `adapter_run`, and import nothing.
+
+```text
+input  = u8(abi=1) ‖ player[32] ‖ u32le(payload.len()) ‖ payload      (built by adapter::transcript_input)
+output = u8(abi) ‖ u8(outcome) ‖ u32le(score) ‖ digest[32]            (38 bytes, OUTPUT_BYTES)
+outcome: 0 invalid · 1 win · 2 loss · 3 tie · 4 cancelled  (relative to the player in the input)
+```
+
+The registry row's `input_schema` and `output_schema` are free-form names of at most 64 characters; the shipped
+module's own documentation and `docs/ULTRACHESS_REFEREE_SPEC_V1.md` are the contract the bytes implement.
+
+## 3. Runtime limits
+
+`adapter::RuntimeLimits::default()`, applied by both the approval run and the result hook:
+
+| Limit | Value |
+|---|---|
+| `max_module_bytes` | 262 144 (256 KiB) |
+| `max_memory_pages` | 16 (64 KiB each) |
+| `fuel_per_run` | 5 000 000 |
+| `max_payload_bytes` | 4 096 |
+| `max_call_depth` | 128 |
+
+A submission may declare tighter limits; approval executes the vectors under the row's own values.
+
+## 4. Test vectors
+
+`src/games/chess_vectors.rs` holds **17** pinned vectors (perft-adjacent positions, mate, stalemate, promotion,
+en passant, repetition, fifty-move, malformed inputs), each with `input`, `expected_output` and both hashes.
+
+The set is behind `#[cfg(test)]`, so it is **not** part of the shipped binary and there is **no stored
+`test_vectors_hash`** anywhere: the commitment is computed by `verifier::vectors_hash` over the exact submitted
+set at submission time and re-checked at approval. A P3 submitter must therefore produce the vector set (run the
+module to obtain `input`/`expected_output` bytes, as `testkit::vectors_from_module` does in tests) and sign the
+submission that commits to it. No such artefact exists today.
+
+## 5. Registry state in production (read-only, 2026-12-06)
+
+| Table | Rows |
+|---|---|
+| `verifier_registry` | 0 |
+| `verifier_test_vectors` | 0 |
+| Database schema | 22 |
+
+`approved_verifier_for("chess")` therefore returns none, and `/api/games/status` reports chess as
+`"verified": false`. Nothing has been submitted, approved or revoked.
+
+## 6. Commands, as this branch actually implements them
+
+**Submit** — HTTP only; there is no `verifier-submit` CLI command.
+
+```bash
+POST /api/games/verifiers
+# body: game_id, version, module_hash, abi_version, class, input_schema, output_schema, limits,
+#       test_vectors[] (each with input, expected_output, and their hashes), nonce, timestamp, public_key, signature
+# cap: 2 162 688 bytes (2 × MAX_VECTOR_BYTES + 64 KiB)
+```
+
+The body carries a signed submission proof; the signature is the authorisation. The submitter's address must
+differ from the approver's (`SelfApproval` is refused).
+
+**List**
+
+```bash
+GET /api/games/verifiers/{game_id}            # metadata, unauthenticated (accepted residual risk, SECURITY.md §5.1)
+GET /api/games/verifiers/{verifier_id}/public
+ultranet-games verifier-list                  # on the host, opens the store directly
+```
+
+**Approve** — two paths, and only one of them is open on the deployed host:
+
+```bash
+# a) on the host, as root; executing every published vector against the supplied bytes is part of it
+ultranet-games verifier-approve --id <verifier id> --module /path/to/chess-referee.wasm --operator <64-hex address>
+
+# b) over HTTP, requires GAMES_OPERATOR_TOKEN and the X-Games-Operator-Token header
+POST /api/games/verifiers/{game_id}/approve     # body: {"module": "<hex of the exact module bytes>"}
+```
+
+**Revoke**
+
+```bash
+ultranet-games verifier-revoke --id <verifier id> --reason "..."
+POST /api/games/verifiers/{game_id}/revoke      # same operator token
+```
+
+## 7. How it is proved that production runs the approved module
+
+1. `verifier_approve` refuses a module whose `sha3` is not the `module_hash` the submission named, and then
+   **executes every published vector** against those bytes under the row's fuel and memory; the row becomes
+   `approved` only if every run reproduces the published output byte for byte.
+2. The chess result hook asks the registry for the approved verifier and accepts it only when
+   `Verifier::authorises(game_id, sha3(CHESS_REFEREE), version)` holds **and** `chain_id` matches the event.
+   So the approved identity is compared against the module the binary itself embeds, per request.
+3. Each judged result writes an `evidence` row carrying `module_hash`, the input, the output, the fuel and
+   `verification_ref = SHA3("UltraVerify/transcript/v1" ‖ module_hash ‖ u64le(len(input)) ‖ input ‖ output)`. The
+   `evidence` table is immutable by trigger, so the judgement cannot be re-labelled.
+4. An auditor recomputes `sha3` of the module at the deployed commit and compares it with the registry row and
+   with the `evidence.module_hash` of the results in question.
+
+## 8. Why an unapproved or failed verification cannot pay
+
+* One transaction writes the event, the `wins` row (`verified=0`), the `evidence` and `verified_state` rows, then
+  `verified=1`, then the credit. Any refusal rolls back all of it — proved by
+  `a_result_rolls_back_when_the_evidence_binding_cannot_be_written`, `…_lifecycle_row_cannot_be_written`,
+  `…_reward_cannot_be_credited`, and by the invariant query in
+  `a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_judgement`.
+* With no approved verifier the receipt is still written (`verified=0`), no binding exists, and the policy's
+  `pays` flag is switched off for that call: `a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_nothing`.
+* Production currently has chess `pays:false`, so even a judged result pays nothing until a financial decision
+  changes that — a separate approval, not part of P3.
+
+## Blockers before P3 can run
+
+1. **No submission artefact exists.** The 17 vectors are test-only and unsigned; the module is in the repository
+   but no submission body with vector bytes and a signature has ever been produced. Submission must come first.
+2. **HTTP approve/revoke are closed on this deployment.** `GAMES_OPERATOR_TOKEN` is not set, so the operator
+   routes answer `404` by design (an unconfigured service hides them). Approval is possible only through the CLI
+   on the host, or by setting the token — a production configuration change with its own approval.
+3. **Chess is `record-only` (`pays:false`).** P3 can add a verifier and evidence; it cannot create a payout
+   without a separate financial approval, which the P3 scope excludes.
+4. **Anchoring is not enabled** (`GAMES_RECORDS_URL` unset). Not a payout blocker, but evidence cannot reach the
+   `checkpointed`/`anchored` states, and the deletion guard's default `anchor_required=1` means such rows can
+   never be deleted under the retention policy.
+5. **Approver identity.** `verifier_approve` refuses self-approval and needs `--operator` as a 64-hex address
+   distinct from the submitter's; that pair has not been designated.
