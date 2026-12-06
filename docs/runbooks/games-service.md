@@ -374,10 +374,11 @@ Keep the `game_id`: the approval below addresses the game by it, and a second re
 
 ### Registering an adapter — procedure for a future approval, not executed
 
-There is **no CLI command and no HTTP route** for this today. `ultranet-games adapter-register`, which an earlier
-comment in `src/games/adapters.rs` named, does not exist: the binary's commands are `serve`, `check-config`, `status`,
-`audit`, `disable`, `enable`, `payouts`, `payout-resolve`, `close-day` and `backup`. The only approval surface is the
-service method:
+Adapter approval is available through the operator-only `ultranet-games approve-adapter` CLI command. There is **no
+HTTP route** for adapter approval. The command requires an explicit database path and does not create a database or
+implicitly use `GAMES_DB_PATH`. `ultranet-games adapter-register`, which an earlier comment in `src/games/adapters.rs`
+named, does not exist: the binary's commands are `serve`, `check-config`, `status`, `audit`, `disable`, `enable`,
+`payouts`, `payout-resolve`, `close-day`, `backup` and `approve-adapter`. Approval goes through this service method:
 
 ```rust
 // src/games/pools.rs
@@ -390,7 +391,8 @@ pub fn platform_approve_adapter(
 ) -> Result<CatalogGame, GamesError>
 ```
 
-The command, once the game exists (it names the database, because `GAMES_DB_PATH` is deliberately not read):
+The command, once the game exists, names the database explicitly; it does not create one, and `GAMES_DB_PATH` is
+deliberately not read:
 
 ```bash
 ultranet-games approve-adapter \
@@ -405,11 +407,12 @@ Success is checked, not assumed: `GET /api/games/catalog/{game_id}` returns that
 `adapter_ref`, and the history carries one `adapter-approve` row under the operator's actor. A module whose bytes
 differ produces a different hash, and the reward path refuses it.
 
-Two prerequisites do not exist yet, and this document does not create them: a caller for that method (a route or a
-command, with its own approval), and the UltraChess row in `platform_games` bound to chain 3. The reward path is
-separate again — `reserve_in` refuses anything whose `validation_scheme` is not `verified_adapter` or whose
-`adapter_ref` is not this hash, and it has no non-test caller today, so approving the module would still not pay a
-verified win. `GAMES_CHESS_PAYS` stays `false` until that is decided separately.
+The operator CLI command `approve-adapter` is the available caller for this operation; no public HTTP route or
+owner-facing API is provided. One prerequisite still does not exist and this document does not create it: the
+UltraChess row in `platform_games` bound to chain 3. The reward path is separate again — `reserve_in` refuses
+anything whose `validation_scheme` is not `verified_adapter` or whose `adapter_ref` is not this hash, and it has no
+non-test caller today, so approving the module would still not pay a verified win. `GAMES_CHESS_PAYS` stays `false`
+until that is decided separately.
 
 **A copy registered on a host must match that hash.** A host holding a different digest is running different
 bytes, and no game should be allowed to pay out against it.
