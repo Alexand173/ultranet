@@ -366,9 +366,21 @@ derived from the source that owns it, cross-checked against the manifest, and re
 (`the_committed_body_is_what_the_tree_generates`), and the body is still a submission the registry's validator
 accepts. The generator's own `--check` is unchanged, and no packaged byte moved.
 
-**Deliberately still open:** finding 2 (`manifest.json`'s `limits_are` calls all four limits "the runtime's own
-ceilings"; `max_run_ms` is not one, since the host enforces no wall-clock ceiling — `P3-2-EVIDENCE.md` §1 states it
-correctly) and finding 3 (`GAME_EVENTS_V1.md` attributes "no row at all" to a rollback, while an adjudication refusal
-returns before the transaction opens). Both are documentation claims in files this follow-up did not touch; the
-observable claim in finding 3 is right and only its stated mechanism is loose. Neither changes a byte of the package
-and neither is closed here.
+**Findings 2 and 3, closed by the commit whose parent is `6dfbce3`.** Both were documentation claims this
+amendment had recorded as open; neither changes a byte of the package:
+
+* Finding 2 — `manifest.json`'s `submission.limits_are` said all four declared limits were "the runtime's own
+  ceilings", which was wrong for `max_run_ms`: the host enforces no wall-clock limit, so that value is the in-tree
+  row's own budget. The generator (`scripts/p32-chess-package.py`) now says exactly that, and the manifest was
+  regenerated from it: the wording is the only change, and `submission-body.json` is byte-identical
+  (`sha256 a4802dce…efcf6c`, 9 443 B) with the same vectors and the same `test_vectors_hash ba17d9a6…`.
+  `P3-2-EVIDENCE.md` §1 already stated the limit correctly and is unchanged.
+* Finding 3 — `GAME_EVENTS_V1.md` attributed "no row at all" to a rollback, while an adjudication refusal
+  (`board_undecided`, `invalid`) is returned by the referee before the write transaction is opened. The document
+  now separates the two mechanisms: nothing exists to roll back in the first case, and a failure inside the
+  transaction — the verification binding, the lifecycle row, the credit — rolls the whole transaction back. The
+  observable claim was already right; only the stated mechanism was loose.
+
+Everything else in this request is unchanged: the package it binds is still `1f15db7`'s body, the status is still
+`REQUEST — NOT AUTHORISED`, fields 2–10 in §11 are still **PENDING — OWNER INPUT REQUIRED**, and nothing has been
+submitted, approved or revoked.

@@ -367,7 +367,11 @@ def build() -> tuple[dict, dict]:
             "ordering": "ascending name order (ASCII byte order), which `validate_submission` requires",
             "vector_count": len(ordered),
             "vector_bytes": total_vector_bytes,
-            "limits_are": "the runtime's own ceilings, declared so an approval states what it approved",
+            "limits_are": (
+                "the three the host enforces are its own default ceilings (fuel, memory pages, payload "
+                "bytes); max_run_ms is the in-tree row's value, because the host enforces no wall-clock "
+                "limit. Declared so an approval states what it approved"
+            ),
             "body": {
                 "path": "deploy/games-gate2/p3-2/submission-body.json",
                 "bytes": len(body_text.encode()),

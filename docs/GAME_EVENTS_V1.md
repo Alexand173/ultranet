@@ -177,7 +177,10 @@ pays nothing — the policy's `pays` flag is switched off for that one call rath
 formula being invented. No `evidence` row and no `verification_ref` are written in that case: the binding
 records which module judged the result, and nothing did. The two paths are otherwise the same transaction —
 event, match, receipt — so `verified: false` means "nobody judged this", not "a judgement failed"; the latter
-has no row at all, because a refusal rolls the whole transaction back. Rows written before schema 22 keep
+leaves no row either, but not by one mechanism: an adjudication refusal (`board_undecided`, `invalid`) is
+returned by the referee **before** the write transaction is opened, so there is nothing to roll back, while a
+failure inside that transaction — the verification binding, the lifecycle row, the credit — rolls the whole
+transaction back. Either way nothing is recorded and the digest is not spent. Rows written before schema 22 keep
 `match_id` and `chain_id` NULL; nothing is backfilled.
 
 ## 5. Replay protection
