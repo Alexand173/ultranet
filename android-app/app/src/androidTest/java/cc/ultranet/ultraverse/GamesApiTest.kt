@@ -4,6 +4,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import cc.ultranet.ultraverse.data.AnswerTurn
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
+import cc.ultranet.ultraverse.ui.chess.ChessReplay
+import cc.ultranet.ultraverse.ui.chess.Move
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -73,6 +75,43 @@ class GamesApiTest {
         api.submitChessResult(address, "g".repeat(20), "classic", 7, "010203000000")
         val body = JSONObject(server.posts("/chess/results").single().body)
         assertEquals("010203000000", body.getString("payload"))
+    }
+
+    @Test
+    fun aChessResultCarriesTheReplayItWasGiven() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+        // e2e4 e7e5, built by the serializer the app uses, so the wire format is the one under test.
+        val replay = ChessReplay.toJson(
+            startFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            mode = "classic",
+            player = address,
+            moves = listOf(Move(52, 36), Move(12, 28)),
+        )!!
+        api.submitChessResult(address, "11111111-2222-3333-4444-555555555555", "classic", 2, replay)
+
+        val body = JSONObject(server.posts("/chess/results").single().body)
+        assertEquals(2, body.getInt("plies"))
+        val evidence = body.getJSONObject("replay")
+        assertEquals("chess/v1", evidence.getString("rules"))
+        assertEquals(3, evidence.getInt("chain_id"))
+        assertEquals("classic", evidence.getString("mode"))
+        assertEquals(address, evidence.getString("player"))
+        assertEquals("e2e4", evidence.getJSONArray("moves").getString(0))
+        assertEquals("e7e5", evidence.getJSONArray("moves").getString(1))
+        assertEquals(2, evidence.getJSONObject("claimed").getInt("plies"))
+        assertEquals("player_win", evidence.getJSONObject("claimed").getString("result"))
+    }
+
+    @Test
+    fun theSessionTravelsWithTheRequestOnlyWhileItIsValid() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+
+        api.submitChessResult(address, "g".repeat(20), "classic", 2)
+        assertNull(server.posts("/chess/results").last().header("X-Wallet-Session"))
+
+        api.session.adopt("token-abc", System.currentTimeMillis() / 1000 + 600)
+        api.submitChessResult(address, "g".repeat(20), "classic", 2)
+        assertEquals("token-abc", server.posts("/chess/results").last().header("X-Wallet-Session"))
     }
 
     @Test

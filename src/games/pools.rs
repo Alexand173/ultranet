@@ -980,6 +980,35 @@ impl GamesStore {
         drop(guard);
         Ok(self.catalog_game(game_id)?.ok_or_else(|| PoolError::NotFound("game vanished".into()))?)
     }
+
+    /// The whole approval in one call, for a caller that has no `GamesService` — the CLI runs against a database
+    /// file and nothing else. It builds the same audit record the service builds, so the two paths cannot write
+    /// different evidence for the same decision.
+    pub fn approve_adapter(
+        &self,
+        game_id: &str,
+        module_hash: &[u8; 32],
+        adapter_version: u32,
+        operator: &str,
+        now: u64,
+    ) -> Result<CatalogGame, PoolError> {
+        let actor = operator_actor(operator);
+        let zeros = "0".repeat(64);
+        let detail = serde_json::json!({ "operator": operator, "module_hash": hex::encode(module_hash), "adapter_version": adapter_version }).to_string();
+        self.platform_approve_adapter(
+            game_id,
+            module_hash,
+            adapter_version,
+            now,
+            &AuditRecord {
+                actor: &actor,
+                action: ACTION_ADAPTER_APPROVE,
+                chain_owner: &zeros,
+                detail: &detail,
+                digest: operator_digest(ACTION_ADAPTER_APPROVE, game_id, &detail, now),
+            },
+        )
+    }
 }
 
 // --- the service ---------------------------------------------------------------------------------
@@ -1119,19 +1148,12 @@ impl GamesService {
     }
 
     /// The platform names the adapter whose verdicts may earn rewards for a game (an operator action).
+    ///
+    /// The audit record is built by the store, so the service and the CLI cannot write different evidence for the
+    /// same decision.
     pub fn platform_approve_adapter(&self, game_id: &str, module_hash: [u8; 32], adapter_version: u32, operator: &str) -> Result<CatalogGame, GamesError> {
         self.known(game_id)?;
-        let now = self.now();
-        let actor = operator_actor(operator);
-        let zeros = "0".repeat(64);
-        let detail = serde_json::json!({ "operator": operator, "module_hash": hex::encode(module_hash), "adapter_version": adapter_version }).to_string();
-        Ok(self.store().platform_approve_adapter(
-            game_id,
-            &module_hash,
-            adapter_version,
-            now,
-            &AuditRecord { actor: &actor, action: ACTION_ADAPTER_APPROVE, chain_owner: &zeros, detail: &detail, digest: operator_digest(ACTION_ADAPTER_APPROVE, game_id, &detail, now) },
-        )?)
+        Ok(self.store().approve_adapter(game_id, &module_hash, adapter_version, operator, self.now())?)
     }
 
     /// Reserve the reward for one verified result, or refuse. Nothing is promised unless the whole check passes.
