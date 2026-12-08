@@ -3,9 +3,10 @@
 # build-adapters.sh — rebuild the adapter modules in adapters/, from source.
 #
 # Two modules are built here. `grid-verifier` is UltraGrid's replay judge and its bytes are what the
-# Games service installs; `chess-referee` is Ultra Chess's referee, which today refuses every request
-# and is registered nowhere. They share one build recipe on purpose — same target, same flags, same
-# path normalisation — so there is one answer to "how is an adapter built", and a module that differs
+# Games service installs; `chess-referee` is Ultra Chess's referee, and its bytes are the verifier the
+# registry must approve before a chess result counts as verified. They share one build recipe on
+# purpose — same target, same flags, same path normalisation — so there is one answer to "how is an
+# adapter built", and a module that differs
 # in bytes differs because of its source and nothing else.
 #
 # The service validates a module against a narrow instruction set before it runs it and refuses
@@ -45,13 +46,19 @@ OUT=$ROOT/src/games/adapters
 
 # ── the modules ─────────────────────────────────────────────────────────────────────────────────
 #
-# One entry per directory under adapters/. Each is its own cargo workspace and builds to
-# <crate>/target/<target>/release/<crate with underscores>.wasm, which is copied to
-# src/games/adapters/<crate>.wasm.
-ADAPTERS=(
-    grid-verifier
-    chess-referee
-)
+# Which modules to rebuild. A change to one adapter should not have to rebuild the other, and
+# rebuilding UltraGrid's module to work on Chess's would put its pinned bytes at risk for no reason:
+#   ./scripts/build-adapters.sh                          # every module
+#   ADAPTERS=chess-referee ./scripts/build-adapters.sh    # one of them
+SELECTED=${ADAPTERS:-"grid-verifier chess-referee"}
+want() {
+    for candidate in $SELECTED; do
+        if [ "$candidate" = "$1" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 rustup target list --installed 2>/dev/null | grep -qx "$TARGET" \
     || { echo "the $TARGET target is not installed for this toolchain; run: rustup target add $TARGET" >&2; exit 1; }
@@ -84,8 +91,14 @@ CARGO_HOME_DIR=${CARGO_HOME:-$HOME/.cargo}
 # makes the mapping set identical on both; it also fails early, and honestly, if a lockfile cannot be
 # satisfied.
 step "fetching adapter sources"
-for adapter in "${ADAPTERS[@]}"; do
-    ( cd "$ROOT/adapters/$adapter" && cargo fetch --locked --target "$TARGET" )
+for name in $SELECTED; do
+    [ -d "$ROOT/adapters/$name" ] || { echo "no such adapter: adapters/$name" >&2; exit 1; }
+    if [ -f "$ROOT/adapters/$name/Cargo.lock" ]; then
+        ( cd "$ROOT/adapters/$name" && cargo fetch --locked --target "$TARGET" )
+    else
+        # A new adapter has no lockfile yet. The fetch writes one; the build below then holds it with --locked.
+        ( cd "$ROOT/adapters/$name" && cargo fetch --target "$TARGET" )
+    fi
 done
 
 # A cargo home or checkout that is reached through a symlink has two spellings, and rustc records
@@ -137,12 +150,12 @@ export RUSTC_WRAPPER ADAPTER_REMAP_PAIRS
 # Every failure — a compile error, a missing artifact, a leaked builder path — stops the script, so a
 # half-built set can never be copied into the repository as if it were complete.
 build_adapter() {
-    local crate=$1
-    local artifact=${crate//-/_}
+    local name=$1
+    local artifact=$2
 
-    step "$crate"
+    step "$name"
     (
-        cd "$ROOT/adapters/$crate"
+        cd "$ROOT/adapters/$name"
         # Cold by construction. Cargo does not invalidate cached units when the rustc wrapper changes,
         # so an incremental build can reuse dependency artifacts compiled *before* the remapping existed
         # and silently produce a different module than a fresh checkout would. That is the same class of
@@ -151,12 +164,12 @@ build_adapter() {
         rm -rf target
         cargo build --release --locked --target "$TARGET"
     )
-    local built=$ROOT/adapters/$crate/target/$TARGET/release/$artifact.wasm
+    local built=$ROOT/adapters/$name/target/$TARGET/release/$artifact
     [ -f "$built" ] || { echo "build produced no module at $built" >&2; exit 1; }
 
     # Checked *before* it is copied into the repository: a build that still carries a builder path must
     # not be able to overwrite the committed module on its way to being refused.
-    python3 - "$built" "$OUT/$crate.wasm" "${BUILDER_PREFIXES[@]}" <<'PY'
+    python3 - "$built" "$OUT/$name.wasm" "${BUILDER_PREFIXES[@]}" <<'PY'
 import hashlib
 import sys
 
@@ -178,13 +191,16 @@ print("  path check  : no builder paths in the module")
 PY
 
     mkdir -p "$OUT"
-    cp "$built" "$OUT/$crate.wasm"
-    chmod 0644 "$OUT/$crate.wasm"
+    cp "$built" "$OUT/$name.wasm"
+    chmod 0644 "$OUT/$name.wasm"
 }
 
-for adapter in "${ADAPTERS[@]}"; do
-    build_adapter "$adapter"
-done
+if want grid-verifier; then
+    build_adapter grid-verifier grid_verifier.wasm
+fi
+if want chess-referee; then
+    build_adapter chess-referee chess_referee.wasm
+fi
 
 if [ "$VERIFY" -eq 1 ]; then
     step "the service must accept the modules it ships"

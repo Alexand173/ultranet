@@ -84,7 +84,7 @@ internal fun ChessScreen(
     var moves by remember { mutableStateOf(listOf<Move>()) }
     // The position the game began from, when it was not the standard one. `null` means the standard start.
     var startFen by remember {
-        mutableStateOf((startPosition ?: ChessPosition.standard()).fen().takeIf { it != ChessPosition.STANDARD_FEN })
+        mutableStateOf((startPosition ?: ChessPosition.standard()).toFen().takeIf { it != ChessPosition.STANDARD_FEN })
     }
     var resigning by remember { mutableStateOf(false) }
     var resignConfirmation by remember { mutableStateOf(false) }
@@ -109,7 +109,7 @@ internal fun ChessScreen(
         mode = next
         gameId = newChessGameId()
         position = newPosition(next)
-        startFen = position.fen().takeIf { it != ChessPosition.STANDARD_FEN }
+        startFen = position.toFen().takeIf { it != ChessPosition.STANDARD_FEN }
         moves = emptyList()
         resignation = null
         resigned = false
@@ -228,7 +228,9 @@ internal fun ChessScreen(
                             val steps = if (history.size >= 2) 2 else 1
                             position = history[history.size - steps]
                             history = history.dropLast(steps)
-                            moves = moves.dropLast(steps)
+                            // The moves go back with the snapshots they produced, so a payload can never describe
+                            // a game that was taken back. `minOf` keeps the two lists from drifting apart.
+                            moves = moves.dropLast(minOf(steps, moves.size))
                             lastMove = null
                             lastMoveLabel = null
                             selected = null

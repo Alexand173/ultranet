@@ -72,43 +72,51 @@ internal class ChessPosition internal constructor(
     }
 
     /**
-     * The position as a six-field FEN, so a game that did not start from the standard position can still be
-     * described to the referee (`result/v1` carries a FEN for exactly this).
+     * The FEN of this position: the exact six fields [fromFen] reads back.
      *
-     * Ranks are written eighth-first, which is the array's own order, so the board is never re-sorted here.
+     * Rank 8 is written first, which is `rank 0` in this model, so a position that came from `fromFen` returns the
+     * same string it was given. This is what a replay needs: the service verifies the game from this position, so
+     * every field that changes how the game is replayed — the side to move, the castling rights, the en-passant
+     * square — has to survive the round trip, not just the pieces.
      */
-    fun fen(): String {
-        val board = (0 until 8).joinToString("/") { rank ->
-            val row = StringBuilder()
+    fun toFen(): String = buildString(90) {
+        for (rank in 0..7) {
             var empty = 0
-            for (file in 0 until 8) {
+            for (file in 0..7) {
                 val piece = squares[square(file, rank)]
                 if (piece == ' ') {
-                    empty++
-                } else {
-                    if (empty > 0) {
-                        row.append(empty)
-                        empty = 0
-                    }
-                    row.append(piece)
+                    empty += 1
+                    continue
                 }
+                if (empty > 0) {
+                    append(empty)
+                    empty = 0
+                }
+                append(piece)
             }
-            if (empty > 0) row.append(empty)
-            row.toString()
+            if (empty > 0) append(empty)
+            if (rank < 7) append('/')
         }
-        val rights = buildString {
+        append(' ').append(if (sideToMove == Side.White) 'w' else 'b')
+        append(' ')
+        if (castling == 0) {
+            append('-')
+        } else {
             if (castling and WHITE_KINGSIDE != 0) append('K')
             if (castling and WHITE_QUEENSIDE != 0) append('Q')
             if (castling and BLACK_KINGSIDE != 0) append('k')
             if (castling and BLACK_QUEENSIDE != 0) append('q')
-        }.ifEmpty { "-" }
-        val target = enPassant?.let { passable ->
-            // The array counts ranks from the top; algebraic notation counts them from White's side.
-            val file = 'a' + fileOf(passable)
-            val rank = 8 - rankOf(passable)
-            "$file$rank"
-        } ?: "-"
-        return "$board ${if (sideToMove == Side.White) "w" else "b"} $rights $target $halfmoveClock $fullmoveNumber"
+        }
+        append(' ')
+        val enPassantSquare = enPassant
+        if (enPassantSquare == null) {
+            append('-')
+        } else {
+            append('a' + (enPassantSquare % 8))
+            append('8' - (enPassantSquare / 8))
+        }
+        append(' ').append(halfmoveClock)
+        append(' ').append(fullmoveNumber)
     }
 
     companion object {
@@ -117,6 +125,12 @@ internal class ChessPosition internal constructor(
         const val BLACK_KINGSIDE = 4
         const val BLACK_QUEENSIDE = 8
 
+        /**
+         * The position every game starts from unless it was shuffled.
+         *
+         * Not private: the screen compares a game's starting FEN against it to decide whether the payload needs to
+         * carry one at all, and a standard game should not pay 60 bytes to say "the usual start".
+         */
         internal const val STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
         internal fun square(file: Int, rank: Int): Int = rank * 8 + file

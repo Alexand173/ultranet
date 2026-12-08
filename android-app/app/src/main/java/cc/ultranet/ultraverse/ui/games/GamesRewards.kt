@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.AnswerTurn
+import cc.ultranet.ultraverse.data.signIn
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.PayoutReport
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
@@ -165,15 +166,50 @@ internal suspend fun submitGridReward(
     else -> rewardNote(api.submitGridAnswer(address, day.date, level, answer))
 }
 
-internal suspend fun submitChessReward(api: UltraNetGamesApi, address: String?, win: ChessWin): RewardNote = when {
+/**
+ * What the games service needs to know the win came from this wallet: its public key, and a way to sign a digest.
+ * The seed stays inside the controller; this carries neither it nor the private key.
+ */
+internal data class GamesSigner(
+    val publicKeyHex: String,
+    val signDigest: suspend (ByteArray) -> ByteArray?,
+)
+
+/**
+ * Makes sure the request goes out with a session: an existing one is used as it is, and only when there is none does
+ * this sign in. `false` means the win must not be sent — a locked wallet, a refused challenge, a failed verify.
+ */
+private suspend fun ensureSession(
+    api: UltraNetGamesApi,
+    address: String,
+    signer: GamesSigner?,
+): Boolean {
+    if (api.session.current() != null) return true
+    if (signer == null) return false
+    return signIn(api, address, signer.publicKeyHex, signer.signDigest) is GamesResult.Ok
+}
+
+internal suspend fun submitChessReward(
+    api: UltraNetGamesApi,
+    address: String?,
+    win: ChessWin,
+    signer: GamesSigner? = null,
+): RewardNote = when {
     address == null -> RewardNote("Create a wallet to be credited for wins.", positive = false)
     win.plies < CHESS_MIN_PLIES -> RewardNote(
         "Too short to count: a game needs at least $CHESS_MIN_PLIES plies (half-moves) to be rewarded.",
         positive = false,
     )
-    else -> rewardNote(
-        api.submitChessResult(address, win.gameId, win.mode.serverCode(), win.plies, win.payloadHex),
-    )
+    else -> {
+        // Signed or not at all: a result belongs to the wallet that played it, and an anonymous attempt would be a
+        // refusal dressed up as a submission. No fallback, and no second attempt without the session.
+        if (!ensureSession(api, address, signer)) {
+            return RewardNote("Sign in to send your win: unlock the wallet and try again.", positive = false)
+        }
+        // The payload is the evidence: the `result/v1` bytes are what the service's approved referee replays before
+        // the result is judged. It travels only when this client could describe the game that was played.
+        rewardNote(api.submitChessResult(address, win.gameId, win.mode.serverCode(), win.plies, win.payloadHex))
+    }
 }
 
 private val TESTING_NOTE =

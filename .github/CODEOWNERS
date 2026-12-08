@@ -1,0 +1,32 @@
+# Reviewers for UltraNet. The last matching pattern wins, so the trailing "*" keeps every file owned.
+# GitHub reads this file from the pull request's BASE branch, not from the head branch.
+
+# The repository's own machinery, first, so a workflow or this file cannot change unowned.
+/.github/            @Alexand173
+/.github/CODEOWNERS  @Alexand173
+/Cargo.toml          @Alexand173
+/Cargo.lock          @Alexand173
+/Dockerfile          @Alexand173
+/docker-compose.yml  @Alexand173
+
+# Protocol, runtime and its tests.
+/src/                @Alexand173
+/tests/              @Alexand173
+/scripts/            @Alexand173
+
+# Games: referee, verifier, receipts, adapter.
+/src/games/          @Alexand173
+/src/chess/          @Alexand173
+/adapters/           @Alexand173
+
+# Deployment, evidence and operator tooling.
+/deploy/             @Alexand173
+/tools/              @Alexand173
+/docs/               @Alexand173
+
+# Clients and the public site.
+/android-app/        @Alexand173
+/website/            @Alexand173
+
+# Everything else.
+*                    @Alexand173

@@ -433,6 +433,33 @@ submission signs as `test_vectors_hash`. The digests an owner signs for this mod
 **A copy registered on a host must match that hash.** A host holding a different digest is running different
 bytes, and no game should be allowed to pay out against it.
 
+### The Chess referee
+
+Ultra Chess's referee is the same kind of module over a different engine, and it is the only thing that ever judges
+a chess result:
+
+| Module | UltraChess deterministic referee |
+|---|---|
+| File | `src/games/adapters/chess-referee.wasm` |
+| Source | `adapters/chess-referee` — it reads the `result/v1` payload and replays the game from it |
+| Payload | `result/v1` — the format is `docs/ULTRACHESS_REFEREE_SPEC_V1.md` |
+| Input schema | `result/v1` (declared in `src/games/adapters.rs`) |
+| Size | 40,597 bytes |
+| SHA3-256 | `4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a` (its SHA-256 is `9ac5e69e0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5`) |
+| Rebuilt by | `ADAPTERS=chess-referee ./scripts/build-adapters.sh` — one adapter at a time, so working on Chess cannot move UltraGrid's bytes; `--verify` then runs its vectors |
+| Proved by | `src/games/adapters.rs`: the vectors are replayed through the module, two runs agree in output and fuel, a tampered payload is never a win, and a payload over the host ceiling is refused before it runs |
+
+**The node's binary does not judge chess.** `src/chess` is compiled only as an oracle — `#[cfg(any(test, feature =
+"chess-oracle"))]` — so the referee in the shipped binary is not what decides a result. A chess result is judged by
+this module, and only once the module is **registered and approved** through the verifier registry
+(`ultranet-games verifier-list`, `verifier-approve`). A verifier cannot approve its own submission, and one cannot be
+approved before its test vectors are published.
+
+**Consequence that is easy to state and hard to remember:** until that approval exists in production, a chess result
+is recorded, its receipt says `verified = false`, and it earns nothing. That is not a bug in the module; it is the
+service declining to pay against an artefact nobody has approved. UltraGrid is unaffected — its module above is
+already pinned and approved.
+
 **Why the module is built the way it is.** The host validates a module before running it and refuses anything
 outside a narrow instruction set. `memory.copy` and `memory.fill` are allowed — every Rust-built module needs
 them, because `memcpy` and `memset` ship precompiled in the wasm standard library with bulk memory enabled, so

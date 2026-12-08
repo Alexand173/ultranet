@@ -4,9 +4,25 @@ on:
   push:
     branches:
       - main
+    # This suite only judges Rust. A change under website/ or android-app/ cannot alter it, and running it there
+    # costs hours; the paths below are the ones that can.
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/windows-tests.yml"
   pull_request:
     branches:
       - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/windows-tests.yml"
   workflow_dispatch:
 
 permissions:

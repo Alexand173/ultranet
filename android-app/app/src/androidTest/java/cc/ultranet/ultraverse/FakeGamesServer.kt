@@ -13,7 +13,16 @@ import kotlin.concurrent.thread
  * what the app actually sent. Debug builds allow cleartext to 127.0.0.1 for this.
  */
 class FakeGamesServer : AutoCloseable {
-    data class Request(val method: String, val path: String, val body: String)
+    data class Request(
+        val method: String,
+        val path: String,
+        val body: String,
+        /** What the app actually sent, so a test can prove the session travelled with the request. */
+        val headers: Map<String, String> = emptyMap(),
+    ) {
+        fun header(name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    }
 
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val requests = CopyOnWriteArrayList<Request>()
@@ -59,7 +68,13 @@ class FakeGamesServer : AutoCloseable {
                 if (count < 0) break
                 read += count
             }
-            val request = Request(method, path, String(body, Charsets.UTF_8))
+            val headers = lines.drop(1)
+                .mapNotNull { line ->
+                    val separator = line.indexOf(':')
+                    if (separator <= 0) null else line.substring(0, separator).trim() to line.substring(separator + 1).trim()
+                }
+                .toMap()
+            val request = Request(method, path, String(body, Charsets.UTF_8), headers)
             requests.add(request)
             val (status, json) = handler(request)
             val payload = json.toByteArray(Charsets.UTF_8)
