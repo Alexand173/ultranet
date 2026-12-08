@@ -476,12 +476,59 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/verifiers/{game_id}/revoke", web::post().to(verifier_revoke))
         .route("/api/games/explore", web::get().to(explore_list))
         .route("/api/games/explore/{game_id}", web::get().to(explore_game))
-        // The three public reads answer a preflight, because a browser on an allowlisted origin asks
-        // before it fetches. Nothing else here does: the owner view, the wallet, result submission and
-        // `/internal/*` are same-origin/loopback, and a preflight for them is refused by having no route.
+        // A browser on an allowlisted origin asks before it fetches, so the routes it may use answer its
+        // preflight. The three public reads may be *read* cross-origin only; the session surface below may
+        // be read and posted, because the platform's own pages (dashboard, site) are served from a different
+        // origin than this API and a wallet sign-in is a POST with `content-type` and `x-wallet-session`.
+        // Without these routes the browser never sends the POST at all and `fetch` rejects with a bare
+        // "Failed to fetch", which names no cause — that is the bug this table fixes.
         .route("/api/games/status", web::method(Method::OPTIONS).to(cors::preflight))
         .route("/api/games/explore", web::method(Method::OPTIONS).to(cors::preflight))
         .route("/api/games/explore/{game_id}", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/auth/challenge", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/auth/verify", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/auth/logout", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/wallet/{address}", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/payouts/{id}", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/grid/day", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/days/{game}/{date}", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/grid/answers", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/chess/results", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/events", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/matches", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route(
+            "/api/games/matches/{game_id}/{match_id}",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route("/api/games/withdraw", web::method(Method::OPTIONS).to(cors::preflight_session))
+        // The Developer Portal's surface: it signs a wallet in and then lists, registers, configures and
+        // publishes the games its AppChain owns. Those are owner-*authenticated* (a signed proof in the
+        // body) rather than operator-only, so the developer's browser is exactly who they are for.
+        .route("/api/games/catalog", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/catalog/{game_id}", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route(
+            "/api/games/catalog/{game_id}/update",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/catalog/{game_id}/status",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/catalog/{game_id}/deployment",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/catalog/{game_id}/publish",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/catalog/{game_id}/history",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        // Verifier submission, approval and revocation, and `/internal/*`, are deliberately absent: they
+        // carry the operator token or a game host's HMAC key, and a preflight for them is refused by having
+        // no route. A route that is not in this table cannot be reached from another origin.
         // Internal, not public: reached on loopback only, and authenticated before a byte of the body is
         // parsed. The reverse proxy does not route `/internal/*` to this service.
         .route("/internal/v1/game/{game_id}/availability", web::post().to(internal_availability))
@@ -626,18 +673,21 @@ async fn grid_day(
     // row for a day nobody is playing, which a client could repeat without end.
     let yesterday = shift_date(&today, -1).unwrap_or_default();
     if date != today && date != yesterday {
-        return error_response(&GamesError::Invalid(
-            "puzzles are published for today and yesterday only".into(),
-        ));
+        return cors::apply(
+            &request,
+            error_response(&GamesError::Invalid(
+                "puzzles are published for today and yesterday only".into(),
+            )),
+        );
     }
     // A board belongs to an address, so the route has to know which one. The session wins; the query may
     // only agree with it. See `GamesService::day_player` for the whole rule, which is the submission
     // route's own.
     let player = match service.day_player(session_token(&request).as_deref(), query.address.as_deref()) {
         Ok(player) => player,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(service.grid_day(&date, &player).await.map(|day| {
+    cors::apply(&request, respond(service.grid_day(&date, &player).await.map(|day| {
         let closes_at = date_start(&date).map(|start| start + 86_400);
         json!({
             "date": day.date,
@@ -653,14 +703,18 @@ async fn grid_day(
             "levels": ultragrid::LEVELS_PER_DAY,
             "closes_at": closes_at,
         })
-    }))
+    })))
 }
 
 /// One persisted day: its state and roots, exactly as stored, so an owner can inspect them before signing
 /// the anchor. Read-only; an unknown day is a 404 and nothing is written.
-async fn day_view(service: web::Data<GamesService>, path: web::Path<(String, String)>) -> HttpResponse {
+async fn day_view(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
     let (game, date) = path.into_inner();
-    respond(service.day_view(&game, &date))
+    cors::apply(&request, respond(service.day_view(&game, &date)))
 }
 
 async fn grid_answer(
@@ -670,12 +724,15 @@ async fn grid_answer(
 ) -> HttpResponse {
     let client = trusted_client_identity(&request);
     if let Err(error) = service.require_player(session_token(&request).as_deref(), &body.address) {
-        return error_response(&error);
+        return cors::apply(&request, error_response(&error));
     }
-    respond(
-        service
-            .submit_grid_answer(body.into_inner(), client.as_deref())
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .submit_grid_answer(body.into_inner(), client.as_deref())
+                .await,
+        ),
     )
 }
 
@@ -696,9 +753,9 @@ async fn signed_event(
     // wrong about who is asking.
     let body = match read_limited_json::<SignedEventRequest>(&request, payload, MAX_EVENT_BODY_BYTES).await {
         Ok(body) => body,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(service.submit_signed_event(body).await)
+    cors::apply(&request, respond(service.submit_signed_event(body).await))
 }
 
 /// Register a match, or accept one that is waiting. Signed by a player, never by a session: the declaration is
@@ -710,18 +767,19 @@ async fn match_register(
 ) -> HttpResponse {
     let body = match read_limited_json::<MatchRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(service.register_match(body).await)
+    cors::apply(&request, respond(service.register_match(body).await))
 }
 
 /// One registered match. A declaration is public: a client needs to know whether its opponent has accepted.
 async fn match_read(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     path: web::Path<(String, String)>,
 ) -> HttpResponse {
     let (game_id, match_id) = path.into_inner();
-    respond(service.registered_match(&game_id, &match_id))
+    cors::apply(&request, respond(service.registered_match(&game_id, &match_id)))
 }
 
 async fn chess_result(
@@ -731,17 +789,24 @@ async fn chess_result(
 ) -> HttpResponse {
     let client = trusted_client_identity(&request);
     if let Err(error) = service.require_player(session_token(&request).as_deref(), &body.address) {
-        return error_response(&error);
+        return cors::apply(&request, error_response(&error));
     }
-    respond(
-        service
-            .submit_chess_result(body.into_inner(), client.as_deref())
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .submit_chess_result(body.into_inner(), client.as_deref())
+                .await,
+        ),
     )
 }
 
-async fn wallet(service: web::Data<GamesService>, address: web::Path<String>) -> HttpResponse {
-    respond(service.wallet(&address))
+async fn wallet(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    address: web::Path<String>,
+) -> HttpResponse {
+    cors::apply(&request, respond(service.wallet(&address)))
 }
 
 #[derive(Deserialize)]
@@ -756,9 +821,9 @@ async fn withdraw(
     body: web::Json<WithdrawRequest>,
 ) -> HttpResponse {
     if let Err(error) = service.require_player(session_token(&request).as_deref(), &body.address) {
-        return error_response(&error);
+        return cors::apply(&request, error_response(&error));
     }
-    respond(service.withdraw(&body.address))
+    cors::apply(&request, respond(service.withdraw(&body.address)))
 }
 
 // --- the game catalog ----------------------------------------------------------------------------
@@ -861,12 +926,19 @@ fn game_id_or_404(id: String) -> Result<String, GamesError> {
     }
 }
 
-async fn catalog_register(service: web::Data<GamesService>, body: web::Json<RegisterBody>) -> HttpResponse {
+async fn catalog_register(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    body: web::Json<RegisterBody>,
+) -> HttpResponse {
     let body = body.into_inner();
-    respond(
-        service
-            .catalog_register(body.chain_id, &body.name, &body.description, proof(body.nonce, body.timestamp, body.public_key, body.signature))
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_register(body.chain_id, &body.name, &body.description, proof(body.nonce, body.timestamp, body.public_key, body.signature))
+                .await,
+        ),
     )
 }
 
@@ -887,13 +959,16 @@ async fn catalog_list(
 ) -> HttpResponse {
     let owner = match owner_of(service.as_ref(), &request) {
         Ok(owner) => owner,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(
-        service
-            .catalog_games_owned_by(&owner, query.chain_id)
-            .await
-            .map(|games| json!({ "games": games })),
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_games_owned_by(&owner, query.chain_id)
+                .await
+                .map(|games| json!({ "games": games })),
+        ),
     )
 }
 
@@ -904,12 +979,15 @@ async fn catalog_game(
 ) -> HttpResponse {
     let owner = match owner_of(service.as_ref(), &request) {
         Ok(owner) => owner,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    match game_id_or_404(id.into_inner()) {
-        Ok(id) => respond(service.catalog_game_owned_by(&owner, &id).await),
-        Err(error) => error_response(&error),
-    }
+    cors::apply(
+        &request,
+        match game_id_or_404(id.into_inner()) {
+            Ok(id) => respond(service.catalog_game_owned_by(&owner, &id).await),
+            Err(error) => error_response(&error),
+        },
+    )
 }
 
 async fn catalog_history(
@@ -919,91 +997,110 @@ async fn catalog_history(
 ) -> HttpResponse {
     let owner = match owner_of(service.as_ref(), &request) {
         Ok(owner) => owner,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    match game_id_or_404(id.into_inner()) {
-        Ok(id) => respond(
-            service
-                .catalog_history_owned_by(&owner, &id)
-                .await
-                .map(|entries| json!({ "history": entries })),
-        ),
-        Err(error) => error_response(&error),
-    }
+    cors::apply(
+        &request,
+        match game_id_or_404(id.into_inner()) {
+            Ok(id) => respond(
+                service
+                    .catalog_history_owned_by(&owner, &id)
+                    .await
+                    .map(|entries| json!({ "history": entries })),
+            ),
+            Err(error) => error_response(&error),
+        },
+    )
 }
 
 async fn catalog_update(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     id: web::Path<String>,
     body: web::Json<UpdateBody>,
 ) -> HttpResponse {
     let body = body.into_inner();
     let id = match game_id_or_404(id.into_inner()) {
         Ok(id) => id,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(
-        service
-            .catalog_update(&id, &body.name, &body.description, proof(body.nonce, body.timestamp, body.public_key, body.signature))
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_update(&id, &body.name, &body.description, proof(body.nonce, body.timestamp, body.public_key, body.signature))
+                .await,
+        ),
     )
 }
 
 async fn catalog_status(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     id: web::Path<String>,
     body: web::Json<StatusBody>,
 ) -> HttpResponse {
     let body = body.into_inner();
     let id = match game_id_or_404(id.into_inner()) {
         Ok(id) => id,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(
-        service
-            .catalog_set_status(&id, &body.status, proof(body.nonce, body.timestamp, body.public_key, body.signature))
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_set_status(&id, &body.status, proof(body.nonce, body.timestamp, body.public_key, body.signature))
+                .await,
+        ),
     )
 }
 
 async fn catalog_configure(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     id: web::Path<String>,
     body: web::Json<DeploymentBody>,
 ) -> HttpResponse {
     let body = body.into_inner();
     let id = match game_id_or_404(id.into_inner()) {
         Ok(id) => id,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(
-        service
-            .catalog_configure(
-                &id,
-                &body.hosting_model,
-                body.endpoint.as_deref(),
-                &body.category,
-                &body.token_model,
-                proof(body.nonce, body.timestamp, body.public_key, body.signature),
-            )
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_configure(
+                    &id,
+                    &body.hosting_model,
+                    body.endpoint.as_deref(),
+                    &body.category,
+                    &body.token_model,
+                    proof(body.nonce, body.timestamp, body.public_key, body.signature),
+                )
+                .await,
+        ),
     )
 }
 
 async fn catalog_publish(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     id: web::Path<String>,
     body: web::Json<PublishBody>,
 ) -> HttpResponse {
     let body = body.into_inner();
     let id = match game_id_or_404(id.into_inner()) {
         Ok(id) => id,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(
-        service
-            .catalog_set_published(&id, body.published, proof(body.nonce, body.timestamp, body.public_key, body.signature))
-            .await,
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_set_published(&id, body.published, proof(body.nonce, body.timestamp, body.public_key, body.signature))
+                .await,
+        ),
     )
 }
 
@@ -1139,49 +1236,72 @@ struct VerifyRequest {
 
 async fn auth_challenge(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     body: web::Json<ChallengeRequest>,
 ) -> HttpResponse {
-    respond(service.auth_challenge(&body.address, &body.purpose))
+    // Decorated even when it refuses: a page that cannot read its own refusal cannot tell "this wallet is
+    // rate limited" from "the network is down", which is the difference the dashboard shows the player.
+    cors::apply(&request, respond(service.auth_challenge(&body.address, &body.purpose)))
 }
 
 async fn auth_verify(
     service: web::Data<GamesService>,
+    request: HttpRequest,
     body: web::Json<VerifyRequest>,
 ) -> HttpResponse {
-    respond(service.auth_verify(&body.challenge_id, &body.public_key, &body.signature))
+    cors::apply(
+        &request,
+        respond(service.auth_verify(&body.challenge_id, &body.public_key, &body.signature)),
+    )
 }
 
 async fn auth_logout(service: web::Data<GamesService>, request: HttpRequest) -> HttpResponse {
     let Some(token) = session_token(&request) else {
-        return error_response(&GamesError::AuthRequired);
+        return cors::apply(&request, error_response(&GamesError::AuthRequired));
     };
-    respond(service.auth_logout(&token).map(|()| json!({ "signed_out": true })))
+    cors::apply(
+        &request,
+        respond(service.auth_logout(&token).map(|()| json!({ "signed_out": true }))),
+    )
 }
 
-async fn payout(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+async fn payout(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
     let id = id.into_inner();
     if id.len() != 32
         || !id
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     {
-        return error_response(&GamesError::Invalid(
-            "a payout id is 32 lowercase hexadecimal characters".into(),
-        ));
+        return cors::apply(
+            &request,
+            error_response(&GamesError::Invalid(
+                "a payout id is 32 lowercase hexadecimal characters".into(),
+            )),
+        );
     }
-    match service.payout_status(&id) {
-        Ok(Some(view)) => respond(Ok(view)),
-        Ok(None) => HttpResponse::NotFound()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({ "success": false, "code": "not_found", "message": "no such payout" })),
-        Err(error) => error_response(&error),
-    }
+    cors::apply(
+        &request,
+        match service.payout_status(&id) {
+            Ok(Some(view)) => respond(Ok(view)),
+            Ok(None) => HttpResponse::NotFound()
+                .insert_header(("Cache-Control", "no-store"))
+                .json(json!({ "success": false, "code": "not_found", "message": "no such payout" })),
+            Err(error) => error_response(&error),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{body::to_bytes, test::TestRequest};
+    use actix_web::{
+        body::to_bytes,
+        test::{call_service, init_service, TestRequest},
+    };
 
     fn request_from(peer: &str, forwarded: Option<&str>) -> HttpRequest {
         let mut request = TestRequest::default().peer_addr(peer.parse().unwrap());
@@ -1271,5 +1391,125 @@ mod tests {
             assert_eq!(error.status(), status);
             assert_eq!(error.code(), code);
         }
+    }
+
+    // --- the cross-origin surface ---------------------------------------------------------------
+    //
+    // The dashboard (`dashboard.ultranetwork.cc`) and the site (`ultranetwork.cc`) are served from a
+    // different origin than this API, which is why the first wallet request used to die in the browser with
+    // a bare "Failed to fetch": the preflight had no route, so the POST was never sent. These tests pin
+    // which routes answer a preflight and which refuse one by not existing.
+
+    fn app_with_origins(
+        origins: Vec<String>,
+    ) -> App<
+        impl actix_web::dev::ServiceFactory<
+            actix_web::dev::ServiceRequest,
+            Config = (),
+            Response = actix_web::dev::ServiceResponse,
+            Error = actix_web::Error,
+            InitError = (),
+        >,
+    > {
+        App::new()
+            .app_data(web::Data::new(cors::AllowList::new(origins)))
+            .configure(configure_routes)
+    }
+
+    fn preflight(origin: &str, path: &str, method: &str) -> TestRequest {
+        TestRequest::default()
+            .method(Method::OPTIONS)
+            .uri(path)
+            .insert_header(("Origin", origin))
+            .insert_header(("Access-Control-Request-Method", method))
+            .insert_header(("Access-Control-Request-Headers", "content-type,x-wallet-session"))
+    }
+
+    #[actix_web::test]
+    async fn the_session_surface_answers_a_preflight_from_an_allowlisted_origin() {
+        let service = init_service(app_with_origins(vec![
+            "https://dashboard.ultranetwork.cc".into(),
+        ]))
+        .await;
+        for path in [
+            "/api/games/auth/challenge",
+            "/api/games/auth/verify",
+            "/api/games/auth/logout",
+            "/api/games/wallet/00c645507c430f56dbade6619ce6d3796ea13ff91bf7c7b4ab9c05f20a7851",
+            "/api/games/payouts/0123456789abcdef0123456789abcdef",
+            "/api/games/grid/day",
+            "/api/games/days/grid/2026-12-08",
+            "/api/games/grid/answers",
+            "/api/games/chess/results",
+            "/api/games/events",
+            "/api/games/matches",
+            "/api/games/withdraw",
+            // The Developer Portal's own surface: pick a chain, prove ownership, register and publish.
+            "/api/games/catalog",
+            "/api/games/catalog/00000000000000000000000000000000",
+            "/api/games/catalog/00000000000000000000000000000000/update",
+            "/api/games/catalog/00000000000000000000000000000000/status",
+            "/api/games/catalog/00000000000000000000000000000000/deployment",
+            "/api/games/catalog/00000000000000000000000000000000/publish",
+            "/api/games/catalog/00000000000000000000000000000000/history",
+        ] {
+            let response = call_service(
+                &service,
+                preflight("https://dashboard.ultranetwork.cc", path, "POST").to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+            assert_eq!(
+                response.headers().get("access-control-allow-origin").unwrap(),
+                "https://dashboard.ultranetwork.cc",
+                "{path}"
+            );
+            let headers = response
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(headers.contains("content-type"), "{path}: {headers}");
+            assert!(headers.contains("x-wallet-session"), "{path}: {headers}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn the_owner_and_internal_routes_do_not_answer_a_preflight() {
+        let service = init_service(app_with_origins(vec![
+            "https://dashboard.ultranetwork.cc".into(),
+        ]))
+        .await;
+        for path in [
+            "/api/games/verifiers",
+            "/api/games/verifiers/00000000000000000000000000000000/approve",
+            "/api/games/verifiers/00000000000000000000000000000000/revoke",
+            "/internal/v1/game/00000000000000000000000000000000/availability",
+        ] {
+            let response = call_service(
+                &service,
+                preflight("https://dashboard.ultranetwork.cc", path, "POST").to_request(),
+            )
+            .await;
+            assert_ne!(response.status(), StatusCode::NO_CONTENT, "{path} must not be pre-approved");
+            assert!(
+                response.headers().get("access-control-allow-origin").is_none(),
+                "{path} must not be told it may proceed"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn the_catalog_preflight_still_refuses_a_write() {
+        let service = init_service(app_with_origins(vec!["https://ultranetwork.cc".into()])).await;
+        let response = call_service(
+            &service,
+            preflight("https://ultranetwork.cc", "/api/games/status", "POST").to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response.headers().get("access-control-allow-origin").is_none());
     }
 }

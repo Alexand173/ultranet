@@ -6,17 +6,16 @@ import {
   AlertTriangle,
   ArrowLeft,
   Cpu,
-  ExternalLink,
   Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import GameCover from "@/components/games/GameCover";
+import PlayGate from "@/components/games/PlayGate";
 import {
   GamesRequestError,
   catalogEconomicsSummary,
-  endpointLaunchable,
   endpointStatusLabel,
   fetchGame,
   formatPublishedDate,
@@ -50,13 +49,7 @@ function observedBy(source: GameSummary["endpointSource"]): string {
       : "source not recorded";
 }
 
-function hostOf(endpoint: string): string {
-  try {
-    return new URL(endpoint).host;
-  } catch {
-    return "the owner's server";
-  }
-}
+
 
 export default function GameDetail({ gameId }: GameDetailProps) {
   const [state, setState] = useState<DetailState>({ kind: "loading" });
@@ -124,7 +117,6 @@ export default function GameDetail({ gameId }: GameDetailProps) {
   const { game, economics } = state;
   const ownerHosted = game.hosting === "owner_hosted";
   const HostingIcon = ownerHosted ? Server : Cpu;
-  const launchable = endpointLaunchable(game.endpointStatus);
   const observed = game.endpointCheckedAt;
   const statusTone =
     game.endpointStatus === "healthy"
@@ -210,33 +202,9 @@ export default function GameDetail({ gameId }: GameDetailProps) {
           </span>
         </div>
 
-        {ownerHosted ? (
-          game.endpoint ? (
-            launchable ? (
-              <a
-                href={game.endpoint}
-                target="_blank"
-                rel="noopener noreferrer nofollow"
-                className="inline-flex shrink-0 items-center justify-center gap-2 border border-cyan-glow bg-cyan-glow px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.16em] text-ink-black transition-opacity hover:opacity-90"
-              >
-                Launch on {hostOf(game.endpoint)}
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              </a>
-            ) : (
-              <p role="status" className="max-w-sm text-sm leading-6 text-amber-300/85 lg:text-right">
-                {game.endpointStatus === "timeout"
-                  ? "No answer within the check's timeout."
-                  : game.endpointStatus === "invalid_response"
-                    ? "The server answered, but not in the form this catalog reads."
-                    : "The owner's server is not answering, so there is nowhere to send a player."}
-              </p>
-            )
-          ) : (
-            <p role="status" className="max-w-sm text-sm leading-6 text-amber-300/85 lg:text-right">
-              The registered endpoint is not one a player can be sent to, so there is nothing to open.
-            </p>
-          )
-        ) : null}
+        {/* The one action that leaves the site, and the only one that asks for a signature. Reading this page
+            and browsing the catalog need no wallet at all; `PLAY` asks, and a refusal opens nothing. */}
+        <PlayGate game={game} />
       </section>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">

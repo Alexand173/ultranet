@@ -16,11 +16,32 @@
 //!   address that was credited — so `Access-Control-Allow-Credentials` has no business here, and sending
 //!   it would be the one thing that makes a wildcard dangerous.
 //!
-//! What is *not* cross-origin readable: the owner view (`/api/games/catalog`), the wallet and withdrawal
-//! routes, result submission, and `/internal/*`. Only `status`, `explore` and `explore/{id}` decorate their
-//! responses. A browser on an allowlisted origin can read the catalog; it cannot post a result, read a
-//! wallet or withdraw, because those handlers never add the header. That is deliberate: the catalog is
-//! public, the rest of the surface is not.
+//! Two profiles, and the difference between them is what a page may *do*, not who it is:
+//!
+//! * **read** — `status`, `explore`, `explore/{id}`. `GET` only, and the only header a preflight may ask
+//!   for is `accept`. This is the catalog, and a page that may read it may not post anything.
+//! * **session** — the wallet surface: `/auth/*`, the wallet and payout reads, and the player's own writes
+//!   (answers, results, events, matches, withdrawal). `GET` and `POST`, with `content-type` and
+//!   `x-wallet-session`, because a signed-in page sends a JSON body and a bearer token in that header.
+//!
+//! The second profile exists because the platform's own pages are served from a different origin than this
+//! API (`dashboard.ultranetwork.cc` and `ultranetwork.cc` against `api.ultranetwork.cc`). Without it, signing
+//! a wallet in from the dashboard fails in the browser before the request is ever sent: the preflight has no
+//! route, so `fetch` rejects with a bare "Failed to fetch" that says nothing about the cause.
+//!
+//! The session profile exists for the **Developer Portal** at `/games/developers`, which is a page on the
+//! site: it signs a wallet in, lists the games the wallet's AppChain owns, and registers, configures and
+//! publishes one. Those are the `/catalog` reads and writes, and they belong here because the developer is a
+//! wallet-authenticated owner acting in a browser. It does not change what the public catalog shows: the
+//! portal is a different surface that reads the same rows.
+//!
+//! What stays same-origin and is deliberately **not** cross-origin usable: verifier submission, approval and
+//! revocation, and `/internal/*`. Those carry the operator token or a game host's HMAC key, and an operator
+//! surface reachable from a page is an operator surface reachable from any page that origin is ever made to
+//! load. A developer is not an operator, so a developer's browser has no business approving a verifier.
+//!
+//! `Access-Control-Allow-Credentials` is still never sent: the session is a header the page sets, not a
+//! cookie the browser attaches, so there is nothing to credential and nothing a wildcard could combine with.
 
 use actix_web::{
     http::{
@@ -39,6 +60,14 @@ pub const ALLOWED_METHODS: &str = "GET, OPTIONS";
 /// The only request header the catalog reads. Sending a broader list would widen the preflight without
 /// giving the page anything it uses.
 pub const ALLOWED_HEADERS: &str = "Accept";
+
+/// The methods the session profile offers: a signed-in page reads its wallet and posts its own games.
+pub const SESSION_METHODS: &str = "GET, POST, OPTIONS";
+
+/// The headers the session profile offers. `content-type` because every write is JSON, and
+/// `x-wallet-session` because that is where the sign-in puts the token — the reverse proxy strips
+/// `Authorization` on these routes, so a browser cannot use it.
+pub const SESSION_HEADERS: &str = "accept, content-type, x-wallet-session";
 
 /// How long a browser may cache the preflight result, in seconds.
 pub const PREFLIGHT_MAX_AGE: u32 = 600;
@@ -175,40 +204,93 @@ pub fn apply(request: &HttpRequest, mut response: HttpResponse) -> HttpResponse 
     response
 }
 
-/// Answer `OPTIONS` for a public GET route: a preflight, or a refusal.
+/// One cross-origin profile: what a page may ask for, and what to say when it asks for more.
+struct Profile {
+    /// The value of `Access-Control-Allow-Methods`, as sent.
+    methods: &'static str,
+    /// The value of `Access-Control-Allow-Headers`, as sent.
+    headers: &'static str,
+    /// The same methods, lower-case, for comparing against a preflight.
+    allowed_methods: &'static [&'static str],
+    /// The same headers, lower-case, for comparing against a preflight.
+    allowed_headers: &'static [&'static str],
+    origin_refusal: &'static str,
+    method_refusal: &'static str,
+    header_refusal: &'static str,
+}
+
+/// Reading the catalog: `GET`, and `Accept` is the only header that is needed for it.
+const READ: Profile = Profile {
+    methods: ALLOWED_METHODS,
+    headers: ALLOWED_HEADERS,
+    allowed_methods: &["get", "options"],
+    allowed_headers: &["accept"],
+    origin_refusal: "this origin may not read the games catalog",
+    method_refusal: "the games catalog is readable cross-origin, and only readable",
+    header_refusal: "the games catalog is read with `accept` and nothing else",
+};
+
+/// A signed-in page: read its wallet, post its own answers and results.
 ///
-/// A preflight is not an invitation to try the request: it is the browser asking whether it may. It is
-/// answered only for an allowlisted origin and only for `GET`; anything else gets `403` with no
-/// `Access-Control-*` header, so the browser stops before the real request is sent.
-pub async fn preflight(request: HttpRequest) -> HttpResponse {
-    let origin = configured(&request).and_then(|allow| allow.allows(request_origin(&request)));
-    let Some(origin) = origin.map(str::to_string) else {
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "success": false,
-            "code": "cors_origin_not_allowed",
-            "message": "this origin may not read the games catalog"
-        }));
+/// A preflight that asks for a header outside this list is refused rather than answered generously — the
+/// browser compares what it asked for with what came back, and a match that includes headers the route never
+/// reads would only widen the surface for nothing.
+const SESSION: Profile = Profile {
+    methods: SESSION_METHODS,
+    headers: SESSION_HEADERS,
+    allowed_methods: &["get", "post", "options"],
+    allowed_headers: &["accept", "content-type", "x-wallet-session"],
+    origin_refusal: "this origin may not use the games API from a browser",
+    method_refusal: "a signed-in page may read and post, and nothing else",
+    header_refusal: "a signed-in page may send `accept`, `content-type` and `x-wallet-session`",
+};
+
+/// A refusal: `403`, no `Access-Control-*` header, and a code a client can read.
+///
+/// A preflight is not an invitation to try the request — it is the browser asking whether it may — so the
+/// answer that stops it has to be the absence of the header, not a message inside a permitted response.
+fn refusal(code: &str, message: &str) -> HttpResponse {
+    HttpResponse::Forbidden().json(serde_json::json!({
+        "success": false,
+        "code": code,
+        "message": message,
+    }))
+}
+
+/// Answer one preflight against one profile.
+fn answer_preflight(request: &HttpRequest, profile: &Profile) -> HttpResponse {
+    let Some(origin) = configured(request)
+        .and_then(|allow| allow.allows(request_origin(request)))
+        .map(str::to_string)
+    else {
+        return refusal("cors_origin_not_allowed", profile.origin_refusal);
     };
-    let asked = request
-        .headers()
-        .get("Access-Control-Request-Method")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .map(str::to_ascii_uppercase);
-    if let Some(asked) = asked {
-        if asked != Method::GET.as_str() && asked != Method::OPTIONS.as_str() {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "code": "cors_method_not_allowed",
-                "message": "the games catalog is readable cross-origin, and only readable"
-            }));
+    let asked = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    if let Some(method) = asked("Access-Control-Request-Method") {
+        if !profile.allowed_methods.contains(&method.as_str()) {
+            return refusal("cors_method_not_allowed", profile.method_refusal);
+        }
+    }
+    if let Some(headers) = asked("Access-Control-Request-Headers") {
+        for header in headers.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+            if !profile.allowed_headers.contains(&header) {
+                return refusal("cors_header_not_allowed", profile.header_refusal);
+            }
         }
     }
     match HeaderValue::from_str(&origin) {
         Ok(value) => HttpResponse::NoContent()
             .insert_header((ACCESS_CONTROL_ALLOW_ORIGIN, value))
-            .insert_header((ACCESS_CONTROL_ALLOW_METHODS, ALLOWED_METHODS))
-            .insert_header((ACCESS_CONTROL_ALLOW_HEADERS, ALLOWED_HEADERS))
+            .insert_header((ACCESS_CONTROL_ALLOW_METHODS, profile.methods))
+            .insert_header((ACCESS_CONTROL_ALLOW_HEADERS, profile.headers))
             .insert_header((ACCESS_CONTROL_MAX_AGE, PREFLIGHT_MAX_AGE))
             .insert_header((VARY, "Origin"))
             .finish(),
@@ -216,6 +298,16 @@ pub async fn preflight(request: HttpRequest) -> HttpResponse {
         // is valid in a header. Answering without the header is the fail-closed outcome anyway.
         Err(_) => HttpResponse::Forbidden().finish(),
     }
+}
+
+/// Answer `OPTIONS` for a public GET route: a preflight, or a refusal.
+pub async fn preflight(request: HttpRequest) -> HttpResponse {
+    answer_preflight(&request, &READ)
+}
+
+/// Answer `OPTIONS` for a route a signed-in page uses: a preflight, or a refusal.
+pub async fn preflight_session(request: HttpRequest) -> HttpResponse {
+    answer_preflight(&request, &SESSION)
 }
 
 #[cfg(test)]
@@ -431,5 +523,151 @@ mod tests {
         // A preflight that omits Accept would fail at the real request instead, which is harder to read.
         assert!(ALLOWED_HEADERS.contains("Accept"));
         assert!(!ALLOWED_HEADERS.contains('*'));
+    }
+
+    // --- the session profile --------------------------------------------------------------------
+
+    async fn created(request: HttpRequest) -> HttpResponse {
+        apply(&request, HttpResponse::Ok().json(json!({ "success": true })))
+    }
+
+    fn session_app(
+        allow: AllowList,
+    ) -> App<
+        impl actix_web::dev::ServiceFactory<
+            actix_web::dev::ServiceRequest,
+            Config = (),
+            Response = actix_web::dev::ServiceResponse,
+            Error = actix_web::Error,
+            InitError = (),
+        >,
+    > {
+        App::new()
+            .app_data(web::Data::new(allow))
+            .route("/s", web::post().to(created))
+            .route("/s", web::method(Method::OPTIONS).to(preflight_session))
+    }
+
+    fn session_preflight(origin: &str, method: &str, headers: Option<&str>) -> actix_web::test::TestRequest {
+        let mut request = actix_web::test::TestRequest::default()
+            .method(Method::OPTIONS)
+            .uri("/s")
+            .insert_header(("Origin", origin))
+            .insert_header(("Access-Control-Request-Method", method));
+        if let Some(headers) = headers {
+            request = request.insert_header(("Access-Control-Request-Headers", headers));
+        }
+        request
+    }
+
+    #[actix_web::test]
+    async fn a_session_preflight_offers_the_headers_a_signed_in_page_sends() {
+        let service = init_service(session_app(AllowList::new(vec![
+            "https://dashboard.ultranetwork.cc".into(),
+        ])))
+        .await;
+        let response = call_service(
+            &service,
+            session_preflight(
+                "https://dashboard.ultranetwork.cc",
+                "POST",
+                Some("content-type, x-wallet-session"),
+            )
+            .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::NO_CONTENT);
+        let headers = response.headers();
+        assert_eq!(
+            headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://dashboard.ultranetwork.cc"
+        );
+        assert_eq!(headers.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(), SESSION_METHODS);
+        assert_eq!(headers.get(ACCESS_CONTROL_ALLOW_HEADERS).unwrap(), SESSION_HEADERS);
+        // The two headers the browser refuses to send without are both offered, by name.
+        for required in ["content-type", "x-wallet-session"] {
+            assert!(SESSION_HEADERS.contains(required), "{required} must be offered");
+        }
+        // Still no credentials: the session is a header the page sets, not a cookie the browser attaches.
+        assert!(headers.get("Access-Control-Allow-Credentials").is_none());
+    }
+
+    #[actix_web::test]
+    async fn a_session_preflight_refuses_what_the_profile_does_not_offer() {
+        let service = init_service(session_app(AllowList::new(vec![
+            "https://dashboard.ultranetwork.cc".into(),
+        ])))
+        .await;
+        for (origin, method, headers, code) in [
+            ("https://dashboard.ultranetwork.cc", "PUT", None, "cors_method_not_allowed"),
+            ("https://dashboard.ultranetwork.cc", "POST", Some("authorization"), "cors_header_not_allowed"),
+            ("https://dashboard.ultranetwork.cc", "POST", Some("content-type, cookie"), "cors_header_not_allowed"),
+            ("https://evil.example", "POST", None, "cors_origin_not_allowed"),
+            ("null", "POST", None, "cors_origin_not_allowed"),
+        ] {
+            let response = call_service(&service, session_preflight(origin, method, headers).to_request()).await;
+            assert_eq!(
+                response.status(),
+                actix_web::http::StatusCode::FORBIDDEN,
+                "{origin} {method} {headers:?} must be refused"
+            );
+            assert!(
+                response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+                "{origin} {method} {headers:?} must not be told it may proceed"
+            );
+            let body = actix_web::body::to_bytes(response.into_body()).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(code), "{body} should carry {code}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn a_refusal_is_decorated_as_well_as_a_success() {
+        // A page that cannot read its own 401 cannot tell "not signed in" from "the network is down", which is
+        // the difference the dashboard shows the player. So the header goes on the error too.
+        async fn refuses(request: HttpRequest) -> HttpResponse {
+            apply(
+                &request,
+                HttpResponse::Unauthorized().json(json!({ "success": false, "code": "auth_required" })),
+            )
+        }
+        let service = init_service(
+            App::new()
+                .app_data(web::Data::new(AllowList::new(vec!["https://ultranetwork.cc".into()])))
+                .route("/r", web::post().to(refuses)),
+        )
+        .await;
+        let response = call_service(
+            &service,
+            TestRequest::post()
+                .uri("/r")
+                .insert_header(("Origin", "https://ultranetwork.cc"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://ultranetwork.cc"
+        );
+    }
+
+    #[actix_web::test]
+    async fn a_session_response_carries_the_origin_and_nothing_else() {
+        let service = init_service(session_app(AllowList::new(vec!["https://ultranetwork.cc".into()]))).await;
+        let response = call_service(
+            &service,
+            actix_web::test::TestRequest::post()
+                .uri("/s")
+                .insert_header(("Origin", "https://ultranetwork.cc"))
+                .to_request(),
+        )
+        .await;
+        let headers = response.headers();
+        assert_eq!(headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "https://ultranetwork.cc");
+        assert!(headers.get("Vary").is_some());
+        assert!(headers.get("Access-Control-Allow-Credentials").is_none());
+        // A write does not re-advertise the methods: only the preflight does that.
+        assert!(headers.get(ACCESS_CONTROL_ALLOW_METHODS).is_none());
     }
 }
