@@ -1,55 +1,267 @@
-//! The verifier modules the platform ships, as bytes.
+//! The adapter modules the platform builds, as bytes.
 //!
-//! Each is built from source in `adapters/` by `scripts/build-adapters.sh` and committed here. The service
-//! never trusts these bytes because they are in the repository: it recomputes the SHA3-256 of whatever it is
-//! given, stores it under that hash, and honours only the hash an operator approved through
-//! `GamesService::platform_approve_adapter`.
+//! Each is built from source in `adapters/` by `scripts/build-adapters.sh` and committed here. For the
+//! Grid module these are the bytes the service installs with `ultranet-games adapter-register --module`.
+//! The service never trusts them because they are in the repository: it recomputes the SHA3-256 of
+//! whatever it is given, stores it under that hash, and plays only against the hash an operator approved.
+//! A test pins the Grid hash, so a changed module cannot slip in unnoticed.
 //!
-//! There is **no** `intranet-games adapter-register` command and no HTTP route that approves an adapter today:
-//! the CLI's commands are serve, check-config, status, audit, disable, enable, payouts, payout-resolve,
-//! close-day and backup, and the approval lives on the service. An earlier version of this comment named a
-//! command that does not exist; `docs/runbooks/games-service.md` §5.2 carries the real procedure. A test pins
-//! each hash, so a changed module cannot slip in unnoticed.
+//! The chess module is the exception, and the difference is the point: it is built and executed, and
+//! nothing installs it. No registry row names it and no operator has approved it, so it runs only where
+//! its verdict can refuse and cannot authorise money — `Service::board_verdict`, which judges a reported
+//! chess win against the payload the phone sent. Its tests assert behaviour against vectors an independent
+//! reference produced; identity would matter for a module somebody approves, and nobody has approved this
+//! one.
 
 /// UltraGrid's verifier: regenerates the day's puzzle from the chain, the date and the anchor root, then
 /// replays the answer on it. Source: `adapters/grid-verifier`, which includes `src/ultragrid/mod.rs`.
 pub const GRID_VERIFIER: &[u8] = include_bytes!("adapters/grid-verifier.wasm");
 
-/// The ABI version each module declares, passed to `--adapter-version` when one is approved.
-pub const GRID_ADAPTER_VERSION: u32 = 1;
-
-/// UltraChess's verifier: replays a canonical `chess/v1` game with the same referee the intake uses, and reports the
-/// plies it replayed and a digest over the final position. Source: `adapters/chess-referee`, which includes
-/// `src/chess/mod.rs`.
+/// Ultra Chess's referee. Source: `adapters/chess-referee`; format in
+/// `docs/ULTRACHESS_REFEREE_SPEC_V1.md`.
+///
+/// It replays a move list and reads the result off the final position — mate, stalemate, dead material,
+/// repetition, the fifty- and seventy-five-move rules, or a recorded agreement — and refuses a request
+/// whose moves are not legal. It is deliberately not registered: the service has no row for it. The
+/// service executes it in `board_verdict`, where a verdict can refuse a chess win and cannot pay one.
 pub const CHESS_REFEREE: &[u8] = include_bytes!("adapters/chess-referee.wasm");
 
-/// The ABI version the Chess referee declares.
-pub const CHESS_REFEREE_VERSION: u32 = 1;
+/// The ABI version each module declares, passed to `--adapter-version`.
+pub const GRID_ADAPTER_VERSION: u32 = 1;
 
-/// Approves a verifier module for a game from its bytes: the module is validated as the runtime would validate it, its
-/// SHA3-256 is taken, and the approval is recorded on the store.
-///
-/// This is the whole of the CLI's `approve-adapter` and the whole of the E2E test's approval step, so the two cannot
-/// do different things. The bytes are checked **before** anything is written: a file the runtime would refuse can
-/// never become a game's approved verifier, and the hash that gets recorded is the hash of a module that was accepted.
-pub fn approve_module(
-    store: &crate::games::store::GamesStore,
-    game_id: &str,
-    module: &[u8],
-    adapter_version: u32,
-    operator: &str,
-    now: u64,
-) -> Result<(crate::games::catalog::CatalogGame, [u8; 32]), crate::games::pools::PoolError> {
-    let compiled = crate::games::adapter::AdapterModule::compile(
-        module,
-        crate::games::adapter::RuntimeLimits::default(),
-    )
-    .map_err(|error| {
-        crate::games::pools::PoolError::Invalid(format!(
-            "the module is not one the runtime accepts: {error}"
-        ))
-    })?;
-    let hash = compiled.hash();
-    let game = store.approve_adapter(game_id, &hash, adapter_version, operator, now)?;
-    Ok((game, hash))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::adapter::{compare_runs, AdapterModule, Outcome, RuntimeLimits, ABI_VERSION, OUTPUT_BYTES};
+    use crate::games::chess_vectors::{Vector, VECTORS};
+    use crate::games::runner::{run_vectors, RunnerError};
+    use crate::games::testkit;
+    use crate::games::verifier::{Limits, TestVector, Verifier, VerifierClass, VerifierStatus};
+    use sha3::{Digest, Sha3_256};
+
+    const PLAYER: [u8; 32] = [0x2bu8; 32];
+
+    fn sha3(bytes: &[u8]) -> [u8; 32] {
+        Sha3_256::digest(bytes).into()
+    }
+
+    fn module() -> AdapterModule {
+        AdapterModule::compile(CHESS_REFEREE, RuntimeLimits::default())
+            .expect("the chess referee is a module the production runtime accepts")
+    }
+
+    fn verifier_row() -> Verifier {
+        let host = RuntimeLimits::default();
+        Verifier {
+            verifier_id: "0".repeat(32),
+            game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+            chain_id: 3,
+            version: 1,
+            module_hash: sha3(CHESS_REFEREE),
+            abi_version: u32::from(ABI_VERSION),
+            class: VerifierClass::Replay,
+            input_schema: "result/v1".into(),
+            output_schema: "judgement/v1".into(),
+            limits: Limits {
+                fuel: host.fuel_per_run,
+                memory_pages: host.max_memory_pages,
+                max_input_bytes: host.max_payload_bytes as u32,
+                max_run_ms: 2_000,
+            },
+            status: VerifierStatus::Submitted,
+            submitted_by: "a".repeat(64),
+            approved_by: None,
+            approved_at: None,
+            revoked_at: None,
+            revoked_reason: None,
+            test_vectors_hash: [0u8; 32],
+        }
+    }
+
+    /// The canonical vectors, generated by `scripts/chess-vectors.py` from an independent reference.
+    ///
+    /// Each one carries the exact ABI frame, the exact 38 bytes expected, and SHA3-256 of both, computed
+    /// by the generator. This test re-derives the hashes from the bytes (so a vector edited out of band
+    /// fails before anything runs), then executes every vector through the production runner — which
+    /// compiles the module, checks its identity, refuses any vector whose bytes do not hash to what was
+    /// signed, runs each one twice on fresh instances, and compares all 38 bytes and the fuel of both
+    /// runs. Nothing here is measured from the module to decide what the module should say.
+    #[test]
+    fn the_canonical_chess_vectors_match_the_module_byte_for_byte() {
+        assert!(!VECTORS.is_empty(), "the vector file is generated; run scripts/chess-vectors.py");
+        // The file records which independent reference decided the expectations.
+        assert!(
+            crate::games::chess_vectors::REFERENCE.starts_with("python-chess "),
+            "the vectors must name the reference they came from"
+        );
+        let mut vectors = Vec::with_capacity(VECTORS.len());
+        let mut expected_outcomes = Vec::with_capacity(VECTORS.len());
+        for vector in VECTORS {
+            let Vector { name, note, outcome, input, expected_output, input_hash, expected_output_hash } = vector;
+            let input = hex::decode(input).expect("the vector's input is hex");
+            let expected = hex::decode(expected_output).expect("the vector's expected output is hex");
+            // Re-derive both hashes from the bytes rather than trusting the file's copy of them.
+            assert_eq!(hex::encode(sha3(&input)), *input_hash, "`{name}`: input bytes were altered");
+            assert_eq!(hex::encode(sha3(&expected)), *expected_output_hash, "`{name}`: expected bytes were altered");
+            assert_eq!(expected.len(), OUTPUT_BYTES, "`{name}`: a verdict is 38 bytes");
+            assert_eq!(expected[0], ABI_VERSION, "`{name}`: the verdict's ABI byte");
+            assert_eq!(expected[1], *outcome, "`{name}` ({note}): the outcome the reference found");
+            expected_outcomes.push(*outcome);
+            vectors.push(TestVector {
+                name: (*name).into(),
+                input_hash: sha3(&input),
+                expected_output_hash: sha3(&expected),
+                input: Some(input),
+                expected_output: Some(expected),
+            });
+        }
+
+        let runs = run_vectors(CHESS_REFEREE, &verifier_row(), &vectors)
+            .expect("every canonical vector must reproduce through the production runner");
+        assert_eq!(runs.len(), vectors.len(), "every vector ran");
+        for (run, outcome) in runs.iter().zip(&expected_outcomes) {
+            // Two fresh executions, byte-identical, for the same fuel — that is what `run_vectors`
+            // requires before it returns at all. What is asserted here is that the run happened and cost
+            // something, and that the verdict it produced is the one the reference named.
+            assert!(run.fuel_used > 0, "`{}`: a run that cost nothing did not happen", run.name);
+            assert!(
+                run.fuel_used < RuntimeLimits::default().fuel_per_run,
+                "`{}`: used its whole fuel budget",
+                run.name
+            );
+            eprintln!("  vector {:<40} outcome {} fuel {}", run.name, outcome, run.fuel_used);
+        }
+        // The set really does cover the outcomes it claims to: mate from both sides, a draw by each rule
+        // that has one, and a refusal.
+        for outcome in [0u8, 1, 2, 3, 4] {
+            assert!(
+                expected_outcomes.contains(&outcome),
+                "the vector set has no outcome {outcome} in it"
+            );
+        }
+    }
+
+    /// A request the referee cannot read is refused — with the ABI's own `invalid` outcome and the
+    /// refusal digest — rather than being judged as a loss or a draw.
+    #[test]
+    fn a_request_the_referee_cannot_read_is_refused_not_judged() {
+        let module = module();
+        // Not a payload at all, a payload of the wrong game, and a payload shorter than its own header.
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("nothing but a frame", Vec::new()),
+            ("another game's payload", vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("a truncated payload", vec![1, 2]),
+        ];
+        for (what, payload) in cases {
+            let record = module.run_once(&PLAYER, &payload).expect("the module answers");
+            assert_eq!(record.output.outcome, Outcome::Invalid, "{what}");
+            assert_eq!(record.output.score, 0, "{what}: a refusal is worth nothing");
+            // The refusal digest is over the whole frame, not just the payload.
+            let mut hasher = Sha3_256::new();
+            hasher.update(b"UltraChess/refused/v1");
+            hasher.update(testkit::input(&PLAYER, &payload));
+            let expected: [u8; 32] = hasher.finalize().into();
+            assert_eq!(record.output.result_digest, expected, "{what}: the documented refusal digest");
+            for claimed in [Outcome::Win, Outcome::Loss, Outcome::Tie, Outcome::Cancelled] {
+                assert_ne!(record.output.outcome, claimed, "{what}: a refusal is not {claimed:?}");
+            }
+        }
+    }
+
+    /// The property an approval depends on: two fresh instances give the same answer and the same work.
+    #[test]
+    fn the_same_request_gets_the_same_verdict_on_two_fresh_executions() {
+        let module = module();
+        let payload = crate::games::chess_vectors::VECTORS
+            .iter()
+            .find(|vector| vector.name == "fools-mate/white-is-mated")
+            .map(|vector| hex::decode(vector.input).expect("hex"))
+            .expect("the fool's mate vector exists");
+        let trimmed = &payload[37..]; // the runner splits the frame itself
+        let first = module.run_once(&PLAYER, trimmed).expect("the referee answers");
+        let second = module.run_once(&PLAYER, trimmed).expect("the referee answers");
+        assert_eq!(compare_runs(&first, &second), Ok(()), "same request, same verdict, same fuel");
+        assert_eq!(first.output.outcome, Outcome::Loss);
+        let validated = module.validate_result(&PLAYER, trimmed).expect("two agreeing runs");
+        assert_eq!(validated.output, first.output);
+        assert_eq!(validated.module_hash, module.hash());
+    }
+
+    /// A submitter can publish any expectation; the runner refuses the ones the module does not produce.
+    #[test]
+    fn a_published_result_the_game_did_not_play_is_a_mismatch() {
+        let row = verifier_row();
+        let vector = VECTORS
+            .iter()
+            .find(|vector| vector.name == "fools-mate/white-is-mated")
+            .expect("the fool's mate vector exists");
+        let input = hex::decode(vector.input).expect("hex");
+        let mut lying = vec![TestVector {
+            name: "fools-mate/published-as-a-win".into(),
+            input_hash: sha3(&input),
+            expected_output_hash: [0u8; 32],
+            input: Some(input),
+            expected_output: None,
+        }];
+        // The same frame, published as a win: outcome byte 1, some score, a digest over that verdict.
+        let mut fabricated = vec![0u8; OUTPUT_BYTES];
+        fabricated[0] = ABI_VERSION;
+        fabricated[1] = Outcome::Win as u8;
+        fabricated[2..6].copy_from_slice(&4u32.to_le_bytes());
+        fabricated[6..38].copy_from_slice(&sha3(b"a win nobody played"));
+        lying[0].expected_output_hash = sha3(&fabricated);
+        lying[0].expected_output = Some(fabricated);
+        assert_eq!(
+            run_vectors(CHESS_REFEREE, &row, &lying).map(|runs| runs.len()),
+            Err(RunnerError::OutputMismatch { name: "fools-mate/published-as-a-win".into() }),
+            "a published win must not survive the run"
+        );
+    }
+
+    /// The payload the phone builds for a reported win, replayed on the referee the service runs.
+    ///
+    /// The bytes are the game the app encodes when it sees this win — scholar's mate, the app as White,
+    /// AppChain #3, day 20,700 — written out from `docs/ULTRACHESS_REFEREE_SPEC_V1.md` §2 by a separate
+    /// implementation before either side ran. The app pins the same literal in `ChessResignationTest`, so a
+    /// change to either encoder fails here rather than in a player's receipt.
+    #[test]
+    fn the_payload_the_phone_builds_for_a_win_is_a_win_the_referee_reads() {
+        /// version 1, game 2, chain 3, day 20,700, white, standard start, a claimed win, seven plies:
+        /// 1.e4 e5 2.Qh5 Nc6 3.Bc4 Nf6 4.Qxf7#.
+        const PHONE_WIN: &str =
+            "010203000000dc50000000000107000c1c00342400032700392a00051a003e2d00273500";
+        let payload = hex::decode(PHONE_WIN).expect("the pinned payload is hex");
+        let module = module();
+        let record = module.run_once(&PLAYER, &payload).expect("the referee answers");
+        assert_eq!(record.output.outcome, Outcome::Win, "the win the phone reported");
+        assert_eq!(record.output.score, 7, "seven plies replayed, as the payload declares");
+        // The property the service's judgement rests on: two fresh instances, one verdict.
+        let again = module.run_once(&PLAYER, &payload).expect("the referee answers");
+        assert_eq!(compare_runs(&record, &again), Ok(()), "same bytes, same verdict, same fuel");
+    }
+
+    /// The module's own declarations, checked the way the host checks them at load.
+    #[test]
+    fn the_chess_referee_stays_inside_the_runtime_limits() {
+        let host = RuntimeLimits::default();
+        assert!(CHESS_REFEREE.len() <= host.max_module_bytes, "the module fits the host's load limit");
+        // Loads under the production limits, which includes the memory declaration being within the
+        // host's ceiling.
+        assert!(AdapterModule::compile(CHESS_REFEREE, host.clone()).is_ok());
+        // And the declaration really is bounded at that ceiling rather than conveniently absent: a host
+        // with one page refuses it, so the compile above was a check and not a formality.
+        let tiny = RuntimeLimits { max_memory_pages: 1, ..host.clone() };
+        assert!(
+            AdapterModule::compile(CHESS_REFEREE, tiny).is_err(),
+            "the module declares more than one page, as its build sets"
+        );
+        // The input bound is the host's, enforced before anything runs.
+        let module = module();
+        let over = vec![0u8; host.max_payload_bytes + 1];
+        assert_eq!(
+            module.run_once(&PLAYER, &over).unwrap_err(),
+            crate::games::adapter::AdapterError::InputTooLarge
+        );
+        assert!(module.run_once(&PLAYER, &vec![0u8; host.max_payload_bytes]).is_ok());
+    }
 }

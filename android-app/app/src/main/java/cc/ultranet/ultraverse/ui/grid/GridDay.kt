@@ -3,6 +3,7 @@ package cc.ultranet.ultraverse.ui.grid
 import android.content.Context
 import cc.ultranet.ultraverse.data.UltraNetOperatorApi
 import org.json.JSONObject
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -12,12 +13,13 @@ import java.util.TimeZone
 internal const val GRID_CHAIN_ID = 1
 
 /**
- * Which set of ten puzzles is being played, and where its seed came from.
+ * Which ten puzzles are being played, and where their seed came from.
  *
- * An **official** day is built from the previous UltraGrid anchor read off the public ledger, so the
- * phone, the server and an auditor all rebuild the same grids. A **practice** day is what the phone
- * falls back to when the ledger cannot be read: it is playable, but it is a different set, and
- * nothing played on it may ever count.
+ * An **official** day is built from the wallet's own address and the previous UltraGrid anchor read off the
+ * public ledger, so the phone, the server and an auditor rebuild the same ten boards for that address. A
+ * **practice** day is what the phone falls back to when there is no unlocked wallet or the ledger cannot be
+ * read: it is derived under its own domain from a salt kept on this phone, it is a different set for every
+ * install, and nothing played on it may ever be sent anywhere.
  */
 internal class GridDay(
     val date: String,
@@ -28,9 +30,22 @@ internal class GridDay(
     val official: Boolean,
     /** Why the day is not official, in words for the screen. */
     val note: String?,
+    /** The wallet this board belongs to. Null for a practice board, which belongs to nobody. */
+    val player: ByteArray? = null,
+    /** The salt a practice board is derived under. Null for an official board. */
+    val practiceSalt: ByteArray? = null,
 ) {
-    fun seed(): ByteArray = GridEngine.dailySeed(chainId, date, previousRoot)
-        ?: error("grid day $date has an invalid seed input")
+    fun seed(): ByteArray = if (official) {
+        // An official board is derived *for this wallet*. Without its address there is no board to build,
+        // which is why a locked wallet gets a practice set instead of somebody else's day.
+        val owner = player ?: error("grid day $date is official but carries no player")
+        GridEngine.dailySeedV2(chainId, date, previousRoot, owner)
+            ?: error("grid day $date has an invalid seed input")
+    } else {
+        val salt = practiceSalt ?: error("practice day $date carries no salt")
+        GridEngine.practiceSeed(chainId, date, previousRoot, salt)
+            ?: error("practice day $date has an invalid seed input")
+    }
 
     /** Progress is kept per day and per kind, because a practice set is a different set of puzzles. */
     val progressKey: String get() = if (official) date else "$date/practice"
@@ -46,40 +61,54 @@ internal fun utcDate(epochSeconds: Long): String =
         .apply { timeZone = TimeZone.getTimeZone("UTC") }
         .format(Date(epochSeconds * 1000))
 
-private fun decodeRoot(hex: String): ByteArray? {
+/** A 32-byte value from 64 hex characters: an address and an anchor root have the same shape. */
+private fun decodeHex32(hex: String): ByteArray? {
     if (hex.length != 64) return null
     return runCatching {
         ByteArray(32) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     }.getOrNull()
 }
 
-internal fun practiceDay(date: String, reason: String): GridDay = GridDay(
+internal fun practiceDay(date: String, reason: String, salt: ByteArray): GridDay = GridDay(
     date = date,
     chainId = GRID_CHAIN_ID,
     previousRoot = ZERO_ROOT,
     anchorSequence = null,
     official = false,
     note = reason,
+    player = null,
+    practiceSalt = salt,
 )
 
 /**
- * Read today's seed input from the chain: the root of the latest UltraGrid anchor mined **before
- * 00:00 UTC** of today, or 32 zero bytes if there was none. That "before midnight" rule is the spec's
+ * Read today's seed input from the chain: the root of the latest UltraGrid anchor mined **before 00:00
+ * UTC** of today, or 32 zero bytes if there was none. That "before midnight" rule is the spec's
  * (`docs/ULTRAGRID_GAME_SPEC.md` §2): it fixes a day's puzzles by something already on L1 before the
  * day began.
+ *
+ * The day belongs to [address]. Without an unlocked wallet there is no official board — a practice board
+ * stands in for it, derived under its own domain from [salt], and it can never be submitted.
  *
  * Any failure to read the ledger yields a practice day rather than a guess, because a guessed root
  * would silently build puzzles nobody else has.
  */
 internal suspend fun loadGridDay(
+    address: String?,
+    salt: ByteArray,
     api: UltraNetOperatorApi = UltraNetOperatorApi(),
     nowSeconds: Long = System.currentTimeMillis() / 1000,
 ): GridDay {
     val date = utcDate(nowSeconds)
+    val player = address?.let(::decodeHex32)
+        ?: return practiceDay(date, "Unlock the wallet to play today's board.", salt)
     val dayStart = nowSeconds / 86_400 * 86_400
     return try {
         val chain = api.appChainLedger().chains.firstOrNull { it.id == GRID_CHAIN_ID }
-            ?: return practiceDay(date, "UltraGrid (AppChain #$GRID_CHAIN_ID) is not on the ledger this node reports.")
+            ?: return practiceDay(
+                date,
+                "UltraGrid (AppChain #$GRID_CHAIN_ID) is not on the ledger this node reports.",
+                salt,
+            )
 
         // Walk back from the newest anchors in pages until one predates today.
         var from = (chain.anchorCount - PAGE + 1).coerceAtLeast(1)
@@ -92,18 +121,69 @@ internal suspend fun loadGridDay(
         }
 
         if (found == null) {
-            GridDay(date, GRID_CHAIN_ID, ZERO_ROOT, anchorSequence = null, official = true, note = null)
+            GridDay(date, GRID_CHAIN_ID, ZERO_ROOT, anchorSequence = null, official = true, note = null, player = player)
         } else {
-            val root = decodeRoot(found.stateRoot)
-                ?: return practiceDay(date, "The ledger returned an anchor root that is not 64 hex characters.")
-            GridDay(date, GRID_CHAIN_ID, root, anchorSequence = found.sequence, official = true, note = null)
+            val root = decodeHex32(found.stateRoot)
+                ?: return practiceDay(
+                    date,
+                    "The ledger returned an anchor root that is not 64 hex characters.",
+                    salt,
+                )
+            GridDay(
+                date,
+                GRID_CHAIN_ID,
+                root,
+                anchorSequence = found.sequence,
+                official = true,
+                note = null,
+                player = player,
+            )
         }
     } catch (error: Exception) {
-        practiceDay(date, "The chain's last anchor could not be read (${error.message ?: error.javaClass.simpleName}).")
+        practiceDay(
+            date,
+            "The chain's last anchor could not be read (${error.message ?: error.javaClass.simpleName}).",
+            salt,
+        )
     }
 }
 
 private const val PAGE = 50L
+
+/**
+ * The salt a practice board is derived under, kept on this phone.
+ *
+ * It is generated once with [SecureRandom] and then persisted, so practice puzzles stay the same from one
+ * launch to the next — without it the board would change under the player mid-day. It is deliberately not
+ * derived from anything: practice must not be reproducible by the server, because nothing played there is
+ * ever sent to it.
+ */
+internal class GridPracticeSaltStore(context: Context) {
+    private val preferences = context.applicationContext
+        .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+    fun salt(): ByteArray {
+        preferences.getString(KEY, null)?.let { stored ->
+            runCatching { ByteArray(stored.length / 2) { stored.substring(it * 2, it * 2 + 2).toInt(16).toByte() } }
+                .getOrNull()
+                ?.takeIf { it.size == SALT_BYTES }
+                ?.let { return it }
+        }
+        val fresh = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
+        preferences.edit().putString(KEY, fresh.joinToString("") { "%02x".format(it) }).commit()
+        return fresh
+    }
+
+    fun clear() {
+        preferences.edit().remove(KEY).commit()
+    }
+
+    private companion object {
+        const val PREFERENCES_NAME = "ultraverse.grid.practice"
+        const val KEY = "salt"
+        const val SALT_BYTES = 32
+    }
+}
 
 /**
  * Best verified turn count per level, kept on this phone only. It is a convenience for ticking off

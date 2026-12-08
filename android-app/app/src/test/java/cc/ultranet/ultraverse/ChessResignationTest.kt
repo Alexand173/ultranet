@@ -1,0 +1,324 @@
+package cc.ultranet.ultraverse
+
+import cc.ultranet.ultraverse.data.GamesResult
+import cc.ultranet.ultraverse.data.UltraNetGamesApi
+import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
+import cc.ultranet.ultraverse.ui.chess.ChessMode
+import cc.ultranet.ultraverse.ui.chess.ChessPayload
+import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
+import cc.ultranet.ultraverse.ui.chess.ChessResignationFlow
+import cc.ultranet.ultraverse.ui.chess.EventSubmission
+import cc.ultranet.ultraverse.ui.chess.MatchDeclaration
+import cc.ultranet.ultraverse.ui.chess.Move
+import cc.ultranet.ultraverse.ui.chess.PieceType
+import cc.ultranet.ultraverse.ui.chess.Side
+import cc.ultranet.ultraverse.wallet.GameEventSigner
+import cc.ultranet.ultraverse.wallet.SignedGameMessage
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * The bytes and the decisions of a resignation, on the JVM.
+ *
+ * The encoding is pinned against `docs/ULTRACHESS_REFEREE_SPEC_V1.md` — not against this app's own output, which
+ * would only prove that the code agrees with itself. The flow is exercised with fakes for the network and for
+ * the wallet, so what is tested is exactly the part a mistake would be silent in: what is signed, what is sent,
+ * and what may be shown to the player.
+ */
+class ChessResignationTest {
+
+    private val wallet = "1".repeat(64)
+
+    private fun signer(address: String = wallet) = SignedGameMessage(
+        address = address,
+        publicKeyHex = "a".repeat(64),
+        signatureHex = "b".repeat(128),
+    )
+
+    private fun snapshot(moves: List<Move> = emptyList(), startFen: String? = null, side: Side = Side.White) =
+        ChessGameSnapshot(
+            matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+            startFen = startFen,
+            moves = moves,
+            side = side,
+        )
+
+    private fun flow(
+        address: String? = wallet,
+        declare: suspend (MatchDeclaration) -> GamesResult<UltraNetGamesApi.MatchReport> = { active() },
+        submit: suspend (EventSubmission) -> GamesResult<UltraNetGamesApi.EventReport> = { recorded() },
+        seen: MutableList<EventSubmission> = mutableListOf(),
+    ) = ChessResignationFlow(
+        address = { address },
+        sign = { signer(address ?: wallet) },
+        declare = declare,
+        submit = { event -> seen += event; submit(event) },
+        stateCommitment = { _, _, _, _ -> ByteArray(32) { 0x5a } },
+        nowMillis = { 1_800_000_000_000L },
+        newNonce = { "0123456789abcdef" },
+    )
+
+    private fun active() = GamesResult.Ok(
+        UltraNetGamesApi.MatchReport(
+            matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+            state = "active",
+            digest = "0".repeat(64),
+            signer = wallet,
+        ),
+    )
+
+    private fun recorded() = GamesResult.Ok(
+        UltraNetGamesApi.EventReport(
+            kind = "resign",
+            outcome = "black_wins",
+            digest = "c".repeat(64),
+            signers = listOf(wallet),
+            authenticated = true,
+            board = "undecided",
+            verified = false,
+        ),
+    )
+
+    // --- the payload ---------------------------------------------------------------------------
+
+    @Test
+    fun the_payload_matches_the_documented_layout_byte_for_byte() {
+        // e2-e4 (app squares 52->36) and g1-f3 (6->21), standard start, White's view.
+        val moves = listOf(Move(from = 52, to = 36), Move(from = 6, to = 21))
+        val encoded = ChessPayload.encode(
+            chainId = 3,
+            day = 20_000,
+            side = Side.White,
+            startFen = null,
+            moves = moves,
+        )
+        val expected = "010203000000" + "204e0000" + "00" + "00" + "00" + "0200" + "0c1c00" + "3e2d00"
+        assertEquals(expected, GameEventSigner.toHex(encoded))
+    }
+
+    @Test
+    fun a_castle_is_the_king_two_square_move_and_a_promotion_names_its_piece() {
+        val moves = listOf(
+            Move(from = 60, to = 62, castle = true), // e1-g1
+            Move(from = 48, to = 56, promotion = PieceType.Queen), // a7-a8=Q
+            Move(from = 49, to = 57, promotion = PieceType.Knight), // b7-b8=N
+        )
+        val encoded = ChessPayload.encode(3, 20_000, Side.Black, null, moves)
+        assertEquals(
+            "010203000000" + "204e0000" + "01" + "00" + "00" + "0300" + "040600" + "080001" + "090104",
+            GameEventSigner.toHex(encoded),
+        )
+    }
+
+    @Test
+    fun a_game_that_did_not_start_standard_carries_its_starting_position() {
+        val fen = "4k3/8/8/8/8/8/8/4K3 w - - 0 1"
+        val encoded = ChessPayload.encode(3, 20_000, Side.White, fen, emptyList())
+        val header = "010203000000" + "204e0000" + "00" + "01" + "00" + "0000"
+        assertEquals(header + "1d" + GameEventSigner.toHex(fen.toByteArray()), GameEventSigner.toHex(encoded))
+        // The standard start is the absence of a FEN, not a FEN that happens to describe it.
+        val standard = ChessPayload.encode(3, 20_000, Side.White, null, emptyList())
+        assertEquals("010203000000" + "204e0000" + "00" + "00" + "00" + "0000", GameEventSigner.toHex(standard))
+    }
+
+    @Test
+    fun a_game_longer_than_the_referee_reads_is_refused_rather_than_truncated() {
+        val tooMany = List(ChessPayload.MAX_MOVES + 1) { Move(from = 52, to = 36) }
+        try {
+            ChessPayload.encode(3, 20_000, Side.White, null, tooMany)
+            fail("a payload the referee will not read must not be built")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("longer"))
+        }
+    }
+
+    @Test
+    fun the_app_board_and_the_payload_count_squares_differently() {
+        // The screen draws rank 0 at the top; `result/v1` counts from a1. a8 is app square 0 and payload 56.
+        assertEquals(56, ChessPayload.square(0))
+        assertEquals(0, ChessPayload.square(56))
+        assertEquals(12, ChessPayload.square(52)) // e2
+    }
+
+    @Test
+    fun a_reported_win_carries_the_game_the_services_referee_replays() {
+        // Scholar's mate as White: 1.e4 e5 2.Qh5 Nc6 3.Bc4 Nf6 4.Qxf7#. These expected bytes were written out
+        // from the spec's layout by a separate implementation, and `src/games/adapters.rs` replays the same
+        // literal on the referee — so a change to either encoder fails on one side of that pair.
+        val moves = listOf(
+            Move(from = 52, to = 36), // e2-e4
+            Move(from = 12, to = 28), // e7-e5
+            Move(from = 59, to = 31), // d1-h5
+            Move(from = 1, to = 18), // b8-c6
+            Move(from = 61, to = 34), // f1-c4
+            Move(from = 6, to = 21), // g8-f6
+            Move(from = 31, to = 13), // h5xf7
+        )
+        val encoded = ChessPayload.forWin(ChessMode.Classic, 3, 20_700, null, moves)
+        assertEquals(
+            "010203000000" + "dc500000" + "00" + "00" + "01" + "0700" + "0c1c00" + "342400" +
+                "032700" + "392a00" + "051a00" + "3e2d00" + "273500",
+            GameEventSigner.toHex(encoded!!),
+        )
+    }
+
+    @Test
+    fun a_win_the_format_cannot_describe_is_reported_without_a_payload() {
+        // `result/v1` has no variant byte, so a referee reading an Anti-Chess game would apply the standard
+        // rules and refuse a win that really happened. Nothing is invented to fill the gap: the win is still
+        // reported, and its receipt says no board proved it.
+        assertNull(ChessPayload.forWin(ChessMode.AntiChess, 3, 20_700, null, listOf(Move(from = 52, to = 36))))
+        // Random is ordinary chess from a shuffled start, which is exactly what the FEN field is for.
+        val random = ChessPayload.forWin(
+            ChessMode.Random,
+            3,
+            20_700,
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            emptyList(),
+        )
+        assertEquals("FEN_START", "01", GameEventSigner.toHex(random!!).substring(22, 24))
+    }
+
+    @Test
+    fun the_match_declaration_matches_the_nodes_pinned_bytes() {
+        // The same vector `src/games/matches.rs` pins. The digest over these bytes is pinned there
+        // (2d27831c…), computed by an independent implementation; this side pins the bytes themselves, which is
+        // the part a second implementation can get wrong. Hashing needs the native library, so the digest is
+        // the node's test's job and the bytes are this one's.
+        val preimage = GameEventSigner.matchPreimage(
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "abcdef0123456789",
+            white = "1".repeat(64),
+            black = "2".repeat(64),
+            nonce = "abcdef0123456789",
+            timestamp = 1_800_000_000L,
+        )
+        assertEquals(246, preimage.size)
+        assertEquals(
+            "556c7472614e65742f67616d652d6d617463682f76312000000035333062633934643036343533646537643635396366306335636135333438" +
+                "3703000000100000006162636465663031323334353637383940000000" + "31".repeat(64) +
+                "40000000" + "32".repeat(64) +
+                "100000006162636465663031323334353637383900d2496b00000000",
+            GameEventSigner.toHex(preimage),
+        )
+    }
+
+    // --- the flow ------------------------------------------------------------------------------
+
+    @Test
+    fun a_verified_answer_is_the_only_thing_reported_as_a_result() = runBlocking {
+        val sent = mutableListOf<EventSubmission>()
+        val outcome = flow(seen = sent).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertTrue(outcome is ChessResignOutcome.Recorded)
+        assertTrue((outcome as ChessResignOutcome.Recorded).outcome == "black_wins")
+        assertEquals("one event, not a retry loop", 1, sent.size)
+        val event = sent.single()
+        assertEquals("resign", event.kind)
+        assertEquals("the human plays White and resigns as White", 0, event.side)
+        assertEquals("the signer is named, derived from the key", wallet, event.white)
+        assertEquals("the computer has no wallet, and none is invented", GameEventSigner.NO_WALLET, event.black)
+        assertEquals(1, event.proofs.size)
+        // The payload is the one the app built for this board, and the commitment is the one the flow was given
+        // — computed in production over exactly this payload.
+        val day = ChessPayload.dayOf(1_800_000_000_000L)
+        val payload = ChessPayload.encode(3, day, Side.White, null, listOf(Move(from = 52, to = 36)))
+        assertEquals(GameEventSigner.toHex(payload), event.payloadHex)
+        assertEquals("5a".repeat(32), event.stateCommitmentHex)
+    }
+
+    @Test
+    fun an_answer_that_does_not_claim_verification_is_not_shown_as_a_result() = runBlocking {
+        val outcome = flow(
+            submit = {
+                GamesResult.Ok(
+                    UltraNetGamesApi.EventReport(
+                        kind = "resign",
+                        outcome = "black_wins",
+                        digest = "c".repeat(64),
+                        signers = listOf(wallet),
+                        authenticated = false,
+                        board = "",
+                        verified = false,
+                    ),
+                )
+            },
+        ).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertTrue(outcome is ChessResignOutcome.Unavailable)
+    }
+
+    @Test
+    fun an_existing_match_is_a_retry_and_a_real_refusal_is_reported() = runBlocking {
+        val sent = mutableListOf<EventSubmission>()
+        val outcome = flow(
+            declare = { GamesResult.Refused("match_exists", "that match is already registered") },
+            seen = sent,
+        ).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        // `match_exists` is the retry case: the declaration happened with these players, so the event still
+        // goes — refusing the retry would make a dropped request unrecoverable.
+        assertTrue(outcome is ChessResignOutcome.Recorded)
+        assertEquals(1, sent.size)
+
+        // A declaration that is refused for a real reason stops the resignation: nothing is submitted, because
+        // an event for a match the service does not recognise would be refused anyway.
+        sent.clear()
+
+        val refused = flow(
+            declare = { GamesResult.Refused("match_mismatch", "the players are not the registered ones") },
+            seen = sent,
+        ).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertTrue(refused is ChessResignOutcome.Refused)
+        assertEquals("match_mismatch", (refused as ChessResignOutcome.Refused).code)
+    }
+
+    @Test
+    fun a_locked_wallet_sends_nothing() = runBlocking {
+        val sent = mutableListOf<EventSubmission>()
+        val outcome = flow(address = null, seen = sent).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertEquals(ChessResignOutcome.WalletLocked, outcome)
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun a_replayed_resignation_is_refused_by_the_service_and_reported_as_such() = runBlocking {
+        val outcome = flow(
+            submit = { GamesResult.Refused("event_already_recorded", "this match already has that event recorded") },
+        ).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertTrue(outcome is ChessResignOutcome.Refused)
+        assertEquals("event_already_recorded", (outcome as ChessResignOutcome.Refused).code)
+    }
+
+    @Test
+    fun a_match_that_is_only_declared_is_not_a_match_this_app_can_play() = runBlocking {
+        val outcome = flow(
+            declare = {
+                GamesResult.Ok(
+                    UltraNetGamesApi.MatchReport(
+                        matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+                        state = "pending",
+                        digest = "0".repeat(64),
+                        signer = wallet,
+                    ),
+                )
+            },
+        ).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertTrue(outcome is ChessResignOutcome.Refused)
+        assertEquals("match_not_active", (outcome as ChessResignOutcome.Refused).code)
+    }
+
+    @Test
+    fun the_board_is_described_from_the_side_that_is_resigning() = runBlocking {
+        val sent = mutableListOf<EventSubmission>()
+        // White always moves first in this app, so a snapshot written from Black's view is a contradiction the
+        // flow still describes honestly: Black is the signer and White has no wallet.
+        flow(seen = sent).resign(snapshot(listOf(Move(from = 52, to = 36)), side = Side.Black))
+        val event = sent.single()
+        assertEquals(1, event.side)
+        assertEquals(wallet, event.black)
+        assertEquals(GameEventSigner.NO_WALLET, event.white)
+    }
+}

@@ -68,6 +68,21 @@ pub fn grid_day_root(date: &str, commitment: &[u8; 32], results_root: &[u8; 32])
     ])
 }
 
+/// The v2 day root: `SHA3-256("UltraGrid/day-root/v2" || date || aggregate(32) || results)`.
+///
+/// `aggregate` is [`crate::ultragrid::set_aggregate`] over every accepted player's own board commitment,
+/// sorted by raw address, so the root does not depend on the order results arrived in. The v2 domain
+/// separator is not cosmetic: the same date, results and 32 bytes must not be readable as a v1 root, and
+/// a v1 day must never be recomputed under these rules.
+pub fn grid_day_root_v2(date: &str, aggregate: &[u8; 32], results_root: &[u8; 32]) -> [u8; 32] {
+    sha3(&[
+        b"UltraGrid/day-root/v2",
+        date.as_bytes(),
+        aggregate,
+        results_root,
+    ])
+}
+
 pub fn chess_mode_code(mode: &str) -> Option<u8> {
     match mode {
         "classic" => Some(0),

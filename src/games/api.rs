@@ -13,19 +13,44 @@
 //! GET  /api/games/wallet/{address}        the balance, today's counts and recent wins
 //! POST /api/games/withdraw                {address}   queue the whole balance for withdrawal
 //! GET  /api/games/payouts/{id}            where a withdrawal stands
+//! GET  /api/games/catalog                 every game on every chain, including unpublished (owner view)
+//! POST /api/games/catalog                {chain_id, name, description, ...proof}   register a game
+//! GET  /api/games/catalog/{id}            one game, including unpublished (owner view)
+//! POST /api/games/catalog/{id}/update     {name, description, ...proof}
+//! POST /api/games/catalog/{id}/status     {status, ...proof}        active | disabled
+//! GET  /api/games/catalog/{id}/history    the audit trail of owner actions
+//! POST /api/games/catalog/{id}/deployment  {hosting_model, endpoint?, category, token_model, ...proof}
+//! POST /api/games/catalog/{id}/publish     {published, ...proof}
+//! GET  /api/games/explore                 the public catalog: published and active, searchable
+//! GET  /api/games/explore/{game_id}       one published game, for its page
+//! POST /internal/v1/game/{id}/availability  {state}  signed by the game: "available" | "unavailable"
 //! ```
 //!
-//! There is no login. Money only ever flows **to the address that was credited**, so submitting
-//! someone else's answer credits *them*, and a withdrawal pays the address it names and no other. That
-//! removes the one piece of state (a session) that could be stolen. What it cannot do is stop abuse,
-//! which is the job of the caps, the chain-presence rule and the reverse proxy's rate limits.
+//! The `/internal` route is the one route here that is not for players. It is signed with the HMAC peer
+//! scheme (`peer.rs`) using the per-game key described in `hosting.rs`, it changes exactly one fact — what
+//! the platform last heard about that game's endpoint — and it can never publish, configure or move money.
+//!
+//! There is a wallet session (`/api/games/auth/*`), and it exists for one reason: an address in a request
+//! is not proof that the player controls that wallet, so answers, results and withdrawals need a signed-in
+//! session. It grants no authority over money beyond that wallet — funds only ever move **to the address
+//! that was credited**, so submitting someone else's answer credits *them*, and a withdrawal pays the
+//! address it names and no other. A stolen session therefore cannot drain anyone else. What none of this
+//! does is stop abuse, which is the job of the caps, the chain-presence rule and the proxy's rate limits.
 
 use super::service::{
     AdminProof,
     date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
+    MatchRequest, SignedEventRequest,
 };
+use super::cors;
+use super::verifier;
+use super::peer::{self, PeerError};
 use crate::ultragrid;
-use actix_web::{http::StatusCode, web, App, HttpRequest, HttpResponse, HttpServer};
+use actix_web::{
+    http::{Method, StatusCode},
+    web, App, HttpRequest, HttpResponse, HttpServer,
+};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -48,6 +73,382 @@ pub(super) fn json_config() -> web::JsonConfig {
         })
 }
 
+/// The room a verifier submission body needs beyond its vector bytes.
+///
+/// Counted rather than guessed: 64 vectors of a 64-character name, two 64-character hashes, 76 characters of
+/// expected-output hex and their JSON keys is about 23 KB; the public key and signature are bounded at 16 384
+/// hex characters each by `verifier::verify_submission_proof`, which is 32 KB; every other field — ids,
+/// schemas, numbers, the nonce and punctuation — is under 1 KB. That is roughly 56 KB, and 64 KiB leaves
+/// headroom. `the_largest_submission_the_limit_accepts_fits_and_is_accepted` measures the real body instead
+/// of trusting this arithmetic.
+const VERIFIER_SUBMIT_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// The largest verifier submission body this route accepts: 2 × 1 MiB + 64 KiB = 2 162 688 bytes.
+///
+/// Vector bytes cost two characters of JSON per byte, because they are hex, so the transferable maximum is
+/// twice `verifier::MAX_VECTOR_BYTES` plus the overhead above. The figure comes from the largest submission the
+/// registry will accept — 64 vectors within a one-megabyte byte budget — and not from the prepared Grid
+/// payload, which is four vectors and a few kilobytes. It is this route's limit only: every other route keeps
+/// [`MAX_JSON_BODY_BYTES`].
+pub const MAX_VERIFIER_SUBMIT_BODY_BYTES: usize =
+    VERIFIER_SUBMIT_OVERHEAD_BYTES + 2 * verifier::MAX_VECTOR_BYTES;
+
+/// The largest approval body this route accepts: the module the runtime would load, hex-encoded, plus JSON.
+///
+/// The handler used to accept any body up to the shared 32 KiB and then claim a 4 MiB module ceiling that the
+/// runtime would never honour — `RuntimeLimits::default().max_module_bytes` is what actually gets loaded. The
+/// limit now follows the runtime, because that is the only ceiling that means anything: half a megabyte of
+/// hex plus a little JSON.
+pub(super) fn max_verifier_approve_body_bytes() -> usize {
+    2 * super::adapter::RuntimeLimits::default().max_module_bytes + 4 * 1024
+}
+
+/// Read a JSON body under a limit the route declares, and say exactly which of three things happened.
+///
+/// A declared `Content-Length` above the limit is refused *before the body is read*, so an oversized request
+/// costs a header parse rather than a buffer. A body that lies about its length is stopped as it arrives,
+/// because the running size is checked before each chunk is kept. The outcomes are deliberately distinct — `413` for
+/// too large, `400` for anything that is not the JSON this route accepts, the handler's own answer for a body
+/// that parsed — so a client can tell "publish less" from "publish something valid".
+async fn read_limited_json<T: serde::de::DeserializeOwned>(
+    request: &HttpRequest,
+    payload: web::Payload,
+    limit: usize,
+) -> Result<T, GamesError> {
+    let declared = request
+        .headers()
+        .get(actix_web::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    if declared.is_some_and(|length| length > limit) {
+        return Err(GamesError::PayloadTooLarge { limit });
+    }
+    // Read the stream itself rather than handing it to an extractor, so the ceiling is this route's and the
+    // buffer is bounded as it arrives: a body that lies about its length cannot make this hold more than
+    // `limit`, because the running size is checked before every chunk is appended.
+    let mut body: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0).min(limit));
+    let mut stream = payload;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|_| GamesError::Invalid("the request body could not be read".into()))?;
+        if body.len() + chunk.len() > limit {
+            return Err(GamesError::PayloadTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| {
+        GamesError::Invalid("the request body is not the JSON this route accepts".into())
+    })
+}
+
+/// The header an operator presents. Not `Authorization`: the reverse proxy strips that on the games routes,
+/// so a token there could never arrive, and a route that cannot receive its credential is not protected.
+pub const OPERATOR_HEADER: &str = "X-Games-Operator-Token";
+
+/// The operator token as the app holds it. `None` — the default, and what every test app has — means the
+/// operator surface does not exist at all.
+#[derive(Clone)]
+pub struct OperatorToken(pub Option<std::sync::Arc<str>>);
+
+impl OperatorToken {
+    /// A stable identifier for the operator surface, recorded as `approved_by`.
+    ///
+    /// Not the token, and not a wallet address: it cannot collide with a submitter's address, so the store's
+    /// `approved_by <> submitted_by` rule keeps its meaning without the route ever being handed an identity
+    /// by the caller. It is derived from the secret, so it stays on the operator's side of the fence — the
+    /// public listing does not carry it, because a published hash of a secret is an oracle for guessing it.
+    fn identity(&self) -> Option<String> {
+        self.0.as_ref().map(|token| {
+            let mut bytes = b"UltraNet/operator-identity/v1".to_vec();
+            bytes.extend_from_slice(token.as_bytes());
+            hex::encode(verifier::sha3(&bytes))
+        })
+    }
+}
+
+/// Who is operating, or why the request is refused.
+///
+/// An unconfigured service answers `404`, because a deployment that has not opted into review should not be
+/// distinguishable from one without the route. A configured service with a missing or wrong token answers
+/// `403`, and the two answers never reveal the token or its length.
+fn operator_identity(request: &HttpRequest) -> Result<String, GamesError> {
+    let Some(data) = request.app_data::<web::Data<OperatorToken>>() else {
+        return Err(GamesError::NotFound("no such route".into()));
+    };
+    let Some(configured) = data.0.as_deref().filter(|token| !token.is_empty()) else {
+        return Err(GamesError::NotFound("no such route".into()));
+    };
+    let presented = request.headers().get(OPERATOR_HEADER).and_then(|value| value.to_str().ok());
+    if !verifier::operator_token_matches(Some(configured), presented) {
+        return Err(GamesError::Forbidden("the operator token is not valid".into()));
+    }
+    data.identity().ok_or_else(|| GamesError::NotFound("no such route".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierVectorBody {
+    name: String,
+    input_hash: String,
+    expected_output_hash: String,
+    /// The bytes `input_hash` commits to, hex, exactly as the host writes them into the module. Required for
+    /// a submission to be accepted: approval executes them, and a hash cannot be executed. Optional in the
+    /// parser only so that a client written before this field existed gets a clear refusal instead of a body
+    /// the extractor rejects.
+    input: Option<String>,
+    /// The 38 output bytes the module produced for that input, hex.
+    expected_output: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierSubmitBody {
+    game_id: String,
+    chain_id: u32,
+    version: u32,
+    module_hash: String,
+    abi_version: u32,
+    verifier_class: String,
+    input_schema: String,
+    output_schema: String,
+    fuel: u64,
+    memory_pages: u32,
+    max_input_bytes: u32,
+    max_run_ms: u64,
+    test_vectors: Vec<VerifierVectorBody>,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+/// Optional hex bytes. `None` stays `None` so the store can refuse a vector that carries no bytes with a
+/// message about the vector rather than about the JSON.
+fn bytes(value: Option<&str>, what: &str) -> Result<Option<Vec<u8>>, GamesError> {
+    match value {
+        None => Ok(None),
+        Some(text) => hex::decode(text.trim())
+            .map(Some)
+            .map_err(|_| GamesError::Invalid(format!("{what} must be hex"))),
+    }
+}
+
+fn hash32(value: &str, what: &str) -> Result<[u8; 32], GamesError> {
+    let bytes = hex::decode(value.trim())
+        .map_err(|_| GamesError::Invalid(format!("{what} must be hex")))?;
+    bytes
+        .try_into()
+        .map_err(|_| GamesError::Invalid(format!("{what} must be 32 bytes")))
+}
+
+impl VerifierSubmitBody {
+    /// The submission, and the four fields the signature is checked against. `submitted_by` is deliberately
+    /// absent: the service fills it from the address the signature proves.
+    fn into_parts(
+        self,
+    ) -> Result<(verifier::Submission, String, u64, String, String), GamesError> {
+        let vectors = self
+            .test_vectors
+            .into_iter()
+            .map(|vector| {
+                Ok(verifier::TestVector {
+                    name: vector.name,
+                    input_hash: hash32(&vector.input_hash, "input_hash")?,
+                    expected_output_hash: hash32(&vector.expected_output_hash, "expected_output_hash")?,
+                    input: bytes(vector.input.as_deref(), "input")?,
+                    expected_output: bytes(vector.expected_output.as_deref(), "expected_output")?,
+                })
+            })
+            .collect::<Result<Vec<_>, GamesError>>()?;
+        let submission = verifier::Submission {
+            game_id: self.game_id,
+            chain_id: self.chain_id,
+            version: self.version,
+            module_hash: hash32(&self.module_hash, "module_hash")?,
+            abi_version: self.abi_version,
+            class: verifier::VerifierClass::parse(&self.verifier_class)
+                .map_err(|error| GamesError::Invalid(error.to_string()))?,
+            input_schema: self.input_schema,
+            output_schema: self.output_schema,
+            limits: verifier::Limits {
+                fuel: self.fuel,
+                memory_pages: self.memory_pages,
+                max_input_bytes: self.max_input_bytes,
+                max_run_ms: self.max_run_ms,
+            },
+            submitted_by: String::new(),
+            vectors,
+        };
+        Ok((submission, self.nonce, self.timestamp, self.public_key, self.signature))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierApproveBody {
+    /// The module's exact bytes, hex. The store recomputes SHA3-256 over them and refuses a mismatch, so an
+    /// approval always names a module the service can actually run.
+    module: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierRevokeBody {
+    reason: String,
+}
+
+async fn verifier_submit(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    payload: web::Payload,
+) -> HttpResponse {
+    // A submission carries the bytes of every test vector, so its body is far larger than any other route's.
+    // It reads under its own limit rather than widening the shared one.
+    let body =
+        match read_limited_json::<VerifierSubmitBody>(&request, payload, MAX_VERIFIER_SUBMIT_BODY_BYTES)
+            .await
+        {
+            Ok(body) => body,
+            Err(error) => return error_response(&error),
+        };
+    let (submission, nonce, timestamp, public_key, signature) = match body.into_parts() {
+        Ok(parts) => parts,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.submit_verifier(submission, nonce, timestamp, public_key, signature).await)
+}
+
+async fn verifier_approve(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+    payload: web::Payload,
+) -> HttpResponse {
+    // Authorisation before the body: half a megabyte of hex is not read for a caller who has not proved that
+    // they may approve anything.
+    let operator = match operator_identity(&request) {
+        Ok(operator) => operator,
+        Err(error) => return error_response(&error),
+    };
+    let limit = max_verifier_approve_body_bytes();
+    let body = match read_limited_json::<VerifierApproveBody>(&request, payload, limit).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    let module = match hex::decode(body.module.trim()) {
+        Ok(module) if !module.is_empty() => module,
+        Ok(_) => return error_response(&GamesError::Invalid("the module is empty".into())),
+        Err(_) => return error_response(&GamesError::Invalid("module must be hex".into())),
+    };
+    // The runtime's own ceiling, so an oversized module is answered before it is hashed or compiled. Bodies
+    // past the limit above are refused earlier still, so this catches only the sliver between the two.
+    let module_limit = super::adapter::RuntimeLimits::default().max_module_bytes;
+    if module.len() > module_limit {
+        return error_response(&GamesError::Invalid(format!(
+            "the module is larger than the {module_limit} bytes this host loads"
+        )));
+    }
+    respond(service.approve_verifier(&id.into_inner(), &module, &operator))
+}
+
+async fn verifier_revoke(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+    body: web::Json<VerifierRevokeBody>,
+) -> HttpResponse {
+    // The token is required to revoke, and the reason is required to record why; who revoked is deliberately
+    // not stored, because a revocation is a statement about the module rather than about the operator.
+    if let Err(error) = operator_identity(&request) {
+        return error_response(&error);
+    }
+    let reason = body.into_inner().reason;
+    if reason.trim().is_empty() {
+        return error_response(&GamesError::Invalid("a revocation needs a reason".into()));
+    }
+    respond(service.revoke_verifier(&id.into_inner(), &reason))
+}
+
+/// Every version submitted for one game. Public and deliberately narrow: a hash, a class, a status, the
+/// versions, when it was decided and who submitted it — never module bytes, never a token, never the
+/// operator's derived identity (a hash of the token is still a hash of a secret), never a private note.
+/// The one public shape of a verifier version, used by both public reads so they cannot drift apart.
+///
+/// A hash, a class, a status, the versions and when it was decided. Never module bytes, never a token, and
+/// never the operator's derived identity — a hash of a secret is still a hash of a secret.
+fn verifier_view(verifier: &super::verifier::Verifier) -> serde_json::Value {
+    serde_json::json!({
+        "verifier_id": verifier.verifier_id,
+        "game_id": verifier.game_id,
+        "chain_id": verifier.chain_id,
+        "version": verifier.version,
+        "verifier_class": verifier.class.as_str(),
+        "status": verifier.status.as_str(),
+        "module_hash": hex::encode(verifier.module_hash),
+        "test_vectors_hash": hex::encode(verifier.test_vectors_hash),
+        "abi_version": verifier.abi_version,
+        "input_schema": verifier.input_schema,
+        "output_schema": verifier.output_schema,
+        "submitted_by": verifier.submitted_by,
+        "approved_at": verifier.approved_at,
+        "revoked_at": verifier.revoked_at,
+    })
+}
+
+async fn verifier_listing(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+    let game_id = id.into_inner();
+    match service.verifier_listing(&game_id) {
+        Ok(versions) => {
+            let payload: Vec<serde_json::Value> =
+                versions.iter().map(verifier_view).collect();
+            respond(Ok(serde_json::json!({ "success": true, "game_id": game_id, "verifiers": payload })))
+        }
+        Err(error) => error_response(&error),
+    }
+}
+
+/// One version by the id a submission returned, for a client that holds the id rather than the game.
+async fn verifier_public(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+    let verifier_id = id.into_inner();
+    match service.verifier(&verifier_id) {
+        Ok(Some(verifier)) => respond(Ok(serde_json::json!({
+            "success": true,
+            "verifier": verifier_view(&verifier),
+        }))),
+        Ok(None) => error_response(&GamesError::NotFound("no such verifier".into())),
+        Err(error) => error_response(&error),
+    }
+}
+
+/// The published test vectors of one version: exactly what an approval executed.
+///
+/// These are the module's public expectations — an independent implementation is meant to reproduce them —
+/// so the bytes are served. The module itself is not: a vector describes what a judge answers, and the
+/// judge's bytes are the thing the registry exists to keep out of reach.
+async fn verifier_vectors(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+    let verifier_id = id.into_inner();
+    match service.verifier_vectors(&verifier_id) {
+        Ok(vectors) if vectors.is_empty() => {
+            error_response(&GamesError::NotFound("that verifier published no test vectors".into()))
+        }
+        Ok(vectors) => respond(Ok(serde_json::json!({
+            "success": true,
+            "verifier_id": verifier_id,
+            "vectors": vectors
+                .iter()
+                .map(|vector| serde_json::json!({
+                    "name": vector.name,
+                    "input_hash": hex::encode(vector.input_hash),
+                    "expected_output_hash": hex::encode(vector.expected_output_hash),
+                    "input": vector.input.as_deref().map(hex::encode),
+                    "expected_output": vector.expected_output.as_deref().map(hex::encode),
+                }))
+                .collect::<Vec<_>>(),
+        }))),
+        Err(error) => error_response(&error),
+    }
+}
+
 pub fn configure_routes(config: &mut web::ServiceConfig) {
     config
         .app_data(json_config())
@@ -59,12 +460,41 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/catalog/{game_id}", web::get().to(catalog_game))
         .route("/api/games/catalog/{game_id}/update", web::post().to(catalog_update))
         .route("/api/games/catalog/{game_id}/status", web::post().to(catalog_status))
+        .route("/api/games/catalog/{game_id}/deployment", web::post().to(catalog_configure))
+        .route("/api/games/catalog/{game_id}/publish", web::post().to(catalog_publish))
         .route("/api/games/catalog/{game_id}/history", web::get().to(catalog_history))
+        // The public surface, under its own prefix so it cannot be mistaken for a game id and so the
+        // unpublished view above is never reachable from a player's request by a typo.
+        .route("/api/games/verifiers", web::post().to(verifier_submit))
+        .route("/api/games/verifiers/{game_id}", web::get().to(verifier_listing))
+        .route("/api/games/verifiers/{verifier_id}/public", web::get().to(verifier_public))
+        .route(
+            "/api/games/verifiers/{verifier_id}/test-vectors",
+            web::get().to(verifier_vectors),
+        )
+        .route("/api/games/verifiers/{game_id}/approve", web::post().to(verifier_approve))
+        .route("/api/games/verifiers/{game_id}/revoke", web::post().to(verifier_revoke))
+        .route("/api/games/explore", web::get().to(explore_list))
+        .route("/api/games/explore/{game_id}", web::get().to(explore_game))
+        // The three public reads answer a preflight, because a browser on an allowlisted origin asks
+        // before it fetches. Nothing else here does: the owner view, the wallet, result submission and
+        // `/internal/*` are same-origin/loopback, and a preflight for them is refused by having no route.
+        .route("/api/games/status", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/explore", web::method(Method::OPTIONS).to(cors::preflight))
+        .route("/api/games/explore/{game_id}", web::method(Method::OPTIONS).to(cors::preflight))
+        // Internal, not public: reached on loopback only, and authenticated before a byte of the body is
+        // parsed. The reverse proxy does not route `/internal/*` to this service.
+        .route("/internal/v1/game/{game_id}/availability", web::post().to(internal_availability))
         .route("/api/games/auth/challenge", web::post().to(auth_challenge))
         .route("/api/games/auth/verify", web::post().to(auth_verify))
         .route("/api/games/auth/logout", web::post().to(auth_logout))
         .route("/api/games/grid/answers", web::post().to(grid_answer))
         .route("/api/games/chess/results", web::post().to(chess_result))
+        // Generic: any game whose players want to record an authenticated resignation or agreed draw.
+        .route("/api/games/events", web::post().to(signed_event))
+        // And the match those events belong to: a signed declaration by its players, in two steps.
+        .route("/api/games/matches", web::post().to(match_register))
+        .route("/api/games/matches/{game_id}/{match_id}", web::get().to(match_read))
         .route("/api/games/wallet/{address}", web::get().to(wallet))
         .route("/api/games/withdraw", web::post().to(withdraw))
         .route("/api/games/payouts/{id}", web::get().to(payout));
@@ -73,12 +503,21 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
 pub async fn run_server(
     service: Arc<GamesService>,
     bind: std::net::SocketAddr,
+    cors_origins: Vec<String>,
+    operator_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let data = web::Data::from(service);
+    // Registered even when absent: `OperatorToken(None)` is the fail-closed state, and the handlers answer
+    // 404 rather than treating a missing configuration as permission.
+    let operator = web::Data::new(OperatorToken(operator_token.map(std::sync::Arc::from)));
+    // Registered even when the list is empty: "no origin is allowed" is a decision, not a missing value.
+    let allow_list = web::Data::new(cors::AllowList::new(cors_origins));
     let server = HttpServer::new(move || {
         App::new()
             .app_data(data.clone())
+            .app_data(allow_list.clone())
+            .app_data(operator.clone())
             .configure(configure_routes)
     })
     .bind(bind)?
@@ -165,16 +604,22 @@ fn trusted_client_identity(request: &HttpRequest) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn status(service: web::Data<GamesService>) -> HttpResponse {
-    respond(service.status())
+async fn status(service: web::Data<GamesService>, request: HttpRequest) -> HttpResponse {
+    cors::apply(&request, respond(service.status()))
 }
 
 #[derive(Deserialize)]
 struct DayQuery {
     date: Option<String>,
+    /// The player whose board is asked for. It may be omitted only when a session already names one.
+    address: Option<String>,
 }
 
-async fn grid_day(service: web::Data<GamesService>, query: web::Query<DayQuery>) -> HttpResponse {
+async fn grid_day(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    query: web::Query<DayQuery>,
+) -> HttpResponse {
     let today = service.today();
     let date = query.date.clone().unwrap_or_else(|| today.clone());
     // Only today and yesterday: every other date would make the service read the ledger and write a
@@ -185,10 +630,18 @@ async fn grid_day(service: web::Data<GamesService>, query: web::Query<DayQuery>)
             "puzzles are published for today and yesterday only".into(),
         ));
     }
-    respond(service.grid_day(&date).await.map(|day| {
+    // A board belongs to an address, so the route has to know which one. The session wins; the query may
+    // only agree with it. See `GamesService::day_player` for the whole rule, which is the submission
+    // route's own.
+    let player = match service.day_player(session_token(&request).as_deref(), query.address.as_deref()) {
+        Ok(player) => player,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.grid_day(&date, &player).await.map(|day| {
         let closes_at = date_start(&date).map(|start| start + 86_400);
         json!({
             "date": day.date,
+            "player": hex::encode(day.player),
             "server_date": today,
             "chain_id": service.policy().grid.chain_id,
             "previous_anchor": day.prev_anchor_sequence.map(|sequence| json!({
@@ -224,6 +677,51 @@ async fn grid_answer(
             .submit_grid_answer(body.into_inner(), client.as_deref())
             .await,
     )
+}
+
+/// The largest event body this route accepts.
+///
+/// A draw is two public keys and two signatures, hex (about 20 KB), plus the `result/v1` payload it is
+/// bound to, hex (at most 8 KB), plus JSON. The shared 32 KiB is not enough for the worst case, and
+/// widening it for every route would let any client push 48 KiB at the sign-in endpoints, so this route
+/// declares its own — the same arrangement the verifier submission uses.
+pub const MAX_EVENT_BODY_BYTES: usize = 48 * 1024;
+
+async fn signed_event(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    payload: web::Payload,
+) -> HttpResponse {
+    // No session: the signatures are the authentication, and a session would only add a second way to be
+    // wrong about who is asking.
+    let body = match read_limited_json::<SignedEventRequest>(&request, payload, MAX_EVENT_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.submit_signed_event(body).await)
+}
+
+/// Register a match, or accept one that is waiting. Signed by a player, never by a session: the declaration is
+/// the authentication, exactly as it is for an event.
+async fn match_register(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    payload: web::Payload,
+) -> HttpResponse {
+    let body = match read_limited_json::<MatchRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    respond(service.register_match(body).await)
+}
+
+/// One registered match. A declaration is public: a client needs to know whether its opponent has accepted.
+async fn match_read(
+    service: web::Data<GamesService>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    respond(service.registered_match(&game_id, &match_id))
 }
 
 async fn chess_result(
@@ -304,8 +802,50 @@ struct StatusBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentBody {
+    nonce: String,
+    hosting_model: String,
+    /// Required for `owner_hosted`, refused for `ultranet_hosted`.
+    #[serde(default)]
+    endpoint: Option<String>,
+    /// Explicit, both of them: a signer must know exactly which bytes it is signing, so nothing here is
+    /// defaulted on the server's side and silently differs from what the wallet believed.
+    category: String,
+    token_model: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishBody {
+    nonce: String,
+    published: bool,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
 struct CatalogQuery {
     chain_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ExploreQuery {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// What this deployment actually does with ULTRA for catalog games. Both are false: entry payments and
+/// catalog rewards exist as architecture and are not enabled. A catalog page that implied otherwise would
+/// be misrepresenting the platform, so the flag travels with the data rather than being assumed by a UI.
+fn catalog_economics() -> Value {
+    json!({ "entry_payments_enabled": false, "rewards_enabled": false })
 }
 
 fn proof(nonce: String, timestamp: u64, public_key: String, signature: String) -> AdminProof {
@@ -330,20 +870,66 @@ async fn catalog_register(service: web::Data<GamesService>, body: web::Json<Regi
     )
 }
 
-async fn catalog_list(service: web::Data<GamesService>, query: web::Query<CatalogQuery>) -> HttpResponse {
-    respond(service.catalog_games(query.chain_id).map(|games| json!({ "games": games })))
+/// The owner a request is reading as: the wallet its session proves, or the refusal to send back.
+///
+/// There is no fallback and no parameter. A catalog read that took an address from the caller would be a read
+/// anyone could perform for anyone, so the address comes from `require_session_address` and from nowhere else;
+/// a `chain_id` in the query filters the rows and proves nothing about them.
+fn owner_of(service: &GamesService, request: &HttpRequest) -> Result<String, GamesError> {
+    service.require_session_address(session_token(request).as_deref())
 }
 
-async fn catalog_game(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
-    respond(game_id_or_404(id.into_inner()).and_then(|id| service.catalog_game(&id)))
-}
-
-async fn catalog_history(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+/// The chain's games, for its current owner — unpublished ones included, strangers' chains excluded.
+async fn catalog_list(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    query: web::Query<CatalogQuery>,
+) -> HttpResponse {
+    let owner = match owner_of(service.as_ref(), &request) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(&error),
+    };
     respond(
-        game_id_or_404(id.into_inner())
-            .and_then(|id| service.catalog_history(&id))
-            .map(|entries| json!({ "history": entries })),
+        service
+            .catalog_games_owned_by(&owner, query.chain_id)
+            .await
+            .map(|games| json!({ "games": games })),
     )
+}
+
+async fn catalog_game(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
+    let owner = match owner_of(service.as_ref(), &request) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(&error),
+    };
+    match game_id_or_404(id.into_inner()) {
+        Ok(id) => respond(service.catalog_game_owned_by(&owner, &id).await),
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn catalog_history(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
+    let owner = match owner_of(service.as_ref(), &request) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(&error),
+    };
+    match game_id_or_404(id.into_inner()) {
+        Ok(id) => respond(
+            service
+                .catalog_history_owned_by(&owner, &id)
+                .await
+                .map(|entries| json!({ "history": entries })),
+        ),
+        Err(error) => error_response(&error),
+    }
 }
 
 async fn catalog_update(
@@ -378,6 +964,151 @@ async fn catalog_status(
             .catalog_set_status(&id, &body.status, proof(body.nonce, body.timestamp, body.public_key, body.signature))
             .await,
     )
+}
+
+async fn catalog_configure(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    body: web::Json<DeploymentBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let id = match game_id_or_404(id.into_inner()) {
+        Ok(id) => id,
+        Err(error) => return error_response(&error),
+    };
+    respond(
+        service
+            .catalog_configure(
+                &id,
+                &body.hosting_model,
+                body.endpoint.as_deref(),
+                &body.category,
+                &body.token_model,
+                proof(body.nonce, body.timestamp, body.public_key, body.signature),
+            )
+            .await,
+    )
+}
+
+async fn catalog_publish(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    body: web::Json<PublishBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let id = match game_id_or_404(id.into_inner()) {
+        Ok(id) => id,
+        Err(error) => return error_response(&error),
+    };
+    respond(
+        service
+            .catalog_set_published(&id, body.published, proof(body.nonce, body.timestamp, body.public_key, body.signature))
+            .await,
+    )
+}
+
+async fn explore_list(
+    service: web::Data<GamesService>,
+    query: web::Query<ExploreQuery>,
+    request: HttpRequest,
+) -> HttpResponse {
+    let query = query.into_inner();
+    // Filtering is the whole query surface: `category` and `q`. There is no paging, because the contract
+    // has none and a page that invented `limit`/`offset` here would silently truncate a catalog.
+    cors::apply(
+        &request,
+        respond(
+            service
+                .catalog_published(query.category.as_deref(), query.q.as_deref())
+                .map(|games| json!({ "games": games, "economics": catalog_economics() })),
+        ),
+    )
+}
+
+async fn explore_game(
+    service: web::Data<GamesService>,
+    id: web::Path<String>,
+    request: HttpRequest,
+) -> HttpResponse {
+    // Wrapped, not bare: a game page must be able to answer "is this deployment's ULTRA usage real?"
+    // with the same flags the catalog shows, instead of assuming them.
+    // A refusal is decorated too: a page that cannot read its own 404 cannot tell "withdrawn" from
+    // "unreachable".
+    cors::apply(
+        &request,
+        respond(
+            game_id_or_404(id.into_inner())
+                .and_then(|id| service.catalog_published_game(&id))
+                .map(|game| json!({ "game": game, "economics": catalog_economics() })),
+        ),
+    )
+}
+
+// --- owner-hosted availability -------------------------------------------------------------------
+//
+// The one signed route on this service. Everything about it is ordered so that nothing is learned by an
+// unauthenticated caller: no route, no such game and no such key all answer the same way, the signature is
+// checked before the body is parsed, and the reply carries a status rather than the game.
+
+/// A report is one small object. The limit is enforced on the bytes received, because the size limit on
+/// JSON extraction does not apply to a handler that reads the raw body (and must, since it is signed).
+const MAX_ANNOUNCEMENT_BODY_BYTES: usize = 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AvailabilityBody {
+    /// `available` or `unavailable`. Two values only: a game may say it is up or down, and may not assert
+    /// a verdict only the platform can make.
+    state: String,
+}
+
+async fn internal_availability(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+    body: web::Bytes,
+) -> HttpResponse {
+    let id = match game_id_or_404(id.into_inner()) {
+        Ok(id) => id,
+        Err(error) => return error_response(&error),
+    };
+    // No master key, no such game, or a game that is not owner-hosted: the route does not exist. Answering
+    // differently would let a caller enumerate the catalog through an internal surface.
+    let Some(verifier) = service.announcement_verifier(&id) else {
+        return error_response(&GamesError::NotFound("no such route".into()));
+    };
+    if body.len() > MAX_ANNOUNCEMENT_BODY_BYTES {
+        return error_response(&GamesError::Invalid("the request body is too large".into()));
+    }
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let authenticated = verifier.verify(
+        &header(peer::HEADER_PEER),
+        &header(peer::HEADER_TIMESTAMP),
+        &header(peer::HEADER_NONCE),
+        &header(peer::HEADER_SIGNATURE),
+        request.method().as_str(),
+        request.path(),
+        &body,
+        service.now(),
+    );
+    if authenticated == Err(PeerError::Unauthenticated) {
+        // One answer for a bad signature, a stale clock, a replayed nonce and a wrong game alike.
+        return error_response(&GamesError::PeerUnauthenticated);
+    }
+    let report: AvailabilityBody = match serde_json::from_slice(&body) {
+        Ok(report) => report,
+        Err(error) => {
+            return error_response(&GamesError::Invalid(format!("the request body is not valid: {error}")))
+        }
+    };
+    respond(service.record_announced_availability(&id, &report.state))
 }
 
 /// The wallet session a request carries, if any. It travels in its own header because the reverse proxy
@@ -534,6 +1265,7 @@ mod tests {
             (GamesError::RegistrationLimit, 429, "registration_limit"),
             (GamesError::PlayerLimit, 429, "player_daily_limit"),
             (GamesError::NotFound("x".into()), 404, "not_found"),
+            (GamesError::VerifierNotApproved("x".into()), 409, "verifier_not_approved"),
         ];
         for (error, status, code) in cases {
             assert_eq!(error.status(), status);

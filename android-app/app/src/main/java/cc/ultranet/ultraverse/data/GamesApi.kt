@@ -81,18 +81,17 @@ internal data class WalletReport(
 internal data class AnswerTurn(val cell: Int, val turns: Int)
 
 /**
- * The chess result body, as the service documents it.
+ * The body of `POST /chess/results`, built as a pure function so a JVM test can read it without a server.
  *
- * `replay` is the canonical `chess/v1` JSON the server replays; when it is absent the request is exactly the one the
- * app has always sent, and the service records the result unverified. The replay is parsed rather than spliced in, so
- * a malformed string can only cost the replay — never the request, and never a crash on the way to the service.
+ * `payload` is the hex of the `result/v1` bytes, which is what the service's approved referee reads; absent means the
+ * client could not describe the game, and the win is still reported and still recorded.
  */
 internal fun chessResultBody(
     address: String,
     gameId: String,
     mode: String,
     plies: Int,
-    replay: String?,
+    payloadHex: String?,
 ): JSONObject = JSONObject()
     .put("address", address)
     .put("game_id", gameId)
@@ -101,9 +100,7 @@ internal fun chessResultBody(
     .put("plies", plies)
     .put("app", "android")
     .apply {
-        if (replay != null) {
-            runCatching { JSONObject(replay) }.getOrNull()?.let { put("replay", it) }
-        }
+        if (payloadHex != null) put("payload", payloadHex)
     }
 
 internal class UltraNetGamesApi(
@@ -132,14 +129,23 @@ internal class UltraNetGamesApi(
         return call("POST", "/grid/answers", body, ::parseWin)
     }
 
+    /**
+     * Report a chess win, with the game itself when the app can describe it.
+     *
+     * [payloadHex] is the `result/v1` payload: the service replays it on its referee and refuses a win the
+     * board does not support. It is optional — a game the format cannot describe is still reported — but a
+     * receipt for a win that carried one says the board agreed.
+     */
     suspend fun submitChessResult(
         address: String,
         gameId: String,
         mode: String,
         plies: Int,
-        replay: String? = null,
-    ): GamesResult<WinReport> =
-        call("POST", "/chess/results", chessResultBody(address, gameId, mode, plies, replay), ::parseWin)
+        payloadHex: String? = null,
+    ): GamesResult<WinReport> {
+        val body = chessResultBody(address, gameId, mode, plies, payloadHex)
+        return call("POST", "/chess/results", body, ::parseWin)
+    }
 
     /**
      * The one-time challenge for this wallet and the 32 bytes it must sign. `purpose` is the service's own word for
@@ -172,6 +178,83 @@ internal class UltraNetGamesApi(
         val result = call("POST", "/auth/logout", JSONObject(), { json -> json.optBoolean("signed_out", false) })
         session.clear()
         return result
+    }
+
+    /**
+     * Declare a match, or accept one that is waiting for this player.
+     *
+     * A match is a signed statement by its players, not a session: the service derives the signer from the
+     * key, checks that the signer is one of the two players, and refuses a declaration naming two other
+     * wallets. Against the computer, `black` is the zero address and one signature is enough — there is no
+     * second party whose consent could be forged.
+     */
+    suspend fun registerMatch(
+        action: String,
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+        publicKeyHex: String,
+        signatureHex: String,
+    ): GamesResult<MatchReport> {
+        val body = JSONObject()
+            .put("action", action)
+            .put("game_id", gameId)
+            .put("chain_id", chainId)
+            .put("match_id", matchId)
+            .put("white", white)
+            .put("black", black)
+            .put("nonce", nonce)
+            .put("timestamp", timestamp)
+            .put("proof", JSONObject().put("public_key", publicKeyHex).put("signature", signatureHex))
+        return call("POST", "/matches", body, ::parseMatch)
+    }
+
+    /**
+     * One authenticated game event: a resignation by one player, or a draw both of them signed.
+     *
+     * The proofs travel as hex, which is what the service verifies — the public key is the identity, so
+     * there is no address field to trust. The answer says what the service decided, and nothing is shown
+     * to the player as authenticated until this returns an outcome.
+     */
+    suspend fun submitSignedEvent(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        kind: String,
+        side: Int,
+        payloadHex: String,
+        stateCommitmentHex: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+        proofs: List<Pair<String, String>>,
+    ): GamesResult<EventReport> {
+        val body = JSONObject()
+            .put("game_id", gameId)
+            .put("chain_id", chainId)
+            .put("match_id", matchId)
+            .put("kind", kind)
+            .put("side", side)
+            .put("payload", payloadHex)
+            .put("state_commitment", stateCommitmentHex)
+            .put("white", white)
+            .put("black", black)
+            .put("nonce", nonce)
+            .put("timestamp", timestamp)
+            .put(
+                "proofs",
+                JSONArray().also { array ->
+                    proofs.forEach { (publicKey, signature) ->
+                        array.put(JSONObject().put("public_key", publicKey).put("signature", signature))
+                    }
+                },
+            )
+        return call("POST", "/events", body, ::parseEvent)
     }
 
     suspend fun wallet(address: String): GamesResult<WalletReport> =
@@ -217,10 +300,15 @@ internal class UltraNetGamesApi(
                 runCatching { GamesResult.Ok(parse(json)) }
                     .getOrElse { GamesResult.Unavailable("The games service sent an answer this app does not understand.") }
             } else {
-                // A token the service will not accept is dropped, not retried: the next attempt is a fresh sign-in.
-                if (json.optString("code") == "auth_required") session.clear()
+                val code = json.optString("code", "refused")
+                // A token the service does not accept is a token to stop sending: left in place, every later write
+                // retries a dead credential. Only the credential is dropped here — `auth_failed` is a refused proof,
+                // not a refused session, and must not sign a player out.
+                if (status == HttpURLConnection.HTTP_UNAUTHORIZED && code == "auth_required") {
+                    session.clear()
+                }
                 GamesResult.Refused(
-                    code = json.optString("code", "refused"),
+                    code = code,
                     message = json.optString("message", "The games service refused the request."),
                     serverDate = json.optString("server_date").takeIf { it.isNotEmpty() },
                     availableUnits = json.optLongOrNull("available_units"),
@@ -234,10 +322,13 @@ internal class UltraNetGamesApi(
         }
     }
 
-    private fun JSONObject.optLongOrNull(name: String): Long? = if (has(name) && !isNull(name)) optLong(name) else null
-
-    private fun JSONObject.optStringOrNull(name: String): String? =
-        if (has(name) && !isNull(name)) optString(name).takeIf { it.isNotEmpty() } else null
+    /** A registered match, as the service answers for it. */
+    data class MatchReport(
+        val matchId: String,
+        val state: String,
+        val digest: String,
+        val signer: String,
+    )
 
     internal fun parseChallenge(json: JSONObject): ChallengeReport = ChallengeReport(
         challengeId = json.getString("challenge_id"),
@@ -253,6 +344,46 @@ internal class UltraNetGamesApi(
         address = json.getString("address"),
         expiresAt = json.getLong("expires_at"),
     )
+
+    internal fun parseMatch(json: JSONObject): MatchReport = MatchReport(
+        matchId = json.getString("match_id"),
+        state = json.getString("state"),
+        digest = json.optString("digest"),
+        signer = json.optString("signer"),
+    )
+
+    /** What the service decided about a signed event. */
+    data class EventReport(
+        val kind: String,
+        val outcome: String,
+        val digest: String,
+        val signers: List<String>,
+        /** The signatures verified and the position was checked — the result may be shown. */
+        val authenticated: Boolean,
+        /** The referee's reading of the position: `undecided`. */
+        val board: String,
+        /** No approved verifier judges chess, so nothing about this is payable. False, and it stays false. */
+        val verified: Boolean,
+    )
+
+    private fun parseEvent(json: JSONObject): EventReport = EventReport(
+        kind = json.optString("kind"),
+        outcome = json.optString("outcome"),
+        digest = json.optString("digest"),
+        signers = json.optJSONArray("signers")?.let { array ->
+            (0 until array.length()).map { index -> array.optString(index) }
+        }.orEmpty(),
+        // What the service established: the signatures verified, the match was the registered one and the
+        // referee read the position as undecided. The app shows a result only when this is true.
+        authenticated = json.optBoolean("authenticated", false),
+        board = json.optString("board"),
+        verified = json.optBoolean("verified", false),
+    )
+
+    private fun JSONObject.optLongOrNull(name: String): Long? = if (has(name) && !isNull(name)) optLong(name) else null
+
+    private fun JSONObject.optStringOrNull(name: String): String? =
+        if (has(name) && !isNull(name)) optString(name).takeIf { it.isNotEmpty() } else null
 
     internal fun parseWin(json: JSONObject): WinReport = WinReport(
         game = json.getString("game"),

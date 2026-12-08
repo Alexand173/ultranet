@@ -1821,6 +1821,8 @@ mod tests {
                         detail: "{}".to_string(),
                         verified: false,
                         client_digest: None,
+                        match_id: None,
+                        chain_id: None,
                     },
                     &super::super::rules::Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying(),
                     true,
@@ -1833,7 +1835,7 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; DROP TABLE peer_anchor_roots; DROP TABLE peer_anchor_days;
                      DROP TABLE registry_days; DROP TABLE registry_results; DROP TABLE registry_games;
-                     UPDATE meta SET value = '1' WHERE key = 'schema_version';",
+                     DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '1' WHERE key = 'schema_version';",
                 )
                 .unwrap();
         }

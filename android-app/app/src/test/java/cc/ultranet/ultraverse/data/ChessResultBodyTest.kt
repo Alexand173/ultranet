@@ -1,24 +1,31 @@
 package cc.ultranet.ultraverse.data
 
+import cc.ultranet.ultraverse.ui.chess.CHESS_CHAIN_ID
 import cc.ultranet.ultraverse.ui.chess.ChessMode
+import cc.ultranet.ultraverse.ui.chess.ChessPayload
 import cc.ultranet.ultraverse.ui.chess.ChessPosition
-import cc.ultranet.ultraverse.ui.chess.ChessReplay
 import cc.ultranet.ultraverse.ui.chess.ChessRules
 import cc.ultranet.ultraverse.ui.chess.Move
-import cc.ultranet.ultraverse.ui.chess.serverCode
-import org.json.JSONObject
+import cc.ultranet.ultraverse.ui.chess.uci
+import cc.ultranet.ultraverse.wallet.GameEventSigner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * What goes on the wire for a chess result, checked as bytes.
  *
- * The service replays the `chess/v1` evidence it is given and marks the result verified only if the replay and the
- * claim agree, so the difference between a verified win and an unverified one is exactly this body. JVM, no device:
- * the body builder and the serializer are pure, and `org.json` is a real implementation here.
+ * The service hands this body's `payload` to the game's approved referee, which replays the `result/v1` evidence and
+ * marks the result verified only if the replay and the claim agree. So the difference between a verified win and an
+ * unverified one is exactly this field. JVM, no device: the body builder and the payload encoder are pure, and
+ * `org.json` is a real implementation here.
+ *
+ * This test used to assert the `chess/v1` `replay` object. That is not the contract any more — the service judges
+ * `result/v1` bytes and nothing else — so the assertions were retargeted rather than the test deleted.
  */
 class ChessResultBodyTest {
 
@@ -26,37 +33,50 @@ class ChessResultBodyTest {
     private val gameId = "11111111-2222-3333-4444-555555555555"
     private val startFen = ChessPosition.standard().toFen()
 
+    /** A fixed day, so the payload bytes are the same on every run: AppChain #3, day 20,700. */
+    private val day = 20_700
+
     /** Plays legal moves by their UCI name, so the moves are the ones a real game produces. */
     private fun play(
         position: ChessPosition,
         mode: ChessMode,
         vararg names: String,
-    ): Pair<ChessPosition, List<Move>> {
+    ): List<Move> {
         var current = position
         val played = mutableListOf<Move>()
         for (name in names) {
-            val move = ChessRules.legalMoves(current, mode).firstOrNull { ChessReplay.uci(it) == name }
+            val move = ChessRules.legalMoves(current, mode).firstOrNull { uci(it) == name }
                 ?: error("\"$name\" is not legal in ${current.toFen()}")
             played += move
             current = ChessRules.apply(current, move)
         }
-        return current to played
+        return played
     }
 
-    private fun moves(replay: JSONObject): List<String> {
-        val array = replay.getJSONArray("moves")
-        return (0 until array.length()).map { array.getString(it) }
-    }
+    private fun payloadHex(
+        fen: String?,
+        moves: List<Move>,
+        mode: ChessMode = ChessMode.Classic,
+        onDay: Int = day,
+    ): String? = ChessPayload.forWin(
+        mode = mode,
+        chainId = CHESS_CHAIN_ID,
+        day = onDay,
+        startFen = fen,
+        moves = moves,
+    )?.let(GameEventSigner::toHex)
 
     @Test
-    fun theBodyCarriesTheWholeReplayAndTheStartPositionNotTheEnd() {
-        val (final, played) = play(
+    fun theBodyCarriesTheUnchangedFieldsAndThePayloadAsHex() {
+        val played = play(
             ChessPosition.standard(),
             ChessMode.Classic,
             "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7",
         )
-        val replay = ChessReplay.toJson(startFen, ChessMode.Classic.serverCode(), address, played)!!
-        val body = chessResultBody(address, gameId, "classic", played.size, replay)
+        val payload = payloadHex(startFen, played)
+        assertNotNull("a classic game must be describable", payload)
+
+        val body = chessResultBody(address, gameId, "classic", played.size, payload)
 
         // The request the service has always accepted, unchanged.
         assertEquals(address, body.getString("address"))
@@ -66,72 +86,66 @@ class ChessResultBodyTest {
         assertEquals("android", body.getString("app"))
         assertEquals(played.size, body.getInt("plies"))
 
-        // The evidence the service replays.
-        val evidence = body.getJSONObject("replay")
-        assertEquals(1, evidence.getInt("v"))
-        assertEquals("chess/v1", evidence.getString("rules"))
-        assertEquals(3, evidence.getInt("chain_id"))
-        assertEquals("classic", evidence.getString("mode"))
-        assertEquals(address, evidence.getString("player"))
+        // The evidence the referee reads: the `result/v1` bytes, as hex, under `payload`.
+        assertEquals(payload, body.getString("payload"))
+        assertTrue(
+            "AppChain #3, day 20700, a claimed win — the header the spec fixes",
+            body.getString("payload").startsWith("010203000000"),
+        )
+
+        // The replay object this merge retires must not be on the wire at all.
+        assertFalse("`replay` is not the contract any more", body.has("replay"))
+    }
+
+    @Test
+    fun aGameTheFormatCannotDescribeIsReportedWithoutAPayload() {
+        val played = play(ChessPosition.standard(), ChessMode.AntiChess, "e2e4", "d7d5", "e4d5")
+        assertNull(
+            "Anti-Chess has no result/v1 form",
+            payloadHex(startFen, played, mode = ChessMode.AntiChess),
+        )
+
+        val body = chessResultBody(address, gameId, "anti", played.size, null)
+
+        // The win is still reported and still recorded; only the proof is absent.
+        assertEquals("player_win", body.getString("result"))
+        assertEquals(played.size, body.getInt("plies"))
+        assertFalse("no payload, rather than an empty one", body.has("payload"))
+    }
+
+    @Test
+    fun aStartPositionLengthensThePayloadAndTheSameGameEncodesTheSameBytes() {
+        val standard = payloadHex(null, emptyList())
+        val shuffled = payloadHex("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 2", emptyList())
+
+        assertNotNull(standard)
+        assertNotNull(shuffled)
+        assertTrue(
+            "a game carrying a start position is longer than one without",
+            shuffled!!.length > standard!!.length,
+        )
+        assertEquals("the encoder is deterministic", standard, payloadHex(null, emptyList()))
+        assertNotEquals("a different day is different bytes", standard, payloadHex(null, emptyList(), onDay = day + 1))
+    }
+
+    @Test
+    fun theBodyHasNoSecondAddressItCouldLieAbout() {
+        // The address travels so the reward knows who won it, but the identity the service trusts is the wallet's
+        // signature. This test exists so a later change cannot quietly start sending a trustable address field.
+        val body = chessResultBody(address, gameId, "classic", 10, null)
         assertEquals(
-            listOf("e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"),
-            moves(evidence),
+            setOf("address", "game_id", "mode", "result", "plies", "app"),
+            body.keys().asSequence().toSet(),
         )
-        assertEquals("player_win", evidence.getJSONObject("claimed").getString("result"))
-        assertEquals(played.size, evidence.getJSONObject("claimed").getInt("plies"))
-
-        // The position the game began from, not the one it ended in: the server replays from here.
-        assertEquals(startFen, evidence.getJSONObject("start").getString("fen"))
-        assertNotEquals("the start, not the end", final.toFen(), evidence.getJSONObject("start").getString("fen"))
-
-        // The three counters a replay has to agree on.
-        assertEquals(body.getInt("plies"), evidence.getJSONObject("claimed").getInt("plies"))
-        assertEquals(played.size, evidence.getJSONArray("moves").length())
+        assertFalse(body.has("public_key"))
+        assertFalse(body.has("signature"))
     }
 
     @Test
-    fun castlingEnPassantAndPromotionReachTheBodyAsUci() {
-        val (_, castling) = play(
-            ChessPosition.standard(),
-            ChessMode.Classic,
-            "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1",
-        )
-        val castlingReplay = JSONObject(
-            ChessReplay.toJson(startFen, ChessMode.Classic.serverCode(), address, castling)!!,
-        )
-        assertTrue("castling is the king's move", moves(castlingReplay).contains("e1g1"))
-
-        val (_, enPassant) = play(
-            ChessPosition.standard(),
-            ChessMode.Classic,
-            "e2e4", "a7a6", "e4e5", "d7d5", "e5d6",
-        )
-        val enPassantReplay = JSONObject(
-            ChessReplay.toJson(startFen, ChessMode.Classic.serverCode(), address, enPassant)!!,
-        )
-        assertTrue("en passant is the pawn's diagonal", moves(enPassantReplay).contains("e5d6"))
-
-        val promotionFen = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"
-        val (_, promotion) = play(ChessPosition.fromFen(promotionFen), ChessMode.Classic, "a7a8q")
-        val promotionReplay = JSONObject(
-            ChessReplay.toJson(promotionFen, ChessMode.Classic.serverCode(), address, promotion)!!,
-        )
-        assertTrue("promotion carries its letter", moves(promotionReplay).contains("a7a8q"))
-        assertEquals(promotionFen, promotionReplay.getJSONObject("start").getString("fen"))
-    }
-
-    @Test
-    fun withoutAReplayTheBodyIsTheOneTheServiceHasAlwaysAccepted() {
+    fun aBodyWithoutAPayloadIsTheOneTheServiceHasAlwaysAccepted() {
         val body = chessResultBody(address, gameId, "anti", 31, null)
         assertEquals(31, body.getInt("plies"))
-        assertFalse("no evidence means no field", body.has("replay"))
-    }
-
-    @Test
-    fun aMalformedReplayCostsTheReplayAndNotTheRequest() {
-        val body = chessResultBody(address, gameId, "classic", 5, "{not json")
-        assertEquals(address, body.getString("address"))
-        assertEquals(5, body.getInt("plies"))
-        assertFalse("a broken replay cannot break the request", body.has("replay"))
+        assertEquals("player_win", body.getString("result"))
+        assertFalse("no evidence means no field", body.has("payload"))
     }
 }

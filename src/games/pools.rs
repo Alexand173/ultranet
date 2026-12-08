@@ -163,6 +163,10 @@ pub enum PoolError {
     AlreadyClaimed,
     #[error("rewards are paused until the payout wallet's balance has been checked")]
     Frozen,
+    /// The result was verified on a different AppChain from the one the catalog game belongs to. Two
+    /// authoritative numbers were read from the database and they disagree; neither is a caller's to choose.
+    #[error("the result was verified on AppChain {evidence} but the game is registered on AppChain {game}")]
+    ChainMismatch { game: u32, evidence: u32 },
     #[error("a result with that id is already credited to someone else or for another amount")]
     Conflict,
     #[error("this result's reward was given back and can never be credited again")]
@@ -416,6 +420,32 @@ fn audit(tx: &Transaction<'_>, game_id: &str, now: u64, record: &AuditRecord<'_>
     })
 }
 
+/// Schema 19 to 20: the immutable link from a reward obligation back to the evidence that justified it.
+///
+/// Both columns are NULL-able and are never backfilled: a credit or payout written before this step predates the
+/// link, and inventing one would be a fabricated audit trail. NULL means "this money predates evidence-linked
+/// rewards", which is true and is what the guard reads.
+///
+/// The partial unique index on the credit side is the database enforcing "one evidence, one reward obligation".
+/// A second reservation for the same evidence does not merely fail a precheck — it cannot be inserted, even by a
+/// writer that never read the rule.
+pub(super) const EVIDENCE_LINK_SCHEMA: &str = "
+    CREATE UNIQUE INDEX IF NOT EXISTS game_pool_credits_by_evidence
+        ON game_pool_credits (evidence_id) WHERE evidence_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS game_pool_payouts_by_evidence
+        ON game_pool_payouts (evidence_id) WHERE evidence_id IS NOT NULL;
+";
+
+/// Step 20. Columns first, then the indexes that name them: an index over a column that does not exist yet is
+/// an error, and `ALTER TABLE ... ADD COLUMN` is the one statement SQLite cannot repeat, so the additions look
+/// before they write.
+pub(super) fn upgrade_evidence_link(connection: &rusqlite::Connection) -> Result<(), StoreError> {
+    super::store::add_column_if_missing(connection, "game_pool_credits", "evidence_id", "INTEGER")?;
+    super::store::add_column_if_missing(connection, "game_pool_payouts", "evidence_id", "INTEGER")?;
+    connection.execute_batch(EVIDENCE_LINK_SCHEMA)?;
+    Ok(())
+}
+
 /// Every check and every write of a reservation, inside the caller's transaction. Returns the credit and whether it
 /// was created now (`false`: the same result had already been credited and this is that credit).
 #[allow(clippy::too_many_arguments)]
@@ -426,12 +456,52 @@ pub(super) fn reserve_in(
     player: &str,
     credit_id: &str,
     validated: &ValidatedResult,
+    evidence: Option<&super::evidence::RewardEvidence>,
     now: u64,
 ) -> Result<(Credit, bool), PoolError> {
         if frozen_in(tx)? {
             return Err(PoolError::Frozen);
         }
+        // The evidence was validated before this transaction opened, because that validation reads the store
+        // through its own lock. Two things are re-established here, inside the write transaction, because they
+        // are the ones that can change between the two: the row still exists, and it is the module this verdict
+        // came from.
+        if let Some(evidence) = evidence {
+            if evidence.module_hash != validated.module_hash {
+                return Err(PoolError::NotVerified);
+            }
+            let present: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM wins WHERE id = ?1",
+                    params![to_i64(evidence.evidence_id)?],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if present.is_none() {
+                return Err(PoolError::NotFound("that evidence no longer exists".into()));
+            }
+        }
         let (status, scheme, adapter_ref) = require_game(tx, game_id)?;
+        // The AppChain is decided by two database rows, and both are read here — inside the write transaction
+        // that is about to reserve money — so the answer cannot be stale and neither number is a caller's.
+        // A result verified on one chain must never fund a game registered on another.
+        if let Some(evidence) = evidence {
+            let registered: i64 = tx.query_row(
+                "SELECT chain_id FROM platform_games WHERE game_id = ?1",
+                params![game_id],
+                |row| row.get(0),
+            )?;
+            let registered = u32::try_from(registered).map_err(|_| PoolError::ChainMismatch {
+                game: 0,
+                evidence: evidence.chain_id,
+            })?;
+            if registered == 0 || registered != evidence.chain_id {
+                return Err(PoolError::ChainMismatch {
+                    game: registered,
+                    evidence: evidence.chain_id,
+                });
+            }
+        }
         let module_hex = hex::encode(validated.module_hash);
         if status != catalog::STATUS_ACTIVE || scheme != SCHEME_VERIFIED_ADAPTER || adapter_ref.as_deref() != Some(module_hex.as_str()) {
             return Err(PoolError::NotVerified);
@@ -477,11 +547,22 @@ pub(super) fn reserve_in(
             return Err(PoolError::InsufficientFunds { available: pool.available, needed: policy.reward_units });
         }
         let policy_hash = hex::decode(&policy.policy_hash).map_err(|_| PoolError::State("stored policy hash is malformed".into()))?;
-        tx.execute(
-            "INSERT INTO game_pool_credits (credit_id, game_id, result_id, player, amount_units, policy_version, policy_hash, module_hash, state, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'reserved', ?9, ?9)",
-            params![credit_id, game_id, result_id, player, to_i64(policy.reward_units)?, i64::from(policy.version), policy_hash, validated.module_hash.as_slice(), to_i64(now)?],
-        )?;
+        let inserted = tx.execute(
+            "INSERT INTO game_pool_credits (credit_id, game_id, result_id, player, amount_units, policy_version, policy_hash, module_hash, state, evidence_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'reserved', ?10, ?9, ?9)",
+            params![credit_id, game_id, result_id, player, to_i64(policy.reward_units)?, i64::from(policy.version), policy_hash, validated.module_hash.as_slice(), to_i64(now)?, evidence.map(|evidence| to_i64(evidence.evidence_id)).transpose()?],
+        );
+        match inserted {
+            Ok(_) => {}
+            // The partial unique index is what refuses a second obligation against one evidence; the constraint
+            // is translated, not re-checked by a query that could race it.
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                return Err(PoolError::Conflict)
+            }
+            Err(other) => return Err(other.into()),
+        }
         tx.execute("INSERT OR IGNORE INTO game_pools (game_id) VALUES (?1)", params![game_id])?;
         tx.execute("UPDATE game_pools SET reserved = reserved + ?2 WHERE game_id = ?1", params![game_id, to_i64(policy.reward_units)?])?;
         ledger(tx, game_id, now, "reserve", policy.reward_units, credit_id)?;
@@ -587,9 +668,73 @@ impl GamesStore {
     ) -> Result<Credit, PoolError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (credit, _) = reserve_in(&tx, game_id, result_id, player, credit_id, validated, now)?;
+        let (credit, _) = reserve_in(&tx, game_id, result_id, player, credit_id, validated, None, now)?;
         tx.commit()?;
         Ok(credit)
+    }
+
+    /// Reserve a reward for a **verified game result**, and queue its payout, in one transaction.
+    ///
+    /// This is the only reservation that records an evidence link. The evidence is validated first — through the
+    /// same facts the deletion guard reads — and the link is written to both the credit and its payout, so the
+    /// question "which result paid for this?" is answerable from either side and cannot be answered two ways.
+    pub fn pool_reserve_queued_for_evidence(
+        &self,
+        game_id: &str,
+        result_id: &str,
+        player: &str,
+        credit_id: &str,
+        evidence_id: u64,
+        validated: &ValidatedResult,
+        now: u64,
+    ) -> Result<Credit, PoolError> {
+        let evidence = self
+            .reward_evidence(evidence_id, game_id, player, now)
+            .map_err(|error| match error {
+                super::evidence::EvidenceError::Blocked(reasons) => {
+                    // The refusal is reported to the caller as the one code it is, and the reasons are logged
+                    // because an operator needs to know which of them failed, not that something did.
+                    tracing::warn!(
+                        reasons = ?reasons.iter().map(super::evidence::DeletionReason::code).collect::<Vec<_>>(),
+                        "an evidence-linked reward was refused"
+                    );
+                    PoolError::NotVerified
+                }
+                super::evidence::EvidenceError::NotFound(_) => {
+                    PoolError::NotFound("that evidence does not exist".into())
+                }
+                super::evidence::EvidenceError::AlreadyDeleted(_) => {
+                    PoolError::NotFound("that evidence was deleted".into())
+                }
+                super::evidence::EvidenceError::Invalid(why) => PoolError::Invalid(why),
+                super::evidence::EvidenceError::Store(error) => PoolError::Store(error),
+            })?;
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (credit, _) = reserve_in(&tx, game_id, result_id, player, credit_id, validated, Some(&evidence), now)?;
+        if credit.state == "reserved" {
+            super::pool_payouts::enqueue_reward_in_pub(&tx, &credit.credit_id, now)?;
+        }
+        tx.commit()?;
+        Ok(credit)
+    }
+
+    /// Which evidence a credit is bound to, if any. `None` is a row from before the link existed — never an
+    /// inference that the link is absent because it could not be found.
+    pub fn credit_evidence(&self, credit_id: &str) -> Result<Option<u64>, PoolError> {
+        let guard = self.lock()?;
+        let value: Option<Option<i64>> = guard
+            .query_row(
+                "SELECT evidence_id FROM game_pool_credits WHERE credit_id = ?1",
+                params![credit_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match value {
+            None => Err(PoolError::NotFound("no such credit".into())),
+            Some(None) => Ok(None),
+            Some(Some(id)) => Ok(Some(to_u64(id)?)),
+        }
     }
 
     /// Settle a reserved credit: paid (the transfer was confirmed) or released (it will never be paid).
@@ -876,6 +1021,9 @@ impl From<PoolError> for GamesError {
             PoolError::NotFound(message) => GamesError::NotFound(message),
             PoolError::Invalid(message) => GamesError::Invalid(message),
             PoolError::NotVerified => GamesError::Forbidden("only a result verified by the game's approved adapter can earn a reward".into()),
+            PoolError::ChainMismatch { game, evidence } => GamesError::Forbidden(format!(
+                "the result was verified on AppChain {evidence} but the game is registered on AppChain {game}"
+            )),
             PoolError::NoActivePolicy => GamesError::Forbidden("the game has no approved, active reward policy".into()),
             PoolError::NotEligible => GamesError::Forbidden("the reward policy does not pay for this outcome".into()),
             PoolError::LimitReached => GamesError::GameLimit,

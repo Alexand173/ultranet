@@ -110,3 +110,35 @@ The failing run's whole message was one line:
 
 That is the difference the ordering buys: one second and a line naming the value, instead of three failed
 fetches of `+refs/heads/cdc59d5*` at checkout.
+
+## 6. A red run that is expected: `Verify release version consistency`
+
+This is the one check in this repository whose failure is already accounted for. It is recorded here so that a
+reader meeting it does not spend a window chasing it, and so that nobody reads it as evidence about recent work.
+
+**What the check does.** `scripts/check-release-version.mjs` enumerates every tracked text file and requires
+every major.minor.patch literal carrying a `v` prefix to equal the tag it resolves from the latest published
+release (`releases/latest`). `README.md`, `VALIDATOR_GUIDE.md`, `docs/VALIDATOR_WINDOWS_TUTORIAL.md` and
+`website/src/lib/releases.ts` must each contain that tag. The scan covers the whole tree, so documentation is in
+scope, not just website code.
+
+**The accepted exception.** Two Gate 2 artefacts, written before this rule existed, quote the Caddy build they
+were executed against — 2.6.2, the host's version — while the checker wants the current release tag (7.1.7 at
+the time of writing). The run names both files in its errors: `deploy/games-gate2/STEP4B-APPROVAL-REQUEST.md`
+and `deploy/games-gate2/STEP4B-EVIDENCE.md`, each reported as containing the historical Caddy version instead of
+the expected tag. Those two paths are the entire exception.
+
+**Status: known, accepted, and unresolved on purpose.** Those documents are the evidence of a past window: their
+text is what was approved and observed, so rewriting a version inside them would make the record describe
+something that did not happen. The inconsistency belongs to historical Gate 2 documentation. It is not a defect
+of P3 or of any later work, and it is not a reason to describe the run as green.
+
+**What does not change.** Every other release-version reference is still enforced exactly as before: a stale tag
+anywhere else, a missing tag in a required file, or a mismatch inside a release URL is a real failure. The check
+is not skipped, filtered, allow-listed or downgraded — the run stays red until those two files are changed by
+whoever owns that history, and this section is its explanation, not its clearance. Reproduce it with
+`node scripts/check-release-version.mjs <tag>`; it exits non-zero for as long as the exception stands.
+
+*The versions above are written without the `v` prefix deliberately: this runbook is a tracked file too, and a
+prefixed literal here would add a reference for the checker to fail on — a documentation note about the rule
+must not become a new violation of it.*

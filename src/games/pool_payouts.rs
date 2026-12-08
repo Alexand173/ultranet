@@ -172,11 +172,18 @@ fn enqueue_reward_in(tx: &Transaction<'_>, credit_id: &str, now: u64) -> Result<
     if pool.available < fee {
         return Err(PoolError::InsufficientFunds { available: pool.available, needed: fee });
     }
+    // The link is copied from the credit rather than taken from the caller: a payout cannot claim an evidence
+    // its credit does not have, and a reward credit cannot produce an unlinked payout.
+    let evidence_id: Option<i64> = tx.query_row(
+        "SELECT evidence_id FROM game_pool_credits WHERE credit_id = ?1",
+        params![credit_id],
+        |row| row.get(0),
+    )?;
     let id = random_id();
     tx.execute(
-        "INSERT INTO game_pool_payouts (payout_id, kind, game_id, ref_id, to_address, amount_units, fee_reserved, state, created_at, updated_at)
-         VALUES (?1, 'reward', ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?7)",
-        params![id, credit.game_id, credit_id, credit.player, to_i64(credit.amount_units)?, to_i64(fee)?, to_i64(now)?],
+        "INSERT INTO game_pool_payouts (payout_id, kind, game_id, ref_id, to_address, amount_units, fee_reserved, state, evidence_id, created_at, updated_at)
+         VALUES (?1, 'reward', ?2, ?3, ?4, ?5, ?6, 'queued', ?8, ?7, ?7)",
+        params![id, credit.game_id, credit_id, credit.player, to_i64(credit.amount_units)?, to_i64(fee)?, to_i64(now)?, evidence_id],
     )?;
     payout_in(tx, &id)
 }
@@ -195,7 +202,7 @@ impl GamesStore {
     ) -> Result<Credit, PoolError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (credit, _) = pools::reserve_in(&tx, game_id, result_id, player, credit_id, validated, now)?;
+        let (credit, _) = pools::reserve_in(&tx, game_id, result_id, player, credit_id, validated, None, now)?;
         if credit.state == "reserved" {
             // For a replay this returns the payout that already exists; for a new credit it creates it, and if
             // the fee cannot be held the whole reservation rolls back.
@@ -418,6 +425,32 @@ impl GamesService {
         }
         let player = self.normalize_address(player)?;
         Ok(self.store().pool_reserve_queued(game_id, result_id, &player, &random_id(), validated, self.now())?)
+    }
+
+    /// Reserve a reward for one **verified result**, with the evidence that justifies it recorded on both the
+    /// credit and its payout, atomically. The amount still comes from the game's approved policy inside the
+    /// reservation — nothing here accepts an amount from a caller.
+    pub fn reserve_reward_for_evidence(
+        &self,
+        game_id: &str,
+        result_id: &str,
+        player: &str,
+        evidence_id: u64,
+        validated: &ValidatedResult,
+    ) -> Result<Credit, GamesError> {
+        if result_id.is_empty() || result_id.len() > 128 {
+            return Err(GamesError::Invalid("result_id must be 1 to 128 characters".into()));
+        }
+        let player = self.normalize_address(player)?;
+        Ok(self.store().pool_reserve_queued_for_evidence(
+            game_id,
+            result_id,
+            &player,
+            &random_id(),
+            evidence_id,
+            validated,
+            self.now(),
+        )?)
     }
 
     fn freeze_pools(&self, reason: &str) {
@@ -650,4 +683,16 @@ impl GamesService {
             }
         }
     }
+}
+
+/// Queue the payout for a reserved credit inside a transaction the caller already owns.
+///
+/// Public to the crate because the evidence-linked reservation lives in `pools`, and it must use this same
+/// enqueue rather than a second one: one credit, one payout, one place that knows how to write it.
+pub(super) fn enqueue_reward_in_pub(
+    tx: &Transaction<'_>,
+    credit_id: &str,
+    now: u64,
+) -> Result<PoolPayout, PoolError> {
+    enqueue_reward_in(tx, credit_id, now)
 }

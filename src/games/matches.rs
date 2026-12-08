@@ -1,0 +1,413 @@
+//! Match registration: the server-recognised game that a signed event is attached to.
+//!
+//! A signed event (`event.rs`) proves *who said the game is over*. It does not prove that the game exists:
+//! the match id, the two addresses and the chain are all fields the client chooses. Without a registration
+//! step a client could invent a match, name any address as the opponent, and have the service record a
+//! resignation that never happened. This module is the missing half — the declaration, signed by the players
+//! themselves, that a match exists — and the service refuses an event for a match nobody registered.
+//!
+//! # Two signatures, one message
+//!
+//! Registration is a signed statement, not a session: the same reason the events carry signatures instead of
+//! a token. Its message is
+//!
+//! ```text
+//! digest = SHA3-256(
+//!     "UltraNet/game-match/v1"
+//!   || u32le(len) || game_id       the registry game id: 32 lowercase hex characters
+//!   || u32le(chain_id)
+//!   || u32le(len) || match_id      16..64 of [a-z0-9_-]
+//!   || u32le(len) || white         the white player's address, 64 lowercase hex
+//!   || u32le(len) || black         the black player's address, 64 lowercase hex
+//!   || u32le(len) || nonce         16..64 lowercase hex characters
+//!   || u64le(timestamp)            seconds since the epoch
+//! )
+//! ```
+//!
+//! **A match between two wallets is not active until both have signed.** The creator signs first and the row
+//! stays `pending`; the opponent signs the same match — their own nonce and timestamp, the same participants —
+//! and the row becomes `active`. This is what makes an invented opponent impossible: naming an address the
+//! creator does not control produces a match that can never be played, and therefore never settled.
+//!
+//! **A match against a machine is one signature, and says so.** One side may be [`NO_WALLET`], which is how a
+//! game against a local computer is declared. No key hashes to that address, so there is no second party whose
+//! consent could be forged and nothing to wait for: the match is active on creation. It grants the machine no
+//! authority — a resignation *by* a machine is refused by `event.rs`, and a draw against one collects no second
+//! signature — and it lets the player who is actually playing resign a game whose opponent is a program.
+//!
+//! # What a registration is not
+//!
+//! It is not a result, not a reward and not a claim that a game was played. It records who is playing, on which
+//! chain, under which game, and it is the row an event is then checked against. Nothing here moves money, and
+//! chess stays `record_only` whatever this table says.
+
+use super::event::{self, EventProof};
+use crate::QuantumKeyPair;
+use sha3::{Digest, Sha3_256};
+
+/// The domain separator. Changing it invalidates every registration a client has been taught to build.
+pub const MATCH_DOMAIN: &str = "UltraNet/game-match/v1";
+/// The address that means *this side has no wallet*: a computer opponent. No key hashes to it.
+pub const NO_WALLET: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// The most hex a key or signature may be; the same ceiling `event.rs` and `verifier.rs` set.
+const MAX_HEX_CHARS: usize = 16_384;
+
+/// Where a match is in its life. The order is the rule: a match is declared, then played, then settled once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchState {
+    /// Declared by one participant; the other has not signed yet.
+    Pending,
+    /// Both participants have signed (or one, against a machine). Events may be submitted.
+    Active,
+    /// An event decided it. Nothing else may be recorded for it.
+    Settled,
+}
+
+impl MatchState {
+    pub fn code(self) -> &'static str {
+        match self {
+            MatchState::Pending => "pending",
+            MatchState::Active => "active",
+            MatchState::Settled => "settled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<MatchState> {
+        match value {
+            "pending" => Some(MatchState::Pending),
+            "active" => Some(MatchState::Active),
+            "settled" => Some(MatchState::Settled),
+            _ => None,
+        }
+    }
+}
+
+/// Which signature of the declaration this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchAction {
+    /// The first participant declares the match.
+    Create,
+    /// The second participant accepts it. The message is the same; only the signer differs.
+    Join,
+}
+
+impl MatchAction {
+    pub fn parse(value: &str) -> Option<MatchAction> {
+        match value {
+            "create" => Some(MatchAction::Create),
+            "join" => Some(MatchAction::Join),
+            _ => None,
+        }
+    }
+}
+
+/// The fields a registration signature covers, in the canonical order documented above.
+#[derive(Clone, Debug)]
+pub struct MatchFields<'a> {
+    pub game_id: &'a str,
+    pub chain_id: u32,
+    pub match_id: &'a str,
+    pub white: &'a str,
+    pub black: &'a str,
+    pub nonce: &'a str,
+    pub timestamp: u64,
+}
+
+/// A registration that verified: who proved it, and what state that puts the match in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedMatch {
+    pub digest: [u8; 32],
+    /// The address the signature proved — derived from the key, never claimed.
+    pub signer: String,
+    /// `Active` when the other side has no wallet, `Pending` when it must still sign.
+    pub state: MatchState,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum MatchError {
+    #[error("the match declaration is not well formed: {0}")]
+    Invalid(&'static str),
+    #[error("the declaration's timestamp is outside the accepted window")]
+    StaleTimestamp,
+    #[error("a match declaration carries exactly one signature, and this one has {0}")]
+    WrongSignatureCount(usize),
+    #[error("the signature does not verify against the key it names")]
+    BadProof,
+    #[error("the signer is neither player of the match it declares")]
+    NotAParticipant,
+    #[error("both players of a match cannot be the same wallet")]
+    SameWallet,
+}
+
+/// The bytes a participant signs, before hashing.
+pub fn match_preimage(fields: &MatchFields<'_>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(256);
+    bytes.extend_from_slice(MATCH_DOMAIN.as_bytes());
+    for part in [fields.game_id, fields.match_id] {
+        // The game id and the match id are both length-prefixed, so the two cannot be re-split at the seam.
+        bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+        if part == fields.game_id {
+            bytes.extend_from_slice(&fields.chain_id.to_le_bytes());
+        }
+    }
+    for part in [fields.white, fields.black] {
+        bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    bytes.extend_from_slice(&(fields.nonce.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(fields.nonce.as_bytes());
+    bytes.extend_from_slice(&fields.timestamp.to_le_bytes());
+    bytes
+}
+
+/// The digest a wallet signs: SHA3-256 over [`match_preimage`], the shape every UltraNet signature has.
+pub fn match_digest(fields: &MatchFields<'_>) -> [u8; 32] {
+    Sha3_256::digest(match_preimage(fields)).into()
+}
+
+/// Whether `address` is one of the two players of a declaration.
+pub fn is_participant(fields: &MatchFields<'_>, address: &str) -> bool {
+    address == fields.white || address == fields.black
+}
+
+/// Everything that can be refused without touching a signature.
+pub fn check_shape(fields: &MatchFields<'_>) -> Result<(), MatchError> {
+    if !super::identity::is_registry_game_id(fields.game_id) {
+        return Err(MatchError::Invalid("game_id is not a registry game id"));
+    }
+    if fields.chain_id == 0 {
+        return Err(MatchError::Invalid("chain_id is zero"));
+    }
+    if !event::valid_match_id(fields.match_id) {
+        return Err(MatchError::Invalid("match_id is not 16..64 of [a-z0-9_-]"));
+    }
+    if !event::valid_address(fields.white) || !event::valid_address(fields.black) {
+        return Err(MatchError::Invalid("a player address is not 64 lowercase hex characters"));
+    }
+    if fields.white == fields.black {
+        return Err(MatchError::SameWallet);
+    }
+    if !(16..=64).contains(&fields.nonce.len())
+        || !fields
+            .nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(MatchError::Invalid("the nonce is not 16..64 lowercase hex characters"));
+    }
+    Ok(())
+}
+
+/// Authenticate one match declaration. Pure: the clock is an argument, so a test can place it anywhere.
+///
+/// Exactly one signature, and the signer must be one of the two players. The state the declaration puts the
+/// match in follows from who the *other* player is: a wallet to be waited for, or no wallet at all.
+pub fn verify(
+    fields: &MatchFields<'_>,
+    proofs: &[EventProof],
+    now: u64,
+) -> Result<VerifiedMatch, MatchError> {
+    check_shape(fields)?;
+    if fields.timestamp.abs_diff(now) > event::PROOF_WINDOW_SECONDS {
+        return Err(MatchError::StaleTimestamp);
+    }
+    if proofs.len() != 1 {
+        return Err(MatchError::WrongSignatureCount(proofs.len()));
+    }
+    let proof = &proofs[0];
+    if proof.public_key.is_empty()
+        || proof.public_key.len() > MAX_HEX_CHARS
+        || proof.signature.is_empty()
+        || proof.signature.len() > MAX_HEX_CHARS
+    {
+        return Err(MatchError::BadProof);
+    }
+    let digest = match_digest(fields);
+    let public_key = hex::decode(&proof.public_key).map_err(|_| MatchError::BadProof)?;
+    let signature = hex::decode(&proof.signature).map_err(|_| MatchError::BadProof)?;
+    if !QuantumKeyPair::verify(&public_key, &digest, &signature) {
+        return Err(MatchError::BadProof);
+    }
+    let signer = QuantumKeyPair::address_from_public_key(&public_key);
+    if !is_participant(fields, &signer) {
+        return Err(MatchError::NotAParticipant);
+    }
+    let opponent = if signer == fields.white { fields.black } else { fields.white };
+    let state = if opponent == NO_WALLET {
+        MatchState::Active
+    } else {
+        MatchState::Pending
+    };
+    Ok(VerifiedMatch { digest, signer, state })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAME: &str = "530bc94d06453de7d659cf0c5ca53487";
+    const CHAIN: u32 = 3;
+    const MATCH: &str = "9a1c4f70-2b3d-4e6a-8c15-7f0e3d2b1a90";
+    const NONCE: &str = "0123456789abcdef";
+    const NOW: u64 = 1_800_000_000;
+
+    struct Pair {
+        white: QuantumKeyPair,
+        black: QuantumKeyPair,
+        white_address: String,
+        black_address: String,
+    }
+
+    fn pair() -> Pair {
+        let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+        Pair {
+            white_address: white.address(),
+            black_address: black.address(),
+            white,
+            black,
+        }
+    }
+
+    fn fields<'a>(pair: &'a Pair, black: &'a str) -> MatchFields<'a> {
+        MatchFields {
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: MATCH,
+            white: &pair.white_address,
+            black,
+            nonce: NONCE,
+            timestamp: NOW,
+        }
+    }
+
+    fn proof(key: &QuantumKeyPair, fields: &MatchFields<'_>) -> EventProof {
+        EventProof {
+            public_key: hex::encode(&key.public_key),
+            signature: hex::encode(key.sign(&match_digest(fields))),
+        }
+    }
+
+    #[test]
+    fn a_match_between_two_wallets_waits_for_the_second_signature() {
+        let pair = pair();
+        let declared = fields(&pair, &pair.black_address);
+        let verified = verify(&declared, &[proof(&pair.white, &declared)], NOW).expect("white declared");
+        assert_eq!(verified.state, MatchState::Pending, "black has not signed yet");
+        assert_eq!(verified.signer, pair.white_address);
+    }
+
+    #[test]
+    fn a_match_against_a_machine_is_active_at_once() {
+        let pair = pair();
+        let machine = fields(&pair, NO_WALLET);
+        let verified = verify(&machine, &[proof(&pair.white, &machine)], NOW).expect("declared");
+        assert_eq!(verified.state, MatchState::Active, "there is no second party to wait for");
+    }
+
+    #[test]
+    fn either_player_may_be_the_one_who_declares() {
+        let pair = pair();
+        let declared = fields(&pair, &pair.black_address);
+        // Black declares it: the message names the same two players, and black is one of them.
+        let verified = verify(&declared, &[proof(&pair.black, &declared)], NOW).expect("black declared");
+        assert_eq!(verified.signer, pair.black_address);
+        assert_eq!(verified.state, MatchState::Pending, "white is still to sign");
+    }
+
+    /// The machine side is a participant, not a signer: a declaration naming it must be signed by the human
+    /// on the other side, and nothing can sign *as* it. Here the human is black, and the match activates.
+    #[test]
+    fn a_human_may_declare_a_match_against_a_machine_from_either_colour() {
+        let pair = pair();
+        let machine = MatchFields {
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: MATCH,
+            white: NO_WALLET,
+            black: &pair.black_address,
+            nonce: NONCE,
+            timestamp: NOW,
+        };
+        let verified = verify(&machine, &[proof(&pair.black, &machine)], NOW).expect("black declared");
+        assert_eq!(verified.state, MatchState::Active);
+        assert_eq!(verified.signer, pair.black_address);
+    }
+
+    #[test]
+    fn a_stranger_cannot_declare_a_match_between_two_other_wallets() {
+        let pair = pair();
+        let stranger = QuantumKeyPair::generate();
+        let declared = fields(&pair, &pair.black_address);
+        assert_eq!(
+            verify(&declared, &[proof(&stranger, &declared)], NOW),
+            Err(MatchError::NotAParticipant),
+            "registering a match is a statement by its players, not about them"
+        );
+    }
+
+    #[test]
+    fn a_declaration_carries_exactly_one_signature() {
+        let pair = pair();
+        let declared = fields(&pair, &pair.black_address);
+        let both = [proof(&pair.white, &declared), proof(&pair.black, &declared)];
+        assert_eq!(verify(&declared, &both, NOW), Err(MatchError::WrongSignatureCount(2)));
+        assert_eq!(verify(&declared, &[], NOW), Err(MatchError::WrongSignatureCount(0)));
+    }
+
+    #[test]
+    fn a_signature_over_a_different_match_does_not_transfer() {
+        let pair = pair();
+        let declared = fields(&pair, &pair.black_address);
+        let signed = proof(&pair.white, &declared);
+        let other = MatchFields { match_id: "0000000000000000", ..declared.clone() };
+        assert_eq!(verify(&other, &[signed], NOW), Err(MatchError::BadProof));
+    }
+
+    #[test]
+    fn a_declaration_outside_the_window_is_stale() {
+        let pair = pair();
+        let declared = fields(&pair, &pair.black_address);
+        let signed = proof(&pair.white, &declared);
+        assert_eq!(
+            verify(&declared, &[signed], NOW + event::PROOF_WINDOW_SECONDS + 1),
+            Err(MatchError::StaleTimestamp)
+        );
+    }
+
+    #[test]
+    fn a_wallet_cannot_play_itself() {
+        let pair = pair();
+        let itself = MatchFields {
+            black: &pair.white_address,
+            ..fields(&pair, &pair.black_address)
+        };
+        assert_eq!(check_shape(&itself), Err(MatchError::SameWallet));
+    }
+
+    #[test]
+    fn the_canonical_bytes_are_pinned_for_the_clients() {
+        // Byte for byte, so the Kotlin implementation can be compared rather than trusted. Nothing here is
+        // random: the addresses are the same constants the app's test uses.
+        let white = "1".repeat(64);
+        let black = "2".repeat(64);
+        let fields = MatchFields {
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: "abcdef0123456789",
+            white: &white,
+            black: &black,
+            nonce: "abcdef0123456789",
+            timestamp: 1_800_000_000,
+        };
+        let preimage = match_preimage(&fields);
+        // 22 (domain) + 4+32 (game) + 4 (chain) + 4+16 (match) + 4+64 (white) + 4+64 (black) + 4+16 (nonce) + 8.
+        assert_eq!(preimage.len(), 22 + 36 + 4 + 20 + 68 + 68 + 20 + 8);
+        assert_eq!(hex::encode(&preimage[..22]), hex::encode(MATCH_DOMAIN.as_bytes()));
+        // Recomputed by an independent implementation (Python) from the layout above, not by this code.
+        assert_eq!(
+            hex::encode(match_digest(&fields)),
+            "2d27831ccd70c076d28e1afc3258389e4cb37f325a9eef2dd21ab6fcc99fd0f3",
+        );
+    }
+}

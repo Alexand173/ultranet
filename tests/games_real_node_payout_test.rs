@@ -158,7 +158,12 @@ async fn a_grid_win_is_paid_once_on_a_real_node_even_when_the_submission_reply_i
 
     // ---- 1. a real, verified win credits the player exactly once -------------------------------
     let today = service.today();
-    let day = service.grid_day(&today).await.expect("today's puzzles");
+    // A v2 board belongs to the wallet that will play it, so the day is asked for as this player.
+    let player_bytes = UltraNet::games::roots::address_bytes(&player.address).expect("a wallet address");
+    let day = service
+        .grid_day(&today, &player_bytes)
+        .await
+        .expect("today's puzzles");
     let answer: Vec<TurnInput> = ultragrid::generate(&day.seed, 0)
         .reference
         .iter()

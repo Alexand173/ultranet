@@ -38,7 +38,16 @@ class GridRewardsScreenTest {
     private val address = "7d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e"
     private val anchorRoot: ByteArray =
         "0123456789abcdef".repeat(4).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-    private val officialDay = GridDay("2026-11-16", 1, anchorRoot, 1, true, null)
+    private val officialDay = GridDay(
+        "2026-11-16",
+        1,
+        anchorRoot,
+        1,
+        true,
+        null,
+        // An official board is derived for this wallet, which is also the address wins are sent as.
+        player = address.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+    )
 
     @Before
     fun start() {
@@ -174,7 +183,11 @@ class GridRewardsScreenTest {
 
     @Test
     fun aPracticeSetIsNeverSent() {
-        val practice = practiceDay("2026-11-16", "The chain's last anchor could not be read.")
+        val practice = practiceDay(
+            "2026-11-16",
+            "The chain's last anchor could not be read.",
+            ByteArray(32) { 0x11 },
+        )
         show(day = practice)
         solveLevelZero(practice)
         compose.waitUntil(10_000) { textExists("Practice puzzles are not rewarded.") }

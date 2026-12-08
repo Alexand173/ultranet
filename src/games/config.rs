@@ -13,7 +13,7 @@ use super::{
     rules::{GamePolicy, Policy},
     service::ServiceConfig,
 };
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 // --- ceilings ---------------------------------------------------------------------------------
 
@@ -139,6 +139,25 @@ pub struct GamesConfig {
     pub abuse_key_credential: String,
     /// None means days are closed by an operator command but never anchored automatically.
     pub anchor: Option<PeerAnchorConfig>,
+    /// Whether owner-hosted endpoints are probed at all. Turning this off stops the passes and removes the
+    /// report route; each game keeps the last status it was actually given, with the time it was observed,
+    /// so a stale observation stays visible as stale instead of being reset to `unknown`.
+    pub hosting_enabled: bool,
+    /// The master credential per-game probe keys are derived from. Optional: without it probes are sent
+    /// unsigned and an owner's availability reports are refused, because neither side could prove itself.
+    pub probe_key_credential: String,
+    /// The shared secret that authorises operator-only actions — approving or revoking a verifier. Absent
+    /// means those routes do not exist at all, which is the default. Never logged, never echoed in an error,
+    /// and never compared with anything but a constant-time comparison.
+    pub operator_token: Option<String>,
+    /// The *runtime* half of the two-key shadow gate: whether the operator asks for UltraGrid shadow
+    /// execution. This is a request, not an activation. Nothing runs unless the binary was also built with
+    /// `shadow::GAMES_GRID_SHADOW_CAPABLE`, a verifier is approved for the canonical Grid identity, the
+    /// approved hash is the hash of the bytes this binary would execute, and a producer exists. Default off.
+    pub grid_shadow: bool,
+    /// Browser origins allowed to read the public catalog directly. Empty is the same-origin deployment:
+    /// the reverse proxy serves `/api/games/*` beside the site, and no browser reads it cross-origin.
+    pub cors_origins: Vec<String>,
 }
 
 pub const DEFAULT_NODE_API_BASE_URL: &str = "http://127.0.0.1:8081";
@@ -190,6 +209,9 @@ impl GamesConfig {
         let game = |prefix: &str, base: &GamePolicy| -> Result<GamePolicy, String> {
             Ok(GamePolicy {
                 game: base.game,
+                // Not configurable: which source proves a game's results is a property of the code
+                // (UltraGrid's engine, or the adapter the registry must approve), never of a deployment.
+                verification: base.verification,
                 chain_id: small(&format!("GAMES_{prefix}_CHAIN_ID"), base.chain_id)?,
                 reward_units: number(&format!("GAMES_{prefix}_REWARD_UNITS"), base.reward_units)?,
                 rewarded_per_address_per_day: small(
@@ -295,6 +317,20 @@ impl GamesConfig {
             }
         };
 
+        // Owner-hosted endpoints are probed on a schedule. Every value is bounded here rather than at the
+        // call site, so an operator cannot configure a probe that never ends or a pass that never finishes.
+        let hosting_enabled = boolean("GAMES_PROBE_ENABLED", true)?;
+        if hosting_enabled {
+            service.hosting = super::hosting::ProbePolicy::checked(
+                Duration::from_secs(number("GAMES_PROBE_CONNECT_TIMEOUT_SECONDS", 5)?),
+                Duration::from_secs(number("GAMES_PROBE_TIMEOUT_SECONDS", 10)?),
+                small("GAMES_PROBE_ATTEMPTS", 2)?,
+                number("GAMES_PROBE_INTERVAL_SECONDS", 300)?,
+                usize::try_from(small("GAMES_PROBE_PER_PASS", 25)?)
+                    .map_err(|_| "GAMES_PROBE_PER_PASS is too large".to_string())?,
+            )?;
+        }
+
         Ok(GamesConfig {
             bind: text("GAMES_BIND", "127.0.0.1:8095")
                 .parse()
@@ -309,6 +345,25 @@ impl GamesConfig {
             ),
             abuse_key_credential: text("GAMES_ABUSE_KEY_CREDENTIAL", "games-abuse.key"),
             anchor,
+            hosting_enabled,
+            // A request, never an activation: the binary's capability and the verifier registry decide the
+            // rest, and nothing here can stand in for either.
+            grid_shadow: boolean("GAMES_GRID_SHADOW", false)?,
+            probe_key_credential: text("GAMES_PROBE_KEY_CREDENTIAL", "games-probe-master.key"),
+            // Parsed, not passed through: a wildcard, a path or a missing scheme is a startup error, so a
+            // deployment cannot widen who reads the catalog by accident.
+            cors_origins: super::cors::parse_origins(&text("GAMES_CORS_ORIGINS", ""))?,
+            // An unset token is a deployment that has not opted into review; a short one is a refusal at
+            // startup rather than a quiet weakening.
+            operator_token: {
+                let raw = text("GAMES_OPERATOR_TOKEN", "");
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    super::verifier::validate_operator_token(&raw).map_err(|error| error.to_string())?;
+                    Some(raw)
+                }
+            },
         })
     }
 

@@ -13,7 +13,6 @@ import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.data.WinReport
 import cc.ultranet.ultraverse.ui.chess.Move
 import cc.ultranet.ultraverse.ui.chess.ChessRules
-import cc.ultranet.ultraverse.ui.chess.ChessReplay
 import cc.ultranet.ultraverse.ui.chess.ChessPosition
 import cc.ultranet.ultraverse.ui.chess.ChessMode
 import cc.ultranet.ultraverse.ui.chess.ChessWin
@@ -124,52 +123,35 @@ class GamesRewardsTest {
     }
 
     @Test
-    fun aChessWinWithItsMovesIsReportedWithTheReplay() = runBlocking {
+    fun aChessWinCarriesThePayloadTheScreenBuilt() = runBlocking {
         server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
         // A result is sent signed: the session stands in for the sign-in the screen performs.
         api.session.adopt("token-for-the-test", System.currentTimeMillis() / 1000 + 600)
-        // Eleven plies — four knight moves, then the mate — so the game clears the app's ten-ply floor.
-        val start = ChessPosition.standard()
-        var position = start
-        val moves = mutableListOf<Move>()
-        for (name in listOf("g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7")) {
-            val move = ChessRules.legalMoves(position, ChessMode.Classic).first { ChessReplay.uci(it) == name }
-            moves += move
-            position = ChessRules.apply(position, move)
-        }
+        val win = matingWin()
 
-        val note = submitChessReward(
-            api,
-            address,
-            ChessWin("g".repeat(20), ChessMode.Classic, moves.size, start.toFen(), moves),
-        )
+        val note = submitChessReward(api, address, win)
         assertTrue("the reward the server reported is the one shown", note.positive)
 
         val body = JSONObject(server.posts("/chess/results").single().body)
-        assertEquals(moves.size, body.getInt("plies"))
-        val evidence = body.getJSONObject("replay")
-        assertEquals("chess/v1", evidence.getString("rules"))
-        assertEquals(3, evidence.getInt("chain_id"))
-        assertEquals("classic", evidence.getString("mode"))
-        assertEquals(address, evidence.getString("player"))
-        assertEquals(start.toFen(), evidence.getJSONObject("start").getString("fen"))
-        assertEquals(moves.size, evidence.getJSONArray("moves").length())
-        assertEquals("h5f7", evidence.getJSONArray("moves").getString(moves.size - 1))
-        assertEquals(moves.size, evidence.getJSONObject("claimed").getInt("plies"))
-        assertEquals("player_win", evidence.getJSONObject("claimed").getString("result"))
+        assertEquals(win.plies, body.getInt("plies"))
+        assertEquals("classic", body.getString("mode"))
+        assertEquals("player_win", body.getString("result"))
+        assertEquals("the payload travels exactly as the screen built it", win.payloadHex, body.getString("payload"))
+        assertTrue("version 1, AppChain 3, a claimed win", body.getString("payload").startsWith("010203000000"))
+        assertFalse("the retired chess/v1 field must not be on the wire", body.has("replay"))
     }
 
     /** The eleven-ply mate, as the screen would report it: the evidence travels with the win. */
     private fun matingWin(): ChessWin {
-        val start = ChessPosition.standard()
-        var position = start
+        var position = ChessPosition.standard()
         val moves = mutableListOf<Move>()
         for (name in listOf("g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7")) {
-            val move = ChessRules.legalMoves(position, ChessMode.Classic).first { ChessReplay.uci(it) == name }
+            val move = ChessRules.legalMoves(position, ChessMode.Classic).first { uci(it) == name }
             moves += move
             position = ChessRules.apply(position, move)
         }
-        return ChessWin("g".repeat(20), ChessMode.Classic, moves.size, start.toFen(), moves)
+        // The standard start, so the payload carries no FEN — the same choice the screen makes.
+        return ChessWin("g".repeat(20), ChessMode.Classic, moves.size, payloadHex(ChessMode.Classic, null, moves))
     }
 
     /** `GAMES_REQUIRE_PLAYER_AUTH=true`: a result needs the session header, and the login routes do not. */
@@ -213,7 +195,7 @@ class GamesRewardsTest {
     }
 
     @Test
-    fun withAValidSessionTheReplayPasses() = runBlocking {
+    fun withAValidSessionThePayloadPasses() = runBlocking {
         requireSession(VALID_TOKEN)
         api.session.adopt(VALID_TOKEN, System.currentTimeMillis() / 1000 + 600)
         val win = matingWin()
@@ -225,10 +207,9 @@ class GamesRewardsTest {
         assertEquals(VALID_TOKEN, sent.header("X-Wallet-Session"))
         // Parsed, not string-matched: Android's org.json writes `/` as `\/`, which the service reads back as the same
         // JSON. Asserting on the parsed body checks the contract rather than one encoder's escaping.
-        val replay = JSONObject(sent.body).getJSONObject("replay")
-        assertEquals("chess/v1", replay.getString("rules"))
-        assertEquals(3, replay.getInt("chain_id"))
-        assertEquals(win.moves.size, replay.getJSONObject("claimed").getInt("plies"))
+        val body = JSONObject(sent.body)
+        assertEquals("the bytes the screen built are the bytes on the wire", win.payloadHex, body.getString("payload"))
+        assertEquals(win.plies, body.getInt("plies"))
     }
 
     @Test
@@ -249,23 +230,51 @@ class GamesRewardsTest {
 
     @Test
     fun noRequestIsMadeForAPracticeDayOrWithoutAWallet() = runBlocking {
-        val practice = practiceDay("2026-11-16", "offline")
+        val practice = practiceDay("2026-11-16", "offline", ByteArray(32) { 0x11 })
         assertEquals("Practice puzzles are not rewarded.", submitGridReward(api, address, practice, 0, emptyList()).text)
-        val official = cc.ultranet.ultraverse.ui.grid.GridDay("2026-11-16", 1, ByteArray(32), null, true, null)
+        val official = cc.ultranet.ultraverse.ui.grid.GridDay(
+            "2026-11-16",
+            1,
+            ByteArray(32),
+            null,
+            true,
+            null,
+            player = ByteArray(32) { 0x22 },
+        )
         assertEquals("Create a wallet to be credited for wins.", submitGridReward(api, null, official, 0, emptyList()).text)
-        assertEquals("Create a wallet to be credited for wins.", submitChessReward(api, null, ChessWin("g".repeat(20), ChessMode.Classic, 40, cc.ultranet.ultraverse.ui.chess.ChessPosition.standard().toFen(), emptyList())).text)
+        assertEquals("Create a wallet to be credited for wins.", submitChessReward(api, null, ChessWin("g".repeat(20), ChessMode.Classic, 40, null)).text)
         assertTrue("nothing may be sent in these cases", server.requests.isEmpty())
     }
 
     @Test
     fun aTooShortChessGameIsNotSentAndSaysWhy() = runBlocking {
-        val note = submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.Classic, 9, cc.ultranet.ultraverse.ui.chess.ChessPosition.standard().toFen(), emptyList()))
+        val note = submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.Classic, 9, null))
         assertTrue(note.text.contains("at least 10 plies"))
         assertTrue(server.requests.isEmpty())
         server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
         api.session.adopt("token-for-the-test", System.currentTimeMillis() / 1000 + 600)
-        assertTrue(submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.AntiChess, 10, cc.ultranet.ultraverse.ui.chess.ChessPosition.standard().toFen(), emptyList())).positive)
+        assertTrue(submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.AntiChess, 10, null)).positive)
         assertEquals(1, server.posts("/chess/results").size)
+    }
+
+    /**
+     * The game travels with the win, which is what lets the service replay it on the referee. An Anti-Chess
+     * win travels without one: `result/v1` cannot describe the variant, so a referee reading it would apply
+     * the standard rules and refuse a win that really happened.
+     */
+    @Test
+    fun aWinCarriesTheGameAndAnAntiWinSaysSoByItsAbsence() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+        // Signed or not at all: without a session these submissions would be refused before anything was sent.
+        api.session.adopt("token-for-the-test", System.currentTimeMillis() / 1000 + 600)
+        assertTrue(submitChessReward(api, address, ChessWin("g".repeat(20), ChessMode.Classic, 40, "010203000000")).positive)
+        val sent = server.posts("/chess/results").single()
+        assertEquals("010203000000", JSONObject(sent.body).getString("payload"))
+
+        server.requests.clear()
+        assertTrue(submitChessReward(api, address, ChessWin("h".repeat(20), ChessMode.AntiChess, 40)).positive)
+        val anti = server.posts("/chess/results").single()
+        assertFalse("no referee reads the variant", JSONObject(anti.body).has("payload"))
     }
 
     // --- the Rewards card in the Games directory ---------------------------------------------

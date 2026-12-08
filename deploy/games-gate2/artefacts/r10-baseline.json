@@ -1,0 +1,38 @@
+{
+  "capturedAt": "2026-12-04T12:11:31.536Z",
+  "state": "pre",
+  "rows": {
+    "R10a": {
+      "path": "/api/games/status",
+      "code": "200",
+      "node": false,
+      "contentType": "application/json",
+      "bytes": 323,
+      "loopCode": "404"
+    },
+    "R10b": {
+      "path": "/api/games/explore",
+      "code": "200",
+      "node": false,
+      "contentType": "application/json",
+      "bytes": 96,
+      "loopCode": "404"
+    },
+    "R10c": {
+      "path": "/api/games/grid/day",
+      "code": "400",
+      "node": false,
+      "contentType": "application/json",
+      "bytes": 118,
+      "loopCode": "404"
+    },
+    "R10d": {
+      "path": "/api/games/registryXYZ",
+      "code": "404",
+      "node": false,
+      "contentType": null,
+      "bytes": 0,
+      "loopCode": "404"
+    }
+  }
+}

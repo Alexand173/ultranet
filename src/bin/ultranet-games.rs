@@ -13,7 +13,11 @@
 //! ultranet-games payout-resolve --id <id> (--confirmed | --failed) --note "..."
 //! ultranet-games close-day --game grid|chess --date YYYY-MM-DD    (asks the Records Service to anchor)
 //! ultranet-games backup --to /var/backups/ultranet-games/games-YYYYMMDD.db
-//! ultranet-games approve-adapter --game <game_id> --module <file.wasm> --operator <address> --database <path>
+//!
+//! ultranet-games checkpoint-policy --game <id> --chain <id> --threshold <n> --interval <seconds> [--disable]
+//! ultranet-games checkpoint-list [--game <id>]
+//! ultranet-games checkpoint-build                 one pass: build, submit, settle
+//! ultranet-games checkpoint-resolve --game <id> --number <n> --not-submitted --note "..."
 //! ```
 //!
 //! Only `serve`, `check-config` and `close-day` read credentials or touch the network. The rest open
@@ -35,8 +39,10 @@ use UltraNet::{
         api,
         chain::HttpChain,
         config::GamesConfig,
+        hosting::Prober,
         rules::format_units,
         service::{system_clock, GamesService},
+        shadow::GAMES_GRID_SHADOW_CAPABLE,
         store::GamesStore,
     },
 };
@@ -57,13 +63,278 @@ async fn main() {
         "payout-resolve" => payout_resolve(&args[1..]),
         "close-day" => close_day(&args[1..]).await,
         "backup" => backup(&args[1..]),
-        "approve-adapter" => approve_adapter(&args[1..]),
-        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, close-day, backup or approve-adapter".into()),
+        "verifier-list" => verifier_list(),
+        "verifier-approve" => verifier_approve(&args[1..]),
+        "verifier-revoke" => verifier_revoke(&args[1..]),
+        "checkpoint-policy" => checkpoint_policy(&args[1..]),
+        "checkpoint-list" => checkpoint_list(&args[1..]),
+        "checkpoint-build" => checkpoint_build().await,
+        "checkpoint-resolve" => checkpoint_resolve(&args[1..]),
+        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, \
+                  close-day, backup, verifier-list, verifier-approve, verifier-revoke, checkpoint-policy, \
+                  checkpoint-list, checkpoint-build or checkpoint-resolve"
+            .into()),
     };
     if let Err(error) = result {
         eprintln!("ultranet-games: {error}");
         std::process::exit(1);
     }
+}
+
+/// The verifier registry, as an operator sees it: what was submitted, what is approved, what was revoked and
+/// by whom. No module bytes and no secrets — a hash, a class, a status and the people involved.
+fn verifier_list() -> Result<(), String> {
+    let store = open_store()?;
+    let all = store.verifiers_all().map_err(|error| error.to_string())?;
+    if all.is_empty() {
+        println!("no verifier has been submitted on this service");
+        return Ok(());
+    }
+    for verifier in all {
+        let approval = match (verifier.approved_by.as_deref(), verifier.approved_at) {
+            (Some(by), Some(at)) => format!("  approved by {by} at {at}"),
+            _ => String::new(),
+        };
+        let revocation = match (verifier.revoked_reason.as_deref(), verifier.revoked_at) {
+            (Some(reason), Some(at)) => format!("  revoked at {at}: {reason}"),
+            _ => String::new(),
+        };
+        println!(
+            "{}  game {}  v{}  {}  {}\n  module {}\n  vectors {}\n  submitted by {}{}{}",
+            verifier.verifier_id,
+            verifier.game_id,
+            verifier.version,
+            verifier.class.as_str(),
+            verifier.status.as_str(),
+            hex::encode(verifier.module_hash),
+            hex::encode(verifier.test_vectors_hash),
+            verifier.submitted_by,
+            approval,
+            revocation,
+        );
+    }
+    Ok(())
+}
+
+/// Approve one version, given the module's exact bytes on disk.
+///
+/// The bytes are read from a file rather than trusted from the row: this command is the operator's half of
+/// the rule that the approved module is the module the service can actually run. The operator's address is
+/// supplied here because this program runs on the host, with the host's own authority — there is no HTTP body
+/// to trust and no second authorization path; the store still refuses an approver who is the submitter.
+fn verifier_approve(args: &[String]) -> Result<(), String> {
+    let id = flag(args, "--id").ok_or("verifier-approve needs --id <verifier id>")?;
+    let module_path =
+        flag(args, "--module").ok_or("verifier-approve needs --module <path to the exact module bytes>")?;
+    let operator = flag(args, "--operator").ok_or("verifier-approve needs --operator <approver address>")?;
+    if operator.len() != 64 || !operator.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("--operator must be a 64-character hex address".into());
+    }
+    let module = std::fs::read(&module_path).map_err(|error| format!("{module_path}: {error}"))?;
+    if module.is_empty() {
+        return Err(format!("{module_path} is empty"));
+    }
+    let store = open_store()?;
+    let approved = store
+        .verifier_approve(&id, &module, &operator, now_unix())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "approved {} for game {} at version {}; the game is now offered under {}",
+        approved.verifier_id, approved.game_id, approved.version, approved.verifier_id
+    );
+    Ok(())
+}
+
+/// Revoke one approved version, with the reason that will be shown on the row for as long as it exists.
+fn verifier_revoke(args: &[String]) -> Result<(), String> {
+    let id = flag(args, "--id").ok_or("verifier-revoke needs --id <verifier id>")?;
+    let reason = flag(args, "--reason").ok_or("verifier-revoke needs --reason <why>")?;
+    if reason.trim().is_empty() {
+        return Err("--reason must say why the verifier is being revoked".into());
+    }
+    let store = open_store()?;
+    let revoked = store.verifier_revoke(&id, &reason, now_unix()).map_err(|error| error.to_string())?;
+    println!("revoked {} for game {}", revoked.verifier_id, revoked.game_id);
+    Ok(())
+}
+
+/// Write a game's checkpoint policy.
+///
+/// Threshold and interval are required arguments: this service holds no default for either, so a policy — and
+/// therefore what gets anchored — is only ever something an operator said out loud.
+fn checkpoint_policy(args: &[String]) -> Result<(), String> {
+    let game = flag(args, "--game").ok_or("checkpoint-policy needs --game <name or catalog id>")?;
+    let chain: u32 = flag(args, "--chain")
+        .ok_or("checkpoint-policy needs --chain <appchain id>")?
+        .parse()
+        .map_err(|_| "--chain must be an AppChain id".to_string())?;
+    let threshold: u64 = flag(args, "--threshold")
+        .ok_or("checkpoint-policy needs --threshold <evidence count>")?
+        .parse()
+        .map_err(|_| "--threshold must be an unsigned integer".to_string())?;
+    let interval: u64 = flag(args, "--interval")
+        .ok_or("checkpoint-policy needs --interval <seconds>")?
+        .parse()
+        .map_err(|_| "--interval must be an unsigned integer".to_string())?;
+    let enabled = !has(args, "--disable");
+    let store = open_store()?;
+    if !store.checkpoint_game_known(&game).map_err(|error| error.to_string())? {
+        return Err(format!(
+            "no results and no catalog entry for {game:?}: a policy for a name nobody has played would \
+             checkpoint nothing, silently"
+        ));
+    }
+    let policy = store
+        .set_checkpoint_policy(&game, chain, enabled, threshold, interval, now_unix())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "{}: checkpoints {} on AppChain #{} · threshold {} evidence · interval {}s · policy v{}",
+        policy.game_id,
+        if policy.enabled { "ENABLED" } else { "disabled" },
+        policy.chain_id,
+        policy.evidence_threshold,
+        policy.max_interval_seconds,
+        policy.policy_version
+    );
+    Ok(())
+}
+
+/// The checkpoints, and what the ledger has confirmed. No evidence contents: this is a scheduling view.
+fn checkpoint_list(args: &[String]) -> Result<(), String> {
+    let store = open_store()?;
+    let games: Vec<String> = match flag(args, "--game") {
+        Some(game) => vec![game],
+        None => store
+            .checkpoint_policies(false)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|policy| policy.game_id)
+            .collect(),
+    };
+    if games.is_empty() {
+        println!("no checkpoint policy has been written on this service");
+        return Ok(());
+    }
+    for game in games {
+        match store.checkpoint_policy(&game).map_err(|error| error.to_string())? {
+            Some(policy) => println!(
+                "{}  {}  chain #{}  threshold {}  interval {}s  policy v{}  last #{}",
+                policy.game_id,
+                if policy.enabled { "enabled" } else { "DISABLED" },
+                policy.chain_id,
+                policy.evidence_threshold,
+                policy.max_interval_seconds,
+                policy.policy_version,
+                policy.last_checkpoint_number
+            ),
+            None => println!("{game}  no policy"),
+        }
+        for checkpoint in store.checkpoints_for_game(&game).map_err(|error| error.to_string())? {
+            println!(
+                "  #{:<3} {:>10}  {} records  ids {}-{}  root {}{}{}",
+                checkpoint.checkpoint_number,
+                checkpoint.status.as_str(),
+                checkpoint.evidence_count,
+                checkpoint.first_evidence_id,
+                checkpoint.last_evidence_id,
+                hex::encode(checkpoint.checkpoint_root),
+                checkpoint
+                    .anchor_tx
+                    .as_deref()
+                    .map(|hash| format!("  tx {hash}"))
+                    .unwrap_or_default(),
+                checkpoint
+                    .last_error
+                    .as_deref()
+                    .map(|error| format!("  ({error})"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One checkpoint pass, run by hand. The same code the worker calls on its tick.
+async fn checkpoint_build() -> Result<(), String> {
+    let config = GamesConfig::from_env()?;
+    let service = build_service(&config)?;
+    let report = service.run_checkpoint_pass().await.map_err(|error| error.to_string())?;
+    for (game, number) in &report.built {
+        println!("built      {game} #{number}");
+    }
+    for (game, number) in &report.submitted {
+        println!("submitted  {game} #{number}");
+    }
+    for (game, number) in &report.confirmed {
+        println!("confirmed  {game} #{number}");
+    }
+    for (game, error) in &report.errors {
+        println!("PROBLEM    {game}: {error}");
+    }
+    if report.built.is_empty()
+        && report.submitted.is_empty()
+        && report.confirmed.is_empty()
+        && report.errors.is_empty()
+    {
+        println!("nothing was due");
+    }
+    Ok(())
+}
+
+/// Release a checkpoint the service could not settle.
+///
+/// Only `--not-submitted` exists. There is deliberately no "mark it confirmed": confirmation is a fact about
+/// the ledger, and an operator's word is not one. This command says "nothing was sent", which returns the
+/// checkpoint to `built` so the worker may try again — the same distinction `registry_anchor.rs` draws.
+fn checkpoint_resolve(args: &[String]) -> Result<(), String> {
+    let game = flag(args, "--game").ok_or("checkpoint-resolve needs --game")?;
+    let number: u64 = flag(args, "--number")
+        .ok_or("checkpoint-resolve needs --number")?
+        .parse()
+        .map_err(|_| "--number must be an integer".to_string())?;
+    let note = flag(args, "--note").ok_or("checkpoint-resolve needs --note: say what you checked")?;
+    if !has(args, "--not-submitted") {
+        return Err(
+            "choose --not-submitted: it is the only resolution an operator may make, because only the ledger \
+             may confirm a checkpoint"
+                .into(),
+        );
+    }
+    let store = open_store()?;
+    let checkpoint = store
+        .checkpoint_by_number(&game, number)
+        .map_err(|error| error.to_string())?
+        .ok_or("no such checkpoint")?;
+    println!(
+        "{} #{} · {} · {} records · ids {}-{} · root {}",
+        checkpoint.game_id,
+        checkpoint.checkpoint_number,
+        checkpoint.status.as_str(),
+        checkpoint.evidence_count,
+        checkpoint.first_evidence_id,
+        checkpoint.last_evidence_id,
+        hex::encode(checkpoint.checkpoint_root)
+    );
+    let released = store
+        .mark_checkpoint_resubmittable(
+            &checkpoint.checkpoint_id,
+            &format!("operator: {note}"),
+            now_unix(),
+        )
+        .map_err(|error| error.to_string())?;
+    if released {
+        println!("released: the next pass may submit it again");
+    } else {
+        println!("nothing to release: it is {}", checkpoint.status.as_str());
+    }
+    Ok(())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -75,15 +346,6 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
-}
-
-/// A flag that must be present and must not be blank: `--game ""` names nothing, and an actor hashed from an empty
-/// label would be a valid-looking audit entry for nobody.
-fn required_flag(args: &[String], name: &str) -> Result<String, String> {
-    match flag(args, name) {
-        Some(value) if !value.trim().is_empty() => Ok(value),
-        _ => Err(format!("{name} is required and may not be empty")),
-    }
 }
 
 /// The database path without the full configuration, so inspecting a service never needs its secrets.
@@ -174,7 +436,7 @@ fn build_service(config: &GamesConfig) -> Result<Arc<GamesService>, String> {
             )?) as Arc<dyn Anchorer>)
         }
     };
-    Ok(Arc::new(GamesService::new(
+    let service = GamesService::new(
         store,
         config.policy.clone(),
         config.service.clone(),
@@ -184,7 +446,31 @@ fn build_service(config: &GamesConfig) -> Result<Arc<GamesService>, String> {
         anchorer,
         abuse_key.to_vec(),
         system_clock(),
-    )))
+    );
+    // Owner-hosted availability. The prober is optional by configuration, and the master key is optional
+    // even when the prober runs: without it the platform still asks, but cannot prove that it did, and an
+    // owner's own report is refused rather than trusted on a header anyone could send.
+    if !config.hosting_enabled {
+        tracing::warn!(
+            "GAMES_PROBE_ENABLED is off: owner-hosted endpoints keep the last status they were given, and \
+             /internal/v1/game/{{id}}/availability does not exist"
+        );
+        return Ok(Arc::new(service));
+    }
+    let probe_key = {
+        let path = config.credential_path(&config.probe_key_credential);
+        if path.exists() {
+            Some(Arc::new(read_secret(&path, UltraNet::games::peer::MIN_SECRET_BYTES)?))
+        } else {
+            tracing::warn!(
+                credential = %config.probe_key_credential,
+                "no probe master key: owner-hosted probes are unsigned, and /internal/v1/game/{{id}}/availability does not exist"
+            );
+            None
+        }
+    };
+    let prober = Arc::new(Prober::new(config.service.hosting.clone(), system_clock()));
+    Ok(Arc::new(service.with_hosting(prober, probe_key)))
 }
 
 /// Refuse to start on a chain the ledger does not know. A definite "not registered" stops at once; a node
@@ -209,10 +495,70 @@ async fn verify_chains_at_start(service: &GamesService) -> Result<(), String> {
     Ok(())
 }
 
+/// Report the two-key shadow gate, once, at startup.
+///
+/// One event per start and none per request: the gate is decided here, and the value it produces is what a
+/// producer would hold, so a requested-but-inactive shadow cannot produce a line for every submission. A
+/// journal line is not a delivered notification — nothing in this service pages anyone — and the runbook says
+/// where an operator looks.
+///
+/// A refusal is ordinary: players are unaffected, the built-in verifier remains authoritative, and this
+/// function returns `()` so there is nothing a caller could have made conditional on the answer.
+fn report_shadow_gate(service: &GamesService, requested: bool) {
+    let gate = service.shadow_gate(requested);
+    if !gate.worth_reporting() {
+        return;
+    }
+    let (verifier_id, verifier_version, module_hash) = match gate.verifier.as_ref() {
+        None => ("none".to_string(), 0, String::new()),
+        Some(verifier) => (
+            verifier.verifier_id.clone(),
+            verifier.version,
+            hex::encode(verifier.module_hash),
+        ),
+    };
+    // The field list is written once and the level is chosen by the caller: `tracing` needs a constant level,
+    // and a refusal must be an `error` when it is critical without becoming three copies of the same line.
+    macro_rules! emit {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+                event = "games.grid.shadow_gate",
+                requested = gate.requested,
+                capable = gate.capable,
+                active = gate.active,
+                reason = %gate.reason.code(),
+                game_id = "grid",
+                registry_game_id = UltraNet::games::identity::GRID_REGISTRY_ID,
+                verifier_id = %verifier_id,
+                verifier_version,
+                module_hash = %module_hash,
+                detail = %gate.detail.as_deref().unwrap_or(""),
+                action = if gate.active {
+                    "shadow_execution_active"
+                } else {
+                    "shadow_execution_disabled"
+                },
+                player_impact = "none",
+                "{}",
+                gate.reason.sentence()
+            )
+        };
+    }
+    if gate.active {
+        emit!(tracing::Level::INFO);
+    } else if gate.reason.is_critical() {
+        emit!(tracing::Level::ERROR);
+    } else {
+        emit!(tracing::Level::WARN);
+    }
+}
+
 async fn serve() -> Result<(), String> {
     let config = GamesConfig::from_env()?;
     let service = build_service(&config)?;
     verify_chains_at_start(&service).await?;
+    report_shadow_gate(&service, config.grid_shadow);
     if !config.policy.chess.pays {
         tracing::warn!(
             "chess is configured as record-only: wins are recorded and anchored but not paid"
@@ -223,10 +569,21 @@ async fn serve() -> Result<(), String> {
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = tokio::spawn(service.clone().run_worker(shutdown_rx.clone()));
-    tracing::info!(bind = %config.bind, "ultranet-games listening");
+    if config.cors_origins.is_empty() {
+        tracing::info!(
+            bind = %config.bind,
+            "ultranet-games listening; no cross-origin reader is allowed (same-origin deployment)"
+        );
+    } else {
+        tracing::info!(
+            bind = %config.bind,
+            origins = %config.cors_origins.join(", "),
+            "ultranet-games listening; the public catalog is readable from these origins, and only these"
+        );
+    }
 
     let result = tokio::select! {
-        result = api::run_server(service, config.bind, shutdown_rx) => result.map_err(|e| e.to_string()),
+        result = api::run_server(service, config.bind, config.cors_origins.clone(), config.operator_token.clone(), shutdown_rx) => result.map_err(|e| e.to_string()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = UltraNet::platform::terminate() => Ok(()),
     };
@@ -272,6 +629,27 @@ fn check_config() -> Result<(), String> {
     println!(
         "Anchored games:    {}",
         config.service.anchor_games.join(", ")
+    );
+    println!(
+        "Cross-origin read: {}",
+        if config.cors_origins.is_empty() {
+            "nobody (same-origin deployment)".to_string()
+        } else {
+            config.cors_origins.join(", ")
+        }
+    );
+
+    // The two-key gate, shown as a build fact and a request. Neither alone reaches shadow execution, and a
+    // request without them both can never execute a shadow judgement.
+    println!(
+        "Grid shadow:       capable={}, requested={}{}",
+        GAMES_GRID_SHADOW_CAPABLE,
+        config.grid_shadow,
+        if GAMES_GRID_SHADOW_CAPABLE && config.grid_shadow {
+            " (both keys on; an approved verifier and a producer are still required)"
+        } else {
+            " (inactive: both keys must be on, and this binary still has no producer)"
+        }
     );
 
     // Credentials are checked for presence and shape, never printed.
@@ -356,78 +734,6 @@ fn set_switches(args: &[String], value: bool) -> Result<(), String> {
         "accepting results: {} · paying out: {}",
         state.accepting, state.paying
     );
-    Ok(())
-}
-
-/// `approve-adapter --game <game_id> --module <file.wasm> [--adapter-version 1] --operator <address>
-///                  --database <path>`
-///
-/// Names the verifier whose verdicts may earn rewards for one game. It runs against one explicitly named database
-/// file: this command refuses to fall back to the service's configured path, because an approval is a decision about
-/// a game's money and it must say which database it lands in. The module is validated before anything is written, and
-/// the hash that is recorded is the hash of the bytes that were read.
-fn approve_adapter(args: &[String]) -> Result<(), String> {
-    let game_id = required_flag(args, "--game")?;
-    let module_path = required_flag(args, "--module")?;
-    let operator = required_flag(args, "--operator")?;
-    // The version that is recorded is the version the runtime validated: this host runs one ABI, and a row that
-    // claimed another would be a record of a module nobody can execute.
-    let adapter_version = match flag(args, "--adapter-version") {
-        Some(value) => value
-            .parse::<u32>()
-            .map_err(|_| format!("--adapter-version must be a number, not \"{value}\""))?,
-        None => u32::from(UltraNet::games::adapter::ABI_VERSION),
-    };
-    if adapter_version != u32::from(UltraNet::games::adapter::ABI_VERSION) {
-        return Err(format!(
-            "this runtime runs adapter ABI {}, so no other version can be approved",
-            UltraNet::games::adapter::ABI_VERSION
-        ));
-    }
-    // Deliberately **not** `GAMES_DB_PATH`: that is the variable the running service is configured with, so a shell
-    // that inherits the unit's environment could approve into the production database by accident. An approval names
-    // the database it lands in.
-    let database = match flag(args, "--database") {
-        Some(path) if !path.trim().is_empty() => PathBuf::from(path),
-        _ => {
-            return Err("approve-adapter needs --database <path>: GAMES_DB_PATH is not read here, so the service's \
-                        configured database cannot be reached by inheriting its environment"
-                .into())
-        }
-    };
-    // `GamesStore::open` creates a database and its directories when they are missing. An approval must land in a
-    // database that already holds the game, so a mistyped path is refused here instead of leaving an empty file
-    // behind and failing a step later.
-    if !database.exists() {
-        return Err(format!(
-            "no database at {}: approve-adapter will not create one",
-            database.display()
-        ));
-    }
-    let module = fs::read(&module_path).map_err(|e| format!("cannot read {module_path}: {e}"))?;
-    let store = GamesStore::open(&database).map_err(|e| e.to_string())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
-    let (game, hash) = UltraNet::games::adapters::approve_module(
-        &store,
-        &game_id,
-        &module,
-        adapter_version,
-        &operator,
-        now,
-    )
-    .map_err(|e| e.to_string())?;
-    println!("approved a verifier for {}", game.game_id);
-    println!("  database   : {}", database.display());
-    println!("  module     : {module_path}");
-    println!("  sha3-256   : {}", hex::encode(hash));
-    println!("  version    : {adapter_version}");
-    println!("  scheme     : {}", game.validation_scheme);
-    if let Some(reference) = game.adapter_ref.as_deref() {
-        println!("  adapter    : {reference}");
-    }
     Ok(())
 }
 

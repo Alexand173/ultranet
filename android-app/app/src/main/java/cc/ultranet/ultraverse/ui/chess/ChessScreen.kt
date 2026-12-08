@@ -27,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,7 +43,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.ui.tool.ToolTopBar
+import cc.ultranet.ultraverse.wallet.GameEventSigner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
@@ -66,18 +69,28 @@ internal fun ChessScreen(
     rewardNote: String? = null,
     /** Lets a test begin one move from the end of a game. The app always starts from the normal position. */
     startPosition: ChessPosition? = null,
+    /**
+     * Resign the current game: declare the match, sign the resignation and submit it. Null disables the
+     * action — the screen never signs anything itself, and it never decides that a resignation happened.
+     */
+    onResign: (suspend (ChessGameSnapshot) -> ChessResignOutcome)? = null,
 ) {
     var mode by remember { mutableStateOf(ChessMode.Classic) }
     var position by remember { mutableStateOf(startPosition ?: newPosition(ChessMode.Classic)) }
     // One id per game, so a win can be rewarded once however many times it is reported.
     var gameId by remember { mutableStateOf(newChessGameId()) }
     var history by remember { mutableStateOf(listOf<ChessPosition>()) }
-    // The moves themselves, in order. `history` holds the position each move was played from, so the two lists stay
-    // the same length — Undo trims both — and a replay needs the moves, not the snapshots.
+    // The moves themselves, which the referee needs: the positions above are for Undo and for drawing.
     var moves by remember { mutableStateOf(listOf<Move>()) }
-    // The position the game began from, which is what a replay names as its start: for `random` that is the shuffled
-    // back rank, for the other two the standard position.
-    var startFen by remember { mutableStateOf(position.toFen()) }
+    // The position the game began from, when it was not the standard one. `null` means the standard start.
+    var startFen by remember {
+        mutableStateOf((startPosition ?: ChessPosition.standard()).toFen().takeIf { it != ChessPosition.STANDARD_FEN })
+    }
+    var resigning by remember { mutableStateOf(false) }
+    var resignConfirmation by remember { mutableStateOf(false) }
+    var resignation by remember { mutableStateOf<ChessResignOutcome?>(null) }
+    var resigned by remember { mutableStateOf(false) }
+    val resignScope = rememberCoroutineScope()
     var lastMove by remember { mutableStateOf<Move?>(null) }
     var lastMoveLabel by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<Int?>(null) }
@@ -85,7 +98,9 @@ internal fun ChessScreen(
     var pendingPromotion by remember { mutableStateOf<Move?>(null) }
     var pendingMode by remember { mutableStateOf<ChessMode?>(null) }
 
-    val outcome = ChessRules.outcome(position, mode)
+    // A resignation the service has recorded is a finished game, whatever the board says — and the board
+    // stays exactly where it was, because that position is what was resigned.
+    val outcome = if (resigned) ChessOutcome.Win(Side.Black) else ChessRules.outcome(position, mode)
     val legalMoves = remember(position, mode) { ChessRules.legalMoves(position, mode) }
     val lastFrom = lastMove?.from
     val lastTo = lastMove?.to
@@ -94,9 +109,11 @@ internal fun ChessScreen(
         mode = next
         gameId = newChessGameId()
         position = newPosition(next)
-        startFen = position.toFen()
-        history = emptyList()
+        startFen = position.toFen().takeIf { it != ChessPosition.STANDARD_FEN }
         moves = emptyList()
+        resignation = null
+        resigned = false
+        history = emptyList()
         lastMove = null
         lastMoveLabel = null
         selected = null
@@ -117,17 +134,21 @@ internal fun ChessScreen(
     // A win by the player is reported once per game: the effect is keyed on the game and the result.
     val playerWon = (outcome as? ChessOutcome.Win)?.side == Side.White
     LaunchedEffect(gameId, playerWon) {
-        if (playerWon) {
-            onPlayerWin(
-                ChessWin(
-                    gameId = gameId,
-                    mode = mode,
-                    plies = moves.size,
-                    startFen = startFen,
-                    moves = moves,
-                ),
+        if (!playerWon) return@LaunchedEffect
+        // The game itself travels with the win, so the service's referee can replay it and decide the
+        // result from the position rather than from this screen's word. A game the referee cannot read —
+        // Anti-Chess, or one too long to encode — is reported without a payload rather than not at all:
+        // the win is still recorded, and its receipt says nothing proved it.
+        val payload = runCatching {
+            ChessPayload.forWin(
+                mode = mode,
+                chainId = CHESS_CHAIN_ID,
+                day = ChessPayload.dayOf(System.currentTimeMillis()),
+                startFen = startFen,
+                moves = moves,
             )
-        }
+        }.getOrNull()?.let(GameEventSigner::toHex)
+        onPlayerWin(ChessWin(gameId = gameId, mode = mode, plies = moves.size, payloadHex = payload))
     }
 
     // The computer only ever moves when it is its turn and the game is still running; keying on the
@@ -207,8 +228,8 @@ internal fun ChessScreen(
                             val steps = if (history.size >= 2) 2 else 1
                             position = history[history.size - steps]
                             history = history.dropLast(steps)
-                            // The moves go back with the snapshots they produced, so a replay can never describe
-                            // a game that was taken back.
+                            // The moves go back with the snapshots they produced, so a payload can never describe
+                            // a game that was taken back. `minOf` keeps the two lists from drifting apart.
                             moves = moves.dropLast(minOf(steps, moves.size))
                             lastMove = null
                             lastMoveLabel = null
@@ -224,6 +245,34 @@ internal fun ChessScreen(
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("New game", fontSize = 13.sp, maxLines = 1) }
+            }
+            // Resigning is a signed statement, so it is offered only when there is a game to resign and a
+            // host that can sign it. A game that is already over cannot be resigned — the service refuses a
+            // decided board anyway, and offering the action would be a lie about what it does.
+            if (onResign != null && !resigned && outcome == ChessOutcome.Ongoing && moves.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { resignConfirmation = true },
+                    enabled = !resigning && !thinking,
+                    modifier = Modifier.fillMaxWidth().height(42.dp).testTag("chess-resign"),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        text = if (resigning) "Resigning…" else "Resign",
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+            resignation?.let { answer ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = answer.note(),
+                    color = if (answer is ChessResignOutcome.Recorded) UltraVerseColors.supported else UltraVerseColors.dim,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.testTag("chess-resign-note"),
+                )
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -249,6 +298,42 @@ internal fun ChessScreen(
         )
     }
 
+    if (resignConfirmation && onResign != null) {
+        AlertDialog(
+            onDismissRequest = { resignConfirmation = false },
+            title = { Text("Resign this game?") },
+            text = {
+                Text(
+                    "The game ends and Black wins. Your wallet signs the resignation over the position on " +
+                        "the board, and the result appears only once the service has verified it.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        resignConfirmation = false
+                        resigning = true
+                        resignation = null
+                        val snapshot = ChessGameSnapshot(
+                            matchId = gameId,
+                            startFen = startFen,
+                            moves = moves,
+                            side = Side.White,
+                        )
+                        resignScope.launch {
+                            val answer = onResign(snapshot)
+                            resignation = answer
+                            resigning = false
+                            // The game is over only when the service says it recorded the event.
+                            if (answer is ChessResignOutcome.Recorded) resigned = true
+                        }
+                    },
+                ) { Text("Resign") }
+            },
+            dismissButton = { TextButton(onClick = { resignConfirmation = false }) { Text("Keep playing") } },
+        )
+    }
+
     pendingMode?.let { next ->
         AlertDialog(
             onDismissRequest = { pendingMode = null },
@@ -268,15 +353,14 @@ private fun newPosition(mode: ChessMode): ChessPosition =
 /**
  * A win by the player: what the app reports to the games service.
  *
- * It carries the evidence the service needs to check the claim — the position the game began from and the moves in
- * order — so a replay is assembled from what was played rather than from a summary of it.
+ * [payloadHex] is the `result/v1` game the service's referee replays — null when this game is one the
+ * format cannot describe, which is only Anti-Chess. Nothing about the reward is decided here.
  */
 internal data class ChessWin(
     val gameId: String,
     val mode: ChessMode,
     val plies: Int,
-    val startFen: String,
-    val moves: List<Move>,
+    val payloadHex: String? = null,
 )
 
 /** The mode as the games service names it. */
@@ -513,6 +597,27 @@ private fun StatusRail(
             )
         }
     }
+}
+
+/**
+ * What one resignation answer says on the screen.
+ *
+ * A recorded result is the only wording that claims anything happened; a refusal and an outage say what they
+ * are, and a locked wallet says nothing was sent at all.
+ */
+private fun ChessResignOutcome.note(): String = when (this) {
+    is ChessResignOutcome.Recorded -> {
+        val result = when (outcome) {
+            "white_wins" -> "White wins"
+            "black_wins" -> "Black wins"
+            "draw" -> "Draw"
+            else -> outcome
+        }
+        "Resigned — $result. The service verified the signature over this position and recorded it (${digest.take(12)}…)."
+    }
+    is ChessResignOutcome.Refused -> "Not recorded: $message"
+    is ChessResignOutcome.Unavailable -> "Not recorded: $message"
+    ChessResignOutcome.WalletLocked -> "Open the wallet to resign — the resignation is signed with your own key."
 }
 
 /** `e2–e4`, `e5×d6`, `O-O`, `e7–e8=Q` — long algebraic, which needs no disambiguation table. */

@@ -125,7 +125,13 @@ internal class ChessPosition internal constructor(
         const val BLACK_KINGSIDE = 4
         const val BLACK_QUEENSIDE = 8
 
-        private const val STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        /**
+         * The position every game starts from unless it was shuffled.
+         *
+         * Not private: the screen compares a game's starting FEN against it to decide whether the payload needs to
+         * carry one at all, and a standard game should not pay 60 bytes to say "the usual start".
+         */
+        internal const val STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
         internal fun square(file: Int, rank: Int): Int = rank * 8 + file
 

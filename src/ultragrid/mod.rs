@@ -737,6 +737,120 @@ pub fn set_commitment(puzzles: &[Puzzle]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+// ---------------------------------------------------------------------------------------------
+// The daily set, v2: one board per player
+// ---------------------------------------------------------------------------------------------
+//
+// v1 above derives one set per (chain, date, previous root), so every wallet plays the same ten
+// puzzles and a published winning move list is worth a win to anyone holding it. v2 puts the player
+// in the seed preimage: the board is derived *for an address*, and an answer replayed on another
+// address's board is refused by the verifier rather than paid. v1 is frozen — `daily_seed` and
+// `set_commitment` keep their exact bytes — because days already anchored under v1 must stay
+// recomputable.
+
+/// The seed of one player's board:
+///
+/// ```text
+/// SHA3-256("UltraGrid/day-seed/v2" || chain_id(u32le) || date(10) || previous_root(32) || player(32))
+/// ```
+///
+/// Same player, date, chain and root always produce the same board; a different address produces a
+/// different one. `None` when the date is not `YYYY-MM-DD`.
+pub fn daily_seed_v2(
+    chain_id: u32,
+    date: &str,
+    previous_root: &[u8; 32],
+    player: &[u8; 32],
+) -> Option<[u8; 32]> {
+    if !valid_date(date) {
+        return None;
+    }
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"UltraGrid/day-seed/v2");
+    hasher.update(chain_id.to_le_bytes());
+    hasher.update(date.as_bytes());
+    hasher.update(previous_root);
+    hasher.update(player);
+    Some(hasher.finalize().into())
+}
+
+/// The aggregate a day's anchor commits to: each accepted player's board commitment, in ascending
+/// order of the player's **raw 32-byte address**, so the root does not depend on the order results
+/// arrived in.
+///
+/// ```text
+/// SHA3-256("UltraGrid/set-aggregate/v2" || count(u32le) || { address(32) || commitment(32) }...)
+/// ```
+pub fn set_aggregate(boards: &[([u8; 32], [u8; 32])]) -> [u8; 32] {
+    let mut sorted: Vec<&([u8; 32], [u8; 32])> = boards.iter().collect();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"UltraGrid/set-aggregate/v2");
+    hasher.update((sorted.len() as u32).to_le_bytes());
+    for (address, commitment) in sorted {
+        hasher.update(address);
+        hasher.update(commitment);
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    fn player(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    #[test]
+    fn the_v2_seed_is_player_bound_and_deterministic() {
+        let root = [0x11u8; 32];
+        let seed = daily_seed_v2(1, "2026-11-16", &root, &player(0xaa)).unwrap();
+        assert_eq!(
+            Some(seed),
+            daily_seed_v2(1, "2026-11-16", &root, &player(0xaa))
+        );
+        // Every input moves the board, including the player.
+        assert_ne!(seed, daily_seed_v2(1, "2026-11-16", &root, &player(0xbb)).unwrap());
+        assert_ne!(seed, daily_seed_v2(2, "2026-11-16", &root, &player(0xaa)).unwrap());
+        assert_ne!(seed, daily_seed_v2(1, "2026-11-17", &root, &player(0xaa)).unwrap());
+        assert_ne!(
+            seed,
+            daily_seed_v2(1, "2026-11-16", &[0x22; 32], &player(0xaa)).unwrap()
+        );
+        assert_eq!(None, daily_seed_v2(1, "16-11-2026", &root, &player(0xaa)));
+        // v1 is frozen: same inputs, a different seed, unchanged function.
+        assert_ne!(seed, daily_seed(1, "2026-11-16", &root).unwrap());
+    }
+
+    #[test]
+    fn two_players_get_different_boards_committed_separately() {
+        let root = [0x33u8; 32];
+        let first = daily_seed_v2(1, "2026-11-16", &root, &player(0xaa)).unwrap();
+        let second = daily_seed_v2(1, "2026-11-16", &root, &player(0xbb)).unwrap();
+        let first_set = daily_set(&first);
+        let second_set = daily_set(&second);
+        assert_eq!(first_set.len(), LEVELS_PER_DAY);
+        assert_ne!(set_commitment(&first_set), set_commitment(&second_set));
+        // Deterministic on both sides.
+        assert_eq!(set_commitment(&first_set), set_commitment(&daily_set(&first)));
+    }
+
+    #[test]
+    fn the_aggregate_ignores_input_order() {
+        let one = (player(0xaa), [0x01; 32]);
+        let two = (player(0xbb), [0x02; 32]);
+        let three = (player(0xcc), [0x03; 32]);
+        let canonical = set_aggregate(&[one, two, three]);
+        assert_eq!(canonical, set_aggregate(&[three, one, two]));
+        assert_eq!(canonical, set_aggregate(&[two, three, one]));
+        assert_ne!(canonical, set_aggregate(&[one, two]));
+        let changed = (player(0xcc), [0x04; 32]);
+        assert_ne!(canonical, set_aggregate(&[one, two, changed]));
+        assert_eq!(set_aggregate(&[]), set_aggregate(&[]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

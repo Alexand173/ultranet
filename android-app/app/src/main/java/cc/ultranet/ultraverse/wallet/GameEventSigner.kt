@@ -1,0 +1,247 @@
+package cc.ultranet.ultraverse.wallet
+
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+
+/**
+ * The canonical bytes of a game event — a resignation, or a draw both players agree — and the signature
+ * over them.
+ *
+ * This is the client half of `src/games/event.rs`. The node hashes these same bytes and verifies the
+ * digest with the same Dilithium5 primitive; the two implementations are pinned against one hex vector on
+ * each side (`GameEventSignerTest` here, `the_canonical_bytes_are_pinned_for_the_clients` there), so a
+ * change to the encoding has to be made in both places, deliberately, before either client is believed.
+ *
+ * [preimage] and [stateCommitmentPreimage] are pure: they are the part that must match byte for byte, and a
+ * JVM test can compare them without the native library. Only [digest], [stateCommitment] and [sign] need it.
+ */
+internal object GameEventSigner {
+
+    const val DOMAIN = "UltraNet/game-event/v1"
+    const val STATE_DOMAIN = "UltraNet/game-state/v1"
+    const val MATCH_DOMAIN = "UltraNet/game-match/v1"
+
+    const val RESIGN = "resign"
+    const val DRAW_AGREED = "draw_agreed"
+
+    /** No wallet on that side. A computer opponent has none; a signature can never be produced for it. */
+    const val NO_WALLET = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    private val ADDRESS = Regex("^[0-9a-f]{64}$")
+    /** A registry game id is 32 hex characters — half an address, and a different pattern. */
+    private val GAME_ID = Regex("^[0-9a-f]{32}$")
+    private val NONCE = Regex("^[0-9a-f]{16,64}$")
+    private val MATCH = Regex("^[a-z0-9_-]{16,64}$")
+
+    /** One signature: the public key it belongs to, and the signature itself, both as the wire wants them. */
+    data class SignedEvent(val publicKeyHex: String, val signatureHex: String)
+
+    /**
+     * The bytes both players sign, before hashing.
+     *
+     * ```text
+     * "UltraNet/game-event/v1"
+     *   || u32le(len) || kind        "resign" | "draw_agreed"
+     *   || u32le(len) || gameId
+     *   || u32le(chainId)
+     *   || u32le(len) || matchId
+     *   || stateCommitment           32 bytes
+     *   || u32le(len) || white
+     *   || u32le(len) || black
+     *   || u8(side)                  "resign" only: 0 white, 1 black
+     *   || u32le(len) || nonce
+     *   || u64le(timestamp)
+     * ```
+     */
+    fun preimage(
+        kind: String,
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        stateCommitment: ByteArray,
+        white: String,
+        black: String,
+        side: Int,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray {
+        require(kind == RESIGN || kind == DRAW_AGREED) { "That is not a game event this app can sign." }
+        require(GAME_ID.matches(gameId)) { "The game id must be 32 lowercase hexadecimal characters." }
+        require(chainId > 0) { "The chain id must be positive." }
+        require(MATCH.matches(matchId)) { "The match id must be 16 to 64 of a-z, 0-9, - and _." }
+        require(stateCommitment.size == 32) { "A state commitment is 32 bytes." }
+        require(ADDRESS.matches(white) && ADDRESS.matches(black)) {
+            "Both player addresses must be 64 lowercase hexadecimal characters."
+        }
+        require(white != black) { "The two players must be different addresses." }
+        require(side == 0 || side == 1) { "The resigning side is white or black." }
+        if (kind == DRAW_AGREED) require(side == 0) { "A draw agreement carries no side." }
+        require(NONCE.matches(nonce)) { "The nonce must be 16 to 64 lowercase hexadecimal characters." }
+        require(timestamp >= 0) { "The timestamp must not be negative." }
+
+        val out = ByteArrayOutputStream(320)
+        out.write(DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        for (part in listOf(kind, gameId)) {
+            out.write(u32(part.length))
+            out.write(part.toByteArray(StandardCharsets.UTF_8))
+        }
+        out.write(u32(chainId))
+        out.write(u32(matchId.length))
+        out.write(matchId.toByteArray(StandardCharsets.UTF_8))
+        out.write(stateCommitment)
+        for (part in listOf(white, black)) {
+            out.write(u32(part.length))
+            out.write(part.toByteArray(StandardCharsets.UTF_8))
+        }
+        if (kind == RESIGN) out.write(side)
+        out.write(u32(nonce.length))
+        out.write(nonce.toByteArray(StandardCharsets.UTF_8))
+        out.write(u64(timestamp))
+        return out.toByteArray()
+    }
+
+    /**
+     * The bytes a player signs to declare a match: the counterpart of `src/games/matches.rs`.
+     *
+     * ```text
+     * "UltraNet/game-match/v1"
+     *   || u32le(len) || gameId
+     *   || u32le(chainId)
+     *   || u32le(len) || matchId
+     *   || u32le(len) || white
+     *   || u32le(len) || black
+     *   || u32le(len) || nonce
+     *   || u64le(timestamp)
+     * ```
+     *
+     * Both players sign this same shape — each with their own nonce and timestamp — and a match between two
+     * wallets is only open once both have. Against a computer, one side is [NO_WALLET] and one signature is
+     * enough, because nothing can sign for an address no key hashes to.
+     */
+    fun matchPreimage(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray {
+        require(GAME_ID.matches(gameId)) { "The game id must be 32 lowercase hexadecimal characters." }
+        require(chainId > 0) { "The chain id must be positive." }
+        require(MATCH.matches(matchId)) { "The match id must be 16 to 64 of a-z, 0-9, - and _." }
+        require(ADDRESS.matches(white) && ADDRESS.matches(black)) {
+            "Both player addresses must be 64 lowercase hexadecimal characters."
+        }
+        require(white != black) { "The two players must be different addresses." }
+        require(NONCE.matches(nonce)) { "The nonce must be 16 to 64 lowercase hexadecimal characters." }
+        require(timestamp >= 0) { "The timestamp must not be negative." }
+
+        val out = ByteArrayOutputStream(256)
+        out.write(MATCH_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(gameId.length))
+        out.write(gameId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(chainId))
+        out.write(u32(matchId.length))
+        out.write(matchId.toByteArray(StandardCharsets.UTF_8))
+        for (part in listOf(white, black, nonce)) {
+            out.write(u32(part.length))
+            out.write(part.toByteArray(StandardCharsets.UTF_8))
+        }
+        out.write(u64(timestamp))
+        return out.toByteArray()
+    }
+
+    /** The digest a player signs to declare a match. */
+    fun matchDigest(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        white: String,
+        black: String,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray = NativeDilithium.sha3_256(matchPreimage(gameId, chainId, matchId, white, black, nonce, timestamp))
+
+    /** The bytes the commitment is taken over: the exact payload the referee will replay. */
+    fun stateCommitmentPreimage(gameId: String, chainId: Int, matchId: String, payload: ByteArray): ByteArray {
+        require(GAME_ID.matches(gameId)) { "The game id must be 32 lowercase hexadecimal characters." }
+        require(MATCH.matches(matchId)) { "The match id must be 16 to 64 of a-z, 0-9, - and _." }
+        val out = ByteArrayOutputStream(payload.size + 128)
+        out.write(STATE_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(gameId.length))
+        out.write(gameId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(chainId))
+        out.write(u32(matchId.length))
+        out.write(matchId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(payload.size))
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    /** The commitment the players sign: SHA3-256 over [stateCommitmentPreimage]. */
+    fun stateCommitment(gameId: String, chainId: Int, matchId: String, payload: ByteArray): ByteArray =
+        NativeDilithium.sha3_256(stateCommitmentPreimage(gameId, chainId, matchId, payload))
+
+    /** The digest a wallet signs, which is what the service verifies. */
+    fun digest(
+        kind: String,
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        stateCommitment: ByteArray,
+        white: String,
+        black: String,
+        side: Int,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray = NativeDilithium.sha3_256(
+        preimage(kind, gameId, chainId, matchId, stateCommitment, white, black, side, nonce, timestamp),
+    )
+
+    /**
+     * Sign one event with the wallet's own key. The seed is the caller's to wipe: this never copies it out
+     * of the caller's hands and never stores it.
+     */
+    fun sign(
+        seed: ByteArray,
+        kind: String,
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        stateCommitment: ByteArray,
+        white: String,
+        black: String,
+        side: Int,
+        nonce: String,
+        timestamp: Long,
+    ): SignedEvent {
+        val digest = digest(kind, gameId, chainId, matchId, stateCommitment, white, black, side, nonce, timestamp)
+        return try {
+            SignedEvent(
+                publicKeyHex = NativeDilithium.publicKey(seed).let { bytes ->
+                    try {
+                        toHex(bytes)
+                    } finally {
+                        bytes.fill(0)
+                    }
+                },
+                signatureHex = NativeDilithium.sign(seed, digest).let { bytes ->
+                    try {
+                        toHex(bytes)
+                    } finally {
+                        bytes.fill(0)
+                    }
+                },
+            )
+        } finally {
+            digest.fill(0)
+        }
+    }
+
+    fun toHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    private fun u32(value: Int): ByteArray = ByteArray(4) { index -> ((value ushr (8 * index)) and 0xFF).toByte() }
+
+    private fun u64(value: Long): ByteArray = ByteArray(8) { index -> ((value ushr (8 * index)) and 0xFF).toByte() }
+}

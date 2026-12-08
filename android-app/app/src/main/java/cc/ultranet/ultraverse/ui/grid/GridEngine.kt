@@ -436,4 +436,69 @@ internal object GridEngine {
         puzzles.forEach { parts.add(it.id()) }
         return sha3(*parts.toTypedArray())
     }
+
+    // --- the daily set, v2: one board per player ---------------------------------------------
+
+    /**
+     * `SHA3-256("UltraGrid/day-seed/v2" || u32le(chainId) || date || previousRoot || player)`.
+     *
+     * The board belongs to an address. A winning turn list published by one player does not solve another
+     * player's board, and the service refuses it rather than paying it. [dailySeed] is frozen because days
+     * already anchored under it must stay recomputable.
+     */
+    fun dailySeedV2(chainId: Int, date: String, previousRoot: ByteArray, player: ByteArray): ByteArray? {
+        if (!validDate(date) || previousRoot.size != 32 || player.size != 32) return null
+        return sha3(ascii("UltraGrid/day-seed/v2"), leInt(chainId), ascii(date), previousRoot, player)
+    }
+
+    /**
+     * A practice board's seed, under a domain of its own:
+     * `SHA3-256("UltraGrid/practice-seed/v1" || u32le(chainId) || date || previousRoot || salt)`.
+     *
+     * Practice must not borrow anybody's identity — an all-zero address would still be a real v2 preimage and
+     * a board the server could derive. This derivation is not reachable from any address, so no official
+     * seed can produce it, and an answer built on it cannot be submitted as anybody's.
+     */
+    fun practiceSeed(chainId: Int, date: String, previousRoot: ByteArray, salt: ByteArray): ByteArray? {
+        if (!validDate(date) || previousRoot.size != 32 || salt.isEmpty()) return null
+        return sha3(ascii("UltraGrid/practice-seed/v1"), leInt(chainId), ascii(date), previousRoot, salt)
+    }
+
+    /**
+     * `SHA3-256("UltraGrid/set-aggregate/v2" || u32le(count) || {address(32) || commitment(32)}…)`, ordered by
+     * the raw 32-byte address, so the order results arrived in cannot change what a day anchors to.
+     */
+    fun aggregate(boards: List<Pair<ByteArray, ByteArray>>): ByteArray {
+        require(boards.all { (address, commitment) -> address.size == 32 && commitment.size == 32 }) {
+            "an aggregate names 32-byte addresses and 32-byte commitments"
+        }
+        val ordered = boards.sortedWith { left, right -> compareUnsigned(left.first, right.first) }
+        val parts = ArrayList<ByteArray>(2 + ordered.size * 2)
+        parts.add(ascii("UltraGrid/set-aggregate/v2"))
+        parts.add(leInt(ordered.size))
+        ordered.forEach { (address, commitment) ->
+            parts.add(address)
+            parts.add(commitment)
+        }
+        return sha3(*parts.toTypedArray())
+    }
+
+    /** `SHA3-256("UltraGrid/day-root/v2" || date || aggregate || results)`, what a finished day anchors. */
+    fun dayRootV2(date: String, aggregate: ByteArray, resultsRoot: ByteArray): ByteArray =
+        sha3(ascii("UltraGrid/day-root/v2"), ascii(date), aggregate, resultsRoot)
+
+    /**
+     * Unsigned lexicographic order, exactly as comparing two Rust `[u8; 32]` values does: `0x80` sorts above
+     * `0x7f`. Kotlin's `Byte` is signed, so a plain `compareTo` would order the upper half backwards and the
+     * phone would compute a different aggregate from the node.
+     */
+    private fun compareUnsigned(left: ByteArray, right: ByteArray): Int {
+        val limit = minOf(left.size, right.size)
+        for (index in 0 until limit) {
+            val a = left[index].toInt() and 0xFF
+            val b = right[index].toInt() and 0xFF
+            if (a != b) return a - b
+        }
+        return left.size - right.size
+    }
 }

@@ -887,7 +887,7 @@ mod tests {
         raw(&path)
             .execute_batch(
                 "DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; DROP TABLE peer_anchor_roots; DROP TABLE peer_anchor_days;
-                 UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+                 DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '2' WHERE key = 'schema_version';",
             )
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
@@ -896,7 +896,7 @@ mod tests {
         let version: String = raw(&path)
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "8", "2 went through 3, 4, 5, 6 and 7 and arrived at 8");
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string(), "2 was carried through every later step");
         drop(upgraded);
         assert!(GamesStore::open(&path).is_ok(), "opening again is a no-op");
         assert_eq!(GamesStore::open(&path).unwrap().peer_anchor_usage(DAY).unwrap(), 1);
@@ -975,7 +975,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; UPDATE meta SET value = '7' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '7' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -984,7 +984,7 @@ mod tests {
         let version: String = raw(&path)
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "8");
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string());
         drop(upgraded);
         assert!(GamesStore::open(&path).is_ok(), "opening again is a no-op");
     }
@@ -998,7 +998,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; UPDATE meta SET value = '5' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '5' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -1007,7 +1007,85 @@ mod tests {
         let version: String = raw(&path)
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "8");
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string());
+        drop(upgraded);
+        assert!(GamesStore::open(&path).is_ok(), "opening again is a no-op");
+    }
+
+    #[test]
+    fn a_schema_9_database_gains_the_endpoint_observations_and_keeps_everything_else() {
+        // The columns a probe writes. A database from before schema 10 has a game whose endpoint nobody
+        // has asked about, and it must read `unknown` rather than inherit a status it never earned.
+        let path = db("upgrade9");
+        let game_id = "ab".repeat(16);
+        let actor = "cd".repeat(32);
+        {
+            let store = GamesStore::open(&path).unwrap();
+            reserve(&store, DAY, 1, 8);
+            store
+                .catalog_register(
+                    &game_id,
+                    7,
+                    "Kept",
+                    "",
+                    NOW,
+                    20,
+                    &crate::games::catalog::AuditRecord {
+                        actor: &actor,
+                        action: "register",
+                        chain_owner: &actor,
+                        detail: "{}",
+                        digest: [7; 32],
+                    },
+                )
+                .unwrap();
+            store
+                .catalog_configure(
+                    &game_id,
+                    "owner_hosted",
+                    Some("https://games.example.com"),
+                    "action",
+                    "none",
+                    NOW,
+                    &crate::games::catalog::AuditRecord {
+                        actor: &actor,
+                        action: "configure",
+                        chain_owner: &actor,
+                        detail: "{}",
+                        digest: [8; 32],
+                    },
+                )
+                .unwrap();
+        }
+        raw(&path)
+            .execute_batch(
+                "DROP INDEX platform_games_probe_order;
+                 ALTER TABLE platform_games DROP COLUMN endpoint_status;
+                 ALTER TABLE platform_games DROP COLUMN endpoint_checked_at;
+                 ALTER TABLE platform_games DROP COLUMN endpoint_source;
+                 ALTER TABLE platform_games DROP COLUMN endpoint_detail;
+                 DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '9' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        let upgraded = GamesStore::open(&path).unwrap();
+        assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
+        let game = upgraded.catalog_game(&game_id).unwrap().expect("the game survived");
+        assert_eq!(game.endpoint.as_deref(), Some("https://games.example.com"), "the endpoint is untouched");
+        assert_eq!(game.endpoint_status, crate::games::hosting::EndpointStatus::Unknown);
+        assert_eq!((game.endpoint_checked_at, game.endpoint_source, game.endpoint_detail), (None, None, None));
+        // And the new columns are writable: a status recorded now is read back.
+        upgraded
+            .catalog_record_endpoint_status(&game_id, crate::games::hosting::EndpointStatus::Healthy, NOW, "probe", None)
+            .unwrap()
+            .expect("owner-hosted, so it takes a status");
+        assert_eq!(
+            upgraded.catalog_game(&game_id).unwrap().unwrap().endpoint_status,
+            crate::games::hosting::EndpointStatus::Healthy
+        );
+        let version: String = raw(&path)
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string());
         drop(upgraded);
         assert!(GamesStore::open(&path).is_ok(), "opening again is a no-op");
     }
@@ -1021,7 +1099,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; UPDATE meta SET value = '4' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '4' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -1033,7 +1111,7 @@ mod tests {
         let version: String = raw(&path)
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "8");
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string());
         drop(upgraded);
         assert!(GamesStore::open(&path).is_ok(), "opening again is a no-op");
     }
@@ -1047,7 +1125,7 @@ mod tests {
             store.set_peer_hold("kept across the upgrade", NOW).unwrap();
         }
         raw(&path)
-            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; UPDATE meta SET value = '3' WHERE key = 'schema_version';")
+            .execute_batch("DROP TABLE game_pool_payouts; DROP TABLE pool_state; DROP TABLE game_reward_policies; DROP TABLE game_pool_ledger; DROP TABLE game_pool_withdrawals; DROP TABLE game_pool_credits; DROP TABLE game_pool_deposits; DROP TABLE game_pools; DROP TABLE platform_game_audit; DROP TABLE platform_games; DROP TABLE auth_sessions; DROP TABLE auth_challenges; DROP TABLE registry_anchor_attempts; DROP TABLE checkpoint_membership; DROP TABLE checkpoints; DROP TABLE checkpoint_policy; DROP TABLE verifier_test_vectors; DROP TABLE verifier_registry; UPDATE meta SET value = '3' WHERE key = 'schema_version';")
             .unwrap();
         let upgraded = GamesStore::open(&path).unwrap();
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 1, "peer usage is untouched");
@@ -1058,7 +1136,7 @@ mod tests {
         let version: String = raw(&path)
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "8");
+        assert_eq!(version, crate::games::store::SCHEMA_VERSION.to_string());
         drop(upgraded);
         assert!(GamesStore::open(&path).is_ok(), "opening again is a no-op");
     }
