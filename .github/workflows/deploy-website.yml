@@ -102,6 +102,14 @@ jobs:
 
       - name: Build website
         working-directory: website
+        env:
+          # Same-origin by construction: the browser must call this site's own /api paths and
+          # next.config.mjs proxies them to GAMES_API_ORIGIN server-side. Both bases stay empty
+          # on purpose — a non-empty value sends the browser cross-origin again, and the Games
+          # service answers the portal's writes without CORS.
+          NEXT_PUBLIC_GAMES_API_BASE_URL: ""
+          NEXT_PUBLIC_APPCHAIN_API_BASE_URL: ""
+          GAMES_API_ORIGIN: "https://api.ultranetwork.cc"
         run: npm run build
 
       - name: Verify generated whitepaper asset

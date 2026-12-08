@@ -9,6 +9,7 @@ import { EXPLORER_URL, SEND_ULTRA_PATH } from "@/lib/links";
 
 const NAV_LINKS = [
   { name: "LEARN", href: "/learn" },
+  { name: "GAMES", href: "/games" },
   { name: "DOCS", href: "/docs" },
   { name: "EXPLORER", href: EXPLORER_URL },
   { name: "WHITEPAPER", href: "/docs/whitepaper" },
@@ -39,13 +40,19 @@ export default function Navbar() {
         </Link>
 
         {/* Desktop Nav.
-            The nine labels plus the vault button need 1331px at the original
+            The nine labels plus the vault button needed 1331px at the original
             spacing, but the row only offers 1232px inside max-w-7xl, so from
             1024px the cluster was clipped by body overflow-x:hidden — the CTA
             was unreachable at 100% zoom and only appeared when zooming out.
             Narrower tracking and gaps keep it inside the row from xl, and the
-            full spacing returns at 2xl. */}
-        <div className="hidden xl:flex min-w-0 items-center gap-6">
+            full spacing returns at 2xl.
+
+            Measured after GAMES made it ten labels: at gap-6 the row measured
+            1285px inside a 1280px viewport, so VAULT_LOGIN was clipped by 5px
+            again. gap-5 holds 1245px, and the original 24px gap no longer fits
+            even in the widest container (1285px into 1280px), so the narrower
+            gap is now the only one — not a 2xl override that re-breaks it. */}
+        <div className="hidden xl:flex min-w-0 items-center gap-5">
           {NAV_LINKS.map((link) => (
             <Link 
               key={link.name} 

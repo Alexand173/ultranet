@@ -27,7 +27,14 @@ export default function TrustedExecutionDoc() {
             <p className="mb-4 text-sm font-mono text-platinum/80 leading-relaxed">
               The repository includes TFHE-related code and Move runtime integration. Production support for confidential contracts, encrypted order books, front-running protection, or MEV resistance is not established by the current public telemetry.
             </p>
-            <div className="flex gap-4 overflow-x-auto pb-2">
+            {/* A scroll container is only reachable with a keyboard if it is focusable itself; the
+                code samples overflow on a phone, so the region takes focus and says what it holds. */}
+            <div
+              className="flex gap-4 overflow-x-auto pb-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-glow"
+              tabIndex={0}
+              role="region"
+              aria-label="TFHE-rs command examples"
+            >
               <code className="text-[10px] bg-platinum/5 border border-platinum/10 p-2 whitespace-nowrap">compute_add(cipher_a, cipher_b)</code>
               <code className="text-[10px] bg-platinum/5 border border-platinum/10 p-2 whitespace-nowrap">compute_mul(cipher_a, cipher_b)</code>
               <code className="text-[10px] bg-platinum/5 border border-platinum/10 p-2 whitespace-nowrap">verify_stark(fhe_trace)</code>

@@ -5,6 +5,14 @@ export const ULTRA_WALLET_SIGN_VALIDATOR_PROPOSAL =
 export const ULTRA_WALLET_SIGN_AUTHENTICATION_CHALLENGE =
   "ultranet_signAuthenticationChallenge" as const;
 export const ULTRA_WALLET_SIGN_TRANSACTION = "ultranet_signTransaction" as const;
+/**
+ * Signs one 32-byte game-administration digest (`src/lib/games-admin.ts`), for a game's owner.
+ *
+ * The payload is the digest and nothing else: the wallet never sees the request, so a page cannot talk a key
+ * into signing a value the caller did not decide, and the returned proof carries only a public key and a
+ * signature — there is no field in which a secret key could travel.
+ */
+export const ULTRA_WALLET_SIGN_GAME_ADMIN = "ultranet_signGameAdmin" as const;
 export const ULTRA_WALLET_SIGNING_ENVELOPE_VERSION = 2 as const;
 export const ULTRA_WALLET_TRANSACTION_VERSION = 1 as const;
 export const ULTRA_WALLET_AUTH_VERSION = 1 as const;
@@ -53,6 +61,22 @@ export interface SignTransactionParams {
 export interface UltraWalletSignTransactionRequest {
   method: typeof ULTRA_WALLET_SIGN_TRANSACTION;
   params: SignTransactionParams;
+}
+
+export interface SignGameAdminParams {
+  /** The 32 bytes `games-admin.ts` built. Bytes rather than a string, so no encoding can drift in transit. */
+  digest: JsonByteArray;
+}
+
+export interface UltraWalletSignGameAdminRequest {
+  method: typeof ULTRA_WALLET_SIGN_GAME_ADMIN;
+  params: SignGameAdminParams;
+}
+
+/** What a game-administration signature is: a public key and a signature over one digest. Never a secret. */
+export interface GameAdminSignature {
+  public_key: string;
+  signature: string;
 }
 
 export interface SignedAuthenticationChallenge {
@@ -109,7 +133,8 @@ export interface UltraWalletProvider {
     request:
       | UltraWalletSignValidatorProposalRequest
       | UltraWalletSignAuthenticationChallengeRequest
-      | UltraWalletSignTransactionRequest,
+      | UltraWalletSignTransactionRequest
+      | UltraWalletSignGameAdminRequest,
   ): Promise<unknown>;
 }
 
@@ -160,6 +185,22 @@ export function isSignedValidatorProposal(
     isJsonByteArray(proposal.signature) &&
     proposal.signature.length === ULTRA_WALLET_SIGNATURE_BYTES &&
     proposal.version === ULTRA_WALLET_SIGNING_ENVELOPE_VERSION
+  );
+}
+
+/**
+ * A game-administration proof is hex, and only hex. A shape guard rather than a cast, because a wallet that
+ * answered with a JSON byte array (the transaction shape) would otherwise produce a body the service rejects as
+ * `proof_invalid` after the user had already signed.
+ */
+export function isGameAdminSignature(value: unknown): value is GameAdminSignature {
+  if (!value || typeof value !== "object") return false;
+  const proof = value as Partial<GameAdminSignature>;
+  return (
+    typeof proof.public_key === "string" &&
+    /^[0-9a-f]+$/.test(proof.public_key) &&
+    typeof proof.signature === "string" &&
+    /^[0-9a-f]+$/.test(proof.signature)
   );
 }
 
