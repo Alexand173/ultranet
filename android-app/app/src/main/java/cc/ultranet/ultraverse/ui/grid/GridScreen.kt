@@ -63,7 +63,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * UltraGrid: ten puzzles a day, the same for everyone. Tap a tile to turn it a quarter turn clockwise
+ * UltraGrid: ten puzzles a day, derived for this wallet. Tap a tile to turn it a quarter turn clockwise
  * and light a path from S to T in as few turns as you can.
  *
  * Every claim the screen makes about a position ("solved", "over the limit") comes from
@@ -75,15 +75,23 @@ import kotlinx.coroutines.withContext
 internal fun GridScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    /** Where the day comes from. Tests pass a fixed day; the app reads the chain. */
-    dayLoader: suspend () -> GridDay = { loadGridDay() },
+    /** Where the day comes from. Tests pass a fixed day; the app reads the chain for this wallet. */
+    dayLoader: (suspend () -> GridDay)? = null,
     progress: GridProgressStore = GridProgressStore(LocalContext.current),
-    /** The wallet address that wins are credited to; null when the phone has no wallet. */
+    /**
+     * The wallet address that owns today's board and that wins are credited to; null when the wallet is
+     * locked, in which case there is no official board to play and the screen falls back to practice.
+     */
     walletAddress: String? = null,
     gamesApi: UltraNetGamesApi = remember { UltraNetGamesApi() },
 ) {
+    val context = LocalContext.current
+    val practiceSalts = remember(context) { GridPracticeSaltStore(context) }
+    // Built here rather than as a default argument, because it needs this wallet and this phone's salt.
+    val loader: suspend () -> GridDay =
+        dayLoader ?: { loadGridDay(address = walletAddress, salt = practiceSalts.salt()) }
     var day by remember { mutableStateOf<GridDay?>(null) }
-    LaunchedEffect(Unit) { day = dayLoader() }
+    LaunchedEffect(Unit) { day = loader() }
 
     // Generating ten puzzles is a few dozen hashes: cheap, but not something to do on the UI thread.
     val puzzles by produceState<List<Puzzle>?>(initialValue = null, day) {
@@ -160,6 +168,10 @@ private fun PlayArea(
         rewards[thisLevel] = RewardState.Sending
         try {
             val answer = game.answer().map { AnswerTurn(it.cell, it.turns) }
+            // Only an official board of this wallet may be sent. `submitGridReward` is the single place that
+            // decides that — it answers "Practice puzzles are not rewarded." and "Create a wallet to be
+            // credited for wins." without making a request — and this is the screen's only submission path,
+            // so a practice board or a locked wallet can never reach the service by another route.
             rewards[thisLevel] = RewardState.Done(submitGridReward(api, walletAddress, day, thisLevel, answer))
         } finally {
             // A cancelled send must not leave "Sending…" on screen for ever.
@@ -230,9 +242,10 @@ private fun PlayArea(
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "A test game with small test rewards. The ten puzzles are the same for everyone today and are " +
-                "rebuilt on your phone from the chain's last anchor. Wins on today's official set are checked by " +
-                "the games service, and each day's results are anchored to AppChain #1 once the day has ended.",
+            text = "A test game with small test rewards. Your ten puzzles are derived from your own wallet address " +
+                "and rebuilt on your phone from the chain's last anchor, so an answer that wins for one wallet does " +
+                "not win for another. Wins on today's official set are checked by the games service, and each day's " +
+                "results are anchored to AppChain #1 once the day has ended.",
             color = UltraVerseColors.dim,
             fontSize = 11.sp,
             lineHeight = 16.sp,
@@ -282,12 +295,12 @@ private fun DayCard(day: GridDay) {
             val seeded = day.anchorSequence?.let {
                 "Built from UltraGrid anchor #$it · root ${day.rootHex.take(8)}…${day.rootHex.takeLast(8)}"
             } ?: "No earlier anchor on the chain, so today's set uses the zero root."
-            ToolInlineMessage(title = "Today's set", text = seeded)
+            ToolInlineMessage(title = "Today's set, for your wallet", text = seeded)
         } else {
             ToolInlineMessage(
                 title = "Practice set",
                 text = "${day.note ?: "Today's official set is unavailable."} These are practice puzzles, a " +
-                    "different set from today's official one, and nothing played here counts.",
+                    "different set from any wallet's official one, and nothing played here counts.",
             )
         }
     }

@@ -161,7 +161,22 @@ login**, so put these limits at the edge (the Records Service's own limits are i
 
 Both files were validated with `caddy validate --adapter caddyfile` (Caddy 2.8.4) on 2026-11-28, and the
 compiled route order was read out of `caddy adapt`. Run the same validation on the host before reloading:
-the installed Caddy version is what decides how the site block is read.
+the installed Caddy version is what decides how the site block is read. **The host runs 2.6.2**, not 2.8.4
+(measured 2026-12-01, `deploy/games-gate2/WINDOW-EVIDENCE.md`); the reviewed games configuration validates and
+compiles under it, with the three body caps intact — so the version difference is recorded, not outstanding.
+
+**The body caps were wrong until 2026-12-01**, and that validation would not have caught it: it exercised
+`GET` and `OPTIONS`, not the large `POST`s. The `/api/games/*` handler capped bodies at 16 KB, while the
+service accepts 32 KiB on shared routes, 48 KiB on `POST /api/games/events` and 2 162 688 bytes on
+`POST /api/games/verifiers` — so the edge would have answered `413` to a registration or a verifier submission
+that the service would have accepted, without the service ever seeing the request. The general handler now
+caps 65 536 bytes and `POST /api/games/verifiers` has its own 3 145 728-byte handler above it. Every cap is
+written as a byte count on purpose: Caddy reads `KB` as 1000 bytes and these limits are KiB, so `max_size 32KB`
+on the Records handler sat one byte below that service's own limit instead of at it. Re-validate with
+`deploy/games-gate2/validate.mjs`, which measures every cap through a running Caddy instead of reasoning about
+it, and read `deploy/games-gate2/README.md` before the install: it also records that `GAMES_CORS_ORIGINS` is
+required when the site and the API are on different origins, and that the owner's catalog GETs need a wallet
+session since Option C closed the unauthenticated read of unpublished games (2026-12-01).
 
 ### 3.1 The website and cross-origin reads
 
@@ -263,6 +278,15 @@ GET  /api/games/catalog[?chain_id=N]          GET /api/games/catalog/{game_id}  
 POST /api/games/catalog/{game_id}/update      {name, description?, nonce, timestamp, public_key, signature}
 POST /api/games/catalog/{game_id}/status      {status: "active"|"disabled", nonce, timestamp, public_key, signature}
 ```
+
+**The three GETs are the owner's view, not a public one.** They carry unpublished and disabled games, the
+registrant's address and the internal adapter and policy references, so each needs a live wallet session in
+`X-Wallet-Session` and answers only for the chains that wallet holds *now* on the ledger: `401` without a
+session, `200` with the caller's own games, `404` for another wallet's game or its history (so a stranger is
+not told an id exists), and `503 chain_unavailable` when the ledger cannot be read — never an empty list,
+which would read as "your games are gone". The wallet is taken from the session and never from a parameter.
+Handing a chain to another wallet on L1 moves this view with it. Players read `/api/games/explore`, which is
+published-only and unchanged.
 
 **Who may change a game: the chain's current L1 owner, read from the ledger on every action.** The owner signs a
 digest (layout in the header of `src/games/catalog.rs`) with the wallet key; the service derives the address from
@@ -378,14 +402,63 @@ the runtime accepts it.
 | File | `src/games/adapters/grid-verifier.wasm` |
 | Source | `adapters/grid-verifier` — it includes `src/ultragrid/mod.rs`, the same generator the node and the phone use |
 | ABI / adapter version | 1 |
-| Size | 29,360 bytes |
-| SHA3-256 | `376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321` |
+| Payload version | 2 — `SHA3-256("UltraGrid/day-seed/v2" ‖ u32le(chain_id) ‖ date ‖ prev_root ‖ player)`, the player read from the ABI frame, never the payload |
+| Size | 29,428 bytes |
+| SHA3-256 | `049712d00a2db8d5a4c33888f7fae8aa74dbe9fa821d665c051bf5726c3dabe8` |
 | Rebuilt by | `./scripts/build-adapters.sh` (add `--verify` to prove the runtime accepts it) |
 | Reproduced on another machine by | `.github/workflows/adapter-reproducibility.yml` |
 | Pinned by | `src/games/tests.rs::the_shipped_grid_verifier_is_a_module_the_runtime_accepts` |
 
+**A `version = 1` payload is refused** by this module: `payload[0]` must be 2, and anything else is
+`OUTCOME_INVALID` (0) with a refusal digest. v1 named a board that belonged to no address, and paying
+against one is the defect v2 closes. A day already anchored under v1 stays recomputable — the engine's
+`daily_seed`, `set_commitment` and the `day-root/v1` layout are unchanged — but no new v1 submission is
+judged.
+
+**The four published vectors** are produced by `tools/ultragrid_reference.py --vectors`, an independent
+Python implementation of the rules, and replayed through this exact module by
+`src/games/tests.rs::the_vectors_the_independent_oracle_publishes_are_what_the_module_returns`:
+
+| Vector | Verdict |
+|---|---|
+| `the-grid-v1-payload-is-refused` | `01 00 00000000` — outcome 0, a refusal digest over the frame |
+| `the-grid-v2-empty-answer-is-a-loss` | `01 02 00000000` — outcome 2, board not joined |
+| `the-grid-v2-level-out-of-range-is-refused` | `01 00 00000000` — outcome 0, level 10 does not exist |
+| `the-grid-v2-reference-answer-is-a-win` | `01 01 03000000` — outcome 1, three turns |
+
+Their commitment is `b3a9fd2557e4ce51a1c532b2bae8e7470bcb4804652d6849954572c2a9eb4c5b`, which is what a
+submission signs as `test_vectors_hash`. The digests an owner signs for this module are reproduced by
+`tools/ultragrid_reference.py --digests --module <hash>`; do not take them from an assertion's output.
+
 **A copy registered on a host must match that hash.** A host holding a different digest is running different
 bytes, and no game should be allowed to pay out against it.
+
+### The Chess referee
+
+Ultra Chess's referee is the same kind of module over a different engine, and it is the only thing that ever judges
+a chess result:
+
+| Module | UltraChess deterministic referee |
+|---|---|
+| File | `src/games/adapters/chess-referee.wasm` |
+| Source | `adapters/chess-referee` — it reads the `result/v1` payload and replays the game from it |
+| Payload | `result/v1` — the format is `docs/ULTRACHESS_REFEREE_SPEC_V1.md` |
+| Input schema | `result/v1` (declared in `src/games/adapters.rs`) |
+| Size | 40,597 bytes |
+| SHA3-256 | `4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a` (its SHA-256 is `9ac5e69e0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5`) |
+| Rebuilt by | `ADAPTERS=chess-referee ./scripts/build-adapters.sh` — one adapter at a time, so working on Chess cannot move UltraGrid's bytes; `--verify` then runs its vectors |
+| Proved by | `src/games/adapters.rs`: the vectors are replayed through the module, two runs agree in output and fuel, a tampered payload is never a win, and a payload over the host ceiling is refused before it runs |
+
+**The node's binary does not judge chess.** `src/chess` is compiled only as an oracle — `#[cfg(any(test, feature =
+"chess-oracle"))]` — so the referee in the shipped binary is not what decides a result. A chess result is judged by
+this module, and only once the module is **registered and approved** through the verifier registry
+(`ultranet-games verifier-list`, `verifier-approve`). A verifier cannot approve its own submission, and one cannot be
+approved before its test vectors are published.
+
+**Consequence that is easy to state and hard to remember:** until that approval exists in production, a chess result
+is recorded, its receipt says `verified = false`, and it earns nothing. That is not a bug in the module; it is the
+service declining to pay against an artefact nobody has approved. UltraGrid is unaffected — its module above is
+already pinned and approved.
 
 **Why the module is built the way it is.** The host validates a module before running it and refuses anything
 outside a narrow instruction set. `memory.copy` and `memory.fill` are allowed — every Rust-built module needs

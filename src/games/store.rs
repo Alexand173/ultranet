@@ -6,6 +6,7 @@
 //! source of truth. [`GamesStore::audit`] re-derives every balance from `wins` and `payouts` and
 //! reports any disagreement, which is what an operator should run before trusting a restored backup.
 
+use super::evidence::VerificationRecord;
 use super::rules::{self, Counters, Policy, RecordedReason, Solvency, Verdict, GAME_CHESS};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -19,8 +20,18 @@ use thiserror::Error;
 /// (`registry_anchor.rs`), so the registry day is anchored under the same fail-closed rules; 5 adds wallet
 /// sign-in; 6 adds the AppChain-bound game catalog; 7 the reward pools; 8 their payouts; 9 adds hosting
 /// model, endpoint, category, ULTRA utility and publication to a catalog game; 10 adds what the platform has
-/// observed about an owner-hosted endpoint (see `hosting.rs`).
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+/// observed about an owner-hosted endpoint (see `hosting.rs`); 11 adds the verifier registry and its test
+/// vectors; 12 adds checkpoints and their exact evidence membership; 13 adds the bytes each test vector
+/// names, so an approval can execute it instead of trusting a hash it cannot run; 14 adds the signed
+/// game events a resignation or an agreed draw is proved by; 15 adds the match registrations those events
+/// are bound to; 16 adds the per-player Grid boards a v2 day is played on, and the version and aggregate
+/// columns that let a day say which derivation it was opened under; 17 adds the index the board retention
+/// pass deletes by; 18 adds the per-row verification binding; 19 adds the lifecycle record beside it; 20
+/// adds the immutable link from a reward obligation to the evidence that justified it; 21 adds entry
+/// charges; 22 adds the match a result belongs to — `wins.match_id` and `wins.chain_id`, unique per match
+/// while set — and widens the event kinds a match may be settled by to include `result`. No step deletes a
+/// row: pruning is the service's job, on the service's clock.
+pub(crate) const SCHEMA_VERSION: i64 = 22;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -35,9 +46,34 @@ pub enum StoreError {
     NumericRange,
     #[error("games record is malformed: {0}")]
     Malformed(String),
-    /// A chess game id is already recorded for a different address or day.
+    /// A chess game id is already recorded for a different address or day, or an event is already recorded
+    /// for this match. Either way the second write names something the first one already settled.
     #[error("that game id belongs to a different result")]
     Conflict,
+    /// The result's evidence was deleted under the Stage 6 retention policy, so its replay key is permanently
+    /// spent. There is no stored result to hand back — the payload is gone on purpose — so this is a refusal
+    /// rather than a duplicate. Treated exactly like a replay it is: one submission, one key, one prize.
+    #[error("that result's evidence was deleted and its key cannot be used again")]
+    EvidenceDeleted,
+    /// A signed event is already recorded for this match, or this exact event was recorded before.
+    #[error("this match already has that event recorded")]
+    AlreadyRecorded,
+    /// A win is already recorded for this match. `(game, chain_id, match_id)` names one result, not a stream.
+    #[error("this match already has a recorded result")]
+    MatchResultExists,
+    /// The verification binding could not be written. The whole result is refused rather than committing a
+    /// receipt that claims a verification nothing supports.
+    #[error("the verification binding was refused: {0}")]
+    Verification(String),
+    /// A match with that identity is already registered. Registrations are declarations, not upserts.
+    #[error("that match is already registered")]
+    MatchExists,
+    /// An event names a match nobody registered. The write is refused rather than the event being orphaned.
+    #[error("no match is registered under that game and id")]
+    MatchMissing,
+    /// The match exists but is not open: still waiting for the opponent's signature, or already settled.
+    #[error("that match is {0} and cannot take that write")]
+    MatchNotOpen(String),
     #[error("the balance {available} is below the withdrawal minimum {minimum}")]
     BelowMinimum { available: u64, minimum: u64 },
     #[error("today's withdrawal ceiling has been reached")]
@@ -52,6 +88,14 @@ pub(super) fn to_i64(value: u64) -> Result<i64, StoreError> {
 
 pub(super) fn to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::NumericRange)
+}
+
+/// A 32-byte blob out of the database, or a named error when the row is damaged. A seed or a commitment
+/// that is not 32 bytes is a corrupt row, never something to round or pad.
+fn blob32(value: Vec<u8>, what: &str) -> Result<[u8; 32], StoreError> {
+    value
+        .try_into()
+        .map_err(|_| StoreError::Malformed(format!("a stored {what} is not 32 bytes")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +136,13 @@ pub struct WinInput {
     /// Whether the server replayed and proved this win. Grid yes, chess no, and the record says so.
     pub verified: bool,
     pub client_digest: Option<[u8; 32]>,
+    /// The match this result belongs to, for a result that arrived as a signed event. `None` for the
+    /// ingestion paths that predate matches, and for Grid, whose wins are a level and not a match.
+    ///
+    /// The pair is set together or not at all: a match id without its chain would name a match on no
+    /// particular AppChain, which is not what the event said.
+    pub match_id: Option<String>,
+    pub chain_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +159,9 @@ pub struct WinRecord {
     pub outcome: Outcome,
     pub reason: Option<RecordedReason>,
     pub created_at: u64,
+    /// The match this result settles, when it arrived as a signed event. See [`WinInput::match_id`].
+    pub match_id: Option<String>,
+    pub chain_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +280,23 @@ pub struct DayRow {
     pub attempts: u32,
     pub last_error: Option<String>,
     pub updated_at: u64,
+    /// Which derivation this day was opened under: 1 is the shared board (`seed`, `commitment`), 2 is one
+    /// board per player (`grid_boards`, `aggregate`). A day already anchored is never recomputed, so this
+    /// value, not the build, decides how a day closes.
+    pub root_version: u8,
+    /// The v2 aggregate: every accepted player's board commitment, sorted by raw address. `None` until the
+    /// day closes, and `days.commitment` stays `None` for a v2 day because there is no single board.
+    pub aggregate: Option<Vec<u8>>,
+}
+
+/// One player's board for one day, as it was first derived. Frozen: a player's puzzles must not change
+/// while they are playing them, whatever the ledger or a later build would derive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridBoardRow {
+    pub day: String,
+    pub address: String,
+    pub seed: [u8; 32],
+    pub commitment: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,8 +317,8 @@ pub struct GamesStore {
     pub(super) path: Option<std::path::PathBuf>,
 }
 
-const WIN_COLUMNS: &str =
-    "id, game, address, day, item, moves, detail, verified, reward_units, outcome, reason, created_at";
+const WIN_COLUMNS: &str = "id, game, address, day, item, moves, detail, verified, reward_units, outcome, \
+     reason, created_at, match_id, chain_id";
 
 fn win_from_row(row: &rusqlite::Row<'_>) -> Result<WinRecord, StoreError> {
     let reason: Option<String> = row.get(10)?;
@@ -264,6 +335,11 @@ fn win_from_row(row: &rusqlite::Row<'_>) -> Result<WinRecord, StoreError> {
         outcome: Outcome::parse(&row.get::<_, String>(9)?)?,
         reason: reason.as_deref().and_then(RecordedReason::from_code),
         created_at: to_u64(row.get(11)?)?,
+        match_id: row.get(12)?,
+        chain_id: row
+            .get::<_, Option<i64>>(13)?
+            .map(|value| u32::try_from(value).map_err(|_| StoreError::NumericRange))
+            .transpose()?,
     })
 }
 
@@ -467,11 +543,75 @@ impl GamesStore {
         pool_units: u64,
         now: u64,
     ) -> Result<Recorded, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (recorded, reward) =
+            Self::insert_win_in_transaction(&tx, input, policy, on_chain, pool_units, now, input.verified)?;
+        Self::credit_in_transaction(&tx, &input.address, reward)?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    /// The insert half of [`GamesStore::record_win`], written against a caller's transaction.
+    ///
+    /// It exists so a result that arrives as a signed event can be stored **with** the event that proves it,
+    /// and with the binding that proves a verifier judged it, in one transaction: a crash cannot leave a
+    /// settled match with no receipt, a receipt for a match nobody settled, or a receipt that says
+    /// `verified` with nothing behind it.
+    ///
+    /// `verified` is the column the row is written with, and the reward is returned rather than credited:
+    /// the caller credits it only once everything the receipt claims has been written.
+    fn insert_win_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        input: &WinInput,
+        policy: &Policy,
+        on_chain: bool,
+        pool_units: u64,
+        now: u64,
+        verified: bool,
+    ) -> Result<(Recorded, u64), StoreError> {
         let game = policy
             .game(input.game)
             .ok_or_else(|| StoreError::Malformed(format!("unknown game {}", input.game)))?;
-        let mut guard = self.lock()?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A match binding is a pair or nothing: half of it would name a match on no chain, and a chain with
+        // no match would be a claim about where a level was played rather than which game it settled.
+        match (&input.match_id, input.chain_id) {
+            (Some(_), Some(0)) => {
+                return Err(StoreError::Malformed("a match binding names chain 0".into()))
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => {
+                return Err(StoreError::Malformed(
+                    "a win names a match id and a chain id, or neither".into(),
+                ))
+            }
+        }
+
+        // A deleted result must not be able to come back. The tombstone carries the same key the lookups below
+        // would use, and it is consulted first: after a deletion there is no row to echo, so "duplicate" cannot
+        // be answered with a record. The check is the reason a tombstone is worth writing at all — a key that is
+        // preserved but never read protects nothing.
+        let tombstoned = if input.game == GAME_CHESS {
+            tx.query_row(
+                "SELECT 1 FROM verified_state WHERE deleted_at IS NOT NULL AND replay_key_game_item = ?1 LIMIT 1",
+                params![format!("{}|{}", input.game, input.item)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT 1 FROM verified_state WHERE deleted_at IS NOT NULL AND replay_key = ?1 LIMIT 1",
+                params![format!(
+                    "{}|{}|{}|{}",
+                    input.game, input.address, input.day, input.item
+                )],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        };
+        if tombstoned.is_some() {
+            return Err(StoreError::EvidenceDeleted);
+        }
 
         let existing = if input.game == GAME_CHESS {
             tx.query_row(
@@ -495,10 +635,13 @@ impl GamesStore {
             if win.address != input.address || win.day != input.day {
                 return Err(StoreError::Conflict);
             }
-            return Ok(Recorded {
-                win,
-                duplicate: true,
-            });
+            return Ok((
+                Recorded {
+                    win,
+                    duplicate: true,
+                },
+                0,
+            ));
         }
 
         let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
@@ -543,9 +686,14 @@ impl GamesStore {
             Verdict::Recorded(reason) => (Outcome::Recorded, 0, Some(reason)),
         };
 
-        tx.execute(
-            "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome, reason, client, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        // `wins_by_match` is `UNIQUE (game, chain_id, match_id) WHERE match_id IS NOT NULL`, so a second win
+        // for a match is refused by the database rather than by a check the caller could skip. It is a
+        // separate answer from a duplicate key: a duplicate is the same result again, this is a different one
+        // for a match that already has a result.
+        let inserted = tx.execute(
+            "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome, reason, \
+             client, created_at, match_id, chain_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 input.game,
                 input.address,
@@ -553,40 +701,66 @@ impl GamesStore {
                 input.item,
                 input.moves as i64,
                 input.detail,
-                input.verified as i64,
+                verified as i64,
                 to_i64(reward)?,
                 outcome.code(),
                 reason.map(|r| r.code()),
                 input.client_digest.as_ref().map(|d| d.as_slice()),
                 to_i64(now)?,
+                input.match_id,
+                input.chain_id.map(|chain| i64::from(chain)),
             ],
-        )?;
-        let id = tx.last_insert_rowid();
-        if reward > 0 {
-            tx.execute(
-                "INSERT INTO balances (address, credited) VALUES (?1, ?2)
-                 ON CONFLICT(address) DO UPDATE SET credited = credited + ?2",
-                params![input.address, to_i64(reward)?],
-            )?;
+        );
+        if let Err(rusqlite::Error::SqliteFailure(error, _)) = &inserted {
+            if error.code == rusqlite::ErrorCode::ConstraintViolation && input.match_id.is_some() {
+                return Err(StoreError::MatchResultExists);
+            }
         }
-        tx.commit()?;
-        Ok(Recorded {
-            win: WinRecord {
-                id,
-                game: input.game.to_string(),
-                address: input.address.clone(),
-                day: input.day.clone(),
-                item: input.item.clone(),
-                moves: input.moves,
-                detail: input.detail.clone(),
-                verified: input.verified,
-                reward_units: reward,
-                outcome,
-                reason,
-                created_at: now,
+        inserted?;
+        let id = tx.last_insert_rowid();
+        Ok((
+            Recorded {
+                win: WinRecord {
+                    id,
+                    game: input.game.to_string(),
+                    address: input.address.clone(),
+                    day: input.day.clone(),
+                    item: input.item.clone(),
+                    moves: input.moves,
+                    detail: input.detail.clone(),
+                    verified,
+                    reward_units: reward,
+                    outcome,
+                    reason,
+                    created_at: now,
+                    match_id: input.match_id.clone(),
+                    chain_id: input.chain_id,
+                },
+                duplicate: false,
             },
-            duplicate: false,
-        })
+            reward,
+        ))
+    }
+
+    /// Credit a reward that has already been decided, inside the caller's transaction.
+    ///
+    /// Separate from [`GamesStore::insert_win_in_transaction`] on purpose: a receipt may claim `verified`
+    /// only once the binding exists, and a balance may be credited only once the receipt is complete. A
+    /// zero reward writes nothing, which is how a result nothing judged leaves no balance row at all.
+    fn credit_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        address: &str,
+        reward: u64,
+    ) -> Result<(), StoreError> {
+        if reward == 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO balances (address, credited) VALUES (?1, ?2)
+             ON CONFLICT(address) DO UPDATE SET credited = credited + ?2",
+            params![address, to_i64(reward)?],
+        )?;
+        Ok(())
     }
 
     /// For tests of every rule other than solvency: a pool so large it never limits anything.
@@ -907,7 +1081,7 @@ impl GamesStore {
         connection
             .query_row(
                 "SELECT day, game, prev_root, prev_anchor_seq, seed, commitment, results_root, day_root,
-                        state, anchor_tx, attempts, last_error, updated_at
+                        state, anchor_tx, attempts, last_error, updated_at, root_version, aggregate
                  FROM days WHERE day = ?1 AND game = ?2",
                 params![day, game],
                 |row| {
@@ -925,6 +1099,8 @@ impl GamesStore {
                         row.get::<_, i64>(10)?,
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, i64>(12)?,
+                        row.get::<_, i64>(13)?,
+                        row.get::<_, Option<Vec<u8>>>(14)?,
                     ))
                 },
             )
@@ -944,6 +1120,8 @@ impl GamesStore {
                     attempts: u32::try_from(r.10).map_err(|_| StoreError::NumericRange)?,
                     last_error: r.11,
                     updated_at: to_u64(r.12)?,
+                    root_version: u8::try_from(r.13).map_err(|_| StoreError::NumericRange)?,
+                    aggregate: r.14,
                 })
             })
             .transpose()
@@ -972,6 +1150,149 @@ impl GamesStore {
                 commitment.as_slice(),
                 to_i64(now)?
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Open a v2 day. It records the inputs the boards are derived from and nothing about any one board,
+    /// because a v2 day has as many boards as it has players. `seed` and `commitment` stay NULL.
+    pub fn put_grid_day_v2(
+        &self,
+        day: &str,
+        prev_root: &[u8; 32],
+        prev_anchor_sequence: Option<u64>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT OR IGNORE INTO days (day, game, prev_root, prev_anchor_seq, root_version, state, attempts, updated_at)
+             VALUES (?1, 'grid', ?2, ?3, 2, 'open', 0, ?4)",
+            params![
+                day,
+                prev_root.as_slice(),
+                prev_anchor_sequence.map(to_i64).transpose()?,
+                to_i64(now)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Freeze one player's board for a day. Never overwritten: once a player has been served a board they
+    /// must keep it for the rest of the day, whatever a later derivation or a concurrent call would say.
+    pub fn put_grid_board(
+        &self,
+        day: &str,
+        address: &str,
+        seed: &[u8; 32],
+        commitment: &[u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT OR IGNORE INTO grid_boards (day, address, seed, commitment, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                day,
+                address,
+                seed.as_slice(),
+                commitment.as_slice(),
+                to_i64(now)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn grid_board(&self, day: &str, address: &str) -> Result<Option<GridBoardRow>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT day, address, seed, commitment FROM grid_boards WHERE day = ?1 AND address = ?2",
+                params![day, address],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(day, address, seed, commitment)| {
+                Ok(GridBoardRow {
+                    day,
+                    address,
+                    seed: blob32(seed, "board seed")?,
+                    commitment: blob32(commitment, "board commitment")?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Every frozen board for a day, ordered by address so a caller that does not sort still gets a
+    /// canonical list. The aggregate sorts by raw bytes itself, so this order is a convenience only.
+    pub fn grid_boards_for_day(&self, day: &str) -> Result<Vec<GridBoardRow>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT day, address, seed, commitment FROM grid_boards WHERE day = ?1 ORDER BY address",
+        )?;
+        let rows = statement.query_map(params![day], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut boards = Vec::new();
+        for row in rows {
+            let (day, address, seed, commitment) = row?;
+            boards.push(GridBoardRow {
+                day,
+                address,
+                seed: blob32(seed, "board seed")?,
+                commitment: blob32(commitment, "board commitment")?,
+            });
+        }
+        Ok(boards)
+    }
+
+    /// Delete the boards past the retention window and say how many went.
+    ///
+    /// `now` is a parameter, not a reading: the service hands its own clock and a test hands a fixed one, so
+    /// this cannot quietly depend on the wall clock. A row goes when its `created_at` is **strictly** older
+    /// than `now - 30 days`; a board created exactly 30 days ago is kept, because the window is a whole 30
+    /// days and that boundary is inside it.
+    ///
+    /// Only `grid_boards` is touched. A pruned board is served again, byte for byte, if someone asks for that
+    /// day — its seed is derived rather than remembered, so the row is written back with the same bytes on the
+    /// next miss — and a day's aggregate is frozen once, so a re-derived board cannot move an anchor. Nor can
+    /// this strand a day that still has to close: a day is only ever closed within `catch_up_days` of ending,
+    /// and a board 30 days old belongs to a day already past that.
+    pub fn prune_grid_boards(&self, now: u64) -> Result<usize, StoreError> {
+        let cutoff = to_i64(now.saturating_sub(GRID_BOARDS_RETENTION_SECONDS))?;
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM grid_boards WHERE created_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    /// The aggregate a v2 day anchors, written once. A second close must not be able to change what a day
+    /// commits to, so this is a no-op once a value exists; the caller reads the stored value back and
+    /// anchors that.
+    pub fn set_day_aggregate(
+        &self,
+        day: &str,
+        aggregate: &[u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE days SET aggregate = ?2, updated_at = ?3
+             WHERE day = ?1 AND game = 'grid' AND aggregate IS NULL",
+            params![day, aggregate.as_slice(), to_i64(now)?],
         )?;
         Ok(())
     }
@@ -1042,7 +1363,13 @@ impl GamesStore {
 
         let mut statement = connection.prepare(
             "SELECT b.address, b.credited, b.paid, b.reserved,
-                    COALESCE((SELECT SUM(reward_units) FROM wins w WHERE w.address = b.address AND w.outcome = 'rewarded'), 0),
+                    COALESCE((SELECT SUM(reward_units) FROM wins w WHERE w.address = b.address AND w.outcome = 'rewarded'), 0)
+                        -- What a deletion removed still has to reconcile. A credited result whose payload was
+                        -- deleted under the Stage 6 retention policy is recorded in its tombstone, and the
+                        -- money was credited and is still owed whatever became of the payload: read both, or
+                        -- the audit would report a phantom shortfall in every balance that ever had one.
+                        + COALESCE((SELECT SUM(credited_units) FROM verified_state v
+                                    WHERE v.address = b.address AND v.deleted_at IS NOT NULL), 0),
                     COALESCE((SELECT SUM(amount_units) FROM payouts p WHERE p.address = b.address AND p.state = 'confirmed'), 0),
                     COALESCE((SELECT SUM(amount_units) FROM payouts p WHERE p.address = b.address AND p.state IN ('queued','signed','submitted')), 0)
              FROM balances b",
@@ -1062,7 +1389,7 @@ impl GamesStore {
             let (address, credited, paid, reserved, from_wins, from_confirmed, from_open) = row?;
             if credited != from_wins {
                 issues.push(format!(
-                    "{address}: credited {credited} but its rewarded wins sum to {from_wins}"
+                    "{address}: credited {credited} but its rewarded wins and deleted evidence sum to {from_wins}"
                 ));
             }
             if paid != from_confirmed {
@@ -1121,6 +1448,318 @@ impl GamesStore {
         Ok(())
     }
 
+    /// Register one match, as one of its players declared it. A declaration is never an upsert: a second
+    /// registration for the same `(game, match_id)` is refused, because the first one is what somebody already
+    /// signed.
+    pub fn insert_match(&self, input: &MatchInput, now: u64) -> Result<MatchRow, StoreError> {
+        let connection = self.lock()?;
+        let written = connection.execute(
+            "INSERT INTO matches (game, match_id, chain_id, white, black, creator, state, digest, \
+             created_at, activated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                input.game,
+                input.match_id,
+                i64::from(input.chain_id),
+                input.white,
+                input.black,
+                input.creator,
+                input.state.code(),
+                &input.digest[..],
+                to_i64(now)?,
+                match input.state {
+                    super::matches::MatchState::Active => Some(to_i64(now)?),
+                    _ => None,
+                },
+            ],
+        );
+        match written {
+            Ok(_) => Ok(MatchRow {
+                game: input.game.clone(),
+                match_id: input.match_id.clone(),
+                chain_id: input.chain_id,
+                white: input.white.clone(),
+                black: input.black.clone(),
+                creator: input.creator.clone(),
+                state: input.state,
+                outcome: None,
+                digest: input.digest,
+                created_at: now,
+                activated_at: (input.state == super::matches::MatchState::Active).then_some(now),
+                settled_at: None,
+            }),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::MatchExists)
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// The registration for one match, if the players declared one.
+    pub fn match_row(&self, game: &str, match_id: &str) -> Result<Option<MatchRow>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT chain_id, white, black, creator, state, outcome, digest, created_at, \
+                 activated_at, settled_at FROM matches WHERE game = ?1 AND match_id = ?2",
+                params![game, match_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Vec<u8>>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((chain_id, white, black, creator, state, outcome, digest, created_at, activated_at, settled_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(MatchRow {
+            game: game.to_string(),
+            match_id: match_id.to_string(),
+            chain_id: u32::try_from(chain_id)
+                .map_err(|_| StoreError::Malformed("a match chain id is not a u32".into()))?,
+            white,
+            black,
+            creator,
+            state: super::matches::MatchState::parse(&state)
+                .ok_or_else(|| StoreError::Malformed(format!("a match is in an unknown state: {state}")))?,
+            outcome,
+            digest: digest
+                .try_into()
+                .map_err(|_| StoreError::Malformed("a stored match digest is not 32 bytes".into()))?,
+            created_at: to_u64(created_at)?,
+            activated_at: activated_at.map(to_u64).transpose()?,
+            settled_at: settled_at.map(to_u64).transpose()?,
+        }))
+    }
+
+    /// The second participant accepts a pending match. Only `pending` may become `active`, and only once:
+    /// a second acceptance has nothing to do and is refused rather than silently ignored.
+    pub fn activate_match(
+        &self,
+        game: &str,
+        match_id: &str,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE matches SET state = 'active', digest = ?3, activated_at = ?4 \
+             WHERE game = ?1 AND match_id = ?2 AND state = 'pending'",
+            params![game, match_id, &digest[..], to_i64(now)?],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        match self.match_row(game, match_id)? {
+            None => Err(StoreError::MatchMissing),
+            Some(row) => Err(StoreError::MatchNotOpen(row.state.code().into())),
+        }
+    }
+
+    /// Record one authenticated event. The two unique constraints are the replay lock: see
+    /// [`SIGNED_EVENTS_SCHEMA`].
+    ///
+    /// The match row is settled inside the same transaction, and the write fails when there is no `active`
+    /// match to settle. That is what makes the lifecycle a constraint rather than a convention: an event
+    /// cannot be stored for a match nobody registered, for one still waiting for its opponent, or for one that
+    /// already has a result.
+    pub fn record_signed_event(
+        &self,
+        input: &SignedEventInput,
+        now: u64,
+    ) -> Result<RecordedSignedEvent, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = Self::write_signed_event_in_transaction(&tx, input, now)?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    /// The body of [`GamesStore::record_signed_event`], written against a caller's transaction.
+    ///
+    /// It exists so a result can be stored **with** the receipt it produced — see
+    /// [`GamesStore::record_signed_event_and_win`]. The transaction stays the caller's, so a refusal here
+    /// refuses everything the caller was about to write, not only this row.
+    fn write_signed_event_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        input: &SignedEventInput,
+        now: u64,
+    ) -> Result<RecordedSignedEvent, StoreError> {
+        // A match has one event, whatever that event is. Asked before the lifecycle so the answer names the
+        // reason that is actually true — "this match already has its event" — rather than the state that
+        // recording it produced.
+        let already = tx
+            .query_row(
+                "SELECT 1 FROM signed_events WHERE game = ?1 AND match_id = ?2",
+                params![input.game, input.match_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if already.is_some() {
+            return Err(StoreError::AlreadyRecorded);
+        }
+        let written = tx.execute(
+            "INSERT INTO signed_events (game, chain_id, match_id, kind, state_commitment, payload, \
+             board_outcome, outcome, digest, nonce, timestamp, proofs, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                input.game,
+                i64::from(input.chain_id),
+                input.match_id,
+                input.kind,
+                &input.state_commitment[..],
+                &input.payload[..],
+                i64::from(input.board_outcome),
+                input.outcome,
+                &input.digest[..],
+                input.nonce,
+                to_i64(input.timestamp)?,
+                input.proofs,
+                to_i64(now)?,
+            ],
+        );
+        match written {
+            Ok(_) => {
+                // The match is settled by the same transaction that stores the evidence for settling it. A
+                // match that is not `active` — unknown, still `pending`, or already `settled` — rolls the
+                // insert back, so an event can never exist without a match to belong to.
+                let settled = tx.execute(
+                    "UPDATE matches SET state = 'settled', outcome = ?3, settled_at = ?4 \
+                     WHERE game = ?1 AND match_id = ?2 AND state = 'active'",
+                    params![input.game, input.match_id, input.outcome, to_i64(now)?],
+                )?;
+                if settled != 1 {
+                    let state = tx
+                        .query_row(
+                            "SELECT state FROM matches WHERE game = ?1 AND match_id = ?2",
+                            params![input.game, input.match_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    return match state {
+                        None => Err(StoreError::MatchMissing),
+                        Some(state) => Err(StoreError::MatchNotOpen(state)),
+                    };
+                }
+                Ok(RecordedSignedEvent {
+                    outcome: input.outcome.clone(),
+                    digest: input.digest,
+                    created_at: now,
+                })
+            }
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::AlreadyRecorded)
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// Record one authenticated result event, the win it produces and — when a verifier judged it — the
+    /// binding behind that claim, in one transaction.
+    ///
+    /// A result is the one event kind that both settles a match and pays for it, so the writes have to be one
+    /// write: a crash between them would otherwise leave a settled match with no receipt, a receipt for a
+    /// match nobody settled, a receipt that says `verified` with no evidence behind it, or a balance credited
+    /// for a verification that never happened. Any failure rolls back all of it, and a client that retries
+    /// gets a clean attempt because nothing of the failed one survives.
+    ///
+    /// The win is the *result*, not the event: it is stored for the address the result was decided for, with
+    /// the match it belongs to in the two columns migration 22 added. `wins_by_match` refuses a second one for
+    /// the same match, which is the database's answer to a replay the service has not seen yet.
+    ///
+    /// Without a `verification` the receipt is still written — unverified, and paying only what a policy that
+    /// does not require one would pay — which is the shape a game with no approved verifier has.
+    pub fn record_signed_result(
+        &self,
+        event: &SignedEventInput,
+        win: &WinInput,
+        policy: &Policy,
+        on_chain: bool,
+        pool_units: u64,
+        verification: Option<VerificationRecord>,
+        now: u64,
+    ) -> Result<(RecordedSignedEvent, Recorded), StoreError> {
+        if win.match_id.as_deref() != Some(event.match_id.as_str())
+            || win.chain_id != Some(event.chain_id)
+        {
+            return Err(StoreError::Malformed(
+                "a result win must name the match and chain its event did".into(),
+            ));
+        }
+        if verification.is_some() && !win.verified {
+            return Err(StoreError::Malformed(
+                "a verification cannot be bound to a receipt that does not claim one".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded_event = Self::write_signed_event_in_transaction(&tx, event, now)?;
+        // Written **unverified** whenever a binding follows. `verified` is a claim, and the claim is made true
+        // below only after the evidence that supports it has been written.
+        let (mut recorded, reward) = Self::insert_win_in_transaction(
+            &tx,
+            win,
+            policy,
+            on_chain,
+            pool_units,
+            now,
+            win.verified && verification.is_none(),
+        )?;
+        if let Some(mut record) = verification {
+            // The id is the row this transaction just inserted, not anything a caller could name: a
+            // verification cannot be bound to a result that does not exist, or to somebody else's.
+            record.evidence_id = to_u64(recorded.win.id)?;
+            Self::record_verification_in(&tx, &record)
+                .map_err(|error| StoreError::Verification(error.to_string()))?;
+            tx.execute("UPDATE wins SET verified = 1 WHERE id = ?1", params![recorded.win.id])?;
+            recorded.win.verified = true;
+        }
+        // The money moves last: everything the receipt claims is written, and the balance follows it.
+        Self::credit_in_transaction(&tx, &win.address, reward)?;
+        tx.commit()?;
+        Ok((recorded_event, recorded))
+    }
+
+    /// The event recorded for one match, if any. Used by tests and by the operator's report.
+    pub fn signed_event(&self, game: &str, match_id: &str) -> Result<Option<RecordedSignedEvent>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT outcome, digest, created_at FROM signed_events WHERE game = ?1 AND match_id = ?2",
+                params![game, match_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((outcome, digest, created_at)) => {
+                let digest: [u8; 32] = digest
+                    .try_into()
+                    .map_err(|_| StoreError::Malformed("a stored event digest is not 32 bytes".into()))?;
+                Ok(Some(RecordedSignedEvent { outcome, digest, created_at: to_u64(created_at)? }))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Totals for the operator's status line.
     pub fn totals(&self) -> Result<(u64, u64, u64), StoreError> {
         let connection = self.lock()?;
@@ -1131,6 +1770,70 @@ impl GamesStore {
         )?;
         Ok((to_u64(row.0)?, to_u64(row.1)?, to_u64(row.2)?))
     }
+}
+
+/// One match registration, as it is written down.
+#[derive(Clone, Debug)]
+pub struct MatchInput {
+    /// The registry game id the event will also name — the platform's identity, not a display name.
+    pub game: String,
+    pub match_id: String,
+    pub chain_id: u32,
+    pub white: String,
+    pub black: String,
+    /// The wallet that signed the declaration first. Only the *other* player may accept it.
+    pub creator: String,
+    /// `Active` when the other side has no wallet, `Pending` when it must still sign.
+    pub state: super::matches::MatchState,
+    pub digest: [u8; 32],
+}
+
+/// A registered match, as it is read back.
+#[derive(Clone, Debug)]
+pub struct MatchRow {
+    pub game: String,
+    pub match_id: String,
+    pub chain_id: u32,
+    pub white: String,
+    pub black: String,
+    pub creator: String,
+    pub state: super::matches::MatchState,
+    /// The result an event decided, once one has. `None` until the match is settled.
+    pub outcome: Option<String>,
+    /// The digest of the latest declaration this match was accepted with.
+    pub digest: [u8; 32],
+    pub created_at: u64,
+    pub activated_at: Option<u64>,
+    pub settled_at: Option<u64>,
+}
+
+/// One authenticated event, as it is written down.
+#[derive(Clone, Debug)]
+pub struct SignedEventInput {
+    pub game: String,
+    pub chain_id: u32,
+    pub match_id: String,
+    pub kind: String,
+    /// The commitment the players signed, recomputed by the service from `payload` — never the client's copy.
+    pub state_commitment: [u8; 32],
+    /// The `result/v1` bytes the referee judged, stored so the evidence can be re-checked later.
+    pub payload: Vec<u8>,
+    /// The referee's outcome byte for that payload at acceptance.
+    pub board_outcome: u8,
+    pub outcome: String,
+    pub digest: [u8; 32],
+    pub nonce: String,
+    pub timestamp: u64,
+    /// The proofs as JSON: public key and signature per signer, exactly as received.
+    pub proofs: String,
+}
+
+/// What an event decided, once it is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedSignedEvent {
+    pub outcome: String,
+    pub digest: [u8; 32],
+    pub created_at: u64,
 }
 
 fn migrate(connection: &Connection) -> Result<(), StoreError> {
@@ -1146,8 +1849,9 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .optional()?
         .and_then(|value| value.parse().ok());
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
-    // is its own transaction and adds tables only, so a database is plainly at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 9] = [
+    // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
+    // at one version or the next.
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 21] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1157,6 +1861,18 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (8, upgrade_to_pool_payouts),
         (9, upgrade_to_catalog_config),
         (10, upgrade_to_catalog_hosting),
+        (11, upgrade_to_verifier_registry),
+        (12, upgrade_to_checkpoints),
+        (13, upgrade_to_verifier_vector_bytes),
+        (14, upgrade_to_signed_events),
+        (15, upgrade_to_match_registration),
+        (16, upgrade_to_grid_boards),
+        (17, upgrade_to_grid_boards_retention),
+        (18, upgrade_to_evidence_binding),
+        (19, upgrade_to_verified_state),
+        (20, upgrade_to_pool_evidence_link),
+        (21, upgrade_to_entry_charges),
+        (22, upgrade_to_result_evidence),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -1309,6 +2025,297 @@ fn upgrade_to_catalog_hosting(connection: &Connection) -> Result<(), StoreError>
     upgrade_step_with(connection, 10, super::catalog::upgrade_catalog_hosting)
 }
 
+/// Schema 10 to 11, likewise: plainly 10 or plainly 11. Adds the verifier registry and its test vectors.
+///
+/// A database from before this build has no approved verifier for any game, which is the honest state: no
+/// module has been reviewed for any of them, so none of them may authorise a reward-bearing result. The
+/// delegation table belongs to the node's own database and is deliberately absent from this sequence.
+fn upgrade_to_verifier_registry(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::verifier::VERIFIER_SCHEMA, 11)
+}
+
+/// Step 12: checkpoint policy, checkpoints and — the part Stage 6 depends on — exact evidence membership.
+/// A checkpoint's evidence is a set of rows, not a date and not a range, so a deletion guard can ask which
+/// checkpoint covers one record and whether that checkpoint is confirmed.
+fn upgrade_to_checkpoints(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::checkpoint::CHECKPOINT_SCHEMA, 12)
+}
+
+/// Step 13: the bytes behind each published vector hash.
+///
+/// A hash commits to an input but cannot be run, so an approval that had only hashes could not check that the
+/// module produces the published answers — it could only check that someone wrote the hashes down. The
+/// columns are nullable on purpose: a row written before this step has hashes and no bytes, and NULL says
+/// exactly that. A default of zero bytes would instead look like a vector of length zero that had been
+/// executed, which is the one reading this step must not create.
+fn upgrade_to_verifier_vector_bytes(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::verifier::VECTOR_BYTES_SCHEMA, 13)
+}
+
+/// The events a resignation or an agreed draw is proved by.
+///
+/// One row per event, keyed twice: `digest` refuses the same event twice, and `(game, match_id)` refuses a
+/// *different* event for a match that already has one — so re-signing a resignation with a fresh nonce is
+/// still one resignation, and a draw cannot be added beside it. The payload, the commitment and every
+/// proof are stored verbatim: the row is evidence, and what makes it evidence is that anyone can re-check
+/// it without asking this service.
+const SIGNED_EVENTS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS signed_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        game TEXT NOT NULL,
+        chain_id INTEGER NOT NULL,
+        match_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed','result')),
+        state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
+        payload BLOB NOT NULL,
+        board_outcome INTEGER NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('white_wins','black_wins','draw')),
+        digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+        nonce TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        proofs TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (game, match_id)
+    );
+    CREATE INDEX IF NOT EXISTS signed_events_by_created ON signed_events (created_at);
+";
+
+fn upgrade_to_signed_events(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, SIGNED_EVENTS_SCHEMA, 14)
+}
+
+/// The matches an event is bound to.
+///
+/// The primary key is the pair every event already names, so a match cannot be registered twice and cannot be
+/// addressed two ways. `state` is a one-way ladder — `pending`, then `active`, then `settled` — and the event
+/// write moves `active` to `settled` in the same transaction that stores the event, which is what makes "one
+/// match, one result" a fact about the database rather than a hope about the service. `creator` is kept so
+/// that only the *other* participant can accept a pending match.
+const MATCHES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS matches (
+        game TEXT NOT NULL,
+        match_id TEXT NOT NULL,
+        chain_id INTEGER NOT NULL CHECK (chain_id > 0),
+        white TEXT NOT NULL,
+        black TEXT NOT NULL,
+        creator TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','active','settled')),
+        outcome TEXT,
+        digest BLOB NOT NULL CHECK (length(digest) = 32),
+        created_at INTEGER NOT NULL,
+        activated_at INTEGER,
+        settled_at INTEGER,
+        PRIMARY KEY (game, match_id),
+        CHECK (white <> black)
+    );
+    CREATE INDEX IF NOT EXISTS matches_by_player ON matches (white, game, state);
+    CREATE INDEX IF NOT EXISTS matches_by_opponent ON matches (black, game, state);
+";
+
+fn upgrade_to_match_registration(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, MATCHES_SCHEMA, 15)
+}
+
+/// Schema 15 to 16: one Grid board per address, and the day columns that name the derivation.
+///
+/// v2 derives a board for a wallet, so a day no longer has one seed and one commitment. The day row keeps
+/// `prev_root` (its inputs) and gains `root_version`, which records how the day was opened, and
+/// `aggregate`, the commitment every accepted player's board folds into. Each player's frozen board lives
+/// in `grid_boards`, written once, first come.
+///
+/// **No historical row is rewritten.** `days.seed` and `days.commitment` are already nullable, so a v2 day
+/// simply leaves them NULL; `root_version` defaults to 1, so every day that exists at the moment of the
+/// upgrade keeps its own seed, its own commitment and its own v1 root, byte for byte, and closes under the
+/// rules it was opened under.
+const GRID_BOARDS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS grid_boards (
+        day TEXT NOT NULL,
+        address TEXT NOT NULL,
+        seed BLOB NOT NULL CHECK (length(seed) = 32),
+        commitment BLOB NOT NULL CHECK (length(commitment) = 32),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (day, address)
+    );
+    CREATE INDEX IF NOT EXISTS grid_boards_by_day ON grid_boards (day);
+";
+
+fn upgrade_to_grid_boards(connection: &Connection) -> Result<(), StoreError> {
+    // The two column additions are separate from the batch above because `ALTER TABLE … ADD COLUMN` is the
+    // one DDL SQLite cannot repeat: a rolled-back version marker would make the second run fail with
+    // "duplicate column name" and the database would never open again. Every other step here is re-runnable
+    // by construction; these two are made so by looking first.
+    upgrade_step_with(connection, 16, |connection| {
+        connection.execute_batch(GRID_BOARDS_SCHEMA)?;
+        add_column_if_missing(connection, "days", "root_version", "INTEGER NOT NULL DEFAULT 1")?;
+        add_column_if_missing(connection, "days", "aggregate", "BLOB")?;
+        Ok(())
+    })
+}
+
+/// How long a per-player board is kept, in seconds: the approved 30 days.
+///
+/// A board is a deterministic function of public inputs — the chain, the date, the previous anchor root and
+/// the player — so pruning one destroys nothing: the same bytes are re-derived the next time anyone asks for
+/// that day. What the row is worth keeping for is being the *frozen* copy a day's aggregate was taken over.
+pub const GRID_BOARDS_RETENTION_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// The index the retention pass deletes by. `created_at` is the column an expired board is found by, and
+/// without this index every pass is a full scan of every board the platform has ever served.
+const GRID_BOARDS_RETENTION_SCHEMA: &str = "
+    CREATE INDEX IF NOT EXISTS grid_boards_by_created ON grid_boards (created_at);
+";
+
+/// Step 17: the index, and nothing else.
+///
+/// The delete is deliberately **not** here. A migration cannot be scheduled, cannot be handed a clock in a
+/// test, and runs once per database — which would leave the table growing again the moment the upgrade was
+/// behind it. `upgrade_step` wraps this in one transaction and the index says `IF NOT EXISTS`, so a
+/// rolled-back version marker re-runs it harmlessly and no row is ever touched by the upgrade.
+fn upgrade_to_grid_boards_retention(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, GRID_BOARDS_RETENTION_SCHEMA, 17)
+}
+
+/// Step 18: the per-row verification binding, and nothing else.
+///
+/// The plan reserved this step for `evidence` when it was written; steps 13–17 were then spent by separately
+/// approved work (verifier vector bytes, signed events, matches, per-player Grid boards, the retention index).
+/// The step number moved, the contents did not, and no earlier step is renumbered — a database that already ran
+/// 13–17 must keep opening, which is the whole point of an append-only sequence.
+///
+/// Nothing is backfilled. A row written before this build has no binding, and "no binding" is the fact the
+/// deletion guard reads as *not verified*. Inventing bindings for history would be the one thing this table
+/// exists to prevent.
+fn upgrade_to_evidence_binding(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::evidence::EVIDENCE_SCHEMA, 18)
+}
+
+/// Step 19: the lifecycle record — the dispute window, disputes, holds, the permanent replay key and the
+/// tombstone. Separate from step 18 so that a database which already holds bindings can be opened by a build
+/// that only just learned to record lifecycle state, and so each migration stays a single, reviewable idea.
+fn upgrade_to_verified_state(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::evidence::VERIFIED_STATE_SCHEMA, 19)
+}
+
+/// Step 20: the immutable link from a reward obligation to the evidence that justified it.
+///
+/// Additive and re-runnable: two nullable columns and the indexes over them. Nothing is backfilled — a credit or
+/// payout written before this step predates the link, and a fabricated `evidence_id` would be worse than the
+/// absence it replaces.
+fn upgrade_to_pool_evidence_link(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 20, super::pools::upgrade_evidence_link)
+}
+
+/// Step 21: entry charges. A table of its own so entry money can never be mistaken for prize money: nothing in
+/// this table is read by, or written to, the reward pools.
+fn upgrade_to_entry_charges(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::entry_payments::ENTRY_CHARGES_SCHEMA, 21)
+}
+
+/// The unique key a result's match gives it: one result per match, and only for rows that name one.
+const WINS_MATCH_SCHEMA: &str = "
+    CREATE UNIQUE INDEX IF NOT EXISTS wins_by_match ON wins (game, chain_id, match_id)
+        WHERE match_id IS NOT NULL;
+";
+
+/// Step 22: which match a result belongs to.
+///
+/// The two columns are nullable on purpose. A `wins` row written before this step came from an ingestion path
+/// that knew no match — Grid has levels, not matches, and chess reported a game id, not the match it was
+/// played in — and NULL says exactly that. A backfilled value would be a fabricated link, which is the one
+/// thing the column exists to prevent.
+///
+/// The index covers only rows that name a match: "no match" is not a match two rows may share.
+///
+/// `signed_events` is rebuilt because SQLite cannot widen a `CHECK`. The rebuild is skipped when the table
+/// already admits `result` — a fresh database runs step 14 with the widened definition and then this step, so
+/// the condition is what makes the step re-runnable instead of a second copy of the table.
+fn upgrade_to_result_evidence(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 22, |connection| {
+        add_column_if_missing(connection, "wins", "match_id", "TEXT")?;
+        add_column_if_missing(connection, "wins", "chain_id", "INTEGER")?;
+        connection.execute_batch(WINS_MATCH_SCHEMA)?;
+        widen_signed_event_kinds(connection)?;
+        Ok(())
+    })
+}
+
+/// Rebuild `signed_events` with `result` among the kinds a match may be settled by.
+///
+/// Every row, both anti-replay constraints (`digest` and `(game, match_id)`) and the `AUTOINCREMENT` sequence
+/// carry over: the ids are copied explicitly, so a later insert continues after the highest one recorded
+/// rather than starting again at one. Nothing is dropped but the table's old definition.
+fn widen_signed_event_kinds(connection: &Connection) -> Result<(), StoreError> {
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'signed_events'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if existing.contains("'result'") {
+        return Ok(());
+    }
+    connection.execute_batch(
+        "CREATE TABLE signed_events_v22 (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             game TEXT NOT NULL,
+             chain_id INTEGER NOT NULL,
+             match_id TEXT NOT NULL,
+             kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed','result')),
+             state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
+             payload BLOB NOT NULL,
+             board_outcome INTEGER NOT NULL,
+             outcome TEXT NOT NULL CHECK (outcome IN ('white_wins','black_wins','draw')),
+             digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+             nonce TEXT NOT NULL,
+             timestamp INTEGER NOT NULL,
+             proofs TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             UNIQUE (game, match_id)
+         );
+         INSERT INTO signed_events_v22
+             (id, game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+              digest, nonce, timestamp, proofs, created_at)
+             SELECT id, game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+                    digest, nonce, timestamp, proofs, created_at
+               FROM signed_events;
+         DROP TABLE signed_events;
+         ALTER TABLE signed_events_v22 RENAME TO signed_events;
+         CREATE INDEX IF NOT EXISTS signed_events_by_created ON signed_events (created_at);",
+    )?;
+    Ok(())
+}
+
+/// Add a column only when the table does not already have it, so a step can run twice.
+pub(super) fn add_column_if_missing(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let present = {
+        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+        let mut present = false;
+        for name in names {
+            if name? == column {
+                present = true;
+                break;
+            }
+        }
+        present
+    };
+    if !present {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
+}
+
 fn upgrade_step(connection: &Connection, schema: &str, to_version: i64) -> Result<(), StoreError> {
     upgrade_step_with(connection, to_version, |connection| {
         connection.execute_batch(schema).map_err(StoreError::from)
@@ -1370,6 +2377,8 @@ mod tests {
             detail: format!("{{\"puzzle\":\"p{level}\"}}"),
             verified: true,
             client_digest: None,
+            match_id: None,
+            chain_id: None,
         }
     }
 
@@ -1383,6 +2392,8 @@ mod tests {
             detail: "{\"mode\":\"classic\",\"plies\":40}".to_string(),
             verified: false,
             client_digest: None,
+            match_id: None,
+            chain_id: None,
         }
     }
 
@@ -1838,8 +2849,10 @@ mod tests {
             .unwrap();
         let report = store.audit().unwrap();
         assert!(!report.ok());
+        // The message names what the sum is made of. Since Stage 6 it is "rewarded wins and deleted evidence",
+        // because a credited result whose payload was deleted is still owed and is still read here.
         assert!(
-            report.issues[0].contains("credited 17 but its rewarded wins sum to 10"),
+            report.issues[0].contains("credited 17 but its rewarded wins and deleted evidence sum to 10"),
             "{:?}",
             report.issues
         );
@@ -1886,6 +2899,71 @@ mod tests {
         assert_eq!(row.prev_root, Some(vec![1u8; 32]));
         assert_eq!(row.seed, Some(vec![2u8; 32]));
         assert_eq!(row.prev_anchor_sequence, Some(1));
+        // The default is what makes every pre-existing row a v1 day without being rewritten.
+        assert_eq!(row.root_version, 1);
+        assert!(row.aggregate.is_none());
+    }
+
+    #[test]
+    fn a_v2_day_stores_its_inputs_and_no_single_board() {
+        let store = store();
+        store
+            .put_grid_day_v2(DAY, &[4u8; 32], Some(6), NOW)
+            .unwrap();
+        let row = store.day_row(DAY, "grid").unwrap().unwrap();
+        assert_eq!(row.prev_root, Some(vec![4u8; 32]));
+        assert_eq!(row.prev_anchor_sequence, Some(6));
+        assert_eq!(row.root_version, 2);
+        assert!(
+            row.seed.is_none() && row.commitment.is_none(),
+            "a day with a board per player has no board of its own"
+        );
+        // And it is never opened a second time, whatever a later caller would derive.
+        store
+            .put_grid_day_v2(DAY, &[9u8; 32], None, NOW + 1)
+            .unwrap();
+        assert_eq!(
+            store.day_row(DAY, "grid").unwrap().unwrap().prev_root,
+            Some(vec![4u8; 32])
+        );
+    }
+
+    #[test]
+    fn a_players_board_is_written_once_and_never_replaced() {
+        let store = store();
+        store
+            .put_grid_board(DAY, "a", &[1u8; 32], &[2u8; 32], NOW)
+            .unwrap();
+        // A concurrent or later derivation must not be able to change what this player was served.
+        store
+            .put_grid_board(DAY, "a", &[9u8; 32], &[8u8; 32], NOW + 1)
+            .unwrap();
+        let board = store.grid_board(DAY, "a").unwrap().unwrap();
+        assert_eq!(board.seed, [1u8; 32]);
+        assert_eq!(board.commitment, [2u8; 32]);
+
+        store
+            .put_grid_board(DAY, "b", &[3u8; 32], &[4u8; 32], NOW)
+            .unwrap();
+        let boards = store.grid_boards_for_day(DAY).unwrap();
+        assert_eq!(boards.len(), 2, "one board per address, and both are kept");
+        assert!(store.grid_boards_for_day("another-day").unwrap().is_empty());
+        assert!(store.grid_board(DAY, "c").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_aggregate_is_written_once() {
+        let store = store();
+        store
+            .put_grid_day_v2(DAY, &[0u8; 32], None, NOW)
+            .unwrap();
+        store.set_day_aggregate(DAY, &[7u8; 32], NOW).unwrap();
+        store.set_day_aggregate(DAY, &[8u8; 32], NOW + 1).unwrap();
+        assert_eq!(
+            store.day_row(DAY, "grid").unwrap().unwrap().aggregate,
+            Some(vec![7u8; 32]),
+            "the first aggregate is the one the day commits to"
+        );
     }
 
     #[test]
@@ -1957,6 +3035,355 @@ mod tests {
             GamesStore::open(&copy).unwrap().totals().unwrap(),
             store.totals().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database written before match registration existed upgrades to it, and the upgrade can run twice:
+    /// the step adds tables only and says so with `IF NOT EXISTS`, so a version marker that was rolled back
+    /// does not turn into a startup failure.
+    #[test]
+    fn a_database_from_before_match_registration_upgrades_to_it() {
+        let dir = std::env::temp_dir().join(format!("games-schema-15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("games.db");
+        {
+            let store = GamesStore::open(&path).unwrap();
+            let connection = store.lock().unwrap();
+            connection.execute_batch("DROP TABLE matches;").unwrap();
+            connection
+                .execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'", [])
+                .unwrap();
+        }
+        let store = GamesStore::open(&path).expect("a schema-14 database upgrades");
+        assert!(
+            store
+                .match_row(super::super::identity::CHESS_REGISTRY_ID, "abcdef0123456789")
+                .unwrap()
+                .is_none(),
+            "the table exists and is empty"
+        );
+        // Running the same step again is a no-op rather than an error, which is what makes a rolled-back
+        // version marker recoverable instead of fatal.
+        let connection = store.lock().unwrap();
+        connection
+            .execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'", [])
+            .unwrap();
+        drop(connection);
+        assert!(GamesStore::open(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database written before per-player boards existed upgrades to 16 **without losing a day**: the
+    /// v1 row comes back with its own version, seed and commitment, and can still rebuild its v1 root.
+    ///
+    /// The step is also re-runnable. That matters because the marker can be rolled back — and because
+    /// `ALTER TABLE ... ADD COLUMN` is the one statement SQLite refuses to repeat, so it has to look first.
+    #[test]
+    fn a_database_from_before_per_player_boards_upgrades_and_keeps_every_v1_day() {
+        let dir = std::env::temp_dir().join(format!("games-schema-16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("games.db");
+        let seed = [0x21u8; 32];
+        let commitment = [0x22u8; 32];
+        {
+            let store = GamesStore::open(&path).unwrap();
+            store
+                .put_grid_day(DAY, &[0x11u8; 32], Some(3), &seed, &commitment, NOW)
+                .unwrap();
+            let connection = store.lock().unwrap();
+            // Put the file back the way a build from before boards left it: no table, marker at 15. The two
+            // columns cannot be dropped on every SQLite this runs on, which is exactly why the step has to
+            // tolerate finding them already there.
+            connection
+                .execute_batch(
+                    "DROP TABLE grid_boards;
+                     UPDATE meta SET value = '15' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        let store = GamesStore::open(&path).expect("a schema-15 database upgrades");
+        let row = store.day_row(DAY, "grid").unwrap().unwrap();
+        assert_eq!(row.root_version, 1, "the day is still a v1 day");
+        assert_eq!(row.seed.as_deref(), Some(seed.as_slice()), "its own seed");
+        assert_eq!(
+            row.commitment.as_deref(),
+            Some(commitment.as_slice()),
+            "its own commitment"
+        );
+        assert_eq!(row.prev_root, Some(vec![0x11u8; 32]));
+        assert!(row.aggregate.is_none(), "nothing was invented for it");
+        // The new table exists, empty, and is usable.
+        assert!(store.grid_boards_for_day(DAY).unwrap().is_empty());
+        store
+            .put_grid_board(DAY, "a", &[0x31u8; 32], &[0x32u8; 32], NOW)
+            .unwrap();
+        assert_eq!(
+            store.grid_board(DAY, "a").unwrap().unwrap().seed,
+            [0x31u8; 32]
+        );
+
+        // A failed upgrade rolls back rather than leaving a half-upgraded file: the step is inside one
+        // transaction, so re-running it over a database that already has the columns must be a no-op.
+        {
+            let connection = store.lock().unwrap();
+            super::upgrade_to_grid_boards(&connection).expect("the step runs again without failing");
+            super::upgrade_to_grid_boards(&connection).expect("and again");
+        }
+        assert_eq!(
+            store.day_row(DAY, "grid").unwrap().unwrap().seed.as_deref(),
+            Some(seed.as_slice()),
+            "re-running the step changed nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The retention rule, on a fixed clock: a board strictly older than 30 days goes, a board at exactly
+    /// the boundary stays, and nothing younger is touched.
+    ///
+    /// The five fixtures differ by one second where it matters, so a `<` that became `<=` — the whole of the
+    /// rule — fails here rather than silently deleting a board a day early.
+    #[test]
+    fn only_boards_past_the_thirty_day_window_are_pruned() {
+        let store = store();
+        let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        // The policy is thirty days, not merely "some window": every assertion below is written against the
+        // constant, so without this line a shortened window would keep all of them passing.
+        assert_eq!(window, 30 * super::UTC_DAY_SECONDS, "the approved retention window");
+        let seed = [0x31u8; 32];
+        let commitment = [0x32u8; 32];
+        let cases: [(&str, &str, u64); 5] = [
+            ("2026-10-01", A, NOW - window - 1), // one second past the window: expired
+            ("2026-10-17", A, NOW - window),     // exactly 30 days: kept
+            ("2026-10-18", B, NOW - window + 1), // one second inside: kept
+            ("2026-11-16", A, NOW),              // today
+            ("2026-11-15", B, NOW - 86_400),     // yesterday
+        ];
+        for (day, address, created) in cases {
+            store
+                .put_grid_board(day, address, &seed, &commitment, created)
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.prune_grid_boards(NOW).unwrap(),
+            1,
+            "exactly one board is past the window"
+        );
+        let kept = |day: &str| store.grid_boards_for_day(day).unwrap().len();
+        assert_eq!(kept("2026-10-01"), 0, "the expired board is gone");
+        assert_eq!(kept("2026-10-17"), 1, "exactly 30 days old is still inside the window");
+        assert_eq!(kept("2026-10-18"), 1, "one second younger than the window");
+        assert_eq!(kept("2026-11-16"), 1, "today's board");
+        assert_eq!(kept("2026-11-15"), 1, "yesterday's board");
+
+        // A pruned board is reproducible rather than lost: the row is a frozen copy, and the seed it was
+        // frozen from is derived from public inputs. Asking for that day again re-inserts the same bytes.
+        store
+            .put_grid_board("2026-10-01", A, &seed, &commitment, NOW)
+            .unwrap();
+        let back = store.grid_board("2026-10-01", A).unwrap().unwrap();
+        assert_eq!(back.seed, seed);
+        assert_eq!(back.commitment, commitment);
+        // And with nothing expired, a second pass on the same clock deletes nothing and says so.
+        assert_eq!(store.prune_grid_boards(NOW).unwrap(), 0);
+        // A clock smaller than the window is a cutoff at the epoch, not an underflow: no row is that old.
+        assert_eq!(
+            store.prune_grid_boards(0).unwrap(),
+            0,
+            "an earlier clock deletes nothing rather than everything"
+        );
+    }
+
+    /// Step 22 rebuilds a table SQLite cannot alter in place, so the question worth asking is what the rebuild
+    /// keeps: every row, its id, both anti-replay constraints — and that the new columns behave.
+    #[test]
+    fn step_22_rebuilds_signed_events_keeping_rows_constraints_and_ids() {
+        let store = store();
+        let connection = store.lock().unwrap();
+        // A schema-21 table with one event in it, exactly as a database from the previous build has it.
+        connection
+            .execute_batch(
+                "DROP TABLE signed_events;
+                 CREATE TABLE signed_events (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     game TEXT NOT NULL,
+                     chain_id INTEGER NOT NULL,
+                     match_id TEXT NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('resign','draw_agreed')),
+                     state_commitment BLOB NOT NULL CHECK (length(state_commitment) = 32),
+                     payload BLOB NOT NULL,
+                     board_outcome INTEGER NOT NULL,
+                     outcome TEXT NOT NULL CHECK (outcome IN ('white_wins','black_wins','draw')),
+                     digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+                     nonce TEXT NOT NULL,
+                     timestamp INTEGER NOT NULL,
+                     proofs TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE (game, match_id)
+                 );
+                 INSERT INTO signed_events
+                     (id, game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+                      digest, nonce, timestamp, proofs, created_at)
+                     VALUES (7, 'chess', 3, 'match-a', 'resign', zeroblob(32), x'00', 4, 'white_wins',
+                             randomblob(32), '0123456789abcdef', 1, '[]', 2);
+                 UPDATE meta SET value = '21' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        upgrade_to_result_evidence(&connection).unwrap();
+
+        // The row is the same row.
+        let (id, kind): (i64, String) = connection
+            .query_row(
+                "SELECT id, kind FROM signed_events WHERE match_id = 'match-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((id, kind.as_str()), (7, "resign"), "the rebuild kept the event");
+
+        // The widened kind is accepted, and the id sequence continued rather than restarting at one.
+        let insert = "INSERT INTO signed_events
+                          (game, chain_id, match_id, kind, state_commitment, payload, board_outcome, outcome,
+                           digest, nonce, timestamp, proofs, created_at)
+                      VALUES ('chess', 3, ?1, ?2, zeroblob(32), x'00', 1, 'white_wins', randomblob(32),
+                              '0123456789abcdef', 1, '[]', 2)";
+        connection.execute(insert, rusqlite::params!["match-b", "result"]).unwrap();
+        let next: i64 = connection
+            .query_row("SELECT id FROM signed_events WHERE match_id = 'match-b'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(next, 8, "the sequence continued");
+        // One match, one event is still the rule after the rebuild.
+        assert!(
+            connection.execute(insert, rusqlite::params!["match-b", "resign"]).is_err(),
+            "the match key survived the rebuild"
+        );
+
+        // And the receipt columns: nullable, set together, unique per match while set.
+        let receipt = "INSERT INTO wins
+                           (game, address, day, item, moves, detail, verified, reward_units, outcome, created_at,
+                            match_id, chain_id)
+                       VALUES ('chess', ?1, '2026-11-16', ?2, 5, '{}', 0, 0, 'recorded', 1, ?3, 3)";
+        connection.execute(receipt, rusqlite::params![A, "item-1", "match-b"]).unwrap();
+        assert!(
+            connection.execute(receipt, rusqlite::params![B, "item-2", "match-b"]).is_err(),
+            "one result per match"
+        );
+        // Rows that name no match are not covered by that key, which is what keeps every earlier row valid.
+        connection.execute(receipt, rusqlite::params![A, "item-3", rusqlite::types::Null]).unwrap();
+        connection.execute(receipt, rusqlite::params![B, "item-4", rusqlite::types::Null]).unwrap();
+    }
+
+    /// Only `grid_boards` rows are deleted. The day a board was played for, and the wins that named it, are
+    /// the day's evidence and are not the retention policy's business.
+    #[test]
+    fn pruning_boards_never_deletes_a_day_or_a_win() {
+        let store = store();
+        let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        let old = NOW - window - 86_400;
+        store
+            .put_grid_day(DAY, &[0x11u8; 32], Some(3), &[0x21u8; 32], &[0x22u8; 32], old)
+            .unwrap();
+        store
+            .put_grid_board(DAY, A, &[0x31u8; 32], &[0x32u8; 32], old)
+            .unwrap();
+        store
+            .record_win_unlimited(&grid_win(A, 0), &paying(), true, NOW)
+            .unwrap();
+
+        assert_eq!(store.prune_grid_boards(NOW).unwrap(), 1, "the board went");
+        assert!(
+            store.day_row(DAY, "grid").unwrap().is_some(),
+            "the day itself is untouched"
+        );
+        assert_eq!(
+            store.wins_for_day("grid", DAY).unwrap().len(),
+            1,
+            "and the win that named the board"
+        );
+    }
+
+    /// A database written before the retention index upgrades to 17 **without losing a board**, and the
+    /// upgrade deletes nothing: pruning is the service's pass, on the service's clock, and a migration that
+    /// deleted rows would be a delete nobody could schedule or test.
+    ///
+    /// The step is also re-runnable — `IF NOT EXISTS`, inside one transaction — which is what keeps a
+    /// rolled-back version marker recoverable instead of fatal.
+    #[test]
+    fn a_database_from_before_board_retention_upgrades_and_loses_no_board() {
+        let dir = std::env::temp_dir().join(format!("games-schema-17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("games.db");
+        let window = super::GRID_BOARDS_RETENTION_SECONDS;
+        let expired_at = NOW - window - 86_400;
+        {
+            let store = GamesStore::open(&path).unwrap();
+            store
+                .put_grid_board(DAY, A, &[0x31u8; 32], &[0x32u8; 32], expired_at)
+                .unwrap();
+            store
+                .put_grid_board(DAY, B, &[0x33u8; 32], &[0x34u8; 32], NOW)
+                .unwrap();
+            // Put the file back the way a build from before this step left it.
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch(
+                    "DROP INDEX grid_boards_by_created;
+                     UPDATE meta SET value = '16' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        let store = GamesStore::open(&path).expect("a schema-16 database upgrades");
+        assert_eq!(
+            store.grid_boards_for_day(DAY).unwrap().len(),
+            2,
+            "the upgrade itself deleted no board, expired ones included"
+        );
+        let index: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'grid_boards_by_created'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "the pass has an index to delete by");
+        // And the pass uses it. The step exists so an expired board is found by an index rather than by
+        // scanning every board the platform has ever served, so the plan is what makes the step worth
+        // having — the index merely existing would not.
+        let plan: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM grid_boards WHERE created_at < 0",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("grid_boards_by_created"),
+            "the delete finds expired boards by the step's index: {plan}"
+        );
+
+        // Re-running the step is a no-op rather than an error, and damages nothing.
+        {
+            let connection = store.lock().unwrap();
+            super::upgrade_to_grid_boards_retention(&connection).expect("the step runs again");
+            super::upgrade_to_grid_boards_retention(&connection).expect("and again");
+        }
+        assert_eq!(
+            store.grid_boards_for_day(DAY).unwrap().len(),
+            2,
+            "re-running the step changed no row"
+        );
+
+        // The existing database, once the service runs its pass, keeps every board inside the window.
+        assert_eq!(store.prune_grid_boards(NOW).unwrap(), 1);
+        let left = store.grid_boards_for_day(DAY).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].address, B, "the board inside the window survived");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

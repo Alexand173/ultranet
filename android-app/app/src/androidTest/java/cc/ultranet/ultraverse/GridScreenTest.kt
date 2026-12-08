@@ -49,6 +49,9 @@ class GridScreenTest {
         anchorSequence = 1,
         official = true,
         note = null,
+        // An official board belongs to a wallet; without one there is only practice.
+        player = "7d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e"
+            .chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
     )
 
     @Before
@@ -90,7 +93,8 @@ class GridScreenTest {
         // Level one is a 4x4 board: cells 0..15 exist and there is no cell 16.
         compose.onNodeWithTag("grid-cell-15").assertExists()
         compose.onNodeWithTag("grid-cell-16").assertDoesNotExist()
-        compose.onNodeWithText("Today's set").assertExists()
+        // The set is derived for this wallet, so the card says whose it is.
+        compose.onNodeWithText("Today's set, for your wallet").assertExists()
         compose.onNodeWithText("Built from UltraGrid anchor #1 · root 01234567…89abcdef").assertExists()
         // It says plainly that this is a test game with small test rewards, not an income.
         compose.onNodeWithText("A test game with small test rewards.", substring = true).assertExists()
@@ -150,7 +154,11 @@ class GridScreenTest {
 
     @Test
     fun aPracticeDayIsLabelledAndItsProgressNeverCountsAsOfficial() {
-        val practice = practiceDay("2026-11-16", "The chain's last anchor could not be read (offline).")
+        val practice = practiceDay(
+            "2026-11-16",
+            "The chain's last anchor could not be read (offline).",
+            ByteArray(32) { 0x11 },
+        )
         show(practice)
         compose.onNodeWithText("Practice set").assertExists()
         compose.onNodeWithText("nothing played here counts", substring = true).assertExists()

@@ -14,12 +14,24 @@
 #   1. @records   — Records Service paths, including `/api/games/g*` and `/api/games/registry/*`, which are
 #                   *not* the Games Reward Service's. `Authorization` is preserved here: it carries a
 #                   game's API key on result submission.
-#   2. /api/games/* — the Games Reward Service. Matches `/api/games/status`, `/api/games/explore`,
+#   2. @games_verifier_submit — the one game route whose body is legitimately large (2 162 688 bytes).
+#   3. /api/games/* — the Games Reward Service. Matches `/api/games/status`, `/api/games/explore`,
 #                   `/api/games/explore/{id}` and every other game route. `OPTIONS` is proxied (there is no
 #                   method matcher), which the CORS preflight needs.
-#   3. /internal/*  — 404 at the edge. Both services' internal routes are loopback-only; without this the
+#   4. /internal/*  — 404 at the edge. Both services' internal routes are loopback-only; without this the
 #                   catch-all would forward them to the node.
-#   4. catch-all   — the node API, unchanged.
+#   5. catch-all   — the node API, unchanged.
+#
+# The body caps are read out of the service, not guessed at (`src/games/api.rs`):
+#   shared routes        32 KiB   (a public key and a signature in hex, plus fields)
+#   /api/games/events    48 KiB   (two public keys and two signatures)
+#   /api/games/verifiers 2 MiB + 64 KiB
+# deploy/games-gate2/validate.mjs measures each of these through a running Caddy.
+#
+# Every cap is written as a byte count, not `32KB`, because Caddy's `KB` is 1000 bytes while the services'
+# limits are KiB: `max_size 32KB` refused a 32 768-byte body that the Records service accepts (measured —
+# deploy/games-gate2/VALIDATION-RESULTS.md). A bare integer is unambiguous. 32768 = 32 KiB, 65536 = 64 KiB,
+# 3145728 = 3 MiB.
 #
 # What this deliberately does NOT do:
 #   * no `header Access-Control-Allow-Origin` here — the Games service owns that decision (GAMES_CORS_ORIGINS),
@@ -38,7 +50,7 @@ api.ultranetwork.cc {
 	@records path /api/games/g /api/games/g/* /api/games/registry/* /api/records /api/records/* /api/apps /api/apps/*
 	handle @records {
 		request_body {
-			max_size 32KB
+			max_size 32768
 		}
 		reverse_proxy 127.0.0.1:8096 {
 			import cloudflare-trusted-proxy
@@ -55,12 +67,48 @@ api.ultranetwork.cc {
 		}
 	}
 
+	# --- NEW: a verifier submission, which is the one large body this service accepts ----------------
+	# `POST /api/games/verifiers` accepts up to 2 MiB of test-vector bytes plus 64 KiB of JSON — 2 162 688
+	# bytes, `api::MAX_VERIFIER_SUBMIT_BODY_BYTES`. It is the only public route above the shared limit, so it
+	# gets its own handler: without this the general cap below would answer 413 to a submission the service
+	# would have accepted, and the developer would see a failure the service never saw.
+	# The operator routes (`…/approve`, `…/revoke`) carry a module of up to 2 × 256 KiB + 4 KiB and are
+	# deliberately left under the general cap: an operator approves with `ultranet-games verifier-approve
+	# --module` on the host, which reads the bytes from disk. See deploy/games-gate2/SECURITY.md §5.2.
+	@games_verifier_submit {
+		method POST
+		path /api/games/verifiers
+	}
+	handle @games_verifier_submit {
+		request_body {
+			max_size 3145728
+		}
+		reverse_proxy 127.0.0.1:8095 {
+			import cloudflare-trusted-proxy
+			header_up -Authorization
+			header_up -Cookie
+			header_up -CF-Connecting-IP
+			header_up -Forwarded
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			header_up -X-Real-IP
+			transport http {
+				dial_timeout 2s
+				response_header_timeout 20s
+			}
+		}
+	}
+
 	# --- NEW: the games reward service -------------------------------------------------------------
 	# Requires deploy/ultranet-games.service listening on 127.0.0.1:8095. Until that unit is installed and
 	# `curl http://127.0.0.1:8095/api/games/status` answers 200 on the host, every path here is a 502.
+	#
+	# The cap is 64 KiB because the service's largest *shared*-route body is 48 KiB
+	# (`api::MAX_EVENT_BODY_BYTES`, a signed draw: two public keys and two signatures in hex). The service's
+	# own shared limit is 32 KiB, so this edge cap never refuses anything the service would have accepted.
 	handle /api/games/* {
 		request_body {
-			max_size 16KB
+			max_size 65536
 		}
 		reverse_proxy 127.0.0.1:8095 {
 			import cloudflare-trusted-proxy

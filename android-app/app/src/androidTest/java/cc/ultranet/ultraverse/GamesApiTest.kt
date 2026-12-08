@@ -4,11 +4,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import cc.ultranet.ultraverse.data.AnswerTurn
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
+import cc.ultranet.ultraverse.ui.chess.ChessMode
+import cc.ultranet.ultraverse.ui.chess.Move
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -63,6 +66,51 @@ class GamesApiTest {
         assertEquals("player_win", body.getString("result"))
         assertEquals(31, body.getInt("plies"))
         assertEquals("11111111-2222-3333-4444-555555555555", body.getString("game_id"))
+        // No game to hand over, so the request claims none. The service records the win unproven.
+        assertFalse(body.has("payload"))
+    }
+
+    @Test
+    fun aChessWinCarriesTheGameWhenTheAppHasOne() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+        api.submitChessResult(address, "g".repeat(20), "classic", 7, "010203000000")
+        val body = JSONObject(server.posts("/chess/results").single().body)
+        assertEquals("010203000000", body.getString("payload"))
+    }
+
+    @Test
+    fun aChessResultCarriesThePayloadAndNeverAReplay() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+        // e2e4 e7e5, encoded by the same builder the screen calls, so the bytes on the wire are the ones under test.
+        val moves = listOf(Move(52, 36), Move(12, 28))
+        val payload = payloadHex(ChessMode.Classic, startFen = null, moves = moves)
+        assertNotNull("a classic game must be describable", payload)
+
+        api.submitChessResult(address, "11111111-2222-3333-4444-555555555555", "classic", 2, payload)
+
+        val body = JSONObject(server.posts("/chess/results").single().body)
+        assertEquals(2, body.getInt("plies"))
+        assertEquals("the payload travels exactly as it was built", payload, body.getString("payload"))
+        // The header the format fixes: version 1, AppChain 3, a claimed win.
+        assertTrue(body.getString("payload").startsWith("010203000000"))
+        // Lowercase hex of bytes, not a `chess/v1` string: the service reads bytes and refuses anything else.
+        assertTrue(
+            "the payload is hex of bytes",
+            body.getString("payload").all { it in "0123456789abcdef" } && body.getString("payload").length > 12,
+        )
+        assertFalse("the retired chess/v1 field must not be on the wire", body.has("replay"))
+    }
+
+    @Test
+    fun theSessionTravelsWithTheRequestOnlyWhileItIsValid() = runBlocking {
+        server.handler = { 200 to FakeGamesServer.win(game = "chess", reward = 100) }
+
+        api.submitChessResult(address, "g".repeat(20), "classic", 2)
+        assertNull(server.posts("/chess/results").last().header("X-Wallet-Session"))
+
+        api.session.adopt("token-abc", System.currentTimeMillis() / 1000 + 600)
+        api.submitChessResult(address, "g".repeat(20), "classic", 2)
+        assertEquals("token-abc", server.posts("/chess/results").last().header("X-Wallet-Session"))
     }
 
     @Test

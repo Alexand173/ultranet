@@ -14,7 +14,7 @@ use super::{
     registry::RegistryCaps,
     service::{
         date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
-        ServiceConfig, TurnInput,
+        GridDay, ServiceConfig, TurnInput,
     },
     store::{GamesStore, PayoutState},
 };
@@ -558,8 +558,20 @@ impl Harness {
         self.clock.store(start + 3_600, Ordering::SeqCst);
     }
 
+    /// One address's board for a day. Every fixture names whose board it means: a v2 board is derived for
+    /// an address, so `grid_day(date)` alone no longer identifies one.
+    async fn board(&self, address: &str, date: &str) -> GridDay {
+        let player = roots::address_bytes(address).expect("a fixture address");
+        self.service
+            .grid_day(date, &player)
+            .await
+            .expect("a board for the day")
+    }
+
     async fn grid_answer(&self, address: &str, level: u8) -> GridAnswerRequest {
-        let day = self.service.grid_day(&self.service.today()).await.unwrap();
+        // The answer is worked out on **this address's** board, which is what makes it a legitimate answer
+        // for this address and, by construction, not one for anybody else.
+        let day = self.board(address, &self.service.today()).await;
         let reference = ultragrid::generate(&day.seed, level).reference;
         GridAnswerRequest {
             address: address.to_string(),
@@ -591,6 +603,7 @@ impl Harness {
             result: "player_win".into(),
             plies: 40,
             app: Some("0.1.0".into()),
+            payload: None,
         }
     }
 
@@ -620,8 +633,8 @@ async fn a_solved_grid_level_is_verified_recorded_and_rewarded() {
     let grid = response.grid.unwrap();
     assert!(grid.connected && grid.moves <= grid.limit);
 
-    // The stored receipt names the exact puzzle the engine builds for that day.
-    let day = h.service.grid_day(DAY).await.unwrap();
+    // The stored receipt names the exact puzzle the engine builds for that address's board.
+    let day = h.board(A, DAY).await;
     let wins = h.service.store().wins_for_day("grid", DAY).unwrap();
     assert_eq!(wins.len(), 1);
     assert!(wins[0].detail.contains(&hex::encode(day.puzzles[0].id())));
@@ -735,12 +748,18 @@ async fn the_days_puzzles_are_bound_to_the_ledgers_last_anchor_before_midnight()
     h.chain.add_anchor(1, 1, [0x11; 32], midnight - 7_200);
     h.chain.add_anchor(1, 2, [0x22; 32], midnight - 60); // the latest before the day began
     h.chain.add_anchor(1, 3, [0x33; 32], midnight + 600); // after midnight: must not seed today
-    let day = h.service.grid_day(DAY).await.unwrap();
+    let day = h.board(A, DAY).await;
     assert_eq!(day.prev_anchor_sequence, Some(2));
     assert_eq!(day.prev_root, [0x22; 32]);
     assert_eq!(
         day.seed,
-        ultragrid::daily_seed(1, DAY, &[0x22; 32]).unwrap()
+        ultragrid::daily_seed_v2(
+            1,
+            DAY,
+            &[0x22; 32],
+            &roots::address_bytes(A).expect("a fixture address")
+        )
+        .unwrap()
     );
     assert_eq!(
         day.commitment,
@@ -751,7 +770,7 @@ async fn the_days_puzzles_are_bound_to_the_ledgers_last_anchor_before_midnight()
 #[tokio::test]
 async fn a_day_with_no_earlier_anchor_uses_the_zero_root() {
     let h = harness(Options::default());
-    let day = h.service.grid_day(DAY).await.unwrap();
+    let day = h.board(A, DAY).await;
     assert_eq!(day.prev_anchor_sequence, None);
     assert_eq!(day.prev_root, [0u8; 32]);
 }
@@ -761,10 +780,10 @@ async fn once_a_day_is_published_a_later_anchor_cannot_change_its_puzzles() {
     let h = harness(Options::default());
     let midnight = date_start(DAY).unwrap();
     h.chain.add_anchor(1, 1, [0x11; 32], midnight - 60);
-    let before = h.service.grid_day(DAY).await.unwrap();
+    let before = h.board(A, DAY).await;
     // A different anchor appears that would now be "latest before midnight" if it could be backdated.
     h.chain.add_anchor(1, 2, [0x99; 32], midnight - 30);
-    let after = h.service.grid_day(DAY).await.unwrap();
+    let after = h.board(A, DAY).await;
     assert_eq!(before.seed, after.seed);
     assert_eq!(
         h.service
@@ -888,6 +907,62 @@ async fn a_chess_report_must_be_plausible() {
         .wins_for_day("chess", DAY)
         .unwrap()
         .is_empty());
+}
+
+/// The payload of one canonical vector, as the referee would receive it: the ABI frame minus its 37-byte
+/// header. The vectors were adjudicated by an independent reference, so this is a position whose result is
+/// known for a reason other than the code under test.
+fn vector_payload(name: &str) -> Vec<u8> {
+    let vector = crate::games::chess_vectors::VECTORS
+        .iter()
+        .find(|vector| vector.name == name)
+        .expect("the vector exists");
+    let frame = hex::decode(vector.input).expect("hex");
+    frame[37..].to_vec()
+}
+
+#[tokio::test]
+async fn a_chess_win_the_board_supports_is_recorded_with_the_referees_answer() {
+    let h = harness(Options::default());
+    // A back-rank mate delivered by White, from the canonical vectors.
+    let payload = vector_payload("checkmate/back-rank-rook");
+    let mut request = h.chess(A, GAME_ID_1);
+    // `plies` is the client's own count and stays inside the caps; the payload is what the board is judged
+    // from, and the referee's answer — not that number — is what the receipt records beside it.
+    request.plies = 40;
+    request.payload = Some(hex::encode(&payload));
+    let response = h.service.submit_chess_result(request, None).await.unwrap();
+    assert_eq!(response.outcome, Some("rewarded"));
+    assert!(
+        !response.verified,
+        "the board was replayed, but no approved verifier judges chess — the receipt still says so"
+    );
+    let win = &h.service.store().wins_for_day("chess", DAY).unwrap()[0];
+    let detail: serde_json::Value = serde_json::from_str(&win.detail).unwrap();
+    assert_eq!(detail["board"]["board"], "win");
+    assert_eq!(detail["board"]["payload"], serde_json::json!(hex::encode(&payload)));
+}
+
+#[tokio::test]
+async fn a_chess_win_the_board_contradicts_is_refused_rather_than_recorded() {
+    let h = harness(Options::default());
+    // The same request with an unfinished board: a claim the referee does not support.
+    let mut request = h.chess(A, GAME_ID_1);
+    request.payload = Some(hex::encode(vector_payload("unfinished/two-plies")));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::AnswerRefused(reason)) => assert!(reason.contains("unfinished"), "{reason}"),
+        other => panic!("a win the board does not support must be refused, got {other:?}"),
+    }
+    // And a payload from the wrong game is refused before the referee is asked.
+    let mut wrong_game = h.chess(A, GAME_ID_2);
+    let mut payload = vector_payload("unfinished/two-plies");
+    payload[1] = 1; // UltraGrid's game byte
+    wrong_game.payload = Some(hex::encode(&payload));
+    assert!(matches!(
+        h.service.submit_chess_result(wrong_game, None).await,
+        Err(GamesError::Invalid(_))
+    ));
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1341,7 +1416,6 @@ async fn expected_grid_root(
     date: &str,
     wins: &[(&str, u8, u16, [u8; 32])],
 ) -> [u8; 32] {
-    let day = h.service.grid_day(date).await.unwrap();
     let results = roots::grid_results_root(
         wins.iter()
             .map(|(address, level, moves, puzzle_id)| roots::GridResult {
@@ -1352,14 +1426,23 @@ async fn expected_grid_root(
             })
             .collect(),
     );
-    roots::grid_day_root(date, &day.commitment, &results)
+    // The v2 root commits to the **set** of accepted players' boards, sorted by raw address, so one
+    // player with three wins contributes one board. A BTreeSet is how the service dedupes, reproduced
+    // here from the rules rather than from the service.
+    let mut boards = std::collections::BTreeSet::new();
+    for (address, _, _, _) in wins {
+        let player = roots::address_bytes(address).unwrap();
+        boards.insert((player, h.board(address, date).await.commitment));
+    }
+    let aggregate = ultragrid::set_aggregate(&boards.into_iter().collect::<Vec<_>>());
+    roots::grid_day_root_v2(date, &aggregate, &results)
 }
 
 #[tokio::test]
 async fn the_daily_run_closes_yesterday_and_anchors_the_recomputable_root_exactly_once() {
     let h = harness(Options::default());
     let response = h.solve(A, 0).await;
-    let day = h.service.grid_day(DAY).await.unwrap();
+    let day = h.board(A, DAY).await;
     let moves = response.grid.unwrap().moves as u16;
     let expected = expected_grid_root(&h, DAY, &[(A, 0, moves, day.puzzles[0].id())]).await;
 
@@ -1588,6 +1671,8 @@ async fn a_finished_days_root_is_fixed_even_if_a_late_win_somehow_appears() {
                 detail: "{\"puzzle_id\":\"00\"}".to_string(),
                 verified: true,
                 client_digest: None,
+                match_id: None,
+                chain_id: None,
             },
             &Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID),
             true,
@@ -1631,7 +1716,9 @@ async fn the_public_status_shows_the_rules_and_nothing_secret() {
     let chess = status.games.iter().find(|g| g.game == "chess").unwrap();
     assert!(
         grid.verified && !chess.verified,
-        "the status says which game the server can prove"
+        "the two flags come from different sources: grid's proof is the engine in this binary, chess's is an \
+         adapter no registry row has approved yet. `mod status_registry` proves each one; this test is about \
+         what the endpoint shows and never shows"
     );
     assert_eq!((grid.reward_units, chess.reward_units), (10, 100));
     assert!(
@@ -1846,6 +1933,8 @@ async fn a_payout_somehow_addressed_to_the_wallet_is_released_without_pausing_an
         detail: "{\"mode\":\"classic\",\"plies\":40}".to_string(),
         verified: false,
         client_digest: None,
+        match_id: None,
+        chain_id: None,
     };
     // Chess paying, so the forged row really does carry a balance the payout can be made against.
     let paying = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying();
@@ -2402,12 +2491,137 @@ mod http {
         assert_eq!(body["games"][1]["verified"], false);
     }
 
+    /// The retention pass runs on the service's own clock, and its boundary is the window itself: a board
+    /// exactly 30 days old is kept, one second older is deleted.
+    ///
+    /// The clock is the harness's, so nothing here reads the wall clock — which is the only way a 30-day
+    /// rule can be asserted instead of waited for.
+    #[tokio::test]
+    async fn the_retention_pass_prunes_boards_on_the_services_clock() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let window = crate::games::store::GRID_BOARDS_RETENTION_SECONDS;
+        let board = h.board(A, DAY).await;
+        assert!(
+            h.service.store().grid_board(DAY, A).unwrap().is_some(),
+            "the board was frozen when it was served"
+        );
+
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            0,
+            "a board served today is inside the window"
+        );
+        h.advance(window);
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            0,
+            "exactly 30 days old is still inside the window, and is kept"
+        );
+        h.advance(1);
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            1,
+            "one second past the window, it goes"
+        );
+        assert!(
+            h.service.store().grid_board(DAY, A).unwrap().is_none(),
+            "the row is gone"
+        );
+        assert_eq!(
+            h.service.run_retention_pass().unwrap(),
+            0,
+            "and a second pass on the same clock has nothing left to do"
+        );
+        // The day itself, and the board's derivation, are untouched: the same address asking again gets the
+        // same board, because a seed is computed rather than remembered.
+        let again = h.board(A, DAY).await;
+        assert_eq!(again.seed, board.seed);
+        assert_eq!(again.commitment, board.commitment);
+    }
+
+    /// The pass runs because the worker runs it, not because an operator remembered to.
+    ///
+    /// Without this, deleting the one call in `run_worker` would leave every other retention test green:
+    /// they all call the pass themselves. The harness's clock is the clock the worker reads, and the first
+    /// tick runs the daily block immediately, so this waits for a tick rather than for an interval.
+    #[tokio::test]
+    async fn the_worker_runs_the_retention_pass_without_being_asked() {
+        let h = harness(Options {
+            anchor_games: vec![],
+            ..Options::default()
+        });
+        let window = crate::games::store::GRID_BOARDS_RETENTION_SECONDS;
+        let created = h.service.now() - window - 1;
+        h.service
+            .store()
+            .put_grid_board(DAY, A, &[0x31u8; 32], &[0x32u8; 32], created)
+            .unwrap();
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(Arc::clone(&h.service).run_worker(shutdown));
+        let mut pruned = false;
+        for _ in 0..100 {
+            if h.service.store().grid_board(DAY, A).unwrap().is_none() {
+                pruned = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.send(true).unwrap();
+        let _ = worker.await;
+        assert!(
+            pruned,
+            "the worker's own pass deleted the expired board, with nobody calling it"
+        );
+    }
+
     #[actix_web::test]
     async fn the_day_route_lets_a_phone_check_its_own_copy_of_the_seed() {
         let h = harness(Options::default());
         let midnight = date_start(DAY).unwrap();
         h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
         let app = app!(h);
+        // A board belongs to an address, so the route is asked for one. Without it there is no board to
+        // return, and that is a 400 rather than somebody's board at random.
+        let (status, body) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={A}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["date"], DAY);
+        assert_eq!(body["player"], A, "the answer names whose board it is");
+        assert_eq!(body["previous_anchor"]["sequence"], 4);
+        assert_eq!(body["previous_anchor"]["root"], "44".repeat(32));
+        let player = roots::address_bytes(A).unwrap();
+        let seed = ultragrid::daily_seed_v2(1, DAY, &[0x44; 32], &player).unwrap();
+        assert_eq!(body["seed"], hex::encode(seed));
+        assert_eq!(
+            body["commitment"],
+            hex::encode(ultragrid::set_commitment(&ultragrid::daily_set(&seed)))
+        );
+        assert_eq!(body["closes_at"], midnight + 86_400);
+        // The same day for another address is a different board: that is the whole point of the route.
+        let (status, other) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={B}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_ne!(other["seed"], body["seed"], "B's board is not A's");
+        // No address and no session: nothing to answer for.
         let (status, body) = json_of(
             call_service(
                 &app,
@@ -2416,23 +2630,17 @@ mod http {
             .await,
         )
         .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["date"], DAY);
-        assert_eq!(body["previous_anchor"]["sequence"], 4);
-        assert_eq!(body["previous_anchor"]["root"], "44".repeat(32));
-        let seed = ultragrid::daily_seed(1, DAY, &[0x44; 32]).unwrap();
-        assert_eq!(body["seed"], hex::encode(seed));
         assert_eq!(
-            body["commitment"],
-            hex::encode(ultragrid::set_commitment(&ultragrid::daily_set(&seed)))
+            (status.as_u16(), body["code"].as_str()),
+            (400, Some("invalid_request")),
+            "a day route with no address cannot say whose board it means"
         );
-        assert_eq!(body["closes_at"], midnight + 86_400);
         // Yesterday is published too; anything else is refused, and writes nothing.
         let (status, _) = json_of(
             call_service(
                 &app,
                 TestRequest::get()
-                    .uri("/api/games/grid/day?date=2026-11-15")
+                    .uri(&format!("/api/games/grid/day?date=2026-11-15&address={A}"))
                     .to_request(),
             )
             .await,
@@ -5684,14 +5892,22 @@ mod closed_day {
         assert_eq!((view.day.as_str(), view.game.as_str(), view.chain_id), (DAY, "grid", 1));
         assert_eq!(view.day_root, stored.day_root.as_ref().map(hex::encode));
         assert_eq!(view.results_root, stored.results_root.as_ref().map(hex::encode));
-        assert_eq!(view.commitment, stored.commitment.as_ref().map(hex::encode));
+        // A v2 day commits to the aggregate of its players' boards, not to one board's commitment, and the
+        // view says which derivation it is on so an owner knows which formula to check.
+        assert_eq!(stored.root_version, 2);
+        assert_eq!(view.root_version, 2);
+        assert!(
+            stored.commitment.is_none(),
+            "a v2 day stores no day-level board commitment"
+        );
+        assert_eq!(view.commitment, stored.aggregate.as_ref().map(hex::encode));
         assert_ne!(view.state, "open");
         // The root really is the documented function of the persisted parts, not a stored guess.
-        let commitment: [u8; 32] = stored.commitment.clone().unwrap().try_into().unwrap();
+        let aggregate: [u8; 32] = stored.aggregate.clone().unwrap().try_into().unwrap();
         let results_root: [u8; 32] = stored.results_root.clone().unwrap().try_into().unwrap();
         assert_eq!(
             view.day_root.as_deref(),
-            Some(hex::encode(roots::grid_day_root(DAY, &commitment, &results_root)).as_str())
+            Some(hex::encode(roots::grid_day_root_v2(DAY, &aggregate, &results_root)).as_str())
         );
         // Previous root and sequence are the anchor that was on the ledger before the day began.
         assert_eq!(view.prev_root.as_deref(), Some("44".repeat(32).as_str()));
@@ -5713,12 +5929,18 @@ mod closed_day {
     async fn an_open_day_is_open_and_carries_no_root() {
         let h = harness(Options::default());
         // Reading today's puzzles is what opens the day.
-        h.service.grid_day(&h.service.today()).await.unwrap();
+        h.board(A, &h.service.today()).await;
         let view = h.service.day_view("grid", DAY).unwrap();
         assert_eq!(view.state, "open");
         assert_eq!((view.day_root, view.results_root), (None, None));
         assert!(!view.anchor_failed);
-        assert!(view.commitment.is_some(), "the published puzzle commitment is persisted from the start");
+        // A v2 day has no single board, so it has no day-level commitment until it closes: what it commits
+        // to then is the aggregate of the players' own boards, and the row says which derivation it is on.
+        assert_eq!(view.root_version, 2);
+        assert!(
+            view.commitment.is_none(),
+            "a v2 day commits to nothing until its aggregate is fixed at the close"
+        );
     }
 
     #[tokio::test]
@@ -5881,7 +6103,10 @@ mod closed_day_http {
         let stored = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
         assert_eq!(body["day_root"], hex::encode(stored.day_root.unwrap()));
         assert_eq!(body["results_root"], hex::encode(stored.results_root.unwrap()));
-        assert_eq!(body["commitment"], hex::encode(stored.commitment.unwrap()));
+        // The day's commitment is the v2 aggregate: there is no single board for it to name.
+        assert_eq!(stored.root_version, 2);
+        assert_eq!(body["commitment"], hex::encode(stored.aggregate.unwrap()));
+        assert_eq!(body["root_version"], 2);
         // Nothing beyond the day itself: no seed, no error text, no operator data.
         let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -5889,7 +6114,7 @@ mod closed_day_http {
             keys,
             [
                 "anchor_failed", "anchor_tx", "chain_id", "commitment", "day", "day_root", "game",
-                "prev_anchor_seq", "prev_root", "results_root", "state", "success"
+                "prev_anchor_seq", "prev_root", "results_root", "root_version", "state", "success"
             ]
         );
     }
@@ -5909,7 +6134,7 @@ mod closed_day_http {
     #[actix_web::test]
     async fn an_open_day_is_reported_open_over_http() {
         let h = harness(Options::default());
-        h.service.grid_day(&h.service.today()).await.unwrap();
+        h.board(A, &h.service.today()).await;
         let (status, body, _) = get(&h, &format!("/api/games/days/grid/{DAY}")).await;
         assert_eq!(status, 200);
         assert_eq!(body["state"], "open");
@@ -6006,6 +6231,79 @@ mod wallet_auth {
 
     fn refused(result: Result<SessionView, GamesError>) -> bool {
         matches!(result, Err(GamesError::AuthFailed))
+    }
+
+    /// The day route's identity rule. Every case below is a case where a caller could otherwise choose
+    /// whose board they are shown, so the rule is asserted rather than assumed.
+    #[test]
+    fn the_day_route_takes_its_player_from_the_session_and_refuses_a_parameter_that_disagrees() {
+        let h = harness(Options::default());
+        let (keys, mine) = wallet();
+        let session = sign_in(&h, &keys, &mine);
+        let (_, somebody_else) = wallet();
+        assert_ne!(mine, somebody_else, "two wallets, two addresses");
+
+        // A session with no parameter: that wallet's own board.
+        assert_eq!(
+            hex::encode(h.service.day_player(Some(&session.token), None).unwrap()),
+            mine
+        );
+        // A parameter that agrees with the session: accepted, and it changes nothing.
+        assert_eq!(
+            hex::encode(h.service.day_player(Some(&session.token), Some(&mine)).unwrap()),
+            mine
+        );
+        // A parameter that disagrees: refused. A signed-in caller cannot read another player's board by
+        // adding a query parameter, which is the mistake this rule exists to prevent.
+        assert!(
+            matches!(
+                h.service.day_player(Some(&session.token), Some(&somebody_else)),
+                Err(GamesError::SessionMismatch)
+            ),
+            "a session and a parameter that name different wallets must not be resolved in the caller's favour"
+        );
+        // Nothing at all to go on.
+        assert!(matches!(
+            h.service.day_player(None, None),
+            Err(GamesError::Invalid(_))
+        ));
+        // A token that was never issued is not an anonymous request.
+        assert!(matches!(
+            h.service.day_player(Some(&"00".repeat(32)), Some(&mine)),
+            Err(GamesError::AuthRequired)
+        ));
+        // A malformed address is refused rather than trimmed or coerced.
+        assert!(matches!(
+            h.service.day_player(None, Some("not-an-address")),
+            Err(GamesError::Invalid(_))
+        ));
+    }
+
+    /// With no session, a board is public exactly when a submission without a token would be. The two
+    /// routes share `require_player_auth`, so they cannot answer differently about the same caller.
+    #[test]
+    fn an_unauthenticated_day_request_follows_the_player_auth_policy_and_nothing_else() {
+        let open = harness(Options::default());
+        assert!(
+            open.service.day_player(None, Some(A)).is_ok(),
+            "the default policy allows a public board"
+        );
+
+        let gated = harness(Options {
+            require_player_auth: true,
+            ..Options::default()
+        });
+        assert!(matches!(
+            gated.service.day_player(None, Some(A)),
+            Err(GamesError::AuthRequired)
+        ));
+        assert!(
+            matches!(
+                gated.service.require_player(None, A),
+                Err(GamesError::AuthRequired)
+            ),
+            "the submission route refuses the same caller the same way"
+        );
     }
 
     #[test]
@@ -6981,6 +7279,49 @@ mod platform_catalog_http {
         json!({"nonce": nonce, "timestamp": now, "public_key": hex::encode(&keys.public_key), "signature": hex::encode(keys.sign(&digest))})
     }
 
+    /// A live wallet session for `keys`, obtained the way the portal does: challenge, sign, verify.
+    async fn session(h: &Harness, keys: &QuantumKeyPair) -> String {
+        let address = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        let (status, challenge) = call(
+            h,
+            TestRequest::post()
+                .uri("/api/games/auth/challenge")
+                .set_json(json!({ "address": address, "purpose": "play" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{challenge}");
+        let digest = hex::decode(challenge["digest"].as_str().expect("a digest")).unwrap();
+        let (status, verified) = call(
+            h,
+            TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+                "challenge_id": challenge["challenge_id"].as_str().expect("a challenge id"),
+                "public_key": hex::encode(&keys.public_key),
+                "signature": hex::encode(keys.sign(&digest)),
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "{verified}");
+        verified["token"].as_str().expect("a session token").to_string()
+    }
+
+    /// Register one game on `chain` and return its id. The chain's owner must already be on the fake ledger.
+    async fn register_game(h: &Harness, keys: &QuantumKeyPair, chain: u32, name: &str, now: u64) -> String {
+        let mut register = body(keys, "register", chain, "", name, "", now);
+        register["chain_id"] = json!(chain);
+        register["name"] = json!(name);
+        let (status, created) = call(h, TestRequest::post().uri("/api/games/catalog").set_json(register)).await;
+        assert_eq!(status, 200, "{created}");
+        created["game_id"].as_str().expect("a game id").to_string()
+    }
+
+    fn ledger_names_owner(h: &Harness, chain: u32, keys: &QuantumKeyPair) {
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(chain, QuantumKeyPair::address_from_public_key(&keys.public_key));
+    }
+
     #[actix_web::test]
     async fn a_game_is_registered_listed_renamed_disabled_and_audited_over_http() {
         let h = harness(Options::default());
@@ -6997,11 +7338,16 @@ mod platform_catalog_http {
         let id = created["game_id"].as_str().unwrap().to_string();
         assert_eq!((created["chain_id"].as_u64(), created["status"].as_str(), created["created_by"].as_str()), (Some(4), Some("active"), Some(owner.as_str())));
 
-        let (status, listed) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")).await;
+        // The owner view is a session read: the token is the wallet, and it is presented on every request.
+        let token = session(&h, &keys).await;
+        let (status, listed) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(1)));
-        let (status, other_chain) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=5")).await;
+        let (status, other_chain) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=5")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!((status, other_chain["games"].as_array().map(Vec::len)), (200, Some(0)));
-        let (status, one) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))).await;
+        let (status, one) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!((status, one["name"].as_str()), (200, Some("Skyline")));
 
         let mut update = body(&keys, "update", 4, &id, "Skyline II", "", now);
@@ -7013,7 +7359,8 @@ mod platform_catalog_http {
         let (status, disabled) = call(&h, TestRequest::post().uri(&format!("/api/games/catalog/{id}/status")).set_json(disable)).await;
         assert_eq!((status, disabled["status"].as_str()), (200, Some("disabled")));
 
-        let (status, history) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}/history"))).await;
+        let (status, history) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}/history"))
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
         assert_eq!(status, 200);
         let actions: Vec<_> = history["history"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
         assert_eq!(actions, ["register", "update", "status"]);
@@ -7048,9 +7395,15 @@ mod platform_catalog_http {
         unknown["name"] = json!("Nowhere");
         let (status, missing) = call(&h, TestRequest::post().uri("/api/games/catalog").set_json(unknown)).await;
         assert_eq!((status, missing["code"].as_str()), (404, Some("not_found")));
+        // An id is judged for a caller the service can identify. An anonymous caller is refused before its id
+        // is looked at, so it cannot learn which ids exist, or even which of its guesses were well formed.
+        let token = session(&h, &owner_keys).await;
         for uri in ["/api/games/catalog/not-an-id", &format!("/api/games/catalog/{}", "00".repeat(16))] {
-            let (status, _) = call(&h, TestRequest::get().uri(uri)).await;
-            assert_eq!(status, 404, "{uri}");
+            let (status, body) = call(&h, TestRequest::get().uri(uri)).await;
+            assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{uri} without a session");
+            let (status, body) = call(&h, TestRequest::get().uri(uri)
+                .insert_header(("X-Wallet-Session", token.clone()))).await;
+            assert_eq!(status, 404, "{uri} with a session: {body}");
         }
         assert!(h.service.catalog_games(None).unwrap().is_empty());
     }
@@ -7138,6 +7491,241 @@ mod platform_catalog_http {
         call(&h, TestRequest::post().uri("/api/games/catalog").set_json(second)).await;
         let (_, listed) = call(&h, TestRequest::get().uri("/api/games/explore")).await;
         assert_eq!(listed["games"].as_array().map(Vec::len), Some(1), "registering does not publish");
+    }
+
+    // --- the owner's catalog: a session, and the ledger's current owner ---------------------------------
+    //
+    // Option C. The public catalog is `/api/games/explore`, which is unchanged and still returns published
+    // games only. These routes are the owner's own view, so the tests below are about two things: who a
+    // request is (the session, never a parameter) and what that wallet may see (the chain's owner *now*).
+
+    /// The owner view is not a public read: no session, no catalogue, and the refusal says which.
+    #[actix_web::test]
+    async fn the_owner_catalog_refuses_an_anonymous_caller() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+
+        for uri in [
+            "/api/games/catalog?chain_id=4".to_string(),
+            format!("/api/games/catalog/{id}"),
+            format!("/api/games/catalog/{id}/history"),
+        ] {
+            let (status, body) = call(&h, TestRequest::get().uri(&uri)).await;
+            assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{uri}: {body}");
+            // A refusal must not carry the catalogue it refused: a body with the rows beside a 401 would hide
+            // the hole behind a status code.
+            assert!(body.get("games").is_none(), "{uri}: {body}");
+            assert!(body.get("history").is_none(), "{uri}: {body}");
+            assert!(body.get("created_by").is_none(), "{uri}: {body}");
+        }
+    }
+
+    /// An owner sees their drafts. Publishing decides what players see, not what the owner sees.
+    #[actix_web::test]
+    async fn the_owner_sees_the_unpublished_games_of_a_chain_they_hold() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+        let token = session(&h, &keys).await;
+
+        let (status, listed) = call(
+            &h,
+            TestRequest::get()
+                .uri("/api/games/catalog?chain_id=4")
+                .insert_header(("X-Wallet-Session", token.clone())),
+        )
+        .await;
+        assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(1)), "{listed}");
+        let draft = &listed["games"][0];
+        assert_eq!(draft["game_id"].as_str(), Some(id.as_str()));
+        assert!(draft["published_at"].is_null(), "the game is registered and not published: {draft}");
+        // The owner view is where the registrant belongs. The public view is where it does not.
+        let owner = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        assert_eq!(draft["created_by"].as_str(), Some(owner.as_str()));
+
+        let (status, one) = call(
+            &h,
+            TestRequest::get()
+                .uri(&format!("/api/games/catalog/{id}"))
+                .insert_header(("X-Wallet-Session", token.clone())),
+        )
+        .await;
+        assert_eq!((status, one["name"].as_str()), (200, Some("Skyline")));
+        let (status, trail) = call(
+            &h,
+            TestRequest::get()
+                .uri(&format!("/api/games/catalog/{id}/history"))
+                .insert_header(("X-Wallet-Session", token)),
+        )
+        .await;
+        assert_eq!(status, 200, "{trail}");
+        assert!(!trail["history"].as_array().unwrap().is_empty(), "the registration is in the trail");
+
+        // The same game is still absent from the published surface, which is the reason for two views.
+        let (status, public) = call(&h, TestRequest::get().uri("/api/games/explore")).await;
+        assert_eq!((status, public["games"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    /// Another wallet gets an empty list and a 404 that confirms nothing, and a forged parameter changes none
+    /// of it: the wallet comes from the session, and the chain comes from the ledger.
+    #[actix_web::test]
+    async fn another_wallet_cannot_list_read_or_audit_a_draft_and_is_not_told_it_exists() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+
+        // A second wallet that holds a chain of its own: the rule is ownership, not a blanket refusal.
+        let stranger_keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 5, &stranger_keys);
+        register_game(&h, &stranger_keys, 5, "Elsewhere", now).await;
+        let stranger = session(&h, &stranger_keys).await;
+
+        let (status, listed) = call(
+            &h,
+            TestRequest::get()
+                .uri("/api/games/catalog?chain_id=4")
+                .insert_header(("X-Wallet-Session", stranger.clone())),
+        )
+        .await;
+        assert_eq!((status, listed["games"].as_array().map(Vec::len)), (200, Some(0)), "{listed}");
+
+        // A parameter naming the real owner is not read at all.
+        let owner = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        let forged = format!("/api/games/catalog?chain_id=4&owner={owner}&address={owner}&created_by={owner}");
+        let (status, still_empty) = call(
+            &h,
+            TestRequest::get()
+                .uri(&forged)
+                .insert_header(("X-Wallet-Session", stranger.clone())),
+        )
+        .await;
+        assert_eq!((status, still_empty["games"].as_array().map(Vec::len)), (200, Some(0)), "{still_empty}");
+
+        // By id: 404, with nothing of the record in the body. A 403 would confirm the id exists.
+        for uri in [format!("/api/games/catalog/{id}"), format!("/api/games/catalog/{id}?chain_id=4")] {
+            let (status, body) = call(
+                &h,
+                TestRequest::get()
+                    .uri(&uri)
+                    .insert_header(("X-Wallet-Session", stranger.clone())),
+            )
+            .await;
+            assert_eq!(status, 404, "{uri}: {body}");
+            assert!(body.get("name").is_none(), "{uri}: {body}");
+            assert!(body.get("created_by").is_none(), "{uri}: {body}");
+            assert!(body.get("game_id").is_none(), "{uri}: {body}");
+        }
+        let (status, body) = call(
+            &h,
+            TestRequest::get()
+                .uri(&format!("/api/games/catalog/{id}/history"))
+                .insert_header(("X-Wallet-Session", stranger.clone())),
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+        assert!(body.get("history").is_none(), "{body}");
+
+        // And the stranger's own draft is visible to the stranger, so the refusals above are about ownership.
+        let (status, own) = call(
+            &h,
+            TestRequest::get()
+                .uri("/api/games/catalog?chain_id=5")
+                .insert_header(("X-Wallet-Session", stranger)),
+        )
+        .await;
+        assert_eq!((status, own["games"].as_array().map(Vec::len)), (200, Some(1)), "{own}");
+    }
+
+    /// The session is re-read on every request: a revocation bites on the next one and an expiry needs no
+    /// cache to be cleared.
+    #[actix_web::test]
+    async fn the_owner_catalog_refuses_a_session_that_expired_or_was_signed_out() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+        let uri = format!("/api/games/catalog/{id}");
+
+        let live = session(&h, &keys).await;
+        let (status, body) = call(&h, TestRequest::get().uri(&uri)
+            .insert_header(("X-Wallet-Session", live.clone()))).await;
+        assert_eq!(status, 200, "the session works before it is revoked: {body}");
+        call(&h, TestRequest::post().uri("/api/games/auth/logout")
+            .insert_header(("X-Wallet-Session", live.clone()))).await;
+        let (status, body) = call(&h, TestRequest::get().uri(&uri)
+            .insert_header(("X-Wallet-Session", live))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{body}");
+
+        let expiring = session(&h, &keys).await;
+        h.advance(crate::games::auth::AuthConfig::default().session_ttl_seconds + 1);
+        let (status, body) = call(&h, TestRequest::get().uri(&uri)
+            .insert_header(("X-Wallet-Session", expiring))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")), "{body}");
+    }
+
+    /// A ledger that cannot be read is a 503, never a short list that reads as "your games are gone".
+    #[actix_web::test]
+    async fn an_unreadable_ledger_is_reported_rather_than_an_empty_catalog() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+        let token = session(&h, &keys).await;
+
+        h.chain.down.store(true, Ordering::SeqCst);
+        let (status, body) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
+        assert_eq!((status, body["code"].as_str()), (503, Some("chain_unavailable")), "{body}");
+        assert!(body.get("games").is_none(), "a 503 must not carry an empty catalogue: {body}");
+
+        let (status, body) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", token))).await;
+        assert_eq!((status, body["code"].as_str()), (503, Some("chain_unavailable")), "{body}");
+    }
+
+    /// Ownership is the ledger's, not the record's: handing the chain over hands over the owner view, and the
+    /// former owner loses it on the next request with no change to any row.
+    #[actix_web::test]
+    async fn a_chain_handed_to_another_wallet_takes_the_owner_catalog_with_it() {
+        let h = harness(Options::default());
+        let keys = QuantumKeyPair::generate();
+        ledger_names_owner(&h, 4, &keys);
+        let now = h.service.now();
+        let id = register_game(&h, &keys, 4, "Skyline", now).await;
+
+        let successor_keys = QuantumKeyPair::generate();
+        let successor = session(&h, &successor_keys).await;
+        let former = session(&h, &keys).await;
+
+        let (status, before) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", successor.clone()))).await;
+        assert_eq!((status, before["games"].as_array().map(Vec::len)), (200, Some(0)), "{before}");
+
+        // The ledger now names the successor. Nothing in the games database changed.
+        ledger_names_owner(&h, 4, &successor_keys);
+
+        let (status, after) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", successor.clone()))).await;
+        assert_eq!((status, after["games"].as_array().map(Vec::len)), (200, Some(1)), "{after}");
+        let (status, body) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", successor))).await;
+        assert_eq!(status, 200, "the new owner reads the draft: {body}");
+
+        let (status, gone) = call(&h, TestRequest::get().uri("/api/games/catalog?chain_id=4")
+            .insert_header(("X-Wallet-Session", former.clone()))).await;
+        assert_eq!((status, gone["games"].as_array().map(Vec::len)), (200, Some(0)), "{gone}");
+        let (status, body) = call(&h, TestRequest::get().uri(&format!("/api/games/catalog/{id}"))
+            .insert_header(("X-Wallet-Session", former))).await;
+        assert_eq!(status, 404, "the former owner is told nothing about a chain they no longer hold: {body}");
     }
 
     /// The browser boundary, against the real routes: what an allowlisted origin may read, what it may not,
@@ -7940,6 +8528,291 @@ mod reward_pools {
         (game, credit, payout)
     }
 
+    // --- Stage 3: the evidence-backed reservation, end to end --------------------------------
+    //
+    // These use the same catalog-game fixture as every other pool test (`ready` registers the game, funds the
+    // pool with a confirmed transfer and approves a policy), the same approved-adapter verdict, and the real
+    // `reserve_reward_for_evidence` path. Nothing is mocked; the only thing written directly is the evidence row
+    // itself, because `record_win` is keyed to the built-in games' rules and a catalog game has no entry there.
+
+    /// A real evidence row for a catalog game, bound through the production `record_verification` path.
+    fn evidence_for(h: &Harness, game_id: &str, address: &str, item: &str, chain: u32) -> u64 {
+        let store = h.service.store();
+        let now = h.service.now();
+        let evidence_id = {
+            let guard = store.lock().unwrap();
+            guard
+                .execute(
+                    "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome, created_at)
+                     VALUES (?1, ?2, '2026-11-16', ?3, 5, '{\"puzzle\":\"p1\"}', 1, 0, 'recorded', ?4)",
+                    rusqlite::params![game_id, address, item, now as i64],
+                )
+                .unwrap();
+            guard.last_insert_rowid() as u64
+        };
+        let verifier_id = hex::encode([0x5au8; 16]);
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .execute(
+                    "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                     VALUES (?1, ?2, ?9, 1, ?3, 1, 'replay', 'grid.input', 'grid.output', 1000, 2, 4096, 50,
+                             'approved', ?4, ?5, ?6, ?7, ?8, ?8)",
+                    rusqlite::params![
+                        verifier_id,
+                        game_id,
+                        ADAPTER.as_slice(),
+                        "b".repeat(64),
+                        "c".repeat(64),
+                        (now - 100) as i64,
+                        [0u8; 32].as_slice(),
+                        now as i64,
+                        // The registry refuses a chain of 0 (`CHECK (chain_id > 0)`), so a binding that names no
+                        // chain can only be written by a corrupted or hand-edited record. That is the case the
+                        // guard has to refuse, so the fixture writes the binding directly.
+                        chain.max(1) as i64,
+                    ],
+                )
+                .unwrap();
+        }
+        store
+            .record_verification(&crate::games::evidence::VerificationRecord {
+                evidence_id,
+                game_id: game_id.to_string(),
+                chain_id: chain,
+                verifier_id,
+                verifier_version: 1,
+                module_hash: ADAPTER,
+                abi_version: 1,
+                verified: true,
+                sufficient: true,
+                input: b"the exact bytes the module was fed".to_vec(),
+                output: vec![1u8, 0, 7, 0, 0, 0, 9, 9],
+                fuel_used: 10,
+                verified_at: now,
+            })
+            .unwrap();
+        evidence_id
+    }
+
+    fn payout_evidence(h: &Harness, payout_id: &str) -> Option<u64> {
+        let guard = h.service.store().lock().unwrap();
+        let value: Option<i64> = guard
+            .query_row(
+                "SELECT evidence_id FROM game_pool_payouts WHERE payout_id = ?1",
+                rusqlite::params![payout_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        value.map(|value| value as u64)
+    }
+
+    #[tokio::test]
+    async fn evidence_backed_reservation_creates_one_credit_and_one_payout_with_the_same_link() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
+
+        let credit = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .unwrap();
+
+        // One credit, one payout, and the payout is the credit's.
+        assert_eq!(credit.amount_units, 100, "the amount is the approved policy's, not a caller's");
+        let credits: i64 = h
+            .service
+            .store()
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 1);
+        let payouts = h.service.store().pool_payouts_for(&game.game_id).unwrap();
+        assert_eq!(payouts.len(), 1);
+        let payout = &payouts[0];
+        assert_eq!(payout.ref_id, credit.credit_id);
+        assert_eq!(payout.to_address, player(1));
+        assert_eq!(payout.state, "queued");
+        assert_eq!(payout.amount_units, credit.amount_units);
+
+        // The same immutable link on both halves, and it is the evidence that justified it.
+        assert_eq!(h.service.store().credit_evidence(&credit.credit_id).unwrap(), Some(evidence_id));
+        assert_eq!(payout_evidence(&h, &payout.payout_id), Some(evidence_id));
+
+        // Accounting: the reward is reserved, the fee is held from the same pool, and the books close.
+        let pool = h.service.pool(&game.game_id).unwrap();
+        let fee = crate::games::rules::payout_fee(credit.amount_units);
+        assert_eq!(pool.reserved, credit.amount_units);
+        assert_eq!(payout.fee_reserved, fee);
+        assert_eq!(pool.paid, 0);
+        assert!(h.service.store().pool_audit().unwrap().is_empty(), "the pool does not reconcile");
+    }
+
+    #[tokio::test]
+    async fn a_second_reservation_for_the_same_evidence_is_refused_and_moves_no_money() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
+        let first = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .unwrap();
+        let before = h.service.pool(&game.game_id).unwrap();
+        let payouts_before = h.service.store().pool_payouts_for(&game.game_id).unwrap().len();
+
+        // A different result id, because the refusal must come from the evidence link, not from result-id reuse.
+        assert!(
+            h.service
+                .reserve_reward_for_evidence(&game.game_id, "result-2", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+                .is_err(),
+            "a second obligation was created against one evidence"
+        );
+
+        assert_eq!(h.service.store().pool_payouts_for(&game.game_id).unwrap().len(), payouts_before);
+        let credits: i64 = h
+            .service
+            .store()
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 1);
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before, "the refused attempt moved money");
+        assert_eq!(h.service.store().credit_evidence(&first.credit_id).unwrap(), Some(evidence_id));
+    }
+
+    /// The defect this covers: an evidence binding carries the AppChain it was verified on, and the catalog game
+    /// carries the one it is registered on. Nothing compared them, so a result from Chain B could fund a game on
+    /// Chain A. Both numbers are now read from the database inside the write transaction.
+    #[tokio::test]
+    async fn evidence_verified_on_another_chain_cannot_authorise_a_reward() {
+        let h = harness(Options::default());
+        // The game is registered on chain 7 by `ready`; the result is verified on chain 8.
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 8);
+        let before = h.service.pool(&game.game_id).unwrap();
+
+        let refused = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER));
+        assert!(matches!(refused, Err(GamesError::Forbidden(_))), "a cross-chain result authorised a reward: {refused:?}");
+
+        // No credit, no payout, no fee hold, and the pool is exactly as it was.
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before);
+        assert_eq!((before.reserved, before.paid, before.withdrawn), (0, 0, 0));
+        assert!(h.service.store().pool_payouts_for(&game.game_id).unwrap().is_empty());
+        let guard = h.service.store().lock().unwrap();
+        let credits: i64 = guard
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 0);
+        let linked: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM game_pool_credits WHERE evidence_id = ?1",
+                rusqlite::params![evidence_id as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 0, "a refused cross-chain attempt consumed the evidence");
+    }
+
+    /// A binding that names no chain is refused before any transaction is opened, because there is nothing a
+    /// comparison could honestly be made against.
+    #[tokio::test]
+    async fn evidence_with_no_appchain_authorises_nothing() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 0);
+        let before = h.service.pool(&game.game_id).unwrap();
+        assert!(h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .is_err());
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_reward_for_a_game_that_does_not_exist_is_refused() {
+        let h = harness(Options::default());
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
+        let unknown = "f".repeat(32);
+        assert!(h
+            .service
+            .reserve_reward_for_evidence(&unknown, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER))
+            .is_err());
+        let guard = h.service.store().lock().unwrap();
+        let credits: i64 = guard
+            .query_row("SELECT COUNT(*) FROM game_pool_credits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 0);
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_cannot_cover_the_reward_creates_nothing() {
+        let h = harness(Options::default());
+        // The pool is funded and approved, then emptied by its owner: the policy is valid, the money is gone.
+        let (_, _, game) = ready_unfunded(&h, 7).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
+        let before = h.service.pool(&game.game_id).unwrap();
+
+        let refused = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER));
+        assert!(refused.is_err(), "an unfunded pool authorised a reward");
+
+        assert_eq!(h.service.pool(&game.game_id).unwrap(), before);
+        let guard = h.service.store().lock().unwrap();
+        for table in ["game_pool_credits", "game_pool_payouts"] {
+            let rows: i64 = guard
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table} kept a row after a refused reservation");
+        }
+    }
+
+    /// The fee is held inside the same transaction as the reservation, so a pool that can cover the reward but not
+    /// the fee must leave no credit behind.
+    #[tokio::test]
+    async fn a_fee_the_pool_cannot_cover_rolls_the_whole_reservation_back() {
+        let h = harness(Options::default());
+        // Exactly the reward, and not one unit for the network fee.
+        let (_, _, game) = ready(&h, 7, 100, 100).await;
+        let evidence_id = evidence_for(&h, &game.game_id, &player(1), "e1", 7);
+        let before = h.service.pool(&game.game_id).unwrap();
+        assert!(crate::games::rules::payout_fee(100) > 0, "this test needs a non-zero fee");
+
+        let refused = h
+            .service
+            .reserve_reward_for_evidence(&game.game_id, "result-1", &player(1), evidence_id, &verdict(Outcome::Win, ADAPTER));
+        assert!(refused.is_err(), "a fee that could not be held was still reserved");
+
+        let after = h.service.pool(&game.game_id).unwrap();
+        assert_eq!(after, before, "the rolled-back reservation changed the pool");
+        assert_eq!((after.reserved, after.paid, after.withdrawn), (0, 0, 0));
+        let guard = h.service.store().lock().unwrap();
+        for table in ["game_pool_credits", "game_pool_payouts"] {
+            let rows: i64 = guard
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table} kept a row after the fee hold failed");
+        }
+        // The link was not consumed by the failed attempt: no credit anywhere names this evidence, so a later
+        // reservation (once the pool can cover the fee) is not blocked by a ghost obligation.
+        let linked: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM game_pool_credits WHERE evidence_id = ?1",
+                rusqlite::params![evidence_id as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 0, "a rolled-back reservation left an obligation behind");
+    }
+
     fn confirm_on_node(h: &Harness, payout: &crate::games::pool_payouts::PoolPayout) {
         let hash = payout.tx_hash.clone().expect("signed");
         h.node.statuses.lock().unwrap().insert(hash, "confirmed".into());
@@ -8376,7 +9249,174 @@ mod reward_pools {
 // carry. Splitting them this way keeps the byte-identity claim provable here and the behaviour
 // claim where the behaviour lives.
 mod shipped_grid_verifier {
-    use crate::games::adapter::{AdapterModule, RuntimeLimits};
+    use crate::games::adapter::{compare_runs, AdapterModule, Outcome, RunRecord, RuntimeLimits};
+    use crate::games::service::{date_start, shift_date};
+    use crate::ultragrid::{self, Turn};
+
+    /// The AppChain grid is anchored to (`Policy::standard`), the chain the payload names.
+    const CHAIN_ID: u32 = 1;
+    /// A fixed player, so the digest is deterministic and the run is reproducible.
+    const PLAYER: [u8; 32] = [7u8; 32];
+    /// A second, distinct address. A v2 board belongs to one address, so "somebody else" has to be real.
+    const OTHER_PLAYER: [u8; 32] = [0x9du8; 32];
+    /// Days chosen for the calendar edges the day number hides: a leap day, a year end, a year start, and an
+    /// ordinary day. The payload carries a day *number*, so these are where an off-by-one would show.
+    const PARITY_DATES: [&str; 4] = ["2024-02-29", "2025-12-31", "2026-01-01", "2026-11-16"];
+    /// A game with no anchor before the day and one with an anchor: the seed must distinguish them.
+    const ROOTS: [[u8; 32]; 2] = [[0u8; 32], [0x5au8; 32]];
+    const DAY_SECONDS: u64 = 86_400;
+
+    fn shipped_module() -> AdapterModule {
+        AdapterModule::compile(
+            crate::games::adapters::GRID_VERIFIER,
+            RuntimeLimits::default(),
+        )
+        .expect("the shipped module compiles")
+    }
+
+    /// The day number the payload carries: the service's own date, converted once, here.
+    fn day_number(date: &str) -> u32 {
+        u32::try_from(date_start(date).expect("a valid date") / DAY_SECONDS)
+            .expect("a day in range")
+    }
+
+    /// The payload exactly as `adapters/grid-verifier/src/lib.rs` documents it: the module's ABI adds
+    /// `abi(1) || player(32) || u32le(len) || payload` itself, so this is the payload only.
+    fn payload(chain_id: u32, day: u32, root: &[u8; 32], level: u8, answer: &[Turn]) -> Vec<u8> {
+        assert!(
+            answer.len() <= 255,
+            "a payload cannot carry more than 255 turns"
+        );
+        let mut payload = Vec::with_capacity(44 + answer.len() * 3);
+        payload.push(2); // payload version: the board is derived for the player in the ABI frame
+        payload.push(1); // game: UltraGrid
+        payload.extend_from_slice(&chain_id.to_le_bytes());
+        payload.extend_from_slice(&day.to_le_bytes());
+        payload.extend_from_slice(root);
+        payload.push(level);
+        payload.push(answer.len() as u8);
+        for turn in answer {
+            payload.extend_from_slice(&turn.cell.to_le_bytes());
+            payload.push(turn.turns);
+        }
+        payload
+    }
+
+    /// The historical payload: `version = 1`, the encoding that named a board belonging to no address.
+    /// Kept only so the refusal is proved rather than asserted, and so the v1 bytes stay reproducible.
+    fn payload_v1(chain_id: u32, day: u32, root: &[u8; 32], level: u8, answer: &[Turn]) -> Vec<u8> {
+        let mut payload = payload(chain_id, day, root, level, answer);
+        payload[0] = 1;
+        payload
+    }
+
+    /// What the built-in verifier says, in the module's own vocabulary. The mapping is the documented
+    /// contract: a win is a win, a well-formed answer that does not solve is a loss, anything the engine
+    /// refuses is invalid — never a loss, so a refusal cannot be mistaken for a bad player.
+    fn built_in(puzzle: &ultragrid::Puzzle, answer: &[Turn]) -> Outcome {
+        built_in_full(puzzle, answer).0
+    }
+
+    /// The same verdict with the move count the module also reports.
+    ///
+    /// The score is `moves` — quarter turns *made*, not turns needed — and it is reported for a loss as well
+    /// as a win, because it is a fact about the answer rather than about the prize. A refusal has no move
+    /// count at all, and the module writes zero for it; that is the documented convention, not a measurement.
+    fn built_in_full(puzzle: &ultragrid::Puzzle, answer: &[Turn]) -> (Outcome, u32) {
+        match ultragrid::verify(puzzle, answer) {
+            Ok(outcome) if outcome.win => (Outcome::Win, outcome.moves),
+            Ok(outcome) => (Outcome::Loss, outcome.moves),
+            Err(_) => (Outcome::Invalid, 0),
+        }
+    }
+
+    /// The module's verdict, through the real execution path (`validate_result`, which also requires two
+    /// runs to agree byte for byte and in fuel).
+    fn module_verdict(module: &AdapterModule, payload: &[u8]) -> Outcome {
+        module_verdict_for(module, &PLAYER, payload)
+    }
+
+    /// The same verdict, for a named player. v2 derives the board from the address in the ABI frame, so
+    /// "who is asking" is an input to the module and not a detail of the harness.
+    fn module_verdict_for(module: &AdapterModule, player: &[u8; 32], payload: &[u8]) -> Outcome {
+        module
+            .validate_result(player, payload)
+            .expect("the module must run")
+            .output
+            .outcome
+    }
+
+    /// The identical two-run rule of `validate_result` — two fresh runs must agree on every output byte and
+    /// on the fuel they burned — but keeping the raw 38 bytes, which `ValidatedResult` deliberately does not
+    /// hand back. Same contract, one field more: nothing here relaxes determinism.
+    fn module_record(module: &AdapterModule, payload: &[u8]) -> RunRecord {
+        let first = module
+            .run_once(&PLAYER, payload)
+            .expect("the module must run");
+        let second = module
+            .run_once(&PLAYER, payload)
+            .expect("the module must run");
+        compare_runs(&first, &second).expect("two runs of the shipped module must agree");
+        first
+    }
+
+    /// The exact bytes the host writes into the module's input region: what a refusal's digest covers.
+    fn framed(player: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+        let mut input = Vec::with_capacity(37 + payload.len());
+        input.push(1); // ABI version
+        input.extend_from_slice(player);
+        input.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        input.extend_from_slice(payload);
+        input
+    }
+
+    /// The result-digest recipe exactly as `adapters/grid-verifier/src/lib.rs` documents it:
+    /// `SHA3-256("UltraGrid/result/v1" ‖ seed ‖ level ‖ u32le(count) ‖ player ‖ count × (u16le cell, u8 turns))`.
+    ///
+    /// Written a second time here on purpose, and sharing no code with the module. The built-in verifier has
+    /// **no digest at all** — `ultragrid::Outcome` is `moves`, `connected`, `par`, `limit`, `win` — so there is
+    /// no second implementation to compare a digest against, and a copy of the module's own function would
+    /// prove only that a function equals itself. Following the written recipe independently is the only check
+    /// that means anything: it is the check an auditor, or a later service-side verifier, would run.
+    fn documented_result_digest(
+        seed: &[u8; 32],
+        level: u8,
+        player: &[u8; 32],
+        answer: &[Turn],
+    ) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"UltraGrid/result/v1");
+        hasher.update(seed);
+        hasher.update([level]);
+        hasher.update((answer.len() as u32).to_le_bytes());
+        hasher.update(player);
+        for turn in answer {
+            hasher.update(turn.cell.to_le_bytes());
+            hasher.update([turn.turns]);
+        }
+        hasher.finalize().into()
+    }
+
+    /// The recipe for a payload the ABI could not read at all: `SHA3-256("UltraGrid/refused/v1" ‖ input)` over
+    /// the exact framed bytes, so a refusal cannot be replayed against a different message.
+    fn documented_refusal_digest(input: &[u8]) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"UltraGrid/refused/v1");
+        hasher.update(input);
+        hasher.finalize().into()
+    }
+
+    /// The 38 bytes the ABI fixes: `abi(1) ‖ outcome(1) ‖ u32le(score) ‖ digest(32)`.
+    fn documented_output(outcome: Outcome, score: u32, digest: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(38);
+        out.push(1);
+        out.push(outcome as u8);
+        out.extend_from_slice(&score.to_le_bytes());
+        out.extend_from_slice(digest);
+        out
+    }
 
     #[test]
     fn the_shipped_grid_verifier_is_a_module_the_runtime_accepts() {
@@ -8385,7 +9425,7 @@ mod shipped_grid_verifier {
         // digest, not a prefix, so two modules cannot share a pin by accident.
         assert_eq!(
             hex::encode(module.hash()),
-            "376470459f3ac1d0fde46ac4e81f4661fdb219b8039ca8d552f785a898556321",
+            "049712d00a2db8d5a4c33888f7fae8aa74dbe9fa821d665c051bf5726c3dabe8",
             "the shipped UltraGrid verifier's bytes changed: rebuild with scripts/build-adapters.sh and update this pin, the runbook's identity table and any registered copy"
         );
         assert_eq!(
@@ -8393,6 +9433,583 @@ mod shipped_grid_verifier {
             <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(crate::games::adapters::GRID_VERIFIER)),
             "the pin is the SHA3-256 of the bytes in the repository, recomputed, not copied from a note"
         );
+    }
+
+    /// B1a's gate: for every level of several days and two anchor roots, the shipped module must return
+    /// exactly the verdict the built-in `ultragrid::verify` returns. A match here also proves both derived
+    /// the same puzzle from the same chain, day and anchor root — the module regenerates it, it is never
+    /// handed one — and that the payload encoding this harness writes is the one the module reads.
+    #[test]
+    fn the_module_and_the_built_in_verifier_agree_at_every_level() {
+        let module = shipped_module();
+        for date in PARITY_DATES {
+            let day = day_number(date);
+            for (root_index, root) in ROOTS.iter().enumerate() {
+                let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, root, &PLAYER).expect("a seed");
+                for level in 0..ultragrid::LEVELS_PER_DAY as u8 {
+                    let generated = ultragrid::generate(&seed, level);
+                    let puzzle = &generated.puzzle;
+                    let reference = &generated.reference;
+
+                    let incomplete: Vec<Turn> =
+                        reference[..reference.len().saturating_sub(2)].to_vec();
+                    let mut out_of_range = reference.clone();
+                    out_of_range[0].cell = u16::MAX;
+
+                    let cases = [
+                        ("the reference solution", reference.clone()),
+                        ("an incomplete answer", incomplete),
+                        ("no answer at all", Vec::new()),
+                        ("a cell that does not exist", out_of_range),
+                    ];
+
+                    for (what, answer) in cases {
+                        let record =
+                            module_record(&module, &payload(CHAIN_ID, day, root, level, &answer));
+                        let (outcome, score) = built_in_full(puzzle, &answer);
+                        let context = format!("{date} level {level} root {root_index} on {what}");
+                        assert_eq!(
+                            record.output.outcome, outcome,
+                            "{context}: the module and the built-in verifier disagree on the outcome"
+                        );
+                        assert_eq!(
+                            record.output.score, score,
+                            "{context}: the module and the built-in verifier disagree on the score"
+                        );
+                        // The digest is checked against the written recipe, not against the module's own
+                        // function: see `documented_result_digest` for why that is the only meaningful check.
+                        let digest = documented_result_digest(&seed, level, &PLAYER, &answer);
+                        assert_eq!(
+                            record.output.result_digest, digest,
+                            "{context}: the module's digest is not the documented recipe"
+                        );
+                        assert_eq!(
+                            record.raw_output,
+                            documented_output(outcome, score, &digest),
+                            "{context}: the serialized output is not abi || outcome || score || digest"
+                        );
+                    }
+
+                    // And the reference route is a win under the built-in rule, so the agreement above is
+                    // not the agreement of two refusals.
+                    assert_eq!(
+                        built_in(puzzle, reference),
+                        Outcome::Win,
+                        "{date} level {level} root {root_index}: the reference route must solve it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A payload that names another day or another anchor root must never win, even carrying a winning
+    /// answer. This is a deliberate divergence from `ultragrid::verify` — which is only ever handed the
+    /// correct puzzle — and it is what makes the module safe to run without trusting the caller.
+    #[test]
+    fn a_payload_for_another_day_or_root_never_wins_under_the_module() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[1];
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
+        let generated = ultragrid::generate(&seed, 0);
+
+        let winning = payload(CHAIN_ID, day, &root, 0, &generated.reference);
+        assert_eq!(
+            module_verdict(&module, &winning),
+            Outcome::Win,
+            "the control must win"
+        );
+
+        let other_day = payload(CHAIN_ID, day + 1, &root, 0, &generated.reference);
+        assert_ne!(
+            module_verdict(&module, &other_day),
+            Outcome::Win,
+            "another day must not win"
+        );
+
+        let mut flipped = root;
+        flipped[0] ^= 0xff;
+        let other_root = payload(CHAIN_ID, day, &flipped, 0, &generated.reference);
+        assert_ne!(
+            module_verdict(&module, &other_root),
+            Outcome::Win,
+            "another anchor root must not win"
+        );
+
+        let other_chain = payload(CHAIN_ID + 1, day, &root, 0, &generated.reference);
+        assert_ne!(
+            module_verdict(&module, &other_chain),
+            Outcome::Win,
+            "another chain must not win"
+        );
+    }
+
+    /// A payload the module cannot read is *invalid*, never a loss: a malformed message must not be recorded
+    /// as a player who failed the puzzle.
+    #[test]
+    fn payload_framing_the_module_cannot_read_is_invalid_not_a_loss() {
+        let module = shipped_module();
+        let day = day_number("2026-11-16");
+        let root = ROOTS[0];
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, "2026-11-16", &root, &PLAYER).expect("a seed");
+        let generated = ultragrid::generate(&seed, 0);
+        let good = payload(CHAIN_ID, day, &root, 0, &generated.reference);
+
+        let mut wrong_payload_version = good.clone();
+        wrong_payload_version[0] = 1;
+        let mut wrong_game = good.clone();
+        wrong_game[1] = 2;
+        // A header that declares a turn it does not carry.
+        let mut lying_count = good[..44].to_vec();
+        lying_count[43] = 1;
+
+        let cases = [
+            ("an empty payload", Vec::new()),
+            ("a header one byte short", good[..43].to_vec()),
+            (
+                "a payload version the module does not speak",
+                wrong_payload_version,
+            ),
+            ("a game the module is not", wrong_game),
+            (
+                "a declared turn count that does not match the bytes",
+                lying_count,
+            ),
+        ];
+
+        for (what, malformed) in cases {
+            let record = module_record(&module, &malformed);
+            assert_eq!(
+                record.output.outcome,
+                Outcome::Invalid,
+                "{what} must be refused as invalid"
+            );
+            // A refusal is serialized like any other verdict, with a zero score, and its digest names the
+            // exact bytes refused — so two different malformed payloads never share a commitment.
+            assert_eq!(
+                record.raw_output,
+                documented_output(
+                    Outcome::Invalid,
+                    0,
+                    &documented_refusal_digest(&framed(&PLAYER, &malformed))
+                ),
+                "{what}: a refusal must serialise as invalid, a zero score and a digest over the exact \
+                 framed input"
+            );
+        }
+    }
+
+    /// Two *different* malformed payloads must commit to two different refusals: the refusal digest covers
+    /// the exact framed input, not merely the fact that something was refused. Without this, a refusal could
+    /// be replayed against a message it never saw, and two distinct bad messages would share a commitment.
+    ///
+    /// Distinct in what is wrong, not only in length: one speaks a payload version the module does not know,
+    /// the other declares a turn its bytes do not carry. Both are refused by the ABI frame rather than by the
+    /// engine, which is the path whose digest this pins.
+    #[test]
+    fn two_different_refusals_commit_to_two_different_digests() {
+        let module = shipped_module();
+        let day = day_number("2026-11-16");
+        let root = ROOTS[0];
+
+        let mut bad_version = payload(CHAIN_ID, day, &root, 0, &[]);
+        bad_version[0] = 1;
+        let mut lying_count = payload(CHAIN_ID, day, &root, 0, &[]);
+        lying_count[43] = 1;
+
+        let cases = [
+            ("a payload version the module does not speak", bad_version),
+            (
+                "a declared turn count that does not match the bytes",
+                lying_count,
+            ),
+        ];
+
+        let mut digests = Vec::with_capacity(cases.len());
+        for (what, malformed) in cases {
+            let record = module_record(&module, &malformed);
+            // The expected value comes from the written recipe (`UltraGrid/refused/v1 ‖ framed input`),
+            // implemented independently in `documented_refusal_digest` — never from the module's own code.
+            let expected = documented_refusal_digest(&framed(&PLAYER, &malformed));
+
+            assert_eq!(
+                record.output.outcome,
+                Outcome::Invalid,
+                "{what}: a payload the ABI cannot read must be refused, not judged"
+            );
+            assert_eq!(
+                record.output.result_digest, expected,
+                "{what}: the module's refusal digest is not the documented recipe"
+            );
+            assert_eq!(
+                record.raw_output[6..38],
+                expected,
+                "{what}: the digest must occupy bytes 6..38 of the serialized output"
+            );
+            assert_eq!(
+                record.raw_output,
+                documented_output(Outcome::Invalid, 0, &expected),
+                "{what}: a refusal serialises as abi || invalid || zero score || digest"
+            );
+            digests.push(expected);
+        }
+
+        assert_ne!(
+            digests[0], digests[1],
+            "two different refused inputs must not share a refusal digest"
+        );
+    }
+
+    /// Answers the built-in engine refuses are refused the same way by the module, including the boundaries
+    /// of the payload's own fields: the largest cell index and the largest turn count.
+    #[test]
+    fn answers_the_built_in_verifier_rejects_are_rejected_as_invalid_by_the_module() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[0];
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
+        let generated = ultragrid::generate(&seed, 0);
+        let puzzle = &generated.puzzle;
+        let reference = &generated.reference;
+
+        let mut out_of_range = reference.clone();
+        out_of_range[0].cell = u16::MAX;
+        let mut duplicate = reference.clone();
+        duplicate.push(reference[0]);
+        let mut zero_turns = reference.clone();
+        zero_turns[0].turns = 0;
+        let mut too_many: Vec<Turn> = Vec::new();
+        for index in 0..255usize {
+            too_many.push(Turn {
+                cell: (index % puzzle.cells.len()) as u16,
+                turns: 1,
+            });
+        }
+
+        let cases = [
+            ("a cell index at the u16 ceiling", out_of_range),
+            ("the same cell twice", duplicate),
+            ("a turn of zero", zero_turns),
+            ("255 turns, the most a payload can declare", too_many),
+        ];
+
+        for (what, answer) in cases {
+            let verdict = module_verdict(&module, &payload(CHAIN_ID, day, &root, 0, &answer));
+            assert_eq!(verdict, built_in(puzzle, &answer), "disagreement on {what}");
+            assert_eq!(
+                verdict,
+                Outcome::Invalid,
+                "{what} must be invalid under both"
+            );
+        }
+    }
+
+    /// The service passes a date string; the payload carries a day number. This proves the two are the same
+    /// calendar, at the boundaries where an off-by-one would hide.
+    #[test]
+    fn the_service_date_and_the_modules_day_number_are_the_same_calendar() {
+        for date in [
+            "2024-02-29",
+            "2024-03-01",
+            "2025-12-31",
+            "2026-01-01",
+            "2026-11-16",
+        ] {
+            let day = day_number(date);
+            assert_eq!(
+                shift_date("1970-01-01", i64::from(day)).as_deref(),
+                Some(date),
+                "{date} does not round-trip through day {day}"
+            );
+        }
+        assert_eq!(day_number("2024-02-29") - day_number("2024-02-28"), 1);
+        assert_eq!(day_number("2024-03-01") - day_number("2024-02-29"), 1);
+        assert_eq!(
+            day_number("2025-01-01") - day_number("2024-01-01"),
+            366,
+            "2024 is a leap year"
+        );
+        assert_eq!(day_number("2026-01-01") - day_number("2025-01-01"), 365);
+    }
+
+    /// The seed is a function of the chain, the day, the anchor root **and the player** — the four fields
+    /// that decide a board. If any one of them did not reach the seed, the parity test above could still
+    /// pass on one date by luck.
+    #[test]
+    fn the_same_chain_day_root_and_player_give_the_same_seed() {
+        let date = "2024-02-29";
+        let root = ROOTS[1];
+        let seed = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
+        assert_eq!(
+            ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed"),
+            seed
+        );
+        assert_eq!(ultragrid::daily_set(&seed).len(), ultragrid::LEVELS_PER_DAY);
+
+        assert_ne!(
+            ultragrid::daily_seed_v2(CHAIN_ID, "2024-03-01", &root, &PLAYER).expect("a seed"),
+            seed,
+            "the day must reach the seed"
+        );
+        assert_ne!(
+            ultragrid::daily_seed_v2(CHAIN_ID, date, &ROOTS[0], &PLAYER).expect("a seed"),
+            seed,
+            "the anchor root must reach the seed"
+        );
+        assert_ne!(
+            ultragrid::daily_seed_v2(CHAIN_ID + 1, date, &root, &PLAYER).expect("a seed"),
+            seed,
+            "the chain must reach the seed"
+        );
+        assert_ne!(
+            ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &OTHER_PLAYER).expect("a seed"),
+            seed,
+            "the player must reach the seed"
+        );
+    }
+
+    /// The historical payload is refused, not reinterpreted. It named a board that belonged to no address,
+    /// and a module that still judged one would keep paying the copy that the whole of v2 exists to stop.
+    ///
+    /// The answer here is the v1 board's own reference solution — a *winning* answer for the encoding this
+    /// payload speaks — so the refusal cannot be an accident of a bad answer.
+    #[test]
+    fn a_version_one_payload_is_refused_even_with_a_winning_answer_for_its_old_board() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[0];
+        let v1_seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+        let generated = ultragrid::generate(&v1_seed, 0);
+        let old = payload_v1(CHAIN_ID, day, &root, 0, &generated.reference);
+
+        let record = module_record(&module, &old);
+        assert_eq!(
+            record.output.outcome,
+            Outcome::Invalid,
+            "a v1 payload must be refused by the v2 module, whatever it carries"
+        );
+        assert_eq!(
+            record.raw_output,
+            documented_output(
+                Outcome::Invalid,
+                0,
+                &documented_refusal_digest(&framed(&PLAYER, &old))
+            ),
+            "a v1 refusal is serialised like any other refusal, over the exact framed bytes"
+        );
+    }
+
+    /// One turn list, two addresses, one day: a win for the player whose board it solves, and not a win for
+    /// anyone else. This is the property v2 exists for, asserted at the module rather than at the service,
+    /// so a service-side mistake cannot hide it.
+    #[test]
+    fn the_same_turn_list_is_not_a_win_for_another_player() {
+        let module = shipped_module();
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[1];
+
+        let mine = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &PLAYER).expect("a seed");
+        let theirs = ultragrid::daily_seed_v2(CHAIN_ID, date, &root, &OTHER_PLAYER).expect("a seed");
+        let board = ultragrid::daily_set(&mine);
+        let their_board = ultragrid::daily_set(&theirs);
+        assert_ne!(
+            ultragrid::set_commitment(&board),
+            ultragrid::set_commitment(&their_board),
+            "two addresses must not share a board"
+        );
+
+        let generated = ultragrid::generate(&mine, 0);
+        let answer = payload(CHAIN_ID, day, &root, 0, &generated.reference);
+        assert_eq!(
+            module_verdict_for(&module, &PLAYER, &answer),
+            Outcome::Win,
+            "the answer is a win for the address whose board it solves"
+        );
+        let copied = module_verdict_for(&module, &OTHER_PLAYER, &answer);
+        assert_ne!(
+            copied,
+            Outcome::Win,
+            "the same bytes must not be a win for another address"
+        );
+        // The verdict is about the puzzle, not the message: a copy is a *loss*, not a refusal, because a
+        // well-formed attempt on someone else's board is still an attempt.
+        assert_eq!(copied, Outcome::Loss);
+    }
+
+    /// The four published vectors, produced by `tools/ultragrid_reference.py --vectors` — an independent
+    /// implementation of the documented encodings — replayed through the module the platform ships.
+    ///
+    /// The frames are the exact bytes a host writes, player included, so this checks the ABI prefix, the v1
+    /// refusal and three v2 verdicts together. The expected bytes are not produced by this module, by the
+    /// engine or by anything in Rust: they are the oracle's. A disagreement means the phone, the node and an
+    /// auditor are not playing the same game.
+    #[test]
+    fn the_vectors_the_independent_oracle_publishes_are_what_the_module_returns() {
+        const VECTORS: [(&str, &str, &str); 4] = [
+            (
+                "the-grid-v1-payload-is-refused",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2c0000000101010000002551000022222222222222222222222222222222222222222222222222222222222222220000",
+                "0100000000000ef634ca3d8055f09d03992a71a3a374a28e55da72b16edb05921fe05c11c5ad",
+            ),
+            (
+                "the-grid-v2-empty-answer-is-a-loss",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2c0000000201010000002551000022222222222222222222222222222222222222222222222222222222222222220000",
+                "010200000000e7825b8f5d47da9bb2255189a6ed1218c56fe7e314320745f84698b99df2aa47",
+            ),
+            (
+                "the-grid-v2-level-out-of-range-is-refused",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2c0000000201010000002551000022222222222222222222222222222222222222222222222222222222222222220a00",
+                "0100000000008e6cb13127acc48ea98d372010692351e3b94fdf5bb10d381b8de0f2310709b7",
+            ),
+            (
+                "the-grid-v2-reference-answer-is-a-win",
+                "017d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e2f0000000201010000002551000022222222222222222222222222222222222222222222222222222222222222220001080003",
+                "0101030000006af7d28319cf3179c1694840bca2727fcf315724769d66acfc92f3ef6c927fae",
+            ),
+        ];
+        let module = shipped_module();
+        for (name, frame_hex, expected_hex) in VECTORS {
+            let frame = hex::decode(frame_hex).expect("a hex vector");
+            assert_eq!(frame[0], 1, "{name}: the vector frames ABI version 1");
+            // The host writes `abi(1) || player(32) || u32le(len) || payload`. The player is the frame's, which
+            // is the point — the vector names whose board it is, and the module must be given that address.
+            let player: [u8; 32] = frame[1..33].try_into().expect("a player in the frame");
+            let declared = u32::from_le_bytes([frame[33], frame[34], frame[35], frame[36]]) as usize;
+            let payload = &frame[37..];
+            assert_eq!(
+                declared,
+                payload.len(),
+                "{name}: the vector's own frame is self-consistent"
+            );
+            let record = module.run_once(&player, payload).expect("the module must run");
+            assert_eq!(
+                hex::encode(&record.raw_output),
+                expected_hex,
+                "{name}: the module's verdict is not the one the independent oracle published"
+            );
+        }
+    }
+
+    /// What one submission costs in the profile the node runs, measured rather than assumed.
+    ///
+    /// Ignored by default: it asserts nothing about the module, so the suite must not carry a timing test.
+    /// Run it explicitly, in release, so the numbers describe the binary that serves players:
+    ///
+    /// ```text
+    /// cargo test --release --lib -j 1 games::tests::shipped_grid_verifier::cost_of_a_submission \
+    ///     -- --ignored --nocapture
+    /// ```
+    ///
+    /// Cold and warm are separated because they are the same code under different conditions: compiling the
+    /// module and executing on a fresh engine is what a process pays once, and a warmed `run_once` is what a
+    /// submission pays on a process that has already served one.
+    #[test]
+    #[ignore = "a measurement, not an assertion: run explicitly with --ignored --nocapture"]
+    fn cost_of_a_submission() {
+        use std::time::{Duration, Instant};
+
+        fn report(label: &str, mut samples: Vec<Duration>) {
+            samples.sort();
+            let at = |quantile: f64| {
+                let index = ((samples.len() as f64 - 1.0) * quantile).round() as usize;
+                samples[index]
+            };
+            println!(
+                "{label}: n={} min={:?} median={:?} p95={:?} max={:?}",
+                samples.len(),
+                samples[0],
+                at(0.5),
+                at(0.95),
+                samples[samples.len() - 1]
+            );
+        }
+
+        const SAMPLES: usize = 50;
+        println!(
+            "profile: {} (a debug timing says nothing about a release deployment)",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+
+        let date = "2026-11-16";
+        let day = day_number(date);
+        let root = ROOTS[1];
+        let body = {
+            let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+            let generated = ultragrid::generate(&seed, 0);
+            payload(CHAIN_ID, day, &root, 0, &generated.reference)
+        };
+
+        // Cold: the module is compiled and then executed for the first time, which includes the one-off
+        // translation of the wasm into the interpreter's form.
+        let started = Instant::now();
+        let module = AdapterModule::compile(
+            crate::games::adapters::GRID_VERIFIER,
+            RuntimeLimits::default(),
+        )
+        .expect("the shipped module compiles");
+        let compile = started.elapsed();
+        let started = Instant::now();
+        let _ = module
+            .run_once(&PLAYER, &body)
+            .expect("the module must run");
+        let first_run = started.elapsed();
+        println!(
+            "module: {} bytes, SHA3-256 {}, limits fuel={} pages={} payload<={}",
+            crate::games::adapters::GRID_VERIFIER.len(),
+            hex::encode(module.hash()),
+            RuntimeLimits::default().fuel_per_run,
+            RuntimeLimits::default().max_memory_pages,
+            RuntimeLimits::default().max_payload_bytes
+        );
+        println!("cold: compile={compile:?} first run_once={first_run:?}");
+
+        let mut single = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let _ = module
+                .run_once(&PLAYER, &body)
+                .expect("the module must run");
+            single.push(started.elapsed());
+        }
+        report("warm run_once (one execution)", single);
+
+        let mut validated = Vec::with_capacity(SAMPLES);
+        let mut fuel = 0;
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let result = module
+                .validate_result(&PLAYER, &body)
+                .expect("the module must run twice");
+            validated.push(started.elapsed());
+            fuel = result.fuel_used;
+        }
+        report(
+            "warm validate_result (two executions + agreement)",
+            validated,
+        );
+        println!(
+            "fuel per execution: {fuel} of {}",
+            RuntimeLimits::default().fuel_per_run
+        );
+
+        // The host's own share of a submission: deriving the seed and regenerating the puzzle the built-in
+        // verifier replays. Measured here so the module's cost has something to be compared with.
+        let mut generated = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let seed = ultragrid::daily_seed(CHAIN_ID, date, &root).expect("a seed");
+            let _ = ultragrid::generate(&seed, 0);
+            generated.push(started.elapsed());
+        }
+        report("host-side seed + puzzle generation", generated);
     }
 }
 
@@ -8805,5 +10422,4269 @@ mod owner_hosted_availability {
         let id = game_in(plain.service.store(), "owner_hosted", Some("https://games.example.com/health"), false);
         let (status, body) = send(&plain, signed_report(&key_for(&id), &id, &id, r#"{"state":"available"}"#, &nonce(), plain.service.now())).await;
         assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
+    }
+}
+
+/// The verifier registry over HTTP.
+///
+/// Every case here goes through `configure_routes` — the same router `run_server` builds — so what is
+/// asserted is the status, the headers and the serialised body a client would actually receive, not a
+/// helper's return value. The operator surface is registered exactly as `run_server` registers it: absent
+/// (`OperatorToken(None)`) or configured, never defaulted to permissive.
+mod verifier_http {
+    use super::*;
+    use crate::games::{
+        api,
+        catalog::{self, CatalogGame},
+        service::AdminProof,
+        verifier::{self, Submission, TestVector},
+    };
+    use actix_web::{
+        body::to_bytes,
+        test::{call_service, init_service, TestRequest},
+        web, App,
+    };
+    use serde_json::{json, Value};
+
+    /// The chain every case here registers its game on.
+    const CHAIN: u32 = 7;
+    /// Longer than `MIN_OPERATOR_TOKEN_CHARS`, and distinctive enough that a leak can be looked for verbatim.
+    const OPERATOR: &str = "route-test-operator-token-0123456789abcdef";
+    /// The bytes an operator approves: a real adapter, because approval executes the published vectors and a
+    /// module that only looked like one would be refused. The canary text sits in a custom section, so it is
+    /// genuinely inside these bytes — and must still never reach a client.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
+
+    /// The same judge with different bytes: version 2 of the same behaviour, and a different hash.
+    fn second_module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::second_judge_module)
+    }
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    fn address(keys: &QuantumKeyPair) -> String {
+        QuantumKeyPair::address_from_public_key(&keys.public_key)
+    }
+
+    /// Make `keys` the ledger's owner of `chain`, which is the only authority a submission has.
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(chain, address(&keys));
+        keys
+    }
+
+    async fn send(h: &Harness, operator: Option<&str>, request: TestRequest) -> (u16, String) {
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::from(h.service.clone()))
+                .app_data(web::Data::new(api::OperatorToken(
+                    operator.map(std::sync::Arc::from),
+                )))
+                .configure(api::configure_routes),
+        )
+        .await;
+        let response = call_service(&app, request.to_request()).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn parsed(body: &str) -> Value {
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    /// One real vector for the fixture judge: the bytes it names, and the output it really produces. Approval
+    /// executes this, so a placeholder hash here would make every positive case a refusal.
+    fn vectors() -> Vec<TestVector> {
+        vec![crate::games::testkit::vector("grid.level-1.win", &[1])]
+    }
+
+    /// The submission a wallet would sign, in one place, so the signed fields and the JSON cannot drift.
+    /// `submitted_by` is the one field the request body does not carry: the service derives it.
+    fn submission(game: &str, version: u32, module: &[u8]) -> Submission {
+        Submission {
+            game_id: game.to_string(),
+            chain_id: CHAIN,
+            version,
+            module_hash: verifier::sha3(&module),
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            // Inside what the host enforces: approval executes these vectors under exactly these limits, and
+            // a fuel budget beyond the runtime's ceiling is refused rather than quietly honoured.
+            limits: verifier::Limits {
+                fuel: 5_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: String::new(),
+            vectors: vectors(),
+        }
+    }
+
+    /// The body for that submission, signed over exactly the fields it carries.
+    fn signed_body(submission: &Submission, keys: &QuantumKeyPair, nonce: &str, now: u64) -> Value {
+        let commitment = verifier::vectors_hash(&submission.vectors);
+        let fields = verifier::signed_fields(submission, &commitment, nonce, now);
+        let digest = verifier::submit_digest(&fields);
+        json!({
+            "game_id": submission.game_id,
+            "chain_id": submission.chain_id,
+            "version": submission.version,
+            "module_hash": hex::encode(submission.module_hash),
+            "abi_version": submission.abi_version,
+            "verifier_class": submission.class.as_str(),
+            "input_schema": submission.input_schema,
+            "output_schema": submission.output_schema,
+            "fuel": submission.limits.fuel,
+            "memory_pages": submission.limits.memory_pages,
+            "max_input_bytes": submission.limits.max_input_bytes,
+            "max_run_ms": submission.limits.max_run_ms,
+            "test_vectors": submission.vectors.iter().map(|vector| json!({
+                "name": vector.name,
+                "input_hash": hex::encode(vector.input_hash),
+                "expected_output_hash": hex::encode(vector.expected_output_hash),
+                "input": vector.input.as_deref().map(hex::encode),
+                "expected_output": vector.expected_output.as_deref().map(hex::encode),
+            })).collect::<Vec<_>>(),
+            "nonce": nonce,
+            "timestamp": now,
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode(keys.sign(&digest)),
+        })
+    }
+
+    async fn submit(
+        h: &Harness,
+        keys: &QuantumKeyPair,
+        submission: &Submission,
+    ) -> (u16, String) {
+        let body = signed_body(submission, keys, &nonce(), h.service.now());
+        send(
+            h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await
+    }
+
+    /// Submit and insist it was accepted, returning the id the service assigned.
+    async fn submit_ok(h: &Harness, keys: &QuantumKeyPair, submission: &Submission) -> String {
+        let (status, body) = submit(h, keys, submission).await;
+        assert_eq!(status, 200, "{body}");
+        parsed(&body)["verifier_id"].as_str().unwrap().to_string()
+    }
+
+    /// The service is configured with `OPERATOR`; `presented` is the header this request carries. The two are
+    /// separate because every interesting case is one where they differ.
+    async fn send_configured(
+        h: &Harness,
+        presented: Option<&str>,
+        request: TestRequest,
+    ) -> (u16, String) {
+        let request = match presented {
+            Some(token) => request.insert_header(("X-Games-Operator-Token", token.to_string())),
+            None => request,
+        };
+        send(h, Some(OPERATOR), request).await
+    }
+
+    async fn approve(h: &Harness, presented: Option<&str>, id: &str, module: &[u8]) -> (u16, String) {
+        send_configured(
+            h,
+            presented,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/approve"))
+                .set_json(json!({ "module": hex::encode(module) })),
+        )
+        .await
+    }
+
+    async fn revoke(h: &Harness, presented: Option<&str>, id: &str, reason: &str) -> (u16, String) {
+        send_configured(
+            h,
+            presented,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/revoke"))
+                .set_json(json!({ "reason": reason })),
+        )
+        .await
+    }
+
+    /// No operator surface configured at all, and a token presented anyway: the route must not exist.
+    async fn approve_unconfigured(h: &Harness, id: &str, module: &[u8]) -> (u16, String) {
+        send(
+            h,
+            None,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/approve"))
+                .insert_header(("X-Games-Operator-Token", OPERATOR.to_string()))
+                .set_json(json!({ "module": hex::encode(module) })),
+        )
+        .await
+    }
+
+    async fn revoke_unconfigured(h: &Harness, id: &str, reason: &str) -> (u16, String) {
+        send(
+            h,
+            None,
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/revoke"))
+                .insert_header(("X-Games-Operator-Token", OPERATOR.to_string()))
+                .set_json(json!({ "reason": reason })),
+        )
+        .await
+    }
+
+    async fn listing(h: &Harness, game: &str) -> (u16, String) {
+        send(
+            h,
+            None,
+            TestRequest::get().uri(&format!("/api/games/verifiers/{game}")),
+        )
+        .await
+    }
+
+    async fn register(h: &Harness, keys: &QuantumKeyPair) -> CatalogGame {
+        let fresh = nonce();
+        let now = h.service.now();
+        let digest =
+            catalog::admin_digest("register", CHAIN, "", "Verifier Game", "", "", &fresh, now);
+        let proof = AdminProof {
+            nonce: fresh,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+        h.service
+            .catalog_register(CHAIN, "Verifier Game", "", proof)
+            .await
+            .unwrap()
+    }
+
+    /// The identity the route derives from the token: a stable, non-invertible label for the operator
+    /// surface, which is what `approved_by` records.
+    fn operator_identity(token: &str) -> String {
+        hex::encode(verifier::sha3(
+            &[b"UltraNet/operator-identity/v1".as_slice(), token.as_bytes()].concat(),
+        ))
+    }
+
+    #[actix_web::test]
+    async fn a_verifier_submitted_by_the_chain_owner_is_recorded_and_listed() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+
+        let (status, body) = submit(&h, &keys, &draft).await;
+        let created = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(created["status"].as_str(), Some("submitted"), "a submission is never an approval");
+        assert_eq!(created["submitted_by"].as_str(), Some(address(&keys).as_str()));
+        assert_eq!(created["game_id"].as_str(), Some(game.game_id.as_str()));
+        assert_eq!(created["module_hash"].as_str(), Some(hex::encode(verifier::sha3(module())).as_str()));
+        assert_eq!(created["version"].as_u64(), Some(1));
+        assert_eq!(created["approved_by"], Value::Null);
+
+        let (status, body) = listing(&h, &game.game_id).await;
+        let listed = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(listed["game_id"].as_str(), Some(game.game_id.as_str()));
+        assert_eq!(listed["verifiers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            listed["verifiers"][0]["verifier_id"].as_str(),
+            created["verifier_id"].as_str()
+        );
+        // The same field has the same shape and the same value on both routes: a hash is hex here, hex there.
+        assert_eq!(
+            listed["verifiers"][0]["module_hash"],
+            created["module_hash"],
+            "the submission response and the listing must describe the module identically"
+        );
+        assert_eq!(
+            listed["verifiers"][0]["module_hash"].as_str(),
+            Some(hex::encode(verifier::sha3(module())).as_str())
+        );
+
+        // A game with nothing submitted is an empty list, not an error: the portal asks before it submits.
+        let (status, body) = listing(&h, &"ab".repeat(16)).await;
+        assert_eq!((status, parsed(&body)["verifiers"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    #[actix_web::test]
+    async fn a_proof_that_does_not_cover_the_submission_it_arrives_with_is_refused() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+        let now = h.service.now();
+
+        // Every field the digest covers. Changing any one of them after signing must break the proof: a
+        // signature over "the important ones" would let a captured proof be re-used with a wider budget, a
+        // different class or a different vector set.
+        let mutations: [(&str, Value); 13] = [
+            ("game_id", json!("cd".repeat(16))),
+            ("chain_id", json!(8)),
+            ("fuel", json!(11_000_000)),
+            ("memory_pages", json!(32)),
+            ("max_input_bytes", json!(2_048)),
+            ("max_run_ms", json!(600)),
+            ("abi_version", json!(2)),
+            ("input_schema", json!("grid.answer.v2")),
+            ("output_schema", json!("grid.verdict.v2")),
+            ("verifier_class", json!("event_state")),
+            ("version", json!(2)),
+            ("module_hash", json!(hex::encode(verifier::sha3(second_module())))),
+            (
+                "test_vectors",
+                json!([{ "name": "grid.level-1.win", "input_hash": hex::encode([1u8; 32]),
+                        "expected_output_hash": hex::encode([9u8; 32]) }]),
+            ),
+        ];
+        for (field, value) in mutations {
+            let mut body = signed_body(&draft, &keys, &nonce(), now);
+            body[field] = value;
+            let (status, refused) = send(
+                &h,
+                None,
+                TestRequest::post().uri("/api/games/verifiers").set_json(body),
+            )
+            .await;
+            assert_eq!(
+                (status, parsed(&refused)["code"].as_str()),
+                (401, Some("proof_invalid")),
+                "a changed {field} must invalidate the signature: {refused}"
+            );
+        }
+
+        // A stranger's signature verifies, but the stranger does not own the chain.
+        let stranger = QuantumKeyPair::generate();
+        let (status, refused) = submit(&h, &stranger, &draft).await;
+        assert_eq!(
+            (status, parsed(&refused)["code"].as_str()),
+            (403, Some("forbidden")),
+            "{refused}"
+        );
+
+        // A proof outside the window is refused even when it is genuine.
+        let body = signed_body(&draft, &keys, &nonce(), now - 3_600);
+        let (status, refused) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await;
+        assert_eq!((status, parsed(&refused)["code"].as_str()), (401, Some("proof_invalid")));
+
+        // Nothing above created a row.
+        let (status, body) = listing(&h, &game.game_id).await;
+        assert_eq!((status, parsed(&body)["verifiers"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    #[actix_web::test]
+    async fn the_submitter_is_whoever_signed_and_a_caller_cannot_name_itself() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+
+        // The body has no `submitted_by`. Sending one is refused rather than ignored, so there is no
+        // accepted request in which the field could have come from the caller.
+        let mut smuggled = signed_body(&draft, &keys, &nonce(), h.service.now());
+        smuggled["submitted_by"] = json!(address(&QuantumKeyPair::generate()));
+        let (status, refused) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(smuggled),
+        )
+        .await;
+        assert_eq!(status, 400, "an unexpected field must not be accepted: {refused}");
+
+        // The accepted submission records the address the signature proved.
+        let id = submit_ok(&h, &keys, &draft).await;
+        let stored = h.service.store().verifier(&id).unwrap().unwrap();
+        assert_eq!(stored.submitted_by, address(&keys));
+
+        // Replaying the identical request is refused by the registry's uniqueness, and does not make a
+        // second row: the same id, the same version, one record. A version nothing has used yet, so the
+        // refusal is about the replay and not about a version already taken.
+        let fresh_draft = submission(&game.game_id, 3, module());
+        let body = signed_body(&fresh_draft, &keys, &nonce(), h.service.now());
+        let (first, _) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body.clone()),
+        )
+        .await;
+        let (second, refused) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await;
+        assert_eq!(first, 200);
+        assert_eq!((second, parsed(&refused)["code"].as_str()), (409, Some("game_id_conflict")));
+        assert_eq!(h.service.store().verifier_versions(&game.game_id).unwrap().len(), 2);
+    }
+
+    #[actix_web::test]
+    async fn the_operator_surface_is_absent_unless_configured_and_closed_otherwise() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+
+        // No operator surface configured: the routes do not exist, which is not the same as refusing.
+        let (status, body) = approve_unconfigured(&h, &id, module()).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (404, Some("not_found")), "{body}");
+        let (status, body) = revoke_unconfigured(&h, &id, "no").await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (404, Some("not_found")));
+
+        // Configured but not presented, and presented wrongly: both refused, and neither says why.
+        let (status, body) = send(
+            &h,
+            Some(OPERATOR),
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/approve"))
+                .set_json(json!({ "module": hex::encode(module()) })),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")), "{body}");
+        let (status, body) = approve(&h, Some("not-the-token-not-the-token-12345"), &id, module()).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")));
+        // A prefix of the real token is not a match: the comparison covers every byte.
+        let (status, _) = approve(&h, Some(&OPERATOR[..OPERATOR.len() - 1]), &id, module()).await;
+        assert_eq!(status, 403);
+
+        // Nothing was approved by any of that.
+        assert_eq!(
+            h.service.store().verifier(&id).unwrap().unwrap().status,
+            verifier::VerifierStatus::Submitted
+        );
+
+        // The right token works, and the approver is an identity derived from the token — never the
+        // submitter, and never something the request supplied.
+        let (status, body) = approve(&h, Some(OPERATOR), &id, module()).await;
+        let approved = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(approved["status"].as_str(), Some("approved"));
+        assert_eq!(approved["approved_by"].as_str(), Some(operator_identity(OPERATOR).as_str()));
+        assert_ne!(approved["approved_by"].as_str(), approved["submitted_by"].as_str());
+
+        // And the token appears in no response at all.
+        for body in [&body, &approve(&h, Some(OPERATOR), &id, module()).await.1] {
+            assert!(!body.contains(OPERATOR), "the operator token leaked: {body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn an_approval_needs_the_exact_bytes_and_promotes_the_game_in_the_same_step() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+
+        // Bytes that do not hash to the submitted hash would name a module the service cannot run.
+        let (status, body) = approve(&h, Some(OPERATOR), &id, second_module()).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (403, Some("forbidden")), "{body}");
+        assert!(body.contains("do not match the submitted hash"), "{body}");
+        let unlinked = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(unlinked.validation_scheme, catalog::SCHEME_RECORD_ONLY);
+        assert_eq!(unlinked.adapter_ref, None);
+
+        let (status, body) = approve(&h, Some(OPERATOR), &id, module()).await;
+        let approved = parsed(&body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(approved["approved_by"].as_str(), Some(operator_identity(OPERATOR).as_str()));
+
+        // Registry and catalog, read back separately: the approval wrote both, and they name the same
+        // module and version.
+        let stored = h.service.store().verifier(&id).unwrap().unwrap();
+        assert_eq!(stored.status, verifier::VerifierStatus::Approved);
+        assert_eq!(stored.module_hash, verifier::sha3(module()));
+        let promoted = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(promoted.adapter_ref.as_deref(), Some(stored.verifier_id.as_str()));
+        assert_eq!(promoted.adapter_version, stored.version);
+        assert_eq!(promoted.game_id, game.game_id);
+    }
+
+    /// The two reads the plan names beside the listing: one version by the id a submission returned, and the
+    /// vectors an approval executed. Both are public, both are narrow, and neither serves module bytes.
+    #[actix_web::test]
+    async fn a_version_can_be_read_by_id_with_its_vectors_and_never_its_module() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        let (status, body) = approve(&h, Some(OPERATOR), &id, module()).await;
+        assert_eq!(status, 200, "{body}");
+
+        let (status, body) = send(
+            &h,
+            None,
+            TestRequest::get().uri(&format!("/api/games/verifiers/{id}/public")),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let view = parsed(&body)["verifier"].clone();
+        let module_hash = hex::encode(verifier::sha3(module()));
+        assert_eq!(view["verifier_id"].as_str(), Some(id.as_str()));
+        assert_eq!(view["status"].as_str(), Some("approved"));
+        assert_eq!(view["module_hash"].as_str(), Some(module_hash.as_str()));
+        assert_eq!(view["game_id"].as_str(), Some(game.game_id.as_str()));
+        // The property the listing already keeps, restated for the route that answers by id.
+        assert!(!body.contains("module-bytes-canary-never-public"), "{body}");
+        assert!(!body.to_lowercase().contains("wasmi"), "{body}");
+        assert!(!body.contains(OPERATOR), "{body}");
+
+        let (status, body) = send(
+            &h,
+            None,
+            TestRequest::get().uri(&format!("/api/games/verifiers/{id}/test-vectors")),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        // Every field of the vector that approval executed, so an independent implementation can reproduce it.
+        let expected = &vectors()[0];
+        let published = &parsed(&body)["vectors"][0];
+        assert_eq!(published["name"].as_str(), Some(expected.name.as_str()));
+        assert_eq!(
+            published["input_hash"].as_str(),
+            Some(hex::encode(expected.input_hash).as_str())
+        );
+        assert_eq!(
+            published["expected_output_hash"].as_str(),
+            Some(hex::encode(expected.expected_output_hash).as_str())
+        );
+        assert_eq!(
+            published["input"].as_str(),
+            expected.input.as_deref().map(hex::encode).as_deref()
+        );
+        assert_eq!(
+            published["expected_output"].as_str(),
+            expected.expected_output.as_deref().map(hex::encode).as_deref()
+        );
+        assert!(!body.contains("module-bytes-canary-never-public"), "{body}");
+    }
+
+    /// An id nobody submitted is a `404` with a reason, not an empty object a client could read as "no
+    /// objection". The same for a version that published nothing.
+    #[actix_web::test]
+    async fn reading_an_unknown_version_is_a_not_found() {
+        let h = harness(Options::default());
+        let missing = "0".repeat(64);
+        for path in ["public", "test-vectors"] {
+            let (status, body) = send(
+                &h,
+                None,
+                TestRequest::get().uri(&format!("/api/games/verifiers/{missing}/{path}")),
+            )
+            .await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
+    }
+
+    /// A module that hashes correctly, loads correctly and answers one number differently. Everything the
+    /// registry checked before the gate existed passes, so this is the case only execution can refuse — and it
+    /// must be a `400` with a reason, never a `500`, never a runtime's own error text, never module bytes.
+    #[actix_web::test]
+    async fn an_approval_that_cannot_execute_the_vectors_is_a_reasoned_400() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let wrong = crate::games::testkit::other_score_module();
+        // The published vectors are the ones measured from the fixture judge (score 7); these bytes write 9.
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, &wrong)).await;
+
+        let (status, body) = approve(&h, Some(OPERATOR), &id, &wrong).await;
+        assert_eq!(
+            (status, parsed(&body)["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{body}"
+        );
+        assert!(body.contains("did not produce the output published"), "{body}");
+        // A refusal explains itself in this service's words: no runtime internals, no hex of the module.
+        assert!(!body.contains("module-bytes-canary-never-public"), "{body}");
+        assert!(!body.to_lowercase().contains("wasmi"), "{body}");
+
+        // Nothing was approved by it, and the catalog game was not promoted.
+        assert_eq!(
+            h.service.store().verifier(&id).unwrap().unwrap().status,
+            verifier::VerifierStatus::Submitted
+        );
+        assert_eq!(
+            h.service.catalog_game(&game.game_id).unwrap().validation_scheme,
+            catalog::SCHEME_RECORD_ONLY
+        );
+    }
+
+    /// A submission from a client that predates the stored vector bytes. It is refused, in words that say
+    /// what is missing — not accepted and then found unusable at approval, when the owner has already signed
+    /// for it and an operator has already been asked to review it.
+    #[actix_web::test]
+    async fn a_submission_without_vector_bytes_is_refused_with_a_reason() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+        let body = signed_body(&draft, &keys, &nonce(), h.service.now());
+        // Strip the bytes the way an older client would never have sent them. The signature still covers the
+        // hashes, so nothing about the proof changes: only the executability of what it published.
+        let mut body = body;
+        for vector in body["test_vectors"].as_array_mut().unwrap() {
+            vector.as_object_mut().unwrap().remove("input");
+            vector.as_object_mut().unwrap().remove("expected_output");
+        }
+        let (status, reply) = send(&h, None, TestRequest::post().uri("/api/games/verifiers").set_json(body)).await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{reply}"
+        );
+        assert!(reply.contains("carries no `input` bytes"), "{reply}");
+        let (status, reply) = listing(&h, &game.game_id).await;
+        assert_eq!(
+            (status, parsed(&reply)["verifiers"].as_array().map(Vec::len)),
+            (200, Some(0)),
+            "nothing was stored"
+        );
+    }
+
+    /// The largest submission the registry accepts, through the route that has to carry it.
+    ///
+    /// Sixty-four vectors filling the registry's one-megabyte byte budget, which is exactly what the body
+    /// limit is sized for. The bytes are the fixture judge's rather than Grid's: Grid's four vectors encode
+    /// solutions produced outside this repository, so they cannot be reconstructed here (see the report). What
+    /// this proves is the arithmetic — a submission the registry calls valid always fits the body the route
+    /// accepts — and the acceptance itself.
+    #[actix_web::test]
+    async fn the_largest_submission_the_limit_accepts_fits_and_is_accepted() {
+        use crate::games::verifier::{MAX_TEST_VECTORS, MAX_VECTOR_BYTES};
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+
+        let per_input = (MAX_VECTOR_BYTES - 38 * MAX_TEST_VECTORS) / MAX_TEST_VECTORS;
+        let mut vectors = Vec::with_capacity(MAX_TEST_VECTORS);
+        for index in 0..MAX_TEST_VECTORS {
+            let payload = vec![1u8; per_input - 37];
+            vectors.push(crate::games::testkit::vector(&format!("v{index:02}-max"), &payload));
+        }
+        let published: usize = vectors
+            .iter()
+            .map(|vector| {
+                vector.input.as_ref().unwrap().len() + vector.expected_output.as_ref().unwrap().len()
+            })
+            .sum();
+        assert!(published <= MAX_VECTOR_BYTES, "{published} exceeds the byte budget");
+
+        let mut draft = submission(&game.game_id, 1, module());
+        draft.vectors = vectors;
+        draft.limits.max_input_bytes = u32::try_from(per_input).expect("a bound in range");
+        let body = signed_body(&draft, &keys, &nonce(), h.service.now());
+        let encoded = serde_json::to_vec(&body).expect("the body serialises");
+        assert!(
+            encoded.len() <= crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES,
+            "the largest valid submission is {} bytes and the route accepts {}",
+            encoded.len(),
+            crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES,
+        );
+
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post().uri("/api/games/verifiers").set_json(body),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+    }
+
+    /// A body one byte over the route's limit: refused from its declared length, before it is read. The answer
+    /// is `413` with the limit named, which is a different instruction from "what you published is wrong".
+    #[actix_web::test]
+    async fn a_body_above_the_route_limit_is_refused_before_it_is_read() {
+        let h = harness(Options::default());
+        let limit = crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES;
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post()
+                .uri("/api/games/verifiers")
+                .set_payload(vec![b'{'; limit + 1]),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (413, Some("payload_too_large")),
+            "{reply}"
+        );
+        assert!(reply.contains(&limit.to_string()), "the refusal names the limit: {reply}");
+    }
+
+    /// A body exactly at the limit is measured and accepted as a body — then refused for what it contains.
+    /// With the test above this pins the boundary at the configured figure rather than near it.
+    #[actix_web::test]
+    async fn a_body_at_the_limit_is_measured_and_not_refused_for_its_size() {
+        let h = harness(Options::default());
+        let limit = crate::games::api::MAX_VERIFIER_SUBMIT_BODY_BYTES;
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post()
+                .uri("/api/games/verifiers")
+                .set_payload(vec![b'{'; limit]),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{reply}"
+        );
+    }
+
+    /// The approval route has its own limit, and it is checked only after the operator has proved they may
+    /// approve: an unauthenticated caller learns nothing about it.
+    #[actix_web::test]
+    async fn an_approval_body_above_its_limit_is_refused_after_authorisation() {
+        let h = harness(Options::default());
+        let limit = crate::games::api::max_verifier_approve_body_bytes();
+        let uri = "/api/games/verifiers/00000000000000000000000000000000/approve";
+        let (status, reply) = send_configured(
+            &h,
+            Some(OPERATOR),
+            TestRequest::post().uri(uri).set_payload(vec![b'{'; limit + 1]),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&reply)["code"].as_str()),
+            (413, Some("payload_too_large")),
+            "{reply}"
+        );
+        let (status, _) = send_configured(
+            &h,
+            None,
+            TestRequest::post().uri(uri).set_payload(vec![b'{'; limit + 1]),
+        )
+        .await;
+        assert_eq!(status, 403, "authorisation comes before the body");
+    }
+
+    /// The approval limit follows what the runtime will load, and it can carry the module the platform ships.
+    /// Under the shared 32 KiB limit the shipped Grid module could never be approved over HTTP at all.
+    #[test]
+    fn the_approval_limit_follows_the_runtime_and_fits_the_shipped_module() {
+        let host = crate::games::adapter::RuntimeLimits::default().max_module_bytes;
+        let limit = crate::games::api::max_verifier_approve_body_bytes();
+        assert_eq!(limit, 2 * host + 4 * 1024);
+        let shipped = crate::games::adapters::GRID_VERIFIER.len();
+        assert!(shipped <= host, "the shipped module must be one the runtime loads");
+        assert!(
+            2 * shipped + 64 <= limit,
+            "the shipped module is {shipped} bytes, {} as hex, and the route accepts {limit}",
+            2 * shipped
+        );
+    }
+
+    /// Bytes that do not hash to what a vector publishes are refused over the route, for either field.
+    #[actix_web::test]
+    async fn vector_bytes_that_do_not_match_their_hashes_are_refused() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let draft = submission(&game.game_id, 1, module());
+        for field in ["input", "expected_output"] {
+            let mut body = signed_body(&draft, &keys, &nonce(), h.service.now());
+            let mut bytes = hex::decode(body["test_vectors"][0][field].as_str().unwrap()).unwrap();
+            bytes[0] ^= 1;
+            body["test_vectors"][0][field] = json!(hex::encode(&bytes));
+            let (status, reply) = send(
+                &h,
+                None,
+                TestRequest::post().uri("/api/games/verifiers").set_json(body),
+            )
+            .await;
+            assert_eq!(
+                (status, parsed(&reply)["code"].as_str()),
+                (400, Some("invalid_request")),
+                "{field}: {reply}"
+            );
+            assert!(reply.contains("does not hash"), "{field}: {reply}");
+        }
+        let (status, reply) = listing(&h, &game.game_id).await;
+        assert_eq!(
+            (status, parsed(&reply)["verifiers"].as_array().map(Vec::len)),
+            (200, Some(0)),
+            "nothing was stored"
+        );
+    }
+
+    /// The verifier route's limit did not widen any other route. Forty kilobytes is above the shared ceiling
+    /// and far below the verifier one, and another route still refuses it as a body it will not accept.
+    #[actix_web::test]
+    async fn the_verifier_limit_did_not_widen_other_routes() {
+        let h = harness(Options::default());
+        let (status, reply) = send(
+            &h,
+            None,
+            TestRequest::post()
+                .uri("/api/games/catalog")
+                .set_payload(vec![b'{'; 40 * 1024]),
+        )
+        .await;
+        assert_eq!(status, 400, "{reply}");
+        assert_eq!(parsed(&reply)["code"].as_str(), Some("invalid_request"));
+    }
+
+    #[actix_web::test]
+    async fn vectors_that_could_not_be_evidence_are_refused_before_a_row_exists() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+
+        // No vectors: an approval with nothing to check is an opinion.
+        let mut empty = submission(&game.game_id, 1, module());
+        empty.vectors.clear();
+        let (status, body) = submit(&h, &keys, &empty).await;
+        assert_eq!((status, parsed(&body)["code"].as_str()), (400, Some("invalid_request")), "{body}");
+
+        // Two vectors with the same name: one would silently shadow the other.
+        let mut duplicate = submission(&game.game_id, 1, module());
+        let mut second = duplicate.vectors[0].clone();
+        second.expected_output_hash = [3u8; 32];
+        duplicate.vectors.push(second);
+        let (status, _) = submit(&h, &keys, &duplicate).await;
+        assert_eq!(status, 400);
+
+        // A name that is not a stable identifier.
+        let mut shouting = submission(&game.game_id, 1, module());
+        shouting.vectors[0].name = "Level ONE".into();
+        let (status, _) = submit(&h, &keys, &shouting).await;
+        assert_eq!(status, 400);
+
+        let (status, body) = listing(&h, &game.game_id).await;
+        assert_eq!((status, parsed(&body)["verifiers"].as_array().map(Vec::len)), (200, Some(0)));
+    }
+
+    #[actix_web::test]
+    async fn a_revocation_needs_a_reason_and_hands_the_game_back_to_record_only() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &id, module()).await.0, 200);
+
+        for reason in ["", "   "] {
+            let (status, body) = revoke(&h, Some(OPERATOR), &id, reason).await;
+            assert_eq!(status, 400, "{reason:?} must be refused: {body}");
+        }
+        // A body with no reason field at all is refused by the extractor, not accepted as empty.
+        let (status, _) = send(
+            &h,
+            Some(OPERATOR),
+            TestRequest::post()
+                .uri(&format!("/api/games/verifiers/{id}/revoke"))
+                .insert_header(("X-Games-Operator-Token", OPERATOR.to_string()))
+                .set_json(json!({ "why": "wrong field" })),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            h.service.store().verifier(&id).unwrap().unwrap().status,
+            verifier::VerifierStatus::Approved,
+            "a refused revocation changed nothing"
+        );
+
+        let (status, body) = revoke(&h, Some(OPERATOR), &id, "the module was withdrawn").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body)["status"].as_str(), Some("revoked"));
+
+        // The reason is kept for the audit and is not part of the public listing.
+        let stored = h.service.store().verifier(&id).unwrap().unwrap();
+        assert_eq!(stored.revoked_reason.as_deref(), Some("the module was withdrawn"));
+        let back = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(back.validation_scheme, catalog::SCHEME_RECORD_ONLY, "no approved verifier remains");
+        assert_eq!(back.adapter_ref, None, "the adapter reference is cleared");
+        assert_eq!(back.adapter_version, 0);
+    }
+
+    #[actix_web::test]
+    async fn revoking_the_older_approval_hands_the_game_to_the_newer_one() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let first = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &first, module()).await.0, 200);
+        let second = submit_ok(&h, &keys, &submission(&game.game_id, 2, second_module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &second, second_module()).await.0, 200);
+
+        // v2 is the highest approved version, so the catalog points at it.
+        let linked = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(linked.adapter_ref.as_deref(), Some(second.as_str()));
+        assert_eq!(linked.adapter_version, 2);
+
+        // Revoking the older version must not unpublish the game: v2 still judges it.
+        let (status, body) = revoke(&h, Some(OPERATOR), &first, "superseded").await;
+        assert_eq!(status, 200, "{body}");
+        let after = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(after.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(after.adapter_ref.as_deref(), Some(second.as_str()));
+        assert_eq!(after.adapter_version, 2);
+
+        // Revoking the last one does unpublish it, and leaves the row as history.
+        assert_eq!(revoke(&h, Some(OPERATOR), &second, "compromised").await.0, 200);
+        let none = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(none.validation_scheme, catalog::SCHEME_RECORD_ONLY);
+        assert_eq!(none.adapter_ref, None);
+        assert_eq!(
+            h.service.store().verifier(&second).unwrap().unwrap().status,
+            verifier::VerifierStatus::Revoked
+        );
+    }
+
+    #[actix_web::test]
+    async fn the_public_listing_carries_status_and_nothing_that_must_stay_private() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = register(&h, &keys).await;
+        let id = submit_ok(&h, &keys, &submission(&game.game_id, 1, module())).await;
+        assert_eq!(approve(&h, Some(OPERATOR), &id, module()).await.0, 200);
+        assert_eq!(
+            revoke(&h, Some(OPERATOR), &id, "operator note: the signing key is suspect").await.0,
+            200
+        );
+
+        let (status, body) = listing(&h, &game.game_id).await;
+        assert_eq!(status, 200);
+        let listed = parsed(&body);
+        let row = &listed["verifiers"][0];
+
+        // The exact field set is asserted, because a leak is usually a field nobody meant to add.
+        let mut fields: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "abi_version", "approved_at", "chain_id", "game_id", "input_schema", "module_hash",
+                "output_schema", "revoked_at", "status", "submitted_by", "test_vectors_hash",
+                "verifier_class", "verifier_id", "version",
+            ]
+        );
+        assert_eq!(row["status"].as_str(), Some("revoked"));
+        assert_eq!(row["revoked_at"].as_u64(), Some(h.service.now()));
+        assert!(row["approved_at"].as_u64().is_some(), "when it was approved is public");
+        // Who approved it is not: the route records a hash of the operator token, and a published hash of a
+        // secret is an offline oracle for anyone who wants to guess the secret.
+        let identity = operator_identity(OPERATOR);
+        assert_eq!(row.get("approved_by"), None);
+
+        // Nothing private, in the serialised body itself rather than in the struct behind it.
+        for secret in [
+            OPERATOR,
+            identity.as_str(),
+            "module-bytes-canary-never-public",
+            "operator note",
+            "revoked_reason",
+            "private_key",
+            "public_key",
+            "signature",
+        ] {
+            assert!(!body.contains(secret), "{secret:?} leaked: {body}");
+        }
+    }
+}
+
+/// Publication against the verifier registry.
+///
+/// The catalog keeps a *copy* of the registry's answer — `validation_scheme`, `adapter_ref`,
+/// `adapter_version`. Every honest path writes both in one transaction, so the only state in which a
+/// publication gate can be shown to do anything is a stale copy. These tests manufacture that state with
+/// direct SQL, exactly as a revocation from an older build or an out-of-band edit would, and then ask the
+/// real publication path to publish. Both runs use the service, never the store's own shortcut, so what is
+/// proved is that `catalog_set_published` — the path every client reaches — asks the registry.
+mod publication_gate {
+    use super::*;
+    use crate::games::{
+        catalog::{self, CatalogGame},
+        service::AdminProof,
+        verifier::{self, Submission},
+    };
+
+    const CHAIN: u32 = 7;
+    const OPERATOR: &str = "publication-gate-operator-0123456789abcdef";
+    /// Real audit-runnable modules: this gate approves through the same store path, so its bytes are executed.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
+
+    fn later() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::second_judge_module)
+    }
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(chain, QuantumKeyPair::address_from_public_key(&keys.public_key));
+        keys
+    }
+
+    /// A v2 (deployment) proof: the digest covers the nonce it is signed with, so both are built together.
+    fn v2_proof(keys: &QuantumKeyPair, action: &str, game_id: &str, token: &str, published: &str, now: u64) -> AdminProof {
+        let fresh = nonce();
+        let digest = catalog::config_digest(
+            action,
+            CHAIN,
+            game_id,
+            if action == "configure" { "ultranet_hosted" } else { "" },
+            "",
+            if action == "configure" { "puzzle" } else { "" },
+            token,
+            published,
+            &fresh,
+            now,
+        );
+        AdminProof {
+            nonce: fresh,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        }
+    }
+
+    async fn register(h: &Harness, keys: &QuantumKeyPair) -> CatalogGame {
+        let fresh = nonce();
+        let now = h.service.now();
+        let digest = catalog::admin_digest("register", CHAIN, "", "Gate Game", "", "", &fresh, now);
+        let proof = AdminProof {
+            nonce: fresh,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+        h.service.catalog_register(CHAIN, "Gate Game", "", proof).await.unwrap()
+    }
+
+    /// A game that declares ULTRA utility, registered and configured but not yet offered.
+    async fn reward_game(h: &Harness, keys: &QuantumKeyPair) -> CatalogGame {
+        let registered = register(h, keys).await;
+        let proof = v2_proof(keys, "configure", &registered.game_id, catalog::TOKEN_REWARD, "", h.service.now());
+        h.service
+            .catalog_configure(
+                &registered.game_id,
+                "ultranet_hosted",
+                None,
+                "puzzle",
+                catalog::TOKEN_REWARD,
+                proof,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn set_published(
+        h: &Harness,
+        keys: &QuantumKeyPair,
+        game: &CatalogGame,
+        published: bool,
+    ) -> Result<CatalogGame, GamesError> {
+        let flag = if published { "true" } else { "false" };
+        let proof = v2_proof(keys, "publish", &game.game_id, "", flag, h.service.now());
+        h.service.catalog_set_published(&game.game_id, published, proof).await
+    }
+
+    fn submission(game: &str, version: u32, module: &[u8]) -> Submission {
+        Submission {
+            game_id: game.to_string(),
+            chain_id: CHAIN,
+            version,
+            module_hash: verifier::sha3(&module),
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            // Inside what the host enforces: approval executes these vectors under exactly these limits, and
+            // a fuel budget beyond the runtime's ceiling is refused rather than quietly honoured.
+            limits: verifier::Limits {
+                fuel: 5_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: String::new(),
+            vectors: crate::games::testkit::vectors(),
+        }
+    }
+
+    /// Submit through the service, signed the way a wallet would, and require it to be accepted.
+    async fn submit(h: &Harness, keys: &QuantumKeyPair, draft: Submission) -> verifier::Verifier {
+        let fresh = nonce();
+        let now = h.service.now();
+        let commitment = verifier::vectors_hash(&draft.vectors);
+        let signature = {
+            let fields = verifier::signed_fields(&draft, &commitment, &fresh, now);
+            let digest = verifier::submit_digest(&fields);
+            hex::encode(keys.sign(&digest))
+        };
+        h.service
+            .submit_verifier(draft, fresh, now, hex::encode(&keys.public_key), signature)
+            .await
+            .unwrap()
+    }
+
+    /// The operator's half: the exact bytes, so the store recomputes the hash.
+    fn approve(h: &Harness, id: &str, module: &[u8]) -> verifier::Verifier {
+        h.service.approve_verifier(id, module, OPERATOR).unwrap()
+    }
+
+    /// Change the registry behind the catalog's back. This is the state a stale copy is in: the catalog
+    /// still says `verified_adapter` and names an adapter, and the registry no longer agrees.
+    fn change_registry_out_of_band(h: &Harness, verifier_id: &str, reason: &str) {
+        let store = h.service.store();
+        let guard = store.lock().unwrap();
+        let changed = guard
+            .execute(
+                "UPDATE verifier_registry SET status = 'revoked', revoked_at = 1, revoked_reason = ?2
+                 WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id, reason],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture must actually change a row");
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_registry_row_blocks_publication_despite_a_stale_verified_catalog() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+
+        // A reward game submits a verifier, and an operator approves those exact bytes.
+        let submitted = submit(&h, &keys, submission(&game.game_id, 1, module())).await;
+        let approved = approve(&h, &submitted.verifier_id, module());
+        let promoted = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(
+            promoted.validation_scheme,
+            catalog::SCHEME_VERIFIED_ADAPTER,
+            "approval promotes the game to the verified scheme"
+        );
+        assert_eq!(promoted.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(promoted.adapter_version, approved.version);
+
+        // While the approval stands, the gate lets it through. This is the control: the refusal below is
+        // caused by the registry change and nothing else.
+        assert!(set_published(&h, &keys, &game, true).await.is_ok());
+        assert!(set_published(&h, &keys, &game, false).await.is_ok());
+
+        // Now the registry row is revoked, and the catalog is deliberately left claiming verification.
+        change_registry_out_of_band(&h, &approved.verifier_id, "the module was withdrawn");
+        let stale = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(
+            stale.validation_scheme,
+            catalog::SCHEME_VERIFIED_ADAPTER,
+            "the catalog is still stale by design: this is what the gate must not trust"
+        );
+        assert_eq!(stale.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+
+        let refused = set_published(&h, &keys, &stale, true).await.unwrap_err();
+
+        // Attributable to the registry, not to a bad proof, a disabled game or a missing endpoint.
+        assert!(
+            matches!(refused, GamesError::VerifierNotApproved(_)),
+            "expected the registry gate, got {refused:?}"
+        );
+        assert_eq!(refused.code(), "verifier_not_approved");
+        assert_eq!(refused.status(), 409);
+        assert!(
+            refused.to_string().contains("registry"),
+            "the refusal must name the registry, not speak vaguely: {refused}"
+        );
+        assert!(stale.publish_blocker().is_none(), "the catalog's own rules are all satisfied; only the registry refuses");
+
+        // Nothing was published, and nothing was recorded as published.
+        assert!(h.service.catalog_game(&game.game_id).unwrap().published_at.is_none());
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_approved_registry_row_permits_publication_and_the_link_is_the_approved_one() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+        let submitted = submit(&h, &keys, submission(&game.game_id, 1, module())).await;
+        let approved = approve(&h, &submitted.verifier_id, module());
+
+        let published = set_published(&h, &keys, &game, true).await.unwrap();
+        assert_eq!(published.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(published.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(published.adapter_version, approved.version);
+        assert_eq!(published.adapter_version, 1);
+        assert_eq!(published.token_model, catalog::TOKEN_REWARD);
+        assert!(published.published_at.is_some(), "publication is what puts it in the catalog");
+
+        // The registry still holds the approval that justified it, for the same game and module.
+        let backing = h.service.store().approved_verifier_for(&game.game_id).unwrap().unwrap();
+        assert_eq!(backing.verifier_id, approved.verifier_id);
+        assert_eq!(backing.module_hash, verifier::sha3(module()));
+        assert_eq!(backing.version, published.adapter_version);
+
+        // And a player now sees it, described as verified.
+        let public = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(public.len(), 1);
+        assert!(public[0].results_verified);
+        assert_eq!(public[0].game_id, game.game_id);
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_version_the_registry_no_longer_approves_is_refused() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+        let first = submit(&h, &keys, submission(&game.game_id, 1, module())).await;
+        approve(&h, &first.verifier_id, module());
+        let second = submit(&h, &keys, submission(&game.game_id, 2, later())).await;
+        approve(&h, &second.verifier_id, later());
+
+        // The catalog follows the highest approval, v2.
+        let linked = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(linked.adapter_ref.as_deref(), Some(second.verifier_id.as_str()));
+
+        // v2 is revoked out of band, so the registry's approved version is v1 while the catalog still names
+        // v2. An approval exists — the wrong one — which is exactly what a "some verifier is approved"
+        // check would wave through.
+        change_registry_out_of_band(&h, &second.verifier_id, "regression in the newer module");
+
+        let refused = set_published(&h, &keys, &linked, true).await.unwrap_err();
+        assert!(matches!(refused, GamesError::VerifierNotApproved(_)), "{refused:?}");
+        let message = refused.to_string();
+        assert!(message.contains(&second.verifier_id), "names the linked version: {message}");
+        assert!(message.contains(&first.verifier_id), "names the approved version: {message}");
+        assert!(h.service.catalog_published(None, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_free_game_needs_no_verifier_to_be_published() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let registered = register(&h, &keys).await;
+        let proof = v2_proof(&keys, "configure", &registered.game_id, catalog::TOKEN_NONE, "", h.service.now());
+        let game = h
+            .service
+            .catalog_configure(&registered.game_id, "ultranet_hosted", None, "puzzle", catalog::TOKEN_NONE, proof)
+            .await
+            .unwrap();
+
+        // The gate must not over-reach: a game that uses no ULTRA and claims no verification is publishable
+        // with an empty registry, and is not described to players as verified.
+        assert!(set_published(&h, &keys, &game, true).await.is_ok());
+        let public = h.service.catalog_published(None, None).unwrap();
+        assert_eq!(public.len(), 1);
+        assert!(!public[0].results_verified);
+    }
+
+    #[tokio::test]
+    async fn a_reward_game_with_no_verifier_is_refused_before_the_registry_is_consulted() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CHAIN);
+        let game = reward_game(&h, &keys).await;
+
+        // The catalog's own rule refuses first, and it says so differently: this is a configuration
+        // failure, not a registry one. The layering matters, because the registry gate cannot describe a
+        // scheme the owner never configured.
+        let refused = set_published(&h, &keys, &game, true).await.unwrap_err();
+        assert!(
+            matches!(refused, GamesError::Invalid(_)),
+            "expected the catalog's scheme rule, got {refused:?}"
+        );
+        assert_eq!(refused.code(), "invalid_request");
+        assert!(refused.to_string().contains("verified result scheme"), "{refused}");
+    }
+}
+
+/// Checkpoints, and the membership table that makes them auditable.
+///
+/// A checkpoint that "covers yesterday" cannot guard a deletion: it does not say which records it covers. These
+/// tests are about the membership rows — that they are exact, exclusive, durable and atomic with the checkpoint
+/// — and about the one thing a deletion guard may rely on: `confirmed` comes from a ledger read.
+mod checkpoints {
+    use super::*;
+    use crate::games::{
+        catalog::{self, CatalogGame},
+        checkpoint::{self, BuildOutcome, Checkpoint, CheckpointStatus, EligibleEvidence},
+        service::AdminProof,
+        verifier::{self, Submission},
+    };
+
+    const THRESHOLD: u64 = 2;
+    const INTERVAL: u64 = 600;
+    /// A chain the catalog games in these tests are registered on, away from the grid's day anchors.
+    const CATALOG_CHAIN: u32 = 7;
+    /// The module the checkpoint binds to. Executable, because approving it goes through the same gate.
+    fn module() -> &'static [u8] {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(crate::games::testkit::judge_module)
+    }
+
+    fn policy_with(h: &Harness, game: &str, chain: u32, threshold: u64, interval: u64) {
+        h.service
+            .store()
+            .set_checkpoint_policy(game, chain, true, threshold, interval, h.service.now())
+            .unwrap();
+    }
+
+    /// The only evidence this service can currently seal: a grid answer it replayed itself.
+    async fn wins(h: &Harness, count: u8) {
+        for level in 0..count {
+            h.solve(A, level).await;
+        }
+    }
+
+    fn checkpoints(h: &Harness, game: &str) -> Vec<Checkpoint> {
+        h.service.store().checkpoints_for_game(game).unwrap()
+    }
+
+    fn only(h: &Harness, game: &str) -> Checkpoint {
+        let all = checkpoints(h, game);
+        assert_eq!(all.len(), 1, "expected exactly one checkpoint");
+        all.into_iter().next().unwrap()
+    }
+
+    fn member_ids(h: &Harness, checkpoint_id: &str) -> Vec<u64> {
+        h.service
+            .store()
+            .checkpoint_members(checkpoint_id)
+            .unwrap()
+            .into_iter()
+            .map(|member| member.evidence_id)
+            .collect()
+    }
+
+    fn win_ids(h: &Harness, game: &str) -> Vec<u64> {
+        h.service
+            .store()
+            .wins_for_day(game, &h.service.today())
+            .unwrap()
+            .into_iter()
+            .map(|win| win.id as u64)
+            .collect()
+    }
+
+    /// Insert an evidence row directly. Used where the ingestion path cannot produce the shape we need — a
+    /// catalog game (Stage 3 will ingest those) or a deliberately malformed address.
+    fn insert_win(store: &GamesStore, game: &str, address: &str, item: &str, now: u64) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO wins (game, address, day, item, moves, detail, verified, reward_units, outcome,
+                    reason, client, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 10, ?5, 1, 0, 'recorded', NULL, NULL, ?6)",
+                rusqlite::params![
+                    game,
+                    address,
+                    DAY,
+                    item,
+                    format!("{{\"puzzle_id\":\"{}\"}}", "11".repeat(32)),
+                    now as i64
+                ],
+            )
+            .unwrap();
+    }
+
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(
+            chain,
+            QuantumKeyPair::address_from_public_key(&keys.public_key),
+        );
+        keys
+    }
+
+    async fn register_game(h: &Harness, keys: &QuantumKeyPair, chain: u32) -> CatalogGame {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        let nonce = hex::encode(fresh);
+        let now = h.service.now();
+        let digest = catalog::admin_digest("register", chain, "", "Sealed Game", "", "", &nonce, now);
+        let proof = AdminProof {
+            nonce,
+            timestamp: now,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+        h.service
+            .catalog_register(chain, "Sealed Game", "", proof)
+            .await
+            .unwrap()
+    }
+
+    /// A verifier submitted and approved through the store's own paths, which also promotes the catalog game.
+    fn approve_verifier(store: &GamesStore, game: &str, module: &[u8]) -> verifier::Verifier {
+        let submission = Submission {
+            game_id: game.to_string(),
+            chain_id: CATALOG_CHAIN,
+            version: 1,
+            module_hash: verifier::sha3(&module),
+            abi_version: 1,
+            class: verifier::VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            limits: verifier::Limits {
+                fuel: 1_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: A.to_string(),
+            vectors: crate::games::testkit::one_vector(),
+        };
+        let submitted = store.verifier_submit(&submission, 1_000).unwrap();
+        store.verifier_approve(&submitted.verifier_id, module, B, 1_001).unwrap()
+    }
+
+    // --- membership: exact, exclusive, durable -------------------------------------------------
+
+    #[tokio::test]
+    async fn a_checkpoint_covers_exactly_the_evidence_it_sealed() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+
+        let report = h.service.run_checkpoint_pass().await.unwrap();
+        assert_eq!(report.built, vec![(GAME_GRID.to_string(), 1)]);
+
+        let checkpoint = only(&h, GAME_GRID);
+        let ids = win_ids(&h, GAME_GRID);
+        assert_eq!(checkpoint.evidence_count, ids.len() as u64);
+        assert_eq!(checkpoint.first_evidence_id, ids[0]);
+        assert_eq!(checkpoint.last_evidence_id, *ids.last().unwrap());
+        // The membership rows are the same records, in tree order, and each says which checkpoint covers it.
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id), ids);
+        for id in &ids {
+            let covering = h.service.checkpoint_covering_evidence(*id).unwrap().unwrap();
+            assert_eq!(covering.checkpoint_id, checkpoint.checkpoint_id);
+            assert_eq!(covering.game_id, GAME_GRID);
+            assert_eq!(covering.chain_id, GRID_CHAIN);
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_never_belongs_to_two_checkpoints() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        // Settle the first one so a second may be built at all.
+        let first = only(&h, GAME_GRID);
+        h.chain.add_anchor(GRID_CHAIN, 1, first.checkpoint_root, h.service.now());
+        h.service.run_checkpoint_pass().await.unwrap();
+        let first = only(&h, GAME_GRID);
+        assert!(first.is_confirmed());
+        let first_ids = member_ids(&h, &first.checkpoint_id);
+
+        wins(&h, 4).await; // levels 2 and 3 are new: two more, so the threshold is reached again
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        let all = checkpoints(&h, GAME_GRID);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].checkpoint_number, 2);
+        assert_eq!(
+            all[1].previous_checkpoint_hash, first.checkpoint_root,
+            "the second checkpoint names the first one's root, so continuity is structural"
+        );
+        // The first checkpoint's membership did not move, and the new rows are not in it.
+        assert_eq!(member_ids(&h, &first.checkpoint_id), first_ids);
+        let second_ids = member_ids(&h, &all[1].checkpoint_id);
+        for id in &first_ids {
+            assert!(!second_ids.contains(id), "evidence {id} was sealed twice");
+            assert_eq!(
+                h.service.checkpoint_covering_evidence(*id).unwrap().unwrap().checkpoint_id,
+                first.checkpoint_id
+            );
+        }
+        for id in &second_ids {
+            assert!(!first_ids.contains(id));
+            assert_eq!(
+                h.service.checkpoint_covering_evidence(*id).unwrap().unwrap().checkpoint_id,
+                all[1].checkpoint_id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn membership_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("games-checkpoint-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let checkpoint_id = {
+            let store = GamesStore::open(&path).unwrap();
+            insert_win(&store, GAME_GRID, A, "level-0", 1_000);
+            insert_win(&store, GAME_GRID, B, "level-1", 1_001);
+            store
+                .set_checkpoint_policy(GAME_GRID, GRID_CHAIN, true, THRESHOLD, INTERVAL, 1_000)
+                .unwrap();
+            match store.build_checkpoint(GAME_GRID, 1_002).unwrap() {
+                BuildOutcome::Built { checkpoint, fresh } => {
+                    assert!(fresh);
+                    checkpoint.checkpoint_id
+                }
+                other => panic!("expected a checkpoint, got {other:?}"),
+            }
+        };
+        // A new process: nothing in memory, and the same answer.
+        let reopened = GamesStore::open(&path).unwrap();
+        let covering = reopened.checkpoint_covering_evidence(1).unwrap().unwrap();
+        assert_eq!(covering.checkpoint_id, checkpoint_id);
+        assert_eq!(reopened.checkpoint_members(&checkpoint_id).unwrap().len(), 2);
+        assert_eq!(reopened.checkpoint(&checkpoint_id).unwrap().unwrap().evidence_count, 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_build_that_cannot_read_its_evidence_writes_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 1, INTERVAL);
+        h.solve(A, 0).await;
+        // An address that is not an address: the build must refuse rather than seal a set it cannot describe.
+        insert_win(&h.service.store(), GAME_GRID, "not-an-address", "level-9", h.service.now());
+
+        let refused = h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap_err();
+        assert!(refused.to_string().contains("address"), "{refused}");
+
+        // One transaction: no checkpoint, no membership, and the scheduling state untouched.
+        assert!(checkpoints(&h, GAME_GRID).is_empty());
+        let policy = h.service.store().checkpoint_policy(GAME_GRID).unwrap().unwrap();
+        assert_eq!(policy.last_checkpoint_number, 0);
+        assert!(policy.last_checkpoint_at.is_none());
+    }
+
+    // --- the confirmation contract --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_built_checkpoint_is_not_confirmation_and_authorises_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        // Built by the store alone: nothing was submitted, because nothing asked to.
+        let built = match h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap() {
+            BuildOutcome::Built { checkpoint, .. } => *checkpoint,
+            other => panic!("expected a checkpoint, got {other:?}"),
+        };
+        assert_eq!(built.status, CheckpointStatus::Built);
+        assert!(built.anchor_tx.is_none());
+        assert!(!built.is_confirmed());
+        assert!(h.service.confirmed_checkpoint_covering_evidence(built.first_evidence_id).unwrap().is_none());
+        // It is still discoverable as the covering checkpoint, with its state visible.
+        let covering = h.service.checkpoint_covering_evidence(built.first_evidence_id).unwrap().unwrap();
+        assert_eq!(covering.status, CheckpointStatus::Built);
+    }
+
+    #[tokio::test]
+    async fn a_submitted_transaction_is_not_confirmation() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.status, CheckpointStatus::Submitted);
+        assert_eq!(checkpoint.anchor_tx.as_deref().map(str::len), Some(64));
+        assert!(!checkpoint.is_confirmed(), "a hash from the anchorer is not a block");
+        assert!(
+            h.service
+                .confirmed_checkpoint_covering_evidence(checkpoint.first_evidence_id)
+                .unwrap()
+                .is_none(),
+            "submitted evidence is not anchored evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_anchor_preserves_the_evidence_and_confirms_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.anchorer.fail.store(true, Ordering::SeqCst);
+
+        h.service.run_checkpoint_pass().await.unwrap();
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.status, CheckpointStatus::Pending, "an error leaves it in doubt, not failed");
+        assert!(checkpoint.last_error.is_some());
+        assert!(h.service.confirmed_checkpoint_covering_evidence(checkpoint.first_evidence_id).unwrap().is_none());
+        // The evidence itself is untouched: a checkpoint is derived, never destructive.
+        assert_eq!(win_ids(&h, GAME_GRID).len(), 2);
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_ledger_anchor_confirms_a_checkpoint() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        let submitted = only(&h, GAME_GRID);
+        assert_eq!(submitted.status, CheckpointStatus::Submitted);
+
+        // The block the anchor landed in.
+        h.chain.add_anchor(GRID_CHAIN, 1, submitted.checkpoint_root, h.service.now());
+        h.service.run_checkpoint_pass().await.unwrap();
+
+        let confirmed = only(&h, GAME_GRID);
+        assert!(confirmed.is_confirmed());
+        assert_eq!(confirmed.checkpoint_number, submitted.checkpoint_number);
+        assert_eq!(confirmed.anchor_sequence, Some(1));
+        assert!(confirmed.confirmed_at.is_some());
+        let covering = h
+            .service
+            .confirmed_checkpoint_covering_evidence(confirmed.first_evidence_id)
+            .unwrap()
+            .expect("confirmed evidence is covered by a confirmed checkpoint");
+        assert_eq!(covering.checkpoint_id, confirmed.checkpoint_id);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_ledger_confirms_nothing_and_loses_nothing() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.chain.down.store(true, Ordering::SeqCst);
+
+        h.service.run_checkpoint_pass().await.unwrap();
+        // The build happened; the settlement could not read the ledger, so nothing was submitted and nothing
+        // was confirmed — an unreadable node is neither.
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.status, CheckpointStatus::Built);
+        assert!(checkpoint.last_error.is_some());
+        assert!(h.anchorer.calls.lock().unwrap().is_empty(), "nothing is submitted to a ledger we cannot read");
+        assert_eq!(win_ids(&h, GAME_GRID).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn evidence_outside_a_checkpoint_cannot_borrow_a_confirmation() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        let first = only(&h, GAME_GRID);
+        h.chain.add_anchor(GRID_CHAIN, 1, first.checkpoint_root, h.service.now());
+        h.service.run_checkpoint_pass().await.unwrap();
+        assert!(only(&h, GAME_GRID).is_confirmed());
+
+        // A later result, sealed by nobody yet. The confirmed checkpoint above must not be stretched over it.
+        h.solve(A, 2).await;
+        let stray = *win_ids(&h, GAME_GRID).last().unwrap();
+        assert!(!member_ids(&h, &first.checkpoint_id).contains(&stray));
+        assert!(h.service.checkpoint_covering_evidence(stray).unwrap().is_none());
+        assert!(
+            h.service.confirmed_checkpoint_covering_evidence(stray).unwrap().is_none(),
+            "one confirmed checkpoint does not authorise deletion of unrelated evidence"
+        );
+    }
+
+    // --- idempotency, forks and continuity ------------------------------------------------------
+
+    #[tokio::test]
+    async fn repeated_passes_do_not_duplicate_membership_checkpoints_or_anchors() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        for _ in 0..4 {
+            h.service.run_checkpoint_pass().await.unwrap();
+        }
+        assert_eq!(checkpoints(&h, GAME_GRID).len(), 1, "one checkpoint, however many passes");
+        assert_eq!(
+            h.anchorer.calls.lock().unwrap().len(),
+            1,
+            "one anchor transaction: a submitted checkpoint is never resubmitted on a hunch"
+        );
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id).len(), 2);
+        assert_eq!(checkpoint.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_checkpoint_waits_for_the_first_to_settle() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        // Two more results: the threshold is reached again, but the first checkpoint is still unconfirmed.
+        wins(&h, 4).await;
+
+        let outcome = h
+            .service
+            .store()
+            .build_checkpoint(GAME_GRID, h.service.now())
+            .unwrap();
+        assert!(
+            matches!(outcome, BuildOutcome::Blocked { checkpoint_number: 1 }),
+            "expected the first checkpoint to block the second, got {outcome:?}"
+        );
+        assert_eq!(checkpoints(&h, GAME_GRID).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_checkpoint_built_twice_is_one_row_with_one_key() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        let first = h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap();
+        let second = h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap();
+        // The second is refused as a fork, not recomputed — which is the stronger guarantee: the same range
+        // can never be sealed into two different roots.
+        assert!(matches!(first, BuildOutcome::Built { fresh: true, .. }));
+        assert!(matches!(second, BuildOutcome::Blocked { .. }));
+        let all = checkpoints(&h, GAME_GRID);
+        assert_eq!(all.len(), 1);
+        assert_ne!(all[0].idempotency_key, [0u8; 32]);
+    }
+
+    // --- what may be sealed ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn unverified_evidence_is_never_sealed() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_CHESS, CHESS_CHAIN, 1, INTERVAL);
+        // A chess result is recorded but cannot be verified, and the record says so.
+        h.service
+            .submit_chess_result(h.chess(A, "chess-game-000001"), None)
+            .await
+            .unwrap();
+
+        match h.service.store().build_checkpoint(GAME_CHESS, h.service.now()).unwrap() {
+            BuildOutcome::NoEvidence => {}
+            other => panic!("a reported chess result must not be sealable, got {other:?}"),
+        }
+        assert!(checkpoints(&h, GAME_CHESS).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_catalog_claim_of_verification_with_no_approved_verifier_builds_nothing() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CATALOG_CHAIN);
+        let game = register_game(&h, &keys, CATALOG_CHAIN).await;
+        assert_eq!(game.validation_scheme, catalog::SCHEME_RECORD_ONLY);
+        insert_win(&h.service.store(), &game.game_id, A, "level-0", h.service.now());
+
+        // Stale metadata: the catalog claims a verified scheme while the registry holds nothing.
+        h.service
+            .store()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE platform_games SET validation_scheme = 'verified_adapter', adapter_version = 1
+                 WHERE game_id = ?1",
+                rusqlite::params![game.game_id],
+            )
+            .unwrap();
+        policy_with(&h, &game.game_id, CATALOG_CHAIN, 1, INTERVAL);
+
+        let refused = h.service.store().build_checkpoint(&game.game_id, h.service.now()).unwrap_err();
+        assert!(refused.to_string().contains("no approved verifier"), "{refused}");
+        assert!(checkpoints(&h, &game.game_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_checkpoint_records_the_verifier_in_force_and_drops_it_when_revoked() {
+        let h = harness(Options::default());
+        let keys = owner_of(&h, CATALOG_CHAIN);
+        let game = register_game(&h, &keys, CATALOG_CHAIN).await;
+        let approved = approve_verifier(h.service.store(), &game.game_id, module());
+        let promoted = h.service.catalog_game(&game.game_id).unwrap();
+        assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+
+        insert_win(&h.service.store(), &game.game_id, A, "level-0", h.service.now());
+        policy_with(&h, &game.game_id, CATALOG_CHAIN, 1, INTERVAL);
+        let first = match h.service.store().build_checkpoint(&game.game_id, h.service.now()).unwrap() {
+            BuildOutcome::Built { checkpoint, .. } => *checkpoint,
+            other => panic!("expected a checkpoint, got {other:?}"),
+        };
+        // Bound at checkpoint level, and only at checkpoint level: the rows themselves carry no verifier.
+        assert_eq!(first.verifier_id.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(first.verifier_version, Some(approved.version));
+        assert_eq!(first.verifier_module_hash, Some(verifier::sha3(module())));
+        let binding = first.verifier_binding().expect("a binding");
+        assert_eq!(binding.module_hash, verifier::sha3(module()));
+
+        // Revoking unlinks the catalog, and the next checkpoint stops claiming a verifier at all.
+        h.service.store().verifier_revoke(&approved.verifier_id, "withdrawn", h.service.now()).unwrap();
+        h.service
+            .store()
+            .confirm_checkpoint(&first.checkpoint_id, &"cd".repeat(32), 1, h.service.now())
+            .unwrap();
+        insert_win(&h.service.store(), &game.game_id, B, "level-1", h.service.now());
+        let second = match h.service.store().build_checkpoint(&game.game_id, h.service.now()).unwrap() {
+            BuildOutcome::Built { checkpoint, .. } => *checkpoint,
+            other => panic!("expected a second checkpoint, got {other:?}"),
+        };
+        assert!(second.verifier_id.is_none(), "a revoked verifier is not carried forward");
+        assert!(second.verifier_binding().is_none());
+        assert_ne!(second.checkpoint_root, first.checkpoint_root);
+    }
+
+    // --- proofs and isolation -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_proof_matches_the_exact_evidence_commitment() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD, INTERVAL);
+        wins(&h, 2).await;
+        h.service.run_checkpoint_pass().await.unwrap();
+        let checkpoint = only(&h, GAME_GRID);
+
+        let members = h.service.store().checkpoint_members(&checkpoint.checkpoint_id).unwrap();
+        let leaves: Vec<[u8; 32]> = members.iter().map(|member| member.leaf).collect();
+        assert_eq!(
+            checkpoint::merkle_root(&leaves).unwrap(),
+            checkpoint.merkle_root,
+            "the stored membership is exactly the tree the checkpoint committed to"
+        );
+
+        // Each membership leaf is the commitment to that evidence record, rebuilt here from `wins`.
+        let rows = h.service.store().wins_for_day(GAME_GRID, &h.service.today()).unwrap();
+        for member in &members {
+            let row = rows.iter().find(|row| row.id as u64 == member.evidence_id).unwrap();
+            let rebuilt = checkpoint::evidence_leaf(&EligibleEvidence {
+                evidence_id: member.evidence_id,
+                address: roots::address_bytes(&row.address).unwrap(),
+                item: row.item.clone(),
+                moves: row.moves as u64,
+                detail: row.detail.clone(),
+                created_at: row.created_at,
+            });
+            assert_eq!(rebuilt, member.leaf, "evidence {} does not match its leaf", member.evidence_id);
+
+            let proof = checkpoint::merkle_proof(&leaves, member.leaf_index as usize).unwrap();
+            assert_eq!(proof.leaf, member.leaf);
+            assert!(checkpoint::verify_inclusion(&proof.leaf, &proof.sides, &checkpoint.merkle_root));
+        }
+
+        // A leaf that is not in this checkpoint does not verify against its root.
+        let stranger = checkpoint::evidence_leaf(&EligibleEvidence {
+            evidence_id: 9_999,
+            address: [3u8; 32],
+            item: "level-9".into(),
+            moves: 1,
+            detail: "{}".into(),
+            created_at: 1,
+        });
+        let proof = checkpoint::merkle_proof(&leaves, 0).unwrap();
+        assert!(!checkpoint::verify_inclusion(&stranger, &proof.sides, &checkpoint.merkle_root));
+    }
+
+    #[tokio::test]
+    async fn games_and_chains_stay_isolated() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 1, INTERVAL);
+        policy_with(&h, GAME_CHESS, CHESS_CHAIN, 1, INTERVAL);
+        h.solve(A, 0).await;
+
+        let report = h.service.run_checkpoint_pass().await.unwrap();
+        assert_eq!(report.built, vec![(GAME_GRID.to_string(), 1)]);
+        // Chess has nothing it can verify, so nothing is sealed for it — not even a policy of its own.
+        assert!(checkpoints(&h, GAME_CHESS).is_empty());
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.chain_id, GRID_CHAIN, "the checkpoint names its own chain");
+        assert_eq!(
+            h.anchorer.calls.lock().unwrap().first().map(|(chain, _)| *chain),
+            Some(GRID_CHAIN),
+            "the anchor went to the grid's chain and no other"
+        );
+        // And the evidence that exists belongs to the grid's stream only.
+        assert!(h.service.checkpoint_covering_evidence(win_ids(&h, GAME_GRID)[0]).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_day_anchor_stands_down_for_a_game_that_checkpoints() {
+        // Without a policy the day anchor runs, exactly as before Stage 4.
+        let h = harness(Options::default());
+        h.solve(A, 0).await;
+        h.service.run_daily().await.unwrap();
+        let yesterday = shift_date(&h.service.today(), -1).unwrap();
+        assert!(
+            h.service.store().day_row(&yesterday, GAME_GRID).unwrap().is_some(),
+            "with no checkpoint policy the day anchor is unchanged"
+        );
+
+        // With one, the same evidence is not anchored twice.
+        let h = harness(Options::default());
+        h.solve(A, 0).await;
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 100, INTERVAL); // enabled, and deliberately not due
+        let report = h.service.run_daily().await.unwrap();
+        assert!(report.anchored.is_empty());
+        assert!(report.confirmed.is_empty());
+        let yesterday = shift_date(&h.service.today(), -1).unwrap();
+        assert!(
+            h.service.store().day_row(&yesterday, GAME_GRID).unwrap().is_none(),
+            "a checkpointed game is not also day-anchored: that would commit to the same evidence twice"
+        );
+        assert!(h.anchorer.calls.lock().unwrap().is_empty());
+    }
+
+    /// The other trigger, positively: evidence below the threshold, the interval elapsed, one checkpoint.
+    ///
+    /// Paired with the test below, this is what makes "first wins" mean something — without it, a service that
+    /// only ever fired on the threshold would pass every other test in this module.
+    #[tokio::test]
+    async fn an_elapsed_interval_seals_evidence_that_never_reached_the_threshold() {
+        let h = harness(Options::default());
+        // Ten more than the threshold needs; two wins arrive, then time passes.
+        policy_with(&h, GAME_GRID, GRID_CHAIN, THRESHOLD + 10, INTERVAL);
+        wins(&h, 2).await;
+        let ids = win_ids(&h, GAME_GRID);
+        assert!(
+            (ids.len() as u64) < THRESHOLD + 10,
+            "below the threshold is the case this test exists for"
+        );
+        // Below the threshold and inside the interval: nothing yet.
+        assert!(checkpoints(&h, GAME_GRID).is_empty());
+
+        h.advance(INTERVAL + 1);
+        let report = h.service.run_checkpoint_pass().await.unwrap();
+        assert_eq!(report.built, vec![(GAME_GRID.to_string(), 1)], "the interval alone sealed it");
+        let checkpoint = only(&h, GAME_GRID);
+        assert_eq!(checkpoint.evidence_count, ids.len() as u64);
+        assert_eq!(member_ids(&h, &checkpoint.checkpoint_id), ids);
+    }
+
+    /// The same clock with nothing to seal: an elapsed interval alone is not a checkpoint.
+    #[tokio::test]
+    async fn an_interval_alone_builds_nothing_without_evidence() {
+        let h = harness(Options::default());
+        policy_with(&h, GAME_GRID, GRID_CHAIN, 1, INTERVAL);
+        h.advance(INTERVAL + 1);
+        match h.service.store().build_checkpoint(GAME_GRID, h.service.now()).unwrap() {
+            BuildOutcome::NoEvidence => {}
+            other => panic!("an elapsed interval with no evidence must build nothing, got {other:?}"),
+        }
+        assert!(checkpoints(&h, GAME_GRID).is_empty());
+        assert!(h.anchorer.calls.lock().unwrap().is_empty());
+    }
+}
+
+/// The two-key shadow gate, against a real registry and the real shipped module bytes.
+///
+/// These are integration tests on purpose: the facts the gate reads are a database row and a 29,360-byte
+/// module, so a mutation of either must be visible here. The decision matrix itself — every reason code, every
+/// refusal — is tested beside the code, in `src/games/shadow.rs`, where it needs no I/O.
+///
+/// Nothing here can activate shadow execution: the capability and the producer constants are false and pinned
+/// by their own test. `decide` takes `capable` and `producer_present` as arguments precisely so that both
+/// keys can be held on in a test without flipping a constant in the shipped binary.
+mod dual_key_shadow_gate {
+    use crate::games::config::GamesConfig;
+    use crate::games::rules::GAME_GRID;
+    use crate::games::shadow::{self, ShadowGate, ShadowReason};
+    use crate::games::store::GamesStore;
+    use crate::games::verifier::{sha3, Limits, Submission, VerifierClass};
+    use std::path::Path;
+
+    const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OPERATOR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn store() -> GamesStore {
+        GamesStore::open(Path::new(":memory:")).expect("an in-memory registry")
+    }
+
+    /// Limits inside every host ceiling, so a failure in these tests is about the thing under test.
+    fn host_limits() -> Limits {
+        Limits {
+            fuel: 5_000_000,
+            memory_pages: 16,
+            max_input_bytes: 4_096,
+            max_run_ms: 2_000,
+        }
+    }
+
+    /// Widen an approved row's fuel past the host ceiling, behind the approval's back.
+    ///
+    /// Approval no longer accepts such limits at all (the runner refuses to execute under a bound the host
+    /// cannot apply), so a row like this can only come from before that rule or from an out-of-band edit.
+    /// The gate still has to catch it: it is the second reader, and it must not treat an unenforceable
+    /// approval as if it were in effect.
+    fn widen_fuel_out_of_band(store: &GamesStore) {
+        let widened = crate::games::adapter::RuntimeLimits::default().fuel_per_run + 1;
+        let changed = store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE verifier_registry SET fuel = ?1",
+                rusqlite::params![widened as i64],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture must actually widen a row");
+    }
+
+    fn submission(version: u32, module: &[u8], limits: Limits) -> Submission {
+        Submission {
+            game_id: GAME_GRID.to_string(),
+            chain_id: 1,
+            version,
+            module_hash: sha3(module),
+            abi_version: 1,
+            class: VerifierClass::Replay,
+            input_schema: "result/v1".into(),
+            output_schema: "judgement/v1".into(),
+            limits,
+            submitted_by: OWNER.to_string(),
+            // Measured from the module itself: approval executes these, so they have to be what it does. An
+            // empty payload is the input whose shape this fixture does not need to know.
+            vectors: crate::games::testkit::vectors_from_module(module, &[("a-empty", &[])]),
+        }
+    }
+
+    /// Submit and approve `module` for the canonical Grid identity, the way an operator would.
+    fn approved(module: &[u8], limits: Limits) -> GamesStore {
+        let store = store();
+        let submitted = store
+            .verifier_submit(&submission(1, module, limits), 1_764_000_000)
+            .expect("a submission");
+        store
+            .verifier_approve(&submitted.verifier_id, module, OPERATOR, 1_764_000_200)
+            .expect("an approval");
+        store
+    }
+
+    /// Both keys held on, as a capable binary would see them. `PRODUCER_PRESENT` is still whatever the shipped
+    /// constant says, so the only state reachable here is "everything ready except the producer".
+    fn gate_with_both_keys(store: &GamesStore) -> ShadowGate {
+        shadow::decide(
+            true,
+            true,
+            shadow::PRODUCER_PRESENT,
+            shadow::registry_facts(store),
+        )
+    }
+
+    #[test]
+    fn the_shipped_module_approved_still_waits_for_a_producer() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        let gate = gate_with_both_keys(&store);
+
+        assert!(!gate.active, "no producer exists, so nothing may run");
+        assert_eq!(gate.reason, ShadowReason::ProducerNotImplemented);
+        // The gate reached the verifier, hashed the real bytes and agreed with the approval: reaching this
+        // reason is the evidence that registry, hash, ABI probe and limits all passed.
+        let verifier = gate.verifier.expect("an approved verifier was found");
+        assert_eq!(verifier.version, 1);
+        assert_eq!(
+            verifier.module_hash,
+            sha3(crate::games::adapters::GRID_VERIFIER),
+            "the gate compared the hash of the bytes it would execute"
+        );
+    }
+
+    #[test]
+    fn an_approval_for_other_bytes_is_a_critical_refusal() {
+        // A different module, approvable in its own right: the refusal under test is the gate comparing the
+        // approved hash with the bytes this binary would execute, not the module being unusable.
+        let other = crate::games::testkit::second_judge_module();
+        let store = approved(&other, host_limits());
+        let gate = gate_with_both_keys(&store);
+
+        assert!(!gate.active);
+        assert_eq!(gate.reason, ShadowReason::ModuleHashMismatch);
+        assert!(
+            gate.reason.is_critical(),
+            "a byte mismatch is never routine"
+        );
+        assert!(gate.detail.is_some(), "the refusal must name both hashes");
+    }
+
+    #[test]
+    fn a_revocation_after_startup_blocks_the_next_decision() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        // The startup decision, taken while the approval was live.
+        let startup = gate_with_both_keys(&store);
+        assert_eq!(startup.reason, ShadowReason::ProducerNotImplemented);
+
+        let verifier_id = startup
+            .verifier
+            .expect("an approved verifier was found")
+            .verifier_id;
+        store
+            .verifier_revoke(&verifier_id, "suspected key reuse", 1_764_000_400)
+            .expect("a revocation");
+
+        // The next authorisation read sees the revocation and refuses: nothing cached keeps shadow eligible.
+        let after = gate_with_both_keys(&store);
+        assert!(!after.active);
+        assert_eq!(after.reason, ShadowReason::ApprovedVerifierRevoked);
+        assert!(after.verifier.is_none());
+    }
+
+    #[test]
+    fn limits_this_host_cannot_enforce_are_refused() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        widen_fuel_out_of_band(&store);
+        let gate = gate_with_both_keys(&store);
+        assert!(!gate.active);
+        assert_eq!(gate.reason, ShadowReason::LimitsIncompatible);
+    }
+
+    #[test]
+    fn nothing_approved_means_nothing_authorised() {
+        let store = store();
+        let gate = gate_with_both_keys(&store);
+        assert!(!gate.active);
+        assert_eq!(gate.reason, ShadowReason::ApprovedVerifierMissing);
+        assert!(gate.verifier.is_none());
+    }
+
+    /// The shipped binary's own gate: with both constants as they are, even a request on a fully approved
+    /// registry cannot activate anything — and with no request the registry is never read at all.
+    #[test]
+    fn the_shipped_gate_refuses_a_request_it_cannot_satisfy() {
+        let store = approved(crate::games::adapters::GRID_VERIFIER, host_limits());
+        let requested = shadow::gate(&store, true);
+        assert!(!requested.active);
+        assert!(requested.requested);
+        assert!(
+            !requested.capable,
+            "this binary is not built with the capability"
+        );
+        assert_eq!(requested.reason, ShadowReason::NotCapable);
+
+        let unrequested = shadow::gate(&store, false);
+        assert!(!unrequested.active);
+        assert_eq!(unrequested.reason, ShadowReason::NotRequested);
+        assert!(
+            unrequested.verifier.is_none(),
+            "a request nobody made must not read the registry"
+        );
+    }
+
+    /// A minimal configuration, through the same parser the service uses at startup.
+    fn config(games_grid_shadow: Option<&str>) -> Result<GamesConfig, String> {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "GAMES_PAYOUT_ADDRESS" => Some("c".repeat(64)),
+                "GAMES_CHESS_CHAIN_ID" => Some("3".to_string()),
+                "GAMES_GRID_SHADOW" => games_grid_shadow.map(str::to_string),
+                _ => None,
+            }
+        };
+        GamesConfig::from_lookup(&lookup)
+    }
+
+    #[test]
+    fn the_runtime_key_defaults_off_and_rejects_nonsense() {
+        assert!(
+            !config(None).expect("a minimal configuration").grid_shadow,
+            "an absent line must request nothing"
+        );
+        for truthy in ["true", "1", "  yes "] {
+            assert!(
+                config(Some(truthy)).expect("a boolean").grid_shadow,
+                "{truthy} must parse as a request"
+            );
+        }
+        assert!(!config(Some("false")).expect("a boolean").grid_shadow);
+
+        let error = config(Some("maybe")).expect_err("nonsense must stop startup");
+        assert!(
+            error.contains("GAMES_GRID_SHADOW"),
+            "the error must name the variable: {error}"
+        );
+    }
+}
+
+// --- authenticated events: a resignation and an agreed draw ------------------------------------
+//
+// The pure verification is tested in `event.rs`, where a real Dilithium keypair signs and a real
+// signature verifies. What is left for the service is the part a pure function cannot do: the position
+// the event is bound to, the record it becomes, and the replay it must not become.
+
+/// A `result/v1` payload for `moves`, standard start, `side` to move, nothing claimed.
+fn chess_payload_for(side: u8, moves: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut out = vec![1u8, 2];
+    out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+    out.extend_from_slice(&20_000u32.to_le_bytes());
+    out.push(side); // the side the submitting address plays
+    out.push(0); // standard start, no agreement
+    out.push(0); // claimed: unfinished
+    out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+    for (from, to, promo) in moves {
+        out.extend_from_slice(&[*from, *to, *promo]);
+    }
+    out
+}
+
+/// One event, signed by the wallets it says are playing. `side` is ignored for a draw.
+fn signed_event(
+    kind: crate::games::event::EventKind,
+    side: u8,
+    match_id: &str,
+    payload: &[u8],
+    white: &QuantumKeyPair,
+    black: &QuantumKeyPair,
+    nonce: &str,
+    timestamp: u64,
+) -> crate::games::service::SignedEventRequest {
+    use crate::games::event::{event_digest, state_commitment, EventFields, EventProof};
+    let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+    let commitment = state_commitment(game_id, CHESS_CHAIN, match_id, payload);
+    let (white_address, black_address) = (white.address(), black.address());
+    let fields = EventFields {
+        kind,
+        game_id,
+        chain_id: CHESS_CHAIN,
+        match_id,
+        state_commitment: commitment,
+        white: &white_address,
+        black: &black_address,
+        side,
+        nonce,
+        timestamp,
+    };
+    let digest = event_digest(&fields);
+    let sign = |key: &QuantumKeyPair| EventProof {
+        public_key: hex::encode(&key.public_key),
+        signature: hex::encode(key.sign(&digest)),
+    };
+    let proofs = match kind {
+        // A resignation and a result are each signed by the one side that acts.
+        crate::games::event::EventKind::Resign | crate::games::event::EventKind::Result => {
+            vec![if side == 0 { sign(white) } else { sign(black) }]
+        }
+        crate::games::event::EventKind::DrawAgreed => vec![sign(white), sign(black)],
+    };
+    crate::games::service::SignedEventRequest {
+        game_id: game_id.to_string(),
+        chain_id: CHESS_CHAIN,
+        match_id: match_id.to_string(),
+        kind: kind.as_str().to_string(),
+        side,
+        payload: hex::encode(payload),
+        state_commitment: hex::encode(commitment),
+        white: white_address,
+        black: black_address,
+        nonce: nonce.to_string(),
+        timestamp,
+        proofs: proofs
+            .into_iter()
+            .map(|proof| crate::games::service::EventProofBody {
+                public_key: proof.public_key,
+                signature: proof.signature,
+            })
+            .collect(),
+    }
+}
+
+const EVENT_MATCH: &str = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44";
+const OTHER_MATCH: &str = "99999999-0000-0000-0000-000000000000";
+
+/// One participant's declaration of a match, signed by `signer`. The message is the same shape for both
+/// signatures: the players, the chain, the match and the signer's own nonce and timestamp.
+fn match_declaration(
+    action: &str,
+    match_id: &str,
+    white_address: &str,
+    black_address: &str,
+    signer: &QuantumKeyPair,
+    nonce: &str,
+    timestamp: u64,
+) -> crate::games::service::MatchRequest {
+    use crate::games::event::EventProof;
+    use crate::games::matches::{match_digest, MatchFields};
+    let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+    let fields = MatchFields {
+        game_id,
+        chain_id: CHESS_CHAIN,
+        match_id,
+        white: white_address,
+        black: black_address,
+        nonce,
+        timestamp,
+    };
+    let digest = match_digest(&fields);
+    let proof = EventProof {
+        public_key: hex::encode(&signer.public_key),
+        signature: hex::encode(signer.sign(&digest)),
+    };
+    crate::games::service::MatchRequest {
+        action: action.to_string(),
+        game_id: game_id.to_string(),
+        chain_id: CHESS_CHAIN,
+        match_id: match_id.to_string(),
+        white: white_address.to_string(),
+        black: black_address.to_string(),
+        nonce: nonce.to_string(),
+        timestamp,
+        proof: crate::games::service::EventProofBody {
+            public_key: proof.public_key,
+            signature: proof.signature,
+        },
+    }
+}
+
+/// A match between two wallets, fully declared: White creates it and Black accepts it.
+async fn declare_match(h: &Harness, match_id: &str, white: &QuantumKeyPair, black: &QuantumKeyPair) {
+    let (w, b) = (white.address(), black.address());
+    let now = h.service.now();
+    h.service
+        .register_match(match_declaration("create", match_id, &w, &b, white, "0123456789abcdef", now))
+        .await
+        .expect("White may declare the match");
+    h.service
+        .register_match(match_declaration("join", match_id, &w, &b, black, "fedcba9876543210", now))
+        .await
+        .expect("Black may accept it");
+}
+
+/// A match against no wallet at all: the shape of a game against a local computer. One signature.
+async fn declare_solo_match(h: &Harness, match_id: &str, player: &QuantumKeyPair) {
+    use crate::games::matches::NO_WALLET;
+    let now = h.service.now();
+    h.service
+        .register_match(match_declaration(
+            "create",
+            match_id,
+            &player.address(),
+            NO_WALLET,
+            player,
+            "0123456789abcdef",
+            now,
+        ))
+        .await
+        .expect("a match against a machine needs one signature");
+}
+
+/// 1. e4 e5, unfinished: the board an event may decide, written from `side`'s point of view.
+fn unfinished_board(side: u8) -> Vec<u8> {
+    chess_payload_for(side, &[(12, 28, 0), (52, 36, 0)])
+}
+
+/// Fool's mate: the board already has a result, so no event may give it another one.
+fn mated_board(side: u8) -> Vec<u8> {
+    chess_payload_for(side, &[(13, 21, 0), (52, 36, 0), (14, 30, 0), (59, 31, 0)])
+}
+
+/// A finished game the referee agrees with: `claim` is the result the payload declares, in the ABI's own
+/// codes (1 a win for the player, 2 a loss, 3 a draw). A terminal position that claims anything else is a
+/// refusal, which is the rule that makes a reported result checkable rather than merely stated.
+fn finished_board(side: u8, claim: u8, moves: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut payload = chess_payload_for(side, moves);
+    payload[12] = claim;
+    payload
+}
+
+/// White's scholar's mate, reported by White: seven plies, a claimed win, which is what the referee reads.
+fn scholar_mate_board() -> Vec<u8> {
+    finished_board(
+        0,
+        1,
+        &[
+            (12, 28, 0),
+            (52, 36, 0),
+            (3, 39, 0),
+            (57, 42, 0),
+            (5, 26, 0),
+            (62, 45, 0),
+            (39, 53, 0),
+        ],
+    )
+}
+
+/// An approved replay verifier for Ultra Chess that names the referee bytes this service actually runs.
+///
+/// Written directly because approving through `verifier_submit` would have to publish and execute a vector
+/// set for a module this file did not author; what the tests below are about is the *effect* of an approval
+/// on the result path, and the registry's own approval rules are proved in `verifier.rs`.
+fn approve_chess_referee(h: &Harness, chain: u32) -> String {
+    let verifier_id = hex::encode([0x77u8; 16]);
+    let module_hash = crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE);
+    let now = h.service.now();
+    let guard = h.service.store().lock().unwrap();
+    guard
+        .execute(
+            "INSERT INTO verifier_registry
+                 (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                  input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                  submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'chess.result', 'chess.verdict', 5000000, 2, 4096, 50,
+                     'approved', ?5, ?6, ?7, ?8, ?7, ?7)",
+            rusqlite::params![
+                verifier_id,
+                crate::games::identity::CHESS_REGISTRY_ID,
+                i64::from(chain),
+                module_hash.as_slice(),
+                "a".repeat(64),
+                "b".repeat(64),
+                (now - 100) as i64,
+                [0u8; 32].as_slice(),
+            ],
+        )
+        .unwrap();
+    verifier_id
+}
+
+/// How many rows a statement finds, for assertions about records the service does not expose.
+fn rows(h: &Harness, sql: &str, arguments: &[&dyn rusqlite::ToSql]) -> i64 {
+    let guard = h.service.store().lock().unwrap();
+    guard.query_row(sql, arguments, |row| row.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn one_player_resigning_is_recorded_with_the_evidence_that_proves_it() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
+    let request = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert_eq!(response.outcome, "white_wins", "black resigned");
+    assert_eq!(response.kind, "resign");
+    assert_eq!(response.signers, vec![black.address()], "the address the signature proved");
+    assert!(!response.verified, "an event authenticates who said so, never a payout");
+    // The row is the evidence: the payload, the commitment and the proofs are stored as they arrived.
+    let stored = h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .expect("the event is recorded");
+    assert_eq!(stored.outcome, "white_wins");
+    assert_eq!(hex::encode(stored.digest), response.digest);
+    // And the ordinary chess record is untouched: an event is not a win report.
+    assert!(!h.service.store().wins_for_day("chess", DAY).unwrap().iter().any(|win| win.item == EVENT_MATCH));
+}
+
+#[tokio::test]
+async fn two_players_signing_the_same_message_record_a_draw() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
+    let request = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert_eq!(response.outcome, "draw");
+    assert_eq!(response.signers.len(), 2);
+}
+
+#[tokio::test]
+async fn a_result_is_recorded_for_the_side_the_board_decided_for_and_bound_to_its_match() {
+    use crate::games::event::EventKind;
+    use crate::games::identity::CHESS_REGISTRY_ID;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+    let request = signed_event(
+        EventKind::Result,
+        0,
+        EVENT_MATCH,
+        &scholar_mate_board(),
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.expect("the board is a mate");
+
+    assert_eq!(response.kind, "result");
+    assert_eq!(response.outcome, "white_wins");
+    assert_eq!(response.board, "win", "the board decided for the side that reported");
+    assert_eq!(response.signers, vec![white.address()], "the reporting side signed it");
+    assert!(response.verified, "an approved verifier judged it");
+    assert_eq!(response.reward_units, 100, "chess pays its standard reward when judged");
+
+    // The receipt belongs to the side the board decided for, and it names the match and the chain.
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, one receipt");
+    let win = &wins[0];
+    assert_eq!(win.address, white.address(), "White won, so White holds the receipt");
+    assert_eq!(win.match_id.as_deref(), Some(EVENT_MATCH));
+    assert_eq!(win.chain_id, Some(CHESS_CHAIN));
+    assert!(win.verified, "the approved verifier judged it");
+    assert_eq!(response.evidence_id, Some(win.id as u64), "wins.id is the evidence id");
+
+    // The binding names that row — not a row the service happened to have open.
+    let (bound_verifier, bound_chain) = {
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .query_row(
+                "SELECT verifier_id, chain_id FROM evidence WHERE evidence_id = ?1",
+                rusqlite::params![win.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .expect("a verification is bound to the receipt")
+    };
+    assert_eq!(bound_verifier, verifier_id);
+    assert_eq!(bound_chain, i64::from(CHESS_CHAIN));
+    assert_eq!(
+        h.service
+            .store()
+            .signed_event(CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .expect("the event is recorded")
+            .outcome,
+        "white_wins"
+    );
+}
+
+#[tokio::test]
+async fn a_result_cannot_be_moved_to_another_match_and_two_matches_get_two_receipts() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_match(&h, OTHER_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let payload = scholar_mate_board();
+    let now = h.service.now();
+
+    // The same signature, re-pointed at another match, is not a report about that match: the commitment and
+    // the signed bytes both name the match the signature was made for.
+    let mut moved = signed_event(EventKind::Result, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    moved.match_id = OTHER_MATCH.to_string();
+    assert!(
+        matches!(h.service.submit_signed_event(moved).await, Err(GamesError::Invalid(_))),
+        "a result signed for one match cannot settle another"
+    );
+
+    // A genuine report about the first match, and then about the second: two receipts, each with its match.
+    let first = signed_event(EventKind::Result, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    let first_evidence = h.service.submit_signed_event(first).await.unwrap().evidence_id.expect("a receipt");
+    let second = signed_event(EventKind::Result, 0, OTHER_MATCH, &payload, &white, &black, "fedcba9876543210", now);
+    let second_evidence =
+        h.service.submit_signed_event(second).await.unwrap().evidence_id.expect("a receipt");
+    assert_ne!(first_evidence, second_evidence, "two matches are two results");
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 2, "two matches, two receipts");
+    let by_id = |id: u64| wins.iter().find(|win| win.id as u64 == id).expect("the receipt").clone();
+    assert_eq!(by_id(first_evidence).match_id.as_deref(), Some(EVENT_MATCH));
+    assert_eq!(by_id(second_evidence).match_id.as_deref(), Some(OTHER_MATCH));
+}
+
+#[tokio::test]
+async fn a_result_naming_another_appchain_is_refused() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let mut request =
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
+    request.chain_id = CHESS_CHAIN + 1;
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(what)) => {
+            assert!(what.contains("chain"), "the refusal must name the chain: {what}")
+        }
+        other => panic!("a result on a chain the game does not play on must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let now = h.service.now();
+    let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now);
+    let first = h.service.submit_signed_event(request).await.expect("the first delivery");
+
+    // The identical event again: same match, same bytes, same nonce.
+    let replay = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now);
+    assert!(matches!(
+        h.service.submit_signed_event(replay).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+    // A re-signed result for the same match is the same refusal: a match has one result, whatever its nonce.
+    let resigned = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "fedcba9876543210", now);
+    assert!(matches!(
+        h.service.submit_signed_event(resigned).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, one receipt");
+    assert_eq!(wins[0].reward_units, 100, "and one reward, not three");
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100);
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
+    assert_eq!(Some(wins[0].id as u64), first.evidence_id);
+}
+
+#[tokio::test]
+async fn a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_nothing() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    // Chess is paying in this harness, so "pays nothing" is a statement about the approval and not about the
+    // shipped default.
+    let h = harness(Options::default());
+    assert!(h.service.policy().chess.pays, "the harness must be the paying one");
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
+    let response = h.service.submit_signed_event(request).await.expect("the result is still recorded");
+
+    assert!(!response.verified, "no approval, so nothing judged it");
+    assert_eq!(response.reward_units, 0, "and nothing was paid");
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "the receipt exists: a result with no judge is a result, not an absence");
+    assert_eq!(wins[0].match_id.as_deref(), Some(EVENT_MATCH));
+    assert_eq!(wins[0].chain_id, Some(CHESS_CHAIN));
+    assert!(!wins[0].verified);
+    assert_eq!(wins[0].reward_units, 0);
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 0);
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 0);
+    assert_eq!(Some(wins[0].id as u64), response.evidence_id, "the receipt is named either way");
+}
+
+// --- a result is one transaction -----------------------------------------------------------------
+//
+// The failure injection below is SQLite's own: a `BEFORE` trigger that aborts every write to one table.
+// Nothing in the service knows it is there, so what these tests observe is the real path refusing a write
+// in the middle of the transaction, not a test hook standing in for one.
+
+/// Make one table refuse every write, so a rollback can be observed rather than argued about.
+fn refuse_writes(h: &Harness, table: &str) {
+    let guard = h.service.store().lock().unwrap();
+    guard
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_{table}_insert BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;
+             CREATE TRIGGER refuse_{table}_update BEFORE UPDATE ON {table}
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+        ))
+        .unwrap();
+}
+
+fn allow_writes(h: &Harness, table: &str) {
+    let guard = h.service.store().lock().unwrap();
+    guard
+        .execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS refuse_{table}_insert;
+             DROP TRIGGER IF EXISTS refuse_{table}_update;"
+        ))
+        .unwrap();
+}
+
+/// Nothing of a refused result may survive: not the receipt, not the event, not the match's settlement.
+fn assert_nothing_was_written(h: &Harness, white: &str) {
+    use crate::games::identity::CHESS_REGISTRY_ID;
+    use crate::games::rules::GAME_CHESS;
+    assert!(
+        h.service
+            .store()
+            .signed_event(CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .is_none(),
+        "the event rolled back with the rest"
+    );
+    assert!(h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap().is_empty());
+    assert_eq!(rows(h, "SELECT COUNT(*) FROM evidence", &[]), 0);
+    assert_eq!(rows(h, "SELECT COUNT(*) FROM verified_state", &[]), 0);
+    assert_eq!(h.service.store().wallet(white, DAY).unwrap().credited, 0);
+    assert_eq!(
+        h.service
+            .store()
+            .match_row(CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .expect("the registration is untouched")
+            .state
+            .code(),
+        "active",
+        "a refused result does not settle the match"
+    );
+}
+
+#[tokio::test]
+async fn a_result_rolls_back_when_the_evidence_binding_cannot_be_written() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+    refuse_writes(&h, "evidence");
+    assert!(
+        h.service.submit_signed_event(request(h.service.now())).await.is_err(),
+        "a result whose binding cannot be written is refused"
+    );
+    assert_nothing_was_written(&h, &white.address());
+}
+
+#[tokio::test]
+async fn a_result_rolls_back_when_the_lifecycle_row_cannot_be_written() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+    refuse_writes(&h, "verified_state");
+    assert!(
+        h.service.submit_signed_event(request(h.service.now())).await.is_err(),
+        "a verification without its lifecycle record is not a verification"
+    );
+    assert_nothing_was_written(&h, &white.address());
+}
+
+#[tokio::test]
+async fn a_result_rolls_back_when_the_reward_cannot_be_credited() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+    refuse_writes(&h, "balances");
+    assert!(
+        h.service.submit_signed_event(request(h.service.now())).await.is_err(),
+        "a result that cannot be paid is not recorded as if it had been"
+    );
+    assert_nothing_was_written(&h, &white.address());
+}
+
+#[tokio::test]
+async fn a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_judgement() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+    let request = signed_event(
+        EventKind::Result,
+        0,
+        EVENT_MATCH,
+        &scholar_mate_board(),
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert!(response.verified);
+    assert_eq!(response.reward_units, 100);
+
+    // The two invariants the transaction exists for, asked of the database rather than of the answer.
+    let unbacked = rows(
+        &h,
+        "SELECT COUNT(*) FROM wins w
+          WHERE w.verified = 1 AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.evidence_id = w.id)",
+        &[],
+    );
+    assert_eq!(unbacked, 0, "no receipt claims a verification nothing supports");
+    let unpaid_judgement = rows(
+        &h,
+        "SELECT COUNT(*) FROM balances b
+          WHERE b.credited > 0
+            AND NOT EXISTS (SELECT 1 FROM evidence e JOIN wins w ON w.id = e.evidence_id
+                             WHERE w.address = b.address)",
+        &[],
+    );
+    assert_eq!(unpaid_judgement, 0, "no credit exists without a judgement behind it");
+
+    let wins = h.service.store().wins_for_day(crate::games::rules::GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1);
+    assert!(wins[0].verified);
+    let (bound, bound_verifier) = {
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .query_row(
+                "SELECT COUNT(*), MAX(verifier_id) FROM evidence WHERE evidence_id = ?1",
+                rusqlite::params![wins[0].id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(bound, 1);
+    assert_eq!(bound_verifier, verifier_id);
+}
+
+#[tokio::test]
+async fn a_result_can_be_resubmitted_after_a_failed_attempt() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let request = |now| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
+    };
+
+    refuse_writes(&h, "evidence");
+    assert!(h.service.submit_signed_event(request(h.service.now())).await.is_err());
+    assert_nothing_was_written(&h, &white.address());
+
+    // The same bytes again, once the database accepts them: a failed attempt left nothing to collide with,
+    // so the player's retry is a first attempt as far as every lock in the path is concerned.
+    allow_writes(&h, "evidence");
+    let response = h.service.submit_signed_event(request(h.service.now())).await.expect("the retry works");
+    assert!(response.verified);
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, not two");
+    assert_eq!(response.evidence_id, Some(wins[0].id as u64));
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100, "one reward");
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
+}
+
+#[tokio::test]
+async fn concurrent_results_for_one_match_produce_one_receipt() {
+    use crate::games::event::EventKind;
+    use crate::games::rules::GAME_CHESS;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let now = h.service.now();
+    let request = |nonce: &str| {
+        signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, nonce, now)
+    };
+
+    // Two deliveries of the same result at once: one event and one nonce-identical copy, so whatever the
+    // scheduler does, both are answered by the same locks.
+    let (first, second) = tokio::join!(
+        h.service.submit_signed_event(request("0123456789abcdef")),
+        h.service.submit_signed_event(request("0123456789abcdef")),
+    );
+    let accepted = [&first, &second].iter().filter(|answer| answer.is_ok()).count();
+    assert_eq!(accepted, 1, "one of the two is the delivery, the other the replay");
+    for answer in [&first, &second] {
+        if let Err(error) = answer {
+            assert!(
+                matches!(error, GamesError::EventAlreadyRecorded),
+                "the loser is refused as a replay, not as an accident: {error:?}"
+            );
+        }
+    }
+
+    // A different event for the same match, submitted afterwards, is the same refusal.
+    assert!(matches!(
+        h.service.submit_signed_event(request("fedcba9876543210")).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1, "one result, one receipt");
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100, "one reward");
+    assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
+}
+
+#[tokio::test]
+async fn a_signature_from_a_wallet_that_is_not_a_player_is_refused() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let stranger = QuantumKeyPair::generate();
+    let payload = unfinished_board(0);
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    // The stranger signs the message that names the *real* players: the bytes are right, the wallet is not.
+    let mut request = signed_event(EventKind::Resign, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
+    request.proofs[0].public_key = hex::encode(&stranger.public_key);
+    assert!(matches!(
+        h.service.submit_signed_event(request).await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+    assert!(h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_replayed_event_is_refused_even_when_it_is_re_signed() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
+    let now = h.service.now();
+    let first = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert!(h.service.submit_signed_event(first).await.is_ok());
+    // The same bytes again: the digest is already recorded.
+    let replay = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert!(matches!(
+        h.service.submit_signed_event(replay).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+    // And the same agreement re-signed with a fresh nonce: a different digest, the same match, one event.
+    let resigned = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "fedcba9876543210", now);
+    assert!(matches!(
+        h.service.submit_signed_event(resigned).await,
+        Err(GamesError::EventAlreadyRecorded)
+    ));
+    let stored = h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .expect("one event");
+    assert_eq!(stored.outcome, "draw");
+}
+
+#[tokio::test]
+async fn an_event_cannot_change_a_position_that_already_has_a_result() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = mated_board(0);
+    let now = h.service.now();
+    // A draw agreed over a checkmate is not a draw. The refusal is the board's, and it happens before
+    // anything is written.
+    let draw = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert!(matches!(
+        h.service.submit_signed_event(draw).await,
+        Err(GamesError::BoardAlreadyDecided)
+    ));
+    // Nor is a resignation of a position whose result is already on the board.
+    let resign = signed_event(EventKind::Resign, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert!(matches!(
+        h.service.submit_signed_event(resign).await,
+        Err(GamesError::BoardAlreadyDecided)
+    ));
+    assert!(h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_event_belongs_to_its_own_match_and_to_its_own_position() {
+    use crate::games::event::{EventKind, state_commitment};
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_match(&h, OTHER_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
+    let now = h.service.now();
+    // An event for one match, and then the same signatures offered for another: the match id is inside the
+    // signed message, so the bytes no longer verify.
+    let one = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    let mut moved = signed_event(EventKind::Resign, 1, OTHER_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    moved.proofs = one.proofs.clone();
+    moved.state_commitment = hex::encode(state_commitment(
+        crate::games::identity::CHESS_REGISTRY_ID,
+        CHESS_CHAIN,
+        OTHER_MATCH,
+        &payload,
+    ));
+    assert!(matches!(
+        h.service.submit_signed_event(moved).await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+    // The event for its own match is unaffected and no row exists for the other one.
+    assert!(h.service.submit_signed_event(one).await.is_ok());
+    assert!(h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, OTHER_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_event_bound_to_another_position_is_refused_before_any_signature_is_checked() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
+    let now = h.service.now();
+    let mut request = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    // The commitment the client claims is for a different game, so the bytes the players signed are not
+    // the bytes of the payload that arrived.
+    request.state_commitment = hex::encode([0x11u8; 32]);
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("different position"), "{reason}"),
+        other => panic!("a mismatched commitment must be refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn half_an_agreement_is_not_an_agreement() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
+    let mut request = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
+    request.proofs.truncate(1);
+    assert!(matches!(
+        h.service.submit_signed_event(request).await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+}
+
+// --- match registration: the match an event is bound to -----------------------------------------
+//
+// An event proves who said the game is over. These are the tests for the other half: that the game
+// exists, that its players declared it, and that no client can invent either.
+
+#[tokio::test]
+async fn an_event_for_a_match_nobody_registered_is_refused() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let payload = unfinished_board(1);
+    // Correctly signed by both players, about a match that does not exist. The registration is the missing
+    // fact, and it is what makes the event mean anything.
+    let request = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", h.service.now());
+    assert!(matches!(
+        h.service.submit_signed_event(request).await,
+        Err(GamesError::UnknownMatch)
+    ));
+    assert!(h
+        .service
+        .store()
+        .signed_event(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_match_between_two_wallets_is_not_open_until_the_opponent_signs() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let payload = unfinished_board(0);
+    let now = h.service.now();
+    // Only White has declared. The match exists, and it is not playable yet: an "opponent" who never agreed
+    // cannot be beaten, because there is nothing to beat.
+    let declared = h
+        .service
+        .register_match(match_declaration(
+            "create",
+            EVENT_MATCH,
+            &white.address(),
+            &black.address(),
+            &white,
+            "0123456789abcdef",
+            now,
+        ))
+        .await
+        .expect("White may declare it");
+    assert_eq!(declared.state, "pending");
+    let resign = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    match h.service.submit_signed_event(resign).await {
+        Err(GamesError::MatchNotActive(state)) => assert_eq!(state, "pending"),
+        other => panic!("a pending match must refuse an event, got {other:?}"),
+    }
+    // Black's own signature is what opens it, and then the same event is accepted.
+    h.service
+        .register_match(match_declaration(
+            "join",
+            EVENT_MATCH,
+            &white.address(),
+            &black.address(),
+            &black,
+            "fedcba9876543210",
+            now,
+        ))
+        .await
+        .expect("Black may accept it");
+    let payload = unfinished_board(1);
+    let resign = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert_eq!(h.service.submit_signed_event(resign).await.unwrap().outcome, "white_wins");
+}
+
+#[tokio::test]
+async fn a_stranger_cannot_declare_a_match_between_two_other_wallets() {
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let stranger = QuantumKeyPair::generate();
+    let now = h.service.now();
+    // The stranger signs a declaration naming two other wallets. The bytes are well formed; the wallet is not
+    // a player, so the declaration is refused and no match exists.
+    assert!(matches!(
+        h.service
+            .register_match(match_declaration(
+                "create",
+                EVENT_MATCH,
+                &white.address(),
+                &black.address(),
+                &stranger,
+                "0123456789abcdef",
+                now,
+            ))
+            .await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+    assert!(h
+        .service
+        .store()
+        .match_row(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_event_naming_an_opponent_the_registration_does_not_is_refused() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let invented = QuantumKeyPair::generate();
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(0);
+    // A registered match with Black, and an event that swaps in an address Black never agreed to. The player
+    // cannot choose its own opponent after the fact.
+    let request = signed_event(EventKind::Resign, 0, EVENT_MATCH, &payload, &white, &invented, "0123456789abcdef", h.service.now());
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::MatchMismatch(what)) => assert!(what.contains("players"), "{what}"),
+        other => panic!("a substituted opponent must be refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_match_cannot_be_registered_twice_and_only_the_other_player_may_accept_it() {
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    let now = h.service.now();
+    let declaration = |action: &str, signer: &QuantumKeyPair, nonce: &str| {
+        match_declaration(action, EVENT_MATCH, &white.address(), &black.address(), signer, nonce, now)
+    };
+    h.service
+        .register_match(declaration("create", &white, "0123456789abcdef"))
+        .await
+        .expect("the first declaration");
+    // The same declaration again: a declaration is a fact, not an upsert.
+    assert!(matches!(
+        h.service.register_match(declaration("create", &white, "0123456789abcdef")).await,
+        Err(GamesError::MatchExists)
+    ));
+    // White accepting White's own match is not a second participant.
+    assert!(matches!(
+        h.service.register_match(declaration("join", &white, "fedcba9876543210")).await,
+        Err(GamesError::Forbidden(_))
+    ));
+    // A third wallet is not the opponent either.
+    let stranger = QuantumKeyPair::generate();
+    assert!(matches!(
+        h.service.register_match(declaration("join", &stranger, "fedcba9876543211")).await,
+        Err(GamesError::EventProofInvalid(_))
+    ));
+    h.service
+        .register_match(declaration("join", &black, "fedcba9876543210"))
+        .await
+        .expect("Black may accept it");
+    // And it cannot be accepted twice.
+    match h.service.register_match(declaration("join", &black, "fedcba9876543212")).await {
+        Err(GamesError::MatchNotActive(state)) => assert_eq!(state, "active"),
+        other => panic!("a second acceptance has nothing to do, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_match_against_a_machine_is_open_at_once_and_its_player_can_resign() {
+    use crate::games::event::{event_digest, state_commitment, EventFields, EventKind, EventProof};
+    use crate::games::matches::NO_WALLET;
+    let h = harness(Options::default());
+    let player = QuantumKeyPair::generate();
+    // The shape of a game against a local computer: one human, no wallet on the other side. No second
+    // signature can be produced for an address no key hashes to, so the match opens on the first one.
+    declare_solo_match(&h, EVENT_MATCH, &player).await;
+    assert_eq!(
+        h.service
+            .registered_match(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+            .unwrap()
+            .state,
+        "active"
+    );
+
+    let payload = unfinished_board(0);
+    let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+    let commitment = state_commitment(game_id, CHESS_CHAIN, EVENT_MATCH, &payload);
+    let address = player.address();
+    let fields = EventFields {
+        kind: EventKind::Resign,
+        game_id,
+        chain_id: CHESS_CHAIN,
+        match_id: EVENT_MATCH,
+        state_commitment: commitment,
+        white: &address,
+        black: NO_WALLET,
+        side: 0,
+        nonce: "0123456789abcdef",
+        timestamp: h.service.now(),
+    };
+    let proof = EventProof {
+        public_key: hex::encode(&player.public_key),
+        signature: hex::encode(player.sign(&event_digest(&fields))),
+    };
+    let white = player.address();
+    let request = crate::games::service::SignedEventRequest {
+        game_id: game_id.to_string(),
+        chain_id: CHESS_CHAIN,
+        match_id: EVENT_MATCH.to_string(),
+        kind: "resign".to_string(),
+        side: 0,
+        payload: hex::encode(&payload),
+        state_commitment: hex::encode(commitment),
+        white,
+        black: NO_WALLET.to_string(),
+        nonce: "0123456789abcdef".to_string(),
+        timestamp: fields.timestamp,
+        proofs: vec![crate::games::service::EventProofBody {
+            public_key: proof.public_key,
+            signature: proof.signature,
+        }],
+    };
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert_eq!(response.outcome, "black_wins", "the human resigned, so the machine won");
+    assert_eq!(response.signers, vec![player.address()]);
+    assert!(response.authenticated, "the answer says what it established");
+}
+
+#[tokio::test]
+async fn a_settled_match_refuses_a_second_result() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    let payload = unfinished_board(1);
+    let now = h.service.now();
+    let resign = signed_event(EventKind::Resign, 1, EVENT_MATCH, &payload, &white, &black, "0123456789abcdef", now);
+    assert_eq!(h.service.submit_signed_event(resign).await.unwrap().outcome, "white_wins");
+    // The match is settled, and a draw agreed afterwards cannot revise it: one match, one event.
+    let draw = signed_event(EventKind::DrawAgreed, 0, EVENT_MATCH, &payload, &white, &black, "fedcba9876543210", now);
+    match h.service.submit_signed_event(draw).await {
+        Err(GamesError::EventAlreadyRecorded) => {}
+        other => panic!("a settled match must refuse a second result, got {other:?}"),
+    }
+    let row = h
+        .service
+        .store()
+        .match_row(crate::games::identity::CHESS_REGISTRY_ID, EVENT_MATCH)
+        .unwrap()
+        .expect("the match exists");
+    assert_eq!(row.outcome.as_deref(), Some("white_wins"), "the settled result is the one event");
+}
+
+// --- UltraGrid v2: one board per address, and what a day commits to -------------------------------
+
+#[tokio::test]
+async fn a_repeat_request_for_one_address_reuses_its_board_and_another_address_gets_its_own() {
+    let h = harness(Options::default());
+    let first = h.board(A, DAY).await;
+    let again = h.board(A, DAY).await;
+    assert!(
+        std::sync::Arc::ptr_eq(&first.puzzles, &again.puzzles),
+        "a served board is reused, not regenerated on every request"
+    );
+    let other = h.board(B, DAY).await;
+    assert!(!std::sync::Arc::ptr_eq(&first.puzzles, &other.puzzles));
+    assert_ne!(first.seed, other.seed, "two addresses, two boards");
+
+    let stored = h.service.store().grid_boards_for_day(DAY).unwrap();
+    assert_eq!(stored.len(), 2, "one frozen board per address that asked");
+    let mut addresses: Vec<&str> = stored.iter().map(|board| board.address.as_str()).collect();
+    addresses.sort_unstable();
+    let mut expected = vec![A, B];
+    expected.sort_unstable();
+    assert_eq!(addresses, expected);
+}
+
+#[tokio::test]
+async fn a_players_board_is_frozen_the_first_time_it_is_served() {
+    let h = harness(Options::default());
+    let first = h.board(A, DAY).await;
+    // An anchor that would change the derivation if it were run again, appearing after the board was served.
+    h.chain
+        .add_anchor(1, 9, [0x77; 32], date_start(DAY).unwrap() - 5);
+    let again = h.board(A, DAY).await;
+    assert_eq!(first.seed, again.seed, "the seed does not move under a player");
+    assert_eq!(first.commitment, again.commitment);
+    assert_eq!(first.puzzles[0].id(), again.puzzles[0].id());
+}
+
+#[tokio::test]
+async fn a_day_nobody_won_anchors_the_aggregate_of_no_players() {
+    let h = harness(Options::default());
+    h.next_day();
+    h.service.close_and_anchor("grid", DAY).await.unwrap();
+    let row = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
+    assert_eq!(row.root_version, 2);
+    let empty = ultragrid::set_aggregate(&[]);
+    assert_eq!(row.aggregate.as_deref(), Some(empty.as_slice()));
+    let results = roots::grid_results_root(Vec::new());
+    assert_eq!(
+        row.day_root.as_deref(),
+        Some(roots::grid_day_root_v2(DAY, &empty, &results).as_slice()),
+        "an empty day still commits to an aggregate — of nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_days_root_does_not_depend_on_the_order_wins_arrived_in() {
+    // The same two players play the same two levels; only the order their results arrive in differs.
+    async fn closed_root(first: &str, second: &str) -> [u8; 32] {
+        let h = harness(Options::default());
+        for address in [first, second] {
+            for level in [0u8, 1u8] {
+                assert!(h.solve(address, level).await.win);
+            }
+        }
+        h.next_day();
+        h.service.close_and_anchor("grid", DAY).await.unwrap();
+        h.service
+            .store()
+            .day_row(DAY, "grid")
+            .unwrap()
+            .unwrap()
+            .day_root
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+    assert_eq!(
+        closed_root(A, B).await,
+        closed_root(B, A).await,
+        "the same two players anchor the same root whichever of them submitted first"
+    );
+}
+
+#[tokio::test]
+async fn a_second_close_cannot_change_what_the_day_commits_to() {
+    let h = harness(Options::default());
+    assert!(h.solve(A, 0).await.win);
+    h.next_day();
+    let first = h.service.close_and_anchor("grid", DAY).await.unwrap();
+    let first_root = first.day_root.clone();
+    let first_aggregate = first.aggregate.clone();
+    assert!(first_aggregate.is_some());
+
+    let second = h.service.close_and_anchor("grid", DAY).await.unwrap();
+    assert_eq!(second.day_root, first_root, "the closed root is the stored root");
+    assert_eq!(second.aggregate, first_aggregate);
+
+    // Even a direct write is a no-op: the aggregate is written once and read back.
+    h.service
+        .store()
+        .set_day_aggregate(DAY, &[0xab; 32], date_start(DAY).unwrap() + 3_600)
+        .unwrap();
+    let after = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
+    assert_eq!(after.aggregate, first_aggregate, "a frozen aggregate stays frozen");
+}
+
+#[tokio::test]
+async fn a_day_opened_under_v1_still_closes_under_the_v1_rules_from_its_own_row() {
+    let h = harness(Options::default());
+    // A database from before this build: the day was opened with one seed and one commitment, and nothing
+    // per player. `put_grid_day` is the v1 write, and it leaves `root_version` at its default.
+    let seed = ultragrid::daily_seed(1, DAY, &[0u8; 32]).unwrap();
+    let commitment = ultragrid::set_commitment(&ultragrid::daily_set(&seed));
+    h.service
+        .store()
+        .put_grid_day(DAY, &[0u8; 32], None, &seed, &commitment, date_start(DAY).unwrap())
+        .unwrap();
+
+    let day = h.board(A, DAY).await;
+    assert_eq!(day.seed, seed, "a v1 day keeps its shared board");
+    assert_eq!(day.commitment, commitment);
+    assert_eq!(h.board(B, DAY).await.seed, seed, "and B plays the same board");
+
+    let response = h.solve(A, 0).await;
+    assert!(response.win);
+    h.next_day();
+    h.service.close_and_anchor("grid", DAY).await.unwrap();
+
+    let row = h.service.store().day_row(DAY, "grid").unwrap().unwrap();
+    assert_eq!(row.root_version, 1, "the row keeps the version it was opened under");
+    assert!(row.aggregate.is_none(), "a v1 day has no aggregate");
+    let results = roots::grid_results_root(vec![roots::GridResult {
+        address: roots::address_bytes(A).unwrap(),
+        level: 0,
+        moves: response.grid.unwrap().moves as u16,
+        puzzle_id: day.puzzles[0].id(),
+    }]);
+    assert_eq!(
+        row.day_root.as_deref(),
+        Some(roots::grid_day_root(DAY, &commitment, &results).as_slice()),
+        "and it reconstructs its v1 root from that row alone"
+    );
+    assert!(
+        h.service.store().grid_boards_for_day(DAY).unwrap().is_empty(),
+        "a v1 day writes no per-player boards"
+    );
+}
+
+// --- UltraGrid: the public-answer weakness, closed -----------------------------------------------
+//
+// Until Grid payload v2 the day's puzzle was derived from the chain, the date and the previous anchor root —
+// all public — so every player played the same ten boards, and a route that won for one address won for
+// every address that copied it. The service could not tell the copy from the original, because nothing in
+// the submission differed between them. This test ran that attack and it succeeded.
+//
+// It now runs the same attack through the same path and requires it to fail, while both players' *own*
+// answers are still accepted and paid. That second half is what stops a blanket refusal from passing: a
+// verifier that simply rejected everything would fail at step 4 and again at step 8.
+
+#[tokio::test]
+async fn an_answer_published_for_one_address_is_refused_for_another() {
+    let h = harness(Options::default());
+
+    // 1–2. Two distinct players, one day, two different boards.
+    let board_a = h.board(A, DAY).await;
+    let board_b = h.board(B, DAY).await;
+    assert_ne!(
+        board_a.commitment, board_b.commitment,
+        "two addresses must not share a board commitment"
+    );
+    // 3. The ten puzzles are not merely committed differently, they *are* different.
+    assert_ne!(
+        board_a.puzzles[0].id(),
+        board_b.puzzles[0].id(),
+        "the tested level must be a different puzzle for each address"
+    );
+
+    // A solves level 0. Their turn list is, in effect, published: it is what any client that solved that
+    // board would send.
+    let request = h.grid_answer(A, 0).await;
+    let turns: Vec<TurnInput> = request
+        .answer
+        .iter()
+        .map(|turn| TurnInput {
+            cell: turn.cell,
+            turns: turn.turns,
+        })
+        .collect();
+
+    // 4–5. A's own answer is accepted, and the win is persisted.
+    let original = h
+        .service
+        .submit_grid_answer(request, None)
+        .await
+        .expect("the first player's own answer is a win");
+    assert!(original.win, "A's answer solves A's board");
+    assert!(
+        !original.duplicate,
+        "the first submission is not a duplicate"
+    );
+    let after_a = h.service.store().wins_for_day("grid", DAY).unwrap();
+    assert_eq!(after_a.len(), 1, "A's win is a persisted receipt");
+    assert_eq!(after_a[0].address, A);
+
+    // 8's baseline: B's balance as it stands, before the copy is attempted. Not assumed to be zero.
+    let balance_before = h.service.store().wallet(B, DAY).unwrap().available;
+
+    // 6–7. The exact same bytes, sent as B, are refused — with a reason, not merely "no".
+    let copied = h
+        .service
+        .submit_grid_answer(
+            GridAnswerRequest {
+                address: B.to_string(),
+                date: h.service.today(),
+                level: 0,
+                answer: turns.clone(),
+            },
+            None,
+        )
+        .await;
+    match copied {
+        Err(GamesError::AnswerRefused(reason)) => {
+            assert!(!reason.is_empty(), "a refusal must say why");
+        }
+        other => panic!("the copied answer must be refused with a reason, got {other:?}"),
+    }
+
+    // 8. And it paid nothing: no receipt, no credit.
+    let balance_after = h.service.store().wallet(B, DAY).unwrap().available;
+    assert_eq!(
+        balance_before, balance_after,
+        "a refused copy must leave the copier's balance exactly where it was"
+    );
+    assert_eq!(
+        h.service.store().wins_for_day("grid", DAY).unwrap().len(),
+        1,
+        "a refused copy must record no win"
+    );
+
+    // 9. B's own answer, on B's own board, is a win. A blanket refusal cannot pass this.
+    let own = h.grid_answer(B, 0).await;
+    let b_own = h
+        .service
+        .submit_grid_answer(own, None)
+        .await
+        .expect("B's own answer is a win on B's own board");
+    assert!(b_own.win, "B can still play their own board");
+    assert_eq!(b_own.outcome, Some("rewarded"), "and is paid for it");
+
+    // 10. A resubmitting the same answer is a duplicate, not a second win. The response echoes the receipt
+    // that already exists — that is the established contract — so the proof that nothing was paid again is
+    // the balance, which must not move.
+    let balance_before_replay = h.service.store().wallet(A, DAY).unwrap().available;
+    let again = h
+        .service
+        .submit_grid_answer(
+            GridAnswerRequest {
+                address: A.to_string(),
+                date: h.service.today(),
+                level: 0,
+                answer: turns,
+            },
+            None,
+        )
+        .await
+        .expect("a duplicate is answered, not an error");
+    assert!(again.duplicate, "A's second submission is a duplicate");
+    assert_eq!(
+        h.service.store().wallet(A, DAY).unwrap().available,
+        balance_before_replay,
+        "a duplicate repays nothing: the balance is unchanged"
+    );
+
+    let wins = h.service.store().wins_for_day("grid", DAY).unwrap();
+    assert_eq!(
+        wins.len(),
+        2,
+        "exactly two receipts: A's own win and B's own win, one board each"
+    );
+    assert!(
+        wins.iter().all(|win| win.reward_units > 0),
+        "both legitimate wins were rewarded"
+    );
+}
+
+/// The developer portal's twelve steps, driven over HTTP through the real router.
+///
+/// This is the end-to-end acceptance the release gate asks for, in the form this repository can actually run:
+/// a throwaway Dilithium-5 key, a local service with a fake ledger, and the exact JSON bodies the browser builds
+/// (`website/src/lib/games-admin.ts`, pinned to these same digests by its own tests and by
+/// `ultranet-game-dev`'s). Nothing here is signed by the service — every proof is produced by the throwaway key
+/// in this process, and the service only ever verifies.
+///
+/// What it proves, step by step: a session can be obtained and revoked; authority comes from the ledger's owner
+/// and nobody else; a game is registered, configured, given a token model, given a verifier, published and
+/// withdrawn; and the refusals in between are the ones the portal promises to explain.
+mod portal_http {
+    use super::*;
+    use crate::games::{
+        api,
+        catalog,
+        service::AdminProof,
+        verifier::{self, Limits, Submission, VerifierClass},
+    };
+    use actix_web::{
+        body::to_bytes,
+        test::{call_service, init_service, TestRequest},
+        web, App,
+    };
+    use serde_json::{json, Value};
+
+    const CHAIN: u32 = 7;
+
+    fn address(keys: &QuantumKeyPair) -> String {
+        QuantumKeyPair::address_from_public_key(&keys.public_key)
+    }
+
+    /// Make `keys` the ledger's owner of `chain`. The service reads this on every owner action.
+    fn owner_of(h: &Harness, chain: u32) -> QuantumKeyPair {
+        let keys = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(chain, address(&keys));
+        keys
+    }
+
+    fn nonce() -> String {
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        hex::encode(fresh)
+    }
+
+    async fn send(h: &Harness, request: TestRequest) -> (u16, Value) {
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::from(h.service.clone()))
+                .app_data(web::Data::new(api::OperatorToken(None)))
+                .app_data(web::Data::new(super::super::cors::AllowList::new(Vec::new())))
+                .configure(api::configure_routes),
+        )
+        .await;
+        let response = call_service(&app, request.to_request()).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    fn proof(keys: &QuantumKeyPair, digest: &[u8; 32], nonce: String, timestamp: u64) -> AdminProof {
+        AdminProof {
+            nonce,
+            timestamp,
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(digest)),
+        }
+    }
+
+    /// The v1 body: registration, rename. Exactly the keys `deny_unknown_fields` declares.
+    fn v1(keys: &QuantumKeyPair, action: &str, chain: u32, game: &str, name: &str, description: &str, status: &str, now: u64) -> Value {
+        let nonce = nonce();
+        let digest = catalog::admin_digest(action, chain, game, name, description, status, &nonce, now);
+        let proof = proof(keys, &digest, nonce, now);
+        match action {
+            "register" => json!({
+                "nonce": proof.nonce,
+                "chain_id": chain,
+                "name": name,
+                "description": description,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            }),
+            "update" => json!({
+                "nonce": proof.nonce,
+                "name": name,
+                "description": description,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            }),
+            _ => json!({
+                "nonce": proof.nonce,
+                "status": status,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            }),
+        }
+    }
+
+    /// The v2 body: the whole configuration, or a publication direction.
+    #[allow(clippy::too_many_arguments)]
+    fn v2(
+        keys: &QuantumKeyPair,
+        action: &str,
+        chain: u32,
+        game: &str,
+        hosting: &str,
+        endpoint: Option<&str>,
+        category: &str,
+        token: &str,
+        published: &str,
+        now: u64,
+    ) -> Value {
+        let nonce = nonce();
+        let digest = catalog::config_digest(
+            action,
+            chain,
+            game,
+            hosting,
+            endpoint.unwrap_or(""),
+            category,
+            token,
+            published,
+            &nonce,
+            now,
+        );
+        let proof = proof(keys, &digest, nonce, now);
+        if action == "configure" {
+            json!({
+                "nonce": proof.nonce,
+                "hosting_model": hosting,
+                "endpoint": endpoint,
+                "category": category,
+                "token_model": token,
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            })
+        } else {
+            json!({
+                "nonce": proof.nonce,
+                "published": published == "true",
+                "timestamp": proof.timestamp,
+                "public_key": proof.public_key,
+                "signature": proof.signature,
+            })
+        }
+    }
+
+    /// The twelve steps, in the order the portal presents them.
+    #[tokio::test]
+    async fn all_twelve_steps_run_against_the_real_router_with_a_throwaway_key() {
+        let h = harness(Options { require_player_auth: true, ..Options::default() });
+        let keys = owner_of(&h, CHAIN);
+        let owner = address(&keys);
+        let now = h.service.now();
+
+        // --- Step 1: the wallet session -----------------------------------------------------------
+        let (status, body) = send(&h, TestRequest::post()
+            .uri("/api/games/auth/challenge")
+            .set_json(json!({ "address": owner.clone(), "purpose": "play" }))).await;
+        assert_eq!(status, 200, "{body}");
+        let challenge_id = body["challenge_id"].as_str().expect("a challenge id").to_string();
+        let digest = hex::decode(body["digest"].as_str().expect("a digest")).unwrap();
+        assert_eq!(digest.len(), 32, "the challenge digest is the 32 bytes a wallet signs");
+
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+            "challenge_id": challenge_id,
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode(keys.sign(&digest)),
+        }))).await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["token"].as_str().expect("a session token").to_string();
+        assert_eq!(body["address"], owner, "the session names the wallet that proved it");
+
+        // A live session is accepted where one is required, and its absence is refused.
+        let (status, _) = send(&h, TestRequest::post().uri("/api/games/withdraw")
+            .insert_header(("X-Wallet-Session", token.clone()))
+            .set_json(json!({ "address": owner.clone() }))).await;
+        assert_ne!(status, 401, "a live session must not be answered with auth_required");
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/withdraw")
+            .set_json(json!({ "address": owner.clone() }))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")));
+
+        // Signing out revokes it server-side: the same token is then refused.
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/auth/logout")
+            .insert_header(("X-Wallet-Session", token.clone()))).await;
+        assert_eq!((status, body["signed_out"].as_bool()), (200, Some(true)));
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/withdraw")
+            .insert_header(("X-Wallet-Session", token))
+            .set_json(json!({ "address": owner.clone() }))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_required")));
+
+        // A signature that is not the wallet's is refused in the service's own words.
+        let (_, body) = send(&h, TestRequest::post().uri("/api/games/auth/challenge")
+            .set_json(json!({ "address": owner.clone(), "purpose": "play" }))).await;
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+            "challenge_id": body["challenge_id"].as_str().unwrap(),
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode([0u8; 32]),
+        }))).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("auth_failed")));
+
+        // --- Step 2: the chain, and who owns it ---------------------------------------------------
+        let stranger = QuantumKeyPair::generate();
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/catalog")
+            .set_json(v1(&stranger, "register", CHAIN, "", "Borrowed", "", "", now))).await;
+        assert_eq!(status, 403, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("only the current owner"),
+            "the refusal names the authority it used: {body}"
+        );
+
+        // --- Step 3: register --------------------------------------------------------------------
+        let registration = v1(&keys, "register", CHAIN, "", "Neon Drift", "Racing on the AppChain", "", now);
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/catalog")
+            .set_json(registration.clone())).await;
+        assert_eq!(status, 200, "{body}");
+        let game = body["game_id"].as_str().expect("an assigned id").to_string();
+        assert_eq!(game.len(), 32);
+        assert_eq!(body["chain_id"], CHAIN);
+        assert_eq!(body["published_at"], Value::Null, "registered is not published");
+        // The same signed bytes are refused the second time: a proof is spent once.
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/catalog")
+            .set_json(registration)).await;
+        assert_eq!((status, body["code"].as_str()), (401, Some("proof_invalid")));
+
+        // --- Step 4: hosting ---------------------------------------------------------------------
+        let deploy = |hosting: &str, endpoint: Option<&str>, category: &str, token: &str| {
+            TestRequest::post()
+                .uri(&format!("/api/games/catalog/{game}/deployment"))
+                .set_json(v2(&keys, "configure", CHAIN, &game, hosting, endpoint, category, token, "", now))
+        };
+        let (status, body) = send(&h, deploy("owner_hosted", Some("https://play.example.com"), "racing", "none")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["hosting_model"], "owner_hosted");
+        assert_eq!(body["endpoint"], "https://play.example.com");
+        // An http endpoint is refused.
+        let (status, body) = send(&h, deploy("owner_hosted", Some("http://play.example.com"), "racing", "none")).await;
+        assert_eq!(status, 400, "{body}");
+
+        // --- Step 5: the contract is served ------------------------------------------------------
+        let (status, body) = send(&h, TestRequest::get().uri("/api/games/status")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["success"], true);
+        let (status, body) = send(&h, TestRequest::get().uri("/api/games/explore")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["games"].as_array().map(Vec::len), Some(0), "nothing is published yet");
+
+        // --- Step 6: an event without its proofs is refused, and records nothing -----------------
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/events").set_json(json!({
+            "game_id": game.clone(),
+            "chain_id": CHAIN,
+            "match_id": "match-001",
+            "kind": "resign",
+            "side": 0,
+            "payload": "00",
+            "state_commitment": "00".repeat(32),
+            "white": owner.clone(),
+            "black": owner.clone(),
+            "nonce": nonce(),
+            "timestamp": now,
+            "proofs": [],
+        }))).await;
+        // The event route refuses at the first gate it can: a match has to be registered by its players before
+        // there is anything to resign from. The refusal is named, not a generic 400.
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (404, Some("unknown_match")),
+            "an event needs a registered match before its proofs matter: {body}"
+        );
+        let (status, body) = send(&h, TestRequest::get()
+            .uri(&format!("/api/games/matches/{game}/match-001"))).await;
+        assert_eq!((status, body["code"].as_str()), (404, Some("unknown_match")));
+
+        // --- Step 7: the token model, and what a declaration does not buy -----------------------
+        let (status, body) = send(&h, deploy("owner_hosted", Some("https://play.example.com"), "racing", "entry")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["token_model"], "entry", "the declaration is recorded");
+        let publish = |published: &str| {
+            TestRequest::post()
+                .uri(&format!("/api/games/catalog/{game}/publish"))
+                .set_json(v2(&keys, "publish", CHAIN, &game, "", None, "", "", published, now))
+        };
+        let (status, body) = send(&h, publish("true")).await;
+        assert_eq!(status, 400, "a ULTRA game cannot be offered without an approved verifier: {body}");
+        assert!(
+            body["message"].as_str().unwrap_or("").to_lowercase().contains("verified result scheme"),
+            "the refusal says why, in a sentence the portal shows unchanged: {body}"
+        );
+
+        // --- Step 8: submit a verifier ----------------------------------------------------------
+        let module = crate::games::testkit::judge_module();
+        let submission = Submission {
+            game_id: game.clone(),
+            chain_id: CHAIN,
+            version: 1,
+            module_hash: verifier::sha3(&module),
+            abi_version: 1,
+            class: VerifierClass::Replay,
+            input_schema: "grid.answer.v1".into(),
+            output_schema: "grid.verdict.v1".into(),
+            limits: Limits {
+                fuel: 5_000_000,
+                memory_pages: 16,
+                max_input_bytes: 1_024,
+                max_run_ms: 500,
+            },
+            submitted_by: String::new(),
+            vectors: vec![crate::games::testkit::vector("grid.level-1.win", &[1])],
+        };
+        let commitment = verifier::vectors_hash(&submission.vectors);
+        let verifier_nonce = nonce();
+        let verifier_digest = verifier::submit_digest(&verifier::signed_fields(&submission, &commitment, &verifier_nonce, now));
+        let vector_bodies: Vec<Value> = submission.vectors.iter().map(|vector| json!({
+            "name": vector.name,
+            "input_hash": hex::encode(vector.input_hash),
+            "expected_output_hash": hex::encode(vector.expected_output_hash),
+            "input": vector.input.as_deref().map(hex::encode),
+            "expected_output": vector.expected_output.as_deref().map(hex::encode),
+        })).collect();
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/verifiers").set_json(json!({
+            "game_id": submission.game_id,
+            "chain_id": submission.chain_id,
+            "version": submission.version,
+            "module_hash": hex::encode(submission.module_hash),
+            "abi_version": submission.abi_version,
+            "verifier_class": submission.class.as_str(),
+            "input_schema": submission.input_schema,
+            "output_schema": submission.output_schema,
+            "fuel": submission.limits.fuel,
+            "memory_pages": submission.limits.memory_pages,
+            "max_input_bytes": submission.limits.max_input_bytes,
+            "max_run_ms": submission.limits.max_run_ms,
+            "test_vectors": vector_bodies,
+            "nonce": verifier_nonce,
+            "timestamp": now,
+            "public_key": hex::encode(&keys.public_key),
+            "signature": hex::encode(keys.sign(&verifier_digest)),
+        }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "submitted", "submitted is not approved");
+        let verifier_id = body["verifier_id"].as_str().expect("a verifier id").to_string();
+        assert_eq!(body["submitted_by"], owner, "the signer is derived, never sent");
+
+        // A body over the 2 MiB route limit is refused with the number the portal shows.
+        let oversized = json!({ "padding": "x".repeat(2_200_000) });
+        let (status, body) = send(&h, TestRequest::post().uri("/api/games/verifiers").set_json(oversized)).await;
+        assert_eq!((status, body["code"].as_str()), (413, Some("payload_too_large")));
+
+        // --- Step 9: the vectors and the recorded status ----------------------------------------
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/verifiers/{game}"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["verifiers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["verifiers"][0]["status"], "submitted");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/verifiers/{verifier_id}/public"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["verifier"]["status"], "submitted");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/verifiers/{verifier_id}/test-vectors"))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["vectors"][0]["name"], "grid.level-1.win");
+
+        // --- Step 10: anchoring is reported, never triggered ------------------------------------
+        // There is no route that could anchor, and asking for one is a 404 rather than a hidden action.
+        for uri in ["/api/games/anchor", "/api/games/checkpoints", "/api/games/days/grid/anchor"] {
+            let (status, _) = send(&h, TestRequest::post().uri(uri)).await;
+            assert_eq!(status, 404, "{uri} must not exist");
+        }
+
+        // --- Step 11: publish -------------------------------------------------------------------
+        // Approval is an operator's, so this submission alone still does not allow a ULTRA game out.
+        let (status, body) = send(&h, publish("true")).await;
+        assert_eq!(status, 400, "an unapproved verifier does not authorise publication: {body}");
+        // Declaring no ULTRA does, which is the honest path a game can finish alone today.
+        let (status, body) = send(&h, deploy("owner_hosted", Some("https://play.example.com"), "racing", "none")).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = send(&h, publish("true")).await;
+        assert_eq!(status, 200, "{body}");
+        let published_at = body["published_at"].as_u64().expect("publication is a moment");
+        assert_eq!(body["status"], "active");
+
+        // --- Step 12: monitor -------------------------------------------------------------------
+        // The monitor reads the owner's own view, which is a session read. This is a fresh session: the one
+        // obtained in step 1 was revoked on purpose, and the revocation is still in force.
+        let monitor_token = {
+            let (_, challenge) = send(&h, TestRequest::post().uri("/api/games/auth/challenge")
+                .set_json(json!({ "address": owner.clone(), "purpose": "play" }))).await;
+            let digest = hex::decode(challenge["digest"].as_str().expect("a digest")).unwrap();
+            let (status, verified) = send(&h, TestRequest::post().uri("/api/games/auth/verify").set_json(json!({
+                "challenge_id": challenge["challenge_id"].as_str().expect("a challenge id"),
+                "public_key": hex::encode(&keys.public_key),
+                "signature": hex::encode(keys.sign(&digest)),
+            }))).await;
+            assert_eq!(status, 200, "{verified}");
+            verified["token"].as_str().expect("a session token").to_string()
+        };
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))
+            .insert_header(("X-Wallet-Session", monitor_token.clone()))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["published_at"].as_u64(), Some(published_at));
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}/history"))
+            .insert_header(("X-Wallet-Session", monitor_token.clone()))).await;
+        assert_eq!(status, 200, "{body}");
+        let actions: Vec<String> = body["history"].as_array().unwrap().iter()
+            .map(|entry| entry["action"].as_str().unwrap_or_default().to_string()).collect();
+        assert!(actions.contains(&"register".to_string()), "{actions:?}");
+        assert!(actions.contains(&"configure".to_string()), "{actions:?}");
+        assert!(actions.contains(&"publish".to_string()), "{actions:?}");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/explore/{game}"))).await;
+        assert_eq!(status, 200, "a published game is offered: {body}");
+        assert_eq!(body["game"]["name"], "Neon Drift");
+
+        // Withdrawing is a fact the public route follows, and the record stays.
+        let (status, body) = send(&h, publish("false")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["published_at"], Value::Null);
+        let (status, _) = send(&h, TestRequest::get().uri(&format!("/api/games/explore/{game}"))).await;
+        assert_eq!(status, 404, "a withdrawn game is not offered");
+        let (status, body) = send(&h, TestRequest::get().uri(&format!("/api/games/catalog/{game}"))
+            .insert_header(("X-Wallet-Session", monitor_token))).await;
+        assert_eq!(status, 200, "the record outlives the listing: {body}");
+        assert_eq!(body["name"], "Neon Drift");
+    }
+
+}
+
+/// `GET /api/games/status` — the per-game `verified` flag, each answered by the source that decides it.
+///
+/// The flag answers one question: **can this service prove a result for this game?** It is not the
+/// verification of a particular match — a receipt's own `verified` answers that, and the two are tested apart
+/// (`a_result_no_approved_verifier_judged_…`).
+///
+/// The answer is per game, because the proof is. UltraGrid's is the engine in this binary, so no registry row
+/// can add or remove it — a grid module exists (`adapters::GRID_VERIFIER`), but it serves the *shadow* gate,
+/// which compares a second opinion and is not active, so `no_registry_row_moves_grids_flag` approves and then
+/// revokes a grid row and shows the flag unchanged. Ultra Chess's is an adapter, so its flag moves exactly with
+/// the registry rows and nothing else. `a_game_declares_the_source_that_proves_its_results` pins the
+/// declaration both of these read.
+///
+/// Rows are written directly because what is under test is the *read* path; the registry's own approval rules
+/// (module hash, vector execution, self-approval) are proved in `verifier.rs`.
+mod status_registry {
+    use super::*;
+
+    fn verified(status: &crate::games::service::StatusResponse, game: &str) -> bool {
+        status
+            .games
+            .iter()
+            .find(|view| view.game == game)
+            .unwrap_or_else(|| panic!("the status lists {game}"))
+            .verified
+    }
+
+    /// One `verifier_registry` row, in the shape `verifier::decode` reads back.
+    fn write_row(
+        h: &Harness,
+        game_id: &str,
+        chain: u32,
+        status: &str,
+        approved_by: Option<&str>,
+        tag: u8,
+    ) -> String {
+        let verifier_id = hex::encode([tag; 16]);
+        let now = h.service.now() as i64;
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'result/v1', 'judgement/v1', 5000000, 16, 4096, 2000,
+                         ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                rusqlite::params![
+                    verifier_id,
+                    game_id,
+                    i64::from(chain),
+                    crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE).as_slice(),
+                    status,
+                    "a".repeat(64),
+                    approved_by,
+                    approved_by.map(|_| now - 60),
+                    [0u8; 32].as_slice(),
+                    now,
+                ],
+            )
+            .expect("the fixture writes a registry row the store can read back");
+        verifier_id
+    }
+
+    fn approved_row(h: &Harness, game_id: &str, chain: u32, tag: u8) -> String {
+        let approver = "b".repeat(64);
+        write_row(h, game_id, chain, "approved", Some(&approver), tag)
+    }
+
+    fn submitted_row(h: &Harness, game_id: &str, chain: u32, tag: u8) -> String {
+        write_row(h, game_id, chain, "submitted", None, tag)
+    }
+
+    fn revoke_row(h: &Harness, verifier_id: &str, reason: &str) {
+        let guard = h.service.store().lock().unwrap();
+        let changed = guard
+            .execute(
+                "UPDATE verifier_registry SET status = 'revoked', revoked_at = 1, revoked_reason = ?2
+                 WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id, reason],
+            )
+            .expect("the fixture revokes the row");
+        assert_eq!(changed, 1, "the fixture must actually change a row");
+    }
+
+    /// A JSON object's keys, in the order `serde_json` writes them (sorted), as a comparable list.
+    fn keys(value: &serde_json::Value) -> Vec<String> {
+        value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn stored_status(h: &Harness, verifier_id: &str) -> String {
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .query_row(
+                "SELECT status FROM verifier_registry WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id],
+                |row| row.get(0),
+            )
+            .expect("the row is still there: revocation is not deletion")
+    }
+
+    const CHESS_ID: &str = crate::games::identity::CHESS_REGISTRY_ID;
+    const GRID_ID: &str = crate::games::identity::GRID_REGISTRY_ID;
+
+    #[tokio::test]
+    async fn an_empty_registry_leaves_grid_proved_and_chess_unproved() {
+        let h = harness(Options::default());
+        let status = h.service.status().expect("the status reads");
+        assert!(
+            verified(&status, GAME_GRID),
+            "grid's proof is `ultragrid::verify` in this binary; an empty registry neither creates nor removes it"
+        );
+        assert!(!verified(&status, GAME_CHESS), "chess has no approved verifier, so no result can be judged");
+    }
+
+    /// The declaration is the contract: a game that says `NativeEngine` never asks the registry, and a game
+    /// that says `AdapterRegistry` always does. Adding a third game forces this choice rather than inheriting
+    /// one, and the endpoint's answer has to agree with the declaration.
+    #[tokio::test]
+    async fn a_game_declares_the_source_that_proves_its_results() {
+        let h = harness(Options::default());
+        let policy = h.service.policy();
+        assert_eq!(
+            policy.grid.verification,
+            crate::games::rules::Verification::NativeEngine,
+            "grid is decided by the engine in this binary"
+        );
+        assert_eq!(
+            policy.chess.verification,
+            crate::games::rules::Verification::AdapterRegistry,
+            "chess is decided by a module the registry must approve"
+        );
+        // And the two answers this declaration produces, with the registry still empty.
+        let status = h.service.status().expect("the status reads");
+        assert!(verified(&status, GAME_GRID));
+        assert!(!verified(&status, GAME_CHESS));
+    }
+
+    #[tokio::test]
+    async fn a_submitted_verifier_verifies_nothing_until_it_is_approved() {
+        let h = harness(Options::default());
+        submitted_row(&h, CHESS_ID, CHESS_CHAIN, 0x11);
+        let status = h.service.status().expect("the status reads");
+        assert!(
+            !verified(&status, GAME_CHESS),
+            "a submission awaiting review may judge nothing, so it may be reported as nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_is_what_makes_chess_verified() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x22);
+        let status = h.service.status().expect("the status reads");
+        assert!(verified(&status, GAME_CHESS), "the registry holds an approved verifier for chess");
+        assert!(verified(&status, GAME_GRID), "and grid's own proof is untouched by a chess approval");
+    }
+
+    #[tokio::test]
+    async fn revoking_the_verifier_takes_the_status_back_without_a_code_change() {
+        let h = harness(Options::default());
+        let verifier_id = approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x33);
+        assert!(verified(&h.service.status().unwrap(), GAME_CHESS));
+        revoke_row(&h, &verifier_id, "withdrawn during review");
+        let status = h.service.status().expect("the status reads");
+        assert!(!verified(&status, GAME_CHESS), "a revoked verifier authorises no new result");
+        assert_eq!(stored_status(&h, &verifier_id), "revoked", "the row is kept, and says what happened");
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_on_another_chain_does_not_count() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN + 1, 0x44);
+        let status = h.service.status().expect("the status reads");
+        assert!(
+            !verified(&status, GAME_CHESS),
+            "the result hook requires the row's chain to be the game's chain, so this approval authorises nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_for_another_game_does_not_count() {
+        let h = harness(Options::default());
+        // A grid identity row on chess's chain: the game is wrong, and so is the chain.
+        approved_row(&h, GRID_ID, CHESS_CHAIN, 0x55);
+        let status = h.service.status().expect("the status reads");
+        assert!(!verified(&status, GAME_CHESS), "another game's approval is not chess's");
+        assert!(
+            verified(&status, GAME_GRID),
+            "grid's flag is its engine's, so a grid row — approveable or not — has no vote"
+        );
+    }
+
+    /// Grid's flag must not be movable by the registry at all, in either direction: a native proof is not
+    /// something an approval can grant or a revocation can withdraw.
+    #[tokio::test]
+    async fn no_registry_row_moves_grids_flag() {
+        let h = harness(Options::default());
+        assert!(verified(&h.service.status().unwrap(), GAME_GRID), "proved to begin with");
+        let verifier_id = approved_row(&h, GRID_ID, GRID_CHAIN, 0x66);
+        assert!(
+            verified(&h.service.status().unwrap(), GAME_GRID),
+            "an approval adds nothing: the shadow gate compares a second opinion, the result path decides in the engine"
+        );
+        revoke_row(&h, &verifier_id, "grid rows cannot withdraw the engine either");
+        let status = h.service.status().expect("the status reads");
+        assert!(verified(&status, GAME_GRID), "and a revocation takes nothing away");
+        assert!(!verified(&status, GAME_CHESS), "while chess, which does depend on the registry, is unaffected");
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_read_is_an_error_not_a_claim() {
+        let h = harness(Options::default());
+        {
+            let guard = h.service.store().lock().unwrap();
+            guard.execute("DROP TABLE verifier_registry", rusqlite::params![]).expect("the fixture breaks the registry");
+        }
+        let outcome = h.service.status();
+        assert!(
+            matches!(outcome, Err(GamesError::Internal(_))),
+            "a status that cannot read the registry must fail rather than claim a verifier: {outcome:?}"
+        );
+    }
+
+    /// The endpoint's shape is what clients already parse. `verified` keeps its name and its place; what
+    /// changed is where its value comes from.
+    #[tokio::test]
+    async fn the_response_shape_is_unchanged() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x77);
+        let value = serde_json::to_value(h.service.status().expect("the status reads")).expect("the status is JSON");
+        let as_strings = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            keys(&value),
+            as_strings(&["accepting", "date", "games", "paying", "withdraw_min_units"]),
+            "the top-level shape"
+        );
+        let games = value["games"].as_array().expect("games is an array");
+        assert_eq!(games.len(), 2);
+        for game in games {
+            assert_eq!(
+                keys(game),
+                as_strings(&[
+                    "chain_id",
+                    "game",
+                    "pays",
+                    "reward_units",
+                    "rewarded_per_address_per_day",
+                    "verified",
+                ]),
+                "a game entry keeps its fields"
+            );
+            assert!(game["verified"].is_boolean(), "verified is still a boolean");
+        }
+    }
+
+    /// The flag is about this game's verifier, not about any match: recording an unverified result while an
+    /// approved verifier exists must not flip a receipt's `verified`, and the endpoint must not read receipts.
+    #[tokio::test]
+    async fn the_flag_does_not_claim_a_match_was_verified() {
+        let h = harness(Options::default());
+        approved_row(&h, CHESS_ID, CHESS_CHAIN, 0x88);
+        let before: i64 = {
+            let guard = h.service.store().lock().unwrap();
+            guard.query_row("SELECT COUNT(*) FROM evidence", rusqlite::params![], |row| row.get(0)).unwrap()
+        };
+        assert!(verified(&h.service.status().unwrap(), GAME_CHESS));
+        let after: i64 = {
+            let guard = h.service.store().lock().unwrap();
+            guard.query_row("SELECT COUNT(*) FROM evidence", rusqlite::params![], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(before, after, "reading the status writes no evidence: availability is not an adjudication");
     }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "anchoring-delegation-prototype"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Prototype only. This crate is not a member of the node's build and is not referenced by it: `Cargo.toml`
+# at the repository root is a package, not a workspace, so nothing here compiles into `UltraNet`. It is run
+# exactly one way:
+#
+#   cargo test --manifest-path prototype/anchoring-delegation/Cargo.toml
+#
+# It exists to test the admission rule in `docs/runbooks/anchoring-delegation-protocol-change.md` §2.1 before
+# anyone is asked to approve it. It has no dependencies, no I/O, no clock, and no key handling.
+
+[lib]
+name = "anchoring_delegation_prototype"
+path = "src/lib.rs"

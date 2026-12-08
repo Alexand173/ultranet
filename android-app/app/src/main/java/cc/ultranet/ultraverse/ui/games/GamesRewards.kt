@@ -24,21 +24,82 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.AnswerTurn
+import cc.ultranet.ultraverse.data.signIn
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.PayoutReport
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.data.WalletReport
 import cc.ultranet.ultraverse.data.WinReport
+import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
+import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
+import cc.ultranet.ultraverse.ui.chess.ChessResignationFlow
 import cc.ultranet.ultraverse.ui.chess.ChessWin
+import cc.ultranet.ultraverse.ui.chess.EventSubmission
+import cc.ultranet.ultraverse.ui.chess.MatchDeclaration
 import cc.ultranet.ultraverse.ui.chess.serverCode
 import cc.ultranet.ultraverse.ui.grid.GridDay
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
+import cc.ultranet.ultraverse.wallet.GameEventSigner
+import cc.ultranet.ultraverse.wallet.WalletController
 import cc.ultranet.ultraverse.ui.tool.ToolInlineMessage
 import cc.ultranet.ultraverse.ui.tool.ToolPrimaryAction
 import cc.ultranet.ultraverse.ui.tool.ToolSectionLabel
 import cc.ultranet.ultraverse.ui.tool.shortAddress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * Resign one game: declare the match, sign the resignation with the wallet's own key, submit it, and answer
+ * with what the service said.
+ *
+ * The wallet's seed never leaves [WalletController] — it is handed the canonical bytes and returns a proof —
+ * and nothing here decides that the game is over. That answer comes from the service, which checks the
+ * signature, the registered match and the position itself.
+ */
+internal suspend fun resignChessGame(
+    controller: WalletController,
+    gamesApi: UltraNetGamesApi,
+    snapshot: ChessGameSnapshot,
+): ChessResignOutcome {
+    val flow = ChessResignationFlow(
+        address = { controller.state.storedWallet?.address?.takeIf { controller.state.unlocked } },
+        sign = { preimage -> controller.signGameMessage(preimage) },
+        stateCommitment = { game, chain, match, payload ->
+            GameEventSigner.stateCommitment(game, chain, match, payload)
+        },
+        declare = { declaration: MatchDeclaration ->
+            gamesApi.registerMatch(
+                action = declaration.action,
+                gameId = declaration.gameId,
+                chainId = declaration.chainId,
+                matchId = declaration.matchId,
+                white = declaration.white,
+                black = declaration.black,
+                nonce = declaration.nonce,
+                timestamp = declaration.timestamp,
+                publicKeyHex = declaration.publicKeyHex,
+                signatureHex = declaration.signatureHex,
+            )
+        },
+        submit = { event: EventSubmission ->
+            gamesApi.submitSignedEvent(
+                gameId = event.gameId,
+                chainId = event.chainId,
+                matchId = event.matchId,
+                kind = event.kind,
+                side = event.side,
+                payloadHex = event.payloadHex,
+                stateCommitmentHex = event.stateCommitmentHex,
+                white = event.white,
+                black = event.black,
+                nonce = event.nonce,
+                timestamp = event.timestamp,
+                proofs = event.proofs,
+            )
+        },
+    )
+    return flow.resign(snapshot)
+}
 
 /** Mirrors the server's rule: a chess game shorter than this is not reported for a reward. */
 internal const val CHESS_MIN_PLIES = 10
@@ -105,13 +166,50 @@ internal suspend fun submitGridReward(
     else -> rewardNote(api.submitGridAnswer(address, day.date, level, answer))
 }
 
-internal suspend fun submitChessReward(api: UltraNetGamesApi, address: String?, win: ChessWin): RewardNote = when {
+/**
+ * What the games service needs to know the win came from this wallet: its public key, and a way to sign a digest.
+ * The seed stays inside the controller; this carries neither it nor the private key.
+ */
+internal data class GamesSigner(
+    val publicKeyHex: String,
+    val signDigest: suspend (ByteArray) -> ByteArray?,
+)
+
+/**
+ * Makes sure the request goes out with a session: an existing one is used as it is, and only when there is none does
+ * this sign in. `false` means the win must not be sent — a locked wallet, a refused challenge, a failed verify.
+ */
+private suspend fun ensureSession(
+    api: UltraNetGamesApi,
+    address: String,
+    signer: GamesSigner?,
+): Boolean {
+    if (api.session.current() != null) return true
+    if (signer == null) return false
+    return signIn(api, address, signer.publicKeyHex, signer.signDigest) is GamesResult.Ok
+}
+
+internal suspend fun submitChessReward(
+    api: UltraNetGamesApi,
+    address: String?,
+    win: ChessWin,
+    signer: GamesSigner? = null,
+): RewardNote = when {
     address == null -> RewardNote("Create a wallet to be credited for wins.", positive = false)
     win.plies < CHESS_MIN_PLIES -> RewardNote(
         "Too short to count: a game needs at least $CHESS_MIN_PLIES plies (half-moves) to be rewarded.",
         positive = false,
     )
-    else -> rewardNote(api.submitChessResult(address, win.gameId, win.mode.serverCode(), win.plies))
+    else -> {
+        // Signed or not at all: a result belongs to the wallet that played it, and an anonymous attempt would be a
+        // refusal dressed up as a submission. No fallback, and no second attempt without the session.
+        if (!ensureSession(api, address, signer)) {
+            return RewardNote("Sign in to send your win: unlock the wallet and try again.", positive = false)
+        }
+        // The payload is the evidence: the `result/v1` bytes are what the service's approved referee replays before
+        // the result is judged. It travels only when this client could describe the game that was played.
+        rewardNote(api.submitChessResult(address, win.gameId, win.mode.serverCode(), win.plies, win.payloadHex))
+    }
 }
 
 private val TESTING_NOTE =

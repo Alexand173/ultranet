@@ -16,6 +16,18 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.Locale
 
+/**
+ * One signature over a game message: the address it proves, the key that made it, and the signature.
+ *
+ * There is no field for "who I say I am" — the address is derived from the key, so a client cannot claim a
+ * wallet it holds no key for, and the service derives it again rather than believing this one.
+ */
+internal data class SignedGameMessage(
+    val address: String,
+    val publicKeyHex: String,
+    val signatureHex: String,
+)
+
 internal class WalletController(
     context: Context,
     private val api: WalletApi = UltraNetWalletApi(),
@@ -364,6 +376,35 @@ internal class WalletController(
      * Signs a validator join proposal locally. It carries zero value, so it deliberately does not
      * touch the fee estimate or the unresolved-transfer guard that protects value transfers.
      */
+    /**
+     * Signs exactly the bytes given — the games service's challenge digest — with the wallet's own key, and nothing
+     * else. This is the only place outside a transaction where the seed is used, so it follows the same rules: a
+     * locked wallet signs nothing (`null`), the seed is wiped afterwards, and neither the seed nor the private key
+     * ever leaves this class.
+     *
+     * The digest is signed **as given**. The service has already hashed what it wants signed; hashing again here
+     * would produce a signature it cannot verify.
+     */
+    fun signDigest(digest: ByteArray): ByteArray? {
+        if (digest.isEmpty()) return null
+        // The same generation check every other signer in this class makes: a wallet that locked while the signature
+        // was being produced must not hand one out. Returning it would outlive the authorisation it was made under.
+        val generation = operationGeneration
+        val seed = activeSeed?.copyOf() ?: return null
+        val signature = try {
+            NativeDilithium.sign(seed, digest)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            seed.fill(0)
+        }
+        if (generation != operationGeneration) {
+            signature?.fill(0)
+            return null
+        }
+        return signature
+    }
+
     suspend fun signValidatorProposal(alias: String, proposalPublicKeyHex: String): ValidatorProposalPayload? {
         state = state.copy(isBusy = true, error = null)
         return try {
@@ -661,6 +702,69 @@ internal class WalletController(
         } catch (error: Exception) {
             state = state.copy(error = error.message ?: "Unable to check transaction status.")
             null
+        }
+    }
+
+    /**
+     * Signs one game message — a match declaration or a game event — with the wallet's own key.
+     *
+     * The caller builds the canonical bytes (`GameEventSigner`), because those are a protocol that has to
+     * match the node byte for byte and a JVM test can check them without this controller. This method only
+     * hashes and signs: the seed is copied, used and zeroed here, and never leaves the controller. The
+     * digest is wiped too, since nothing outside needs it — the proof is the signature.
+     *
+     * Nothing is sent and nothing is recorded: the caller decides whether the submission happens.
+     */
+    suspend fun signGameMessage(preimage: ByteArray): SignedGameMessage? {
+        state = state.copy(isBusy = true, error = null)
+        return try {
+            check(activeSeed != null) { "Unlock the local wallet before signing a game result." }
+            val generation = operationGeneration
+            val seed = activeSeed?.copyOf() ?: throw IllegalStateException("The wallet is locked.")
+            val signed = try {
+                withContext(Dispatchers.Default) {
+                    val digest = NativeDilithium.sha3_256(preimage)
+                    try {
+                        val publicKey = NativeDilithium.publicKey(seed)
+                        val signature = NativeDilithium.sign(seed, digest)
+                        try {
+                            // The address is derived from this key, exactly as `deriveIdentity` does: it is
+                            // the same thing the node computes, so the app never claims an identity it does
+                            // not hold the key for.
+                            val addressDigest = NativeDilithium.sha3_256(publicKey)
+                            try {
+                                SignedGameMessage(
+                                    address = GameEventSigner.toHex(addressDigest),
+                                    publicKeyHex = GameEventSigner.toHex(publicKey),
+                                    signatureHex = GameEventSigner.toHex(signature),
+                                )
+                            } finally {
+                                addressDigest.fill(0)
+                            }
+                        } finally {
+                            signature.fill(0)
+                            publicKey.fill(0)
+                        }
+                    } finally {
+                        digest.fill(0)
+                    }
+                }
+            } finally {
+                seed.fill(0)
+                preimage.fill(0)
+            }
+            if (generation != operationGeneration) {
+                throw IllegalStateException("The wallet was locked before the result could be signed.")
+            }
+            recordInteraction()
+            signed
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            state = state.copy(error = error.message ?: "Unable to sign the game result locally.")
+            null
+        } finally {
+            state = state.copy(isBusy = false)
         }
     }
 

@@ -138,8 +138,22 @@ them is true of production**, and the page correctly renders "Catalog unavailabl
 Until then the page is not lying: an unavailable catalog is shown as unavailable, with the reason and a
 retry, and no game is invented to fill it.
 
-The ownership view — `GET /api/games/catalog` — still lists unpublished and disabled games, because an owner
-must be able to see their own drafts.
+The ownership view — `GET /api/games/catalog`, `/{game_id}` and `/{game_id}/history` — lists unpublished and
+disabled games, because an owner must be able to see their own drafts. It is **not public**, and it never was
+meant to be: it carries the registrant's address and the internal adapter and policy references, so it requires
+a wallet session (`X-Wallet-Session`) and answers only for the chains that wallet holds **now**, according to
+the L1 ledger — the same authority a signed change is checked against.
+
+| Request | Answer |
+|---|---|
+| no session, an expired session, a revoked session | `401 auth_required` |
+| the wallet holds the chain | `200`, drafts and disabled games included |
+| the wallet does not hold the chain | `200` with a shorter list; `404` for one game or its history, so a stranger is not told an id exists |
+| the ledger cannot be read | `503 chain_unavailable`, never an empty catalog |
+
+The wallet is resolved from the session and never from a request parameter, and `chain_id` filters rows
+without proving anything about them. When a chain changes hands on L1, its owner view moves with it and the
+former owner loses it on their next request.
 
 ### Economics travel with the data
 
@@ -177,10 +191,12 @@ Stated plainly, because each is a release gate rather than a detail:
    owner-hosted game still cannot earn anything. Its availability is known; its results are not.
 2. **UltraNet-hosted runtime.** No build publication, version pinning, isolation, resource limits or
    rollback. The catalog can describe such a game; the platform cannot run one.
-3. **A management UI.** No web page signs, by design, but the owner-side client exists:
-   `ultranet-game-dev catalog-register | deploy | publish` sign with the owner's key on the owner's own
-   machine and send only the public key and signature (`docs/runbooks/first-game-registration.md`). Android
-   does not expose these commands; that is a UI gap, not a capability gap.
+3. **A hosted management surface.** There is now a browser portal — `/games/developers`, twelve steps from
+   the wallet to publication — which signs every change with a key held in the page and sends only a public
+   key and signature (`website/src/lib/games-admin.ts`). What does *not* exist is a deployment that serves it:
+   `/api/games/*` answers 404 on the production origin, so the portal is exercised against a local service
+   only. The owner-side CLI (`ultranet-game-dev catalog-register | deploy | publish`) remains the client that
+   works today, and Android still exposes neither.
 4. **Catalog results ingestion.** `reserve_reward*` has no production caller, so a catalog game's results
    cannot currently earn anything even if it were verified.
 5. **Android.** The app's Games screen is unchanged; it does not read `/api/games/explore`.

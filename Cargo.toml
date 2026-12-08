@@ -12,6 +12,12 @@ license = "ISC"
 name = "UltraNet"
 path = "src/lib.rs"
 
+[features]
+# The chess referee in `src/chess` is an independent oracle: compiled for tests, where it is checked against pinned
+# perft counts and canonical vectors, and for a build that asks for it by name. Nothing the service ships calls it —
+# a result is judged by the game's approved wasm verifier, never by a native replay.
+chess-oracle = []
+
 [dependencies]
 # Osnovne
 sha3 = "0.10"

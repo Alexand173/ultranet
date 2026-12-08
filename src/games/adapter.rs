@@ -190,6 +190,21 @@ pub struct ValidatedResult {
     pub module_hash: [u8; 32],
 }
 
+/// The exact bytes the host writes into a module's input region for one run.
+///
+/// Public because a verification record has to name the transcript it was judged on, and a transcript rebuilt
+/// by a second implementation of this layout would be a different transcript the moment the two drifted. The
+/// bytes here are the bytes `run_once` writes — one function, so "the input the module was fed" cannot mean
+/// two things.
+pub fn transcript_input(player: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(37 + payload.len());
+    input.push(ABI_VERSION);
+    input.extend_from_slice(player);
+    input.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    input.extend_from_slice(payload);
+    input
+}
+
 /// A module that passed every structural check, ready to run.
 pub struct AdapterModule {
     engine: Engine,
@@ -334,11 +349,7 @@ impl AdapterModule {
         let memory_len = memory.data_size(&store);
 
         // The input: version, player, payload length, payload.
-        let mut input = Vec::with_capacity(37 + payload.len());
-        input.push(ABI_VERSION);
-        input.extend_from_slice(player);
-        input.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        input.extend_from_slice(payload);
+        let input = transcript_input(player, payload);
         let (input_ptr, capacity) = (to_offset(input_ptr)?, to_offset(capacity)?);
         if input.len() > capacity {
             return Err(AdapterError::InputTooLarge);

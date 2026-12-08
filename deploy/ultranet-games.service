@@ -21,8 +21,17 @@ EnvironmentFile=-/etc/ultranet-games/games.env
 #                             per-game secret is stored anywhere, so there is nothing to leak per game
 #   games-records-peer.key    the secret shared with the Records Service, used to ask it to anchor a day
 # This service holds NO chain owner's key: the owner key and its passphrase belong to ultranet-records, and
-# `check-config` refuses to start if either is in this unit's credentials. Drop the peer line, and leave
-# GAMES_RECORDS_URL unset, to run without automatic anchoring.
+# `check-config` refuses to start if either is in this unit's credentials.
+#
+# ALL FOUR ARE REQUIRED AT START, including the two a service with anchoring and probing switched off does not
+# use. systemd treats a credential source that cannot be read as fatal, and none of the forms that might look
+# optional actually is one: `-LoadCredentialEncrypted=` is rejected as an unknown key, and `ID:-/path` is
+# rejected as an invalid source (both checked with systemd 259 in deploy/games-gate2/VALIDATE.md §2). The
+# documented non-fatal form is a bare `LoadCredentialEncrypted=ID`, which reads the manager's own credential
+# store rather than a file under /etc — not the layout the other UltraNet units use.
+# So an operator who wants neither automatic anchoring nor signed probes still installs
+# games-records-peer.key and games-probe-master.key (48 random bytes each, encrypted like the rest); the
+# service simply never reads them. `check-config` reads the peer secret only when GAMES_RECORDS_URL is set.
 LoadCredentialEncrypted=games-payout-signer.json:/etc/ultranet-games/secrets/games-payout-signer.json.cred
 LoadCredentialEncrypted=games-abuse.key:/etc/ultranet-games/secrets/games-abuse.key.cred
 LoadCredentialEncrypted=games-probe-master.key:/etc/ultranet-games/secrets/games-probe-master.key.cred
