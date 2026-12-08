@@ -10013,6 +10013,35 @@ mod shipped_grid_verifier {
     }
 }
 
+/// Ultra Chess's referee, pinned the same way Grid's is, so a rebuild that changes its bytes is caught instead of
+/// drifting in silence.
+///
+/// `adapters.rs` explains that this module is not registered and no operator approves it, so its identity decides no
+/// payout. That is why the pin protects the committed artefact rather than a money decision: the repository says which
+/// bytes the service executes, and this test keeps that sentence true. The behavioural vectors live with the play
+/// pipeline; this one is only about identity.
+mod shipped_chess_referee {
+    use crate::games::adapter::{AdapterModule, RuntimeLimits};
+
+    #[test]
+    fn the_shipped_chess_referee_is_a_module_the_runtime_accepts() {
+        let module = AdapterModule::compile(crate::games::adapters::CHESS_REFEREE, RuntimeLimits::default())
+            .expect("the shipped module compiles");
+        // Pinned: a changed module must change this hash deliberately, in a commit that says so. The full digest,
+        // not a prefix, so two modules cannot share a pin by accident.
+        assert_eq!(
+            hex::encode(module.hash()),
+            "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+            "the shipped Chess referee's bytes changed: rebuild with scripts/build-adapters.sh and update this pin and the runbook's identity table"
+        );
+        assert_eq!(
+            module.hash(),
+            <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(crate::games::adapters::CHESS_REFEREE)),
+            "the pin is the SHA3-256 of the bytes in the repository, recomputed, not copied from a note"
+        );
+    }
+}
+
 /// Owner-hosted availability: the signed report route, the probe pass, and what the catalog says afterwards.
 ///
 /// Two things are deliberately exercised end to end here rather than mocked: the HMAC report over a real

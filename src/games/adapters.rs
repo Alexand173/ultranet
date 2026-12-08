@@ -4,14 +4,18 @@
 //! Grid module these are the bytes the service installs with `ultranet-games adapter-register --module`.
 //! The service never trusts them because they are in the repository: it recomputes the SHA3-256 of
 //! whatever it is given, stores it under that hash, and plays only against the hash an operator approved.
-//! A test pins the Grid hash, so a changed module cannot slip in unnoticed.
+//! A test pins each module's hash, so a changed module cannot slip in unnoticed.
 //!
 //! The chess module is the exception, and the difference is the point: it is built and executed, and
 //! nothing installs it. No registry row names it and no operator has approved it, so it runs only where
 //! its verdict can refuse and cannot authorise money — `Service::board_verdict`, which judges a reported
 //! chess win against the payload the phone sent. Its tests assert behaviour against vectors an independent
-//! reference produced; identity would matter for a module somebody approves, and nobody has approved this
-//! one.
+//! reference produced.
+//!
+//! The module's byte identity is pinned by the shipped-module test, for reproducibility. That pin is a
+//! statement about bytes and nothing else: it does not imply operator approval or registration, and both
+//! remain separate steps that have not happened for this module. Pinning it is what lets a rebuild that
+//! changes the bytes be caught, instead of drifting in silence while nobody is looking.
 
 /// UltraGrid's verifier: regenerates the day's puzzle from the chain, the date and the anchor root, then
 /// replays the answer on it. Source: `adapters/grid-verifier`, which includes `src/ultragrid/mod.rs`.

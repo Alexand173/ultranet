@@ -5,10 +5,13 @@ name: Adapter reproducibility
 # and recorded in the runbook (docs/runbooks/games-service.md §5.2). This job rebuilds each module from source with
 # the script and flags a developer uses, and fails if the three disagree.
 #
-# It covers every module that has a `mod shipped_<engine>_verifier` block in src/games/tests.rs. The blocks are the
-# registry: a new adapter is covered by adding its block and its pin there, and a block without a pin fails this job
-# rather than being skipped. That matters because the previous version of this workflow read *the first* pin in the
-# file and rebuilt only UltraGrid — correct while there was one module, silently wrong the moment there were two.
+# The registry it reads is `src/games/adapters.rs`: every module the platform ships is a `pub const … = include_bytes!`
+# there, so that file — not a naming convention in the tests — says what exists. Each module is then matched to the
+# `mod shipped_*` block in src/games/tests.rs that judges *that constant*, and the 64-character pin is taken from it.
+# A module with no pin stops the job instead of passing vacuously, and a module declared in adapters.rs cannot be left
+# out. The earlier version keyed on the block's name and on `ADAPTER`/`ARTIFACT` constants inside it; when the tests
+# were reorganised the job failed for the wrong reason (and before that it read only the first pin in the file and
+# rebuilt only UltraGrid, silently, the moment there were two modules).
 #
 # Why its own workflow rather than a job in `windows-tests.yml`: this is a byte-for-byte property of small crates, it
 # needs the wasm target and nothing else, and it takes about a minute. It should not sit behind, or be run alongside, a
@@ -83,11 +86,10 @@ jobs:
           toolchain: "1.97.0"
           targets: wasm32-unknown-unknown
 
-      # The expected identities are read out of the acceptance tests rather than written here. A workflow that carried
-      # its own copy of a hash would be a third place to update and a way for the check to agree with itself while
-      # disagreeing with the test. The blocks are discovered, so a module added to the tests is covered without
-      # touching this file — and a block with no pin stops the job instead of passing vacuously.
-      - name: Read the pinned identities from the acceptance tests
+      # Nothing is copied into this file: the modules come from `adapters.rs`, the pins from the tests that judge
+      # them. A workflow carrying its own hash would be a third place to update, and a way for the check to agree
+      # with itself while disagreeing with the test.
+      - name: Read the modules and their pinned identities
         id: pins
         shell: bash
         run: |
@@ -97,25 +99,42 @@ jobs:
           import sys
 
           table = sys.argv[1]
-          text = open("src/games/tests.rs", encoding="utf-8").read()
-          blocks = re.split(r"\nmod (shipped_[a-z0-9_]+_verifier) \{", text)
+          adapters = open("src/games/adapters.rs", encoding="utf-8").read()
+          tests = open("src/games/tests.rs", encoding="utf-8").read()
+
+          modules = re.findall(
+              r'pub const ([A-Z][A-Z0-9_]*): &\[u8\] = include_bytes!\("adapters/([a-z0-9._-]+\.wasm)"\);',
+              adapters,
+          )
+          if not modules:
+              sys.exit("no `include_bytes!` module is declared in src/games/adapters.rs")
+
+          blocks = re.split(r"\nmod (shipped_[a-z0-9_]+) \{", tests)
           rows = []
-          for name, body in zip(blocks[1::2], blocks[2::2]):
-              pin = re.search(r'"([0-9a-f]{64})"', body)
-              adapter = re.search(r'const ADAPTER: &str = "([^"]+)"', body)
-              artifact = re.search(r'const ARTIFACT: &str = "([^"]+)"', body)
-              # No guessing from the block's name: `shipped_chess_verifier` pins `chess-referee`, and a derivation
-              # would have looked for `chess-verifier` and failed the job for the wrong reason.
-              if not (pin and adapter and artifact):
-                  sys.exit(f"{name} must declare the 64-character pin, ADAPTER and ARTIFACT")
-              rows.append((adapter.group(1), artifact.group(1), pin.group(1)))
-          if not rows:
-              sys.exit("no `mod shipped_<engine>_verifier` block found in src/games/tests.rs")
+          for const, filename in modules:
+              adapter = filename[: -len(".wasm")]
+              pin = None
+              for name, body in zip(blocks[1::2], blocks[2::2]):
+                  # Paired by the constant the block judges, not by the block's name: the Grid and Chess blocks
+                  # both exist, and a name prefix would pair a pin with the wrong artefact.
+                  if f"adapters::{const}" not in body:
+                      continue
+                  found = re.search(r'"([0-9a-f]{64})"', body)
+                  if found:
+                      pin = found.group(1)
+                      break
+              if pin is None:
+                  sys.exit(
+                      f"{const} ({filename}) is declared in adapters.rs but no `shipped_*` block asserts the "
+                      f"SHA3-256 of its bytes; the job fails here rather than skipping it"
+                  )
+              rows.append((adapter, filename, pin))
+
           with open(table, "w", encoding="utf-8") as handle:
-              for adapter, artifact, pin in rows:
-                  handle.write(f"{adapter} {artifact} {pin}\n")
-          for adapter, artifact, pin in rows:
-              print(f"{adapter}: {artifact} pinned at {pin}")
+              for adapter, filename, pin in rows:
+                  handle.write(f"{adapter} {filename} {pin}\n")
+          for adapter, filename, pin in rows:
+              print(f"{adapter}: {filename} pinned at {pin}")
           PY
           cp "$RUNNER_TEMP/adapters.txt" adapters.txt
 
@@ -127,11 +146,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          while read -r adapter artifact pin; do
+          while read -r adapter filename pin; do
             echo "── $adapter"
             rm -rf "adapters/$adapter/target"
+            # The script builds the crate and copies the result into src/games/adapters/ — the file the service
+            # ships and the file the next two steps compare. What cargo calls the lib target is the crate's
+            # business: `grid_verifier.wasm` on disk, `grid-verifier.wasm` in the repository.
             ADAPTERS="$adapter" ./scripts/build-adapters.sh
-            test -f "adapters/$adapter/target/wasm32-unknown-unknown/release/$artifact"
+            test -f "src/games/adapters/$filename"
           done < adapters.txt
 
       - name: Compare each freshly built module with its pinned identity
@@ -139,8 +161,8 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          while read -r adapter artifact pin; do
-            built="adapters/$adapter/target/wasm32-unknown-unknown/release/$artifact"
+          while read -r adapter filename pin; do
+            built="src/games/adapters/$filename"
             actual="$(python3 -c 'import hashlib, sys; print(hashlib.sha3_256(open(sys.argv[1], "rb").read()).hexdigest())' "$built")"
             echo "$adapter"
             echo "  expected: $pin"
@@ -160,10 +182,10 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          while read -r adapter artifact pin; do
-            # The committed copy is named after the crate, the built artifact after the lib target:
-            # chess-referee.wasm is what the service ships, chess_referee.wasm is what cargo produces.
-            committed="src/games/adapters/$adapter.wasm"
+          while read -r adapter filename pin; do
+            # The shipped file, named as `adapters.rs` includes it — the build just overwrote it, so a
+            # difference here means the committed bytes are not what this source produces.
+            committed="src/games/adapters/$filename"
             if ! git diff --quiet -- "$committed"; then
               echo "::error title=Stale committed module::$committed is not what this source builds; run ADAPTERS=$adapter ./scripts/build-adapters.sh and commit the result"
               git diff --stat -- "$committed"
@@ -177,7 +199,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          while read -r adapter artifact pin; do
+          while read -r adapter filename pin; do
             if ! grep -q "$pin" docs/runbooks/games-service.md; then
               echo "::error title=Runbook identity drift::docs/runbooks/games-service.md does not record the pinned identity $pin ($adapter)"
               failed=1
