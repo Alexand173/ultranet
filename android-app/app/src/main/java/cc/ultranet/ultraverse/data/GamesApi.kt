@@ -300,8 +300,15 @@ internal class UltraNetGamesApi(
                 runCatching { GamesResult.Ok(parse(json)) }
                     .getOrElse { GamesResult.Unavailable("The games service sent an answer this app does not understand.") }
             } else {
+                val code = json.optString("code", "refused")
+                // A token the service does not accept is a token to stop sending: left in place, every later write
+                // retries a dead credential. Only the credential is dropped here — `auth_failed` is a refused proof,
+                // not a refused session, and must not sign a player out.
+                if (status == HttpURLConnection.HTTP_UNAUTHORIZED && code == "auth_required") {
+                    session.clear()
+                }
                 GamesResult.Refused(
-                    code = json.optString("code", "refused"),
+                    code = code,
                     message = json.optString("message", "The games service refused the request."),
                     serverDate = json.optString("server_date").takeIf { it.isNotEmpty() },
                     availableUnits = json.optLongOrNull("available_units"),

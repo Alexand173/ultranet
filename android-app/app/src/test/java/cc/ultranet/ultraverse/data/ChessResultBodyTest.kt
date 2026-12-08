@@ -4,9 +4,9 @@ import cc.ultranet.ultraverse.ui.chess.CHESS_CHAIN_ID
 import cc.ultranet.ultraverse.ui.chess.ChessMode
 import cc.ultranet.ultraverse.ui.chess.ChessPayload
 import cc.ultranet.ultraverse.ui.chess.ChessPosition
-import cc.ultranet.ultraverse.ui.chess.ChessReplay
 import cc.ultranet.ultraverse.ui.chess.ChessRules
 import cc.ultranet.ultraverse.ui.chess.Move
+import cc.ultranet.ultraverse.ui.chess.uci
 import cc.ultranet.ultraverse.wallet.GameEventSigner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,7 +45,7 @@ class ChessResultBodyTest {
         var current = position
         val played = mutableListOf<Move>()
         for (name in names) {
-            val move = ChessRules.legalMoves(current, mode).firstOrNull { ChessReplay.uci(it) == name }
+            val move = ChessRules.legalMoves(current, mode).firstOrNull { uci(it) == name }
                 ?: error("\"$name\" is not legal in ${current.toFen()}")
             played += move
             current = ChessRules.apply(current, move)

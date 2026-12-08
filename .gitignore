@@ -55,6 +55,12 @@ website/crypto/ultra-dilithium5/build/
 *.mat
 *.txt
 !release/windows/README-WINDOWS.txt
+# The Android native build file is not a document: without it a clean clone cannot build the app's native
+# library, so the instrumented tests that need an APK cannot be run anywhere.
+!android-app/app/src/main/cpp/CMakeLists.txt
+# The BIP39 wordlist is app data the wallet reads at runtime, not a document: without it a clone builds a
+# wallet that cannot derive a seed, and six instrumented classes fail on a missing file.
+!android-app/app/src/main/assets/bip39-english.txt
 *.sh
 !deploy/ultranet-dashboard-deploy.sh
 !deploy/ultranet-memory-monitor.sh
