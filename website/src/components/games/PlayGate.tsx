@@ -34,18 +34,23 @@ export default function PlayGate({ game }: { game: GameSummary }) {
 
   // A locked wallet ends this session too, on the same rule the portal uses: while the key is held the session
   // stands — a signature in flight must be allowed to finish — and the moment it is wiped the token is dropped
-  // here and revoked on the service. Without it, locking and unlocking the same wallet came straight back to
-  // "ready" on a token minted before the lock, which is exactly the re-prove a lock exists to force.
+  // here and the service is asked to revoke it. Without this, locking and unlocking the same wallet came straight
+  // back to "ready" on a token minted before the lock, which is exactly the re-prove a lock exists to force.
+  //
+  // The revocation is a request, not a guarantee: a lock is a local event and the service is never told about it,
+  // so if this call fails the token stays live until its own expiry. Dropping it here is what the page can
+  // promise; the hour-long lifetime is what bounds the rest.
   useEffect(() => {
     const reason = sessionEndingReason(session, {
       unlocked: sessionState === "unlocked",
       address: walletAddress,
     });
     if (!session || !reason) return;
+    const { token } = session;
     setSession(null);
     // Best effort, as in the portal: the service answers logout the same way whether or not the token was live,
     // so a failure here is nothing to report and must not keep the button saying a session exists.
-    void logoutGamesSession(session.token).catch(() => undefined);
+    void logoutGamesSession(token).catch(() => undefined);
   }, [session, sessionState, walletAddress]);
 
   const target = launchTarget(game);
