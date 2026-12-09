@@ -1,6 +1,6 @@
 import { hexToBytes } from "@/lib/wallet-crypto";
 import type { GameAdminSigner } from "@/lib/games-admin-signing";
-import { gamesPost, isRecord } from "@/lib/games-transport";
+import { gamesPost, isGamesApiError, isRecord } from "@/lib/games-transport";
 
 /**
  * The games wallet session: a challenge, a signature over its digest, and a token.
@@ -117,6 +117,22 @@ export async function logoutGamesSession(token: string): Promise<void> {
 
 export function sessionRemainingSeconds(session: GamesSession, now = Math.floor(Date.now() / 1000)): number {
   return Math.max(0, session.expiresAt - now);
+}
+
+/**
+ * The one refusal a developer can meet before any signature exists, said in the developer's terms.
+ *
+ * The service refuses the rewards wallet by name, because that wallet pays players: crediting it would queue a
+ * payout its own signer has to refuse, and a refusal pauses payments for everyone. Its words are exact but read
+ * as a rejection of the wallet rather than of the use, so the page says what it means instead. The match is on
+ * the service's own phrase; if that wording changes this returns `null` and the caller keeps the service's
+ * message, which is never wrong.
+ */
+export const REWARDS_WALLET_NOTICE =
+  "That address is the rewards wallet that pays players, so it cannot sign in, register a game or play. Unlock the key that owns your AppChain instead.";
+
+export function signInRefusal(error: unknown): string | null {
+  return isGamesApiError(error) && /rewards wallet/i.test(error.message) ? REWARDS_WALLET_NOTICE : null;
 }
 
 /**
