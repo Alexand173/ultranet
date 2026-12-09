@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ExternalLink, Loader2, Lock } from "lucide-react";
+import { ExternalLink, Loader2, Lock, LockKeyhole } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import { providerSigner } from "@/lib/games-admin-signing";
-import { launchTarget, playErrorMessage, playReadiness } from "@/lib/games-play";
+import { launchTarget, lockOfferable, playErrorMessage, playReadiness } from "@/lib/games-play";
 import {
   logoutGamesSession,
   requestGamesChallenge,
@@ -25,7 +25,7 @@ import type { GameSummary } from "@/lib/games.types";
  * authority over any game. Developer operations are a different page, behind a different set of signed proofs.
  */
 export default function PlayGate({ game }: { game: GameSummary }) {
-  const { walletAddress, sessionState, localProvider } = useWalletSession();
+  const { walletAddress, sessionState, localProvider, lock } = useWalletSession();
   const [session, setSession] = useState<GamesSession | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -136,6 +136,19 @@ export default function PlayGate({ game }: { game: GameSummary }) {
         )}
         {label}
       </button>
+      {/* The lock lives on the page the session belongs to: pressing it wipes the key here, and the effect above
+          drops the session and asks the service to revoke it in the same breath. A locked wallet has nothing to
+          lock, so that wallet is not offered the control. */}
+      {lockOfferable({ address: walletAddress, unlocked: sessionState === "unlocked" }) ? (
+        <button
+          type="button"
+          onClick={lock}
+          aria-label="Lock wallet: wipe the key from this tab and end the play session"
+          className="mt-2 inline-flex min-h-11 items-center gap-2 border border-platinum/15 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum/55 transition-colors hover:border-cyan-glow/60 hover:text-cyan-glow focus:outline-none focus:ring-2 focus:ring-cyan-glow focus:ring-offset-2 focus:ring-offset-ink-black"
+        >
+          <LockKeyhole className="h-3.5 w-3.5" aria-hidden="true" /> Lock wallet
+        </button>
+      ) : null}
       <p className="mt-2 max-w-sm text-xs leading-5 text-platinum/60 lg:ml-auto">{hint}</p>
       {error ? (
         <p role="alert" className="mt-2 max-w-sm border border-amber-300/40 px-3 py-2 text-sm leading-6 text-amber-300/90 lg:ml-auto">

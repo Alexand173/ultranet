@@ -71,6 +71,18 @@ export function playReadiness(
   return { kind: "sign-in" };
 }
 
+/**
+ * Whether a game page offers the wallet lock.
+ *
+ * Nothing to lock unless a key is unlocked here: a locked wallet has already had its key wiped, and offering the
+ * control would imply one is still being held. The page offers it so a player can end the session from the page
+ * the session belongs to, rather than navigating to the portfolio to do it — and ending it is what stops `PLAY`
+ * from going through on a session nobody can prove.
+ */
+export function lockOfferable(wallet: PlayWallet): boolean {
+  return wallet.unlocked && wallet.address !== null;
+}
+
 /** The message a failed `PLAY` shows. A failure never launches the game. */
 export function playErrorMessage(error: unknown): string {
   if (isGamesApiError(error)) {

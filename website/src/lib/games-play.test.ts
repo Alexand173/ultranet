@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { launchTarget, playErrorMessage, playReadiness, type PlayWallet } from "@/lib/games-play";
+import { launchTarget, lockOfferable, playErrorMessage, playReadiness, type PlayWallet } from "@/lib/games-play";
 import { GamesApiError } from "@/lib/games-transport";
 import type { GamesSession } from "@/lib/games-session";
 import type { GameSummary } from "@/lib/games.types";
@@ -128,6 +128,28 @@ describe("PLAY when there is nothing to open", () => {
 
   it("still answers when the endpoint is merely unobserved, which is a playable state", () => {
     expect(launchTarget(game({ endpointStatus: "unknown" }))).toBe("https://game.example/play");
+  });
+});
+
+describe("the wallet lock on a game page", () => {
+  it("is offered while a key is unlocked, so the session can be ended where it lives", () => {
+    expect(lockOfferable(unlockedWallet)).toBe(true);
+  });
+
+  it("is not offered once the wallet is locked, because there is no key left to wipe", () => {
+    expect(lockOfferable(lockedWallet)).toBe(false);
+  });
+
+  it("is not offered when no wallet exists at all", () => {
+    expect(lockOfferable(noWallet)).toBe(false);
+  });
+
+  it("leaves PLAY asking for the key after it has been used", () => {
+    // What the page looks like either side of the press, from the same wallet: the control goes away with the
+    // key, and PLAY is left asking for an unlock rather than launching on the session that just ended.
+    expect(lockOfferable(unlockedWallet)).toBe(true);
+    expect(playReadiness(game(), session(), lockedWallet, NOW)).toEqual({ kind: "unlock" });
+    expect(lockOfferable(lockedWallet)).toBe(false);
   });
 });
 
