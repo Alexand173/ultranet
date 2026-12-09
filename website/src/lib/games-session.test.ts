@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   GamesSessionError,
   REWARDS_WALLET_NOTICE,
+  WALLET_CHANGED_NOTICE,
+  WALLET_LOCKED_NOTICE,
   logoutGamesSession,
   requestGamesChallenge,
+  sessionEndingReason,
   sessionProblem,
   sessionRemainingSeconds,
   signInRefusal,
@@ -197,6 +200,45 @@ describe("saying why a sign-in was refused", () => {
     expect(signInRefusal(new GamesSessionError("That is not an UltraNet address."))).toBeNull();
     expect(signInRefusal(new Error("Failed to fetch"))).toBeNull();
     expect(signInRefusal(null)).toBeNull();
+  });
+});
+
+describe("a lock ends the session", () => {
+  const live: GamesSession = { token: "e".repeat(32), address: ADDRESS, expiresAt: 2_000 };
+  const OTHER = "f".repeat(64);
+
+  it("ends it the moment the wallet is locked, and says so", () => {
+    // What `performLock()` leaves behind: the key is wiped, so there is no address to read.
+    expect(sessionEndingReason(live, { unlocked: false, address: null })).toBe(WALLET_LOCKED_NOTICE);
+    expect(WALLET_LOCKED_NOTICE).toMatch(/wallet is locked/);
+    expect(WALLET_LOCKED_NOTICE).toMatch(/sign in again/);
+  });
+
+  it("waits for a lock that was deferred until the signature in flight finished", () => {
+    // `lock()` during a write sets `pendingLockRef` and returns; `endSigning()` performs the lock once the write
+    // is done. While the key is still held the session must stand, because ending it mid-write would abort a
+    // change the developer has already committed to.
+    expect(sessionEndingReason(live, { unlocked: true, address: ADDRESS })).toBeNull();
+    // The moment that deferred lock lands, the standing changes and the session ends — the same outcome as a
+    // click, which is why both paths are one rule rather than two.
+    expect(sessionEndingReason(live, { unlocked: false, address: null })).toBe(WALLET_LOCKED_NOTICE);
+  });
+
+  it("ends it when a different key is unlocked, naming the reason as the key that changed", () => {
+    expect(sessionEndingReason(live, { unlocked: true, address: OTHER })).toBe(WALLET_CHANGED_NOTICE);
+  });
+
+  it("leaves a session alone while its own wallet is unlocked", () => {
+    expect(sessionEndingReason(live, { unlocked: true, address: ADDRESS })).toBeNull();
+  });
+
+  it("has nothing to end when there is no session", () => {
+    expect(sessionEndingReason(null, { unlocked: false, address: null })).toBeNull();
+    expect(sessionEndingReason(null, { unlocked: true, address: ADDRESS })).toBeNull();
+  });
+
+  it("treats an unlocked wallet with no address as no wallet at all", () => {
+    expect(sessionEndingReason(live, { unlocked: true, address: null })).toBe(WALLET_LOCKED_NOTICE);
   });
 });
 
