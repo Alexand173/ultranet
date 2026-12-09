@@ -10,6 +10,7 @@ import {
   type StoredWallet,
 } from "@/lib/wallet-crypto";
 import { getUltraWalletProvider, type UltraWalletProvider } from "@/lib/ultra-wallet";
+import { identityAfterUnlock, type WalletIdentity } from "@/lib/wallet-identity";
 import { loadStoredWallet } from "@/lib/wallet-storage";
 import type {
   ExternalWalletStatus,
@@ -30,6 +31,10 @@ export default function WalletSessionProvider({ children }: { children: React.Re
   const [externalWalletStatus, setExternalWalletStatus] = useState<ExternalWalletStatus>("checking");
   const [storedWallet, setStoredWallet] = useState<StoredWallet | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
+  // The unlocked key as a value rather than a read of `materialRef` during render. A second unlock while this
+  // provider is already "unlocked" changes no other state, so a ref would leave `walletAddress` on the wallet
+  // that was unlocked before it.
+  const [identity, setIdentity] = useState<WalletIdentity | null>(null);
   const materialRef = useRef<LocalWalletKeyMaterial | null>(null);
   const storedWalletRef = useRef<StoredWallet | null>(null);
   const activeSigningRef = useRef(0);
@@ -78,6 +83,7 @@ export default function WalletSessionProvider({ children }: { children: React.Re
   const performLock = useCallback(() => {
     const material = materialRef.current;
     materialRef.current = null;
+    setIdentity(null);
     pendingLockRef.current = false;
     if (material) clearLocalWalletKeyMaterial(material);
     for (const deferredMaterial of deferredMaterialWipeRef.current) clearLocalWalletKeyMaterial(deferredMaterial);
@@ -115,6 +121,10 @@ export default function WalletSessionProvider({ children }: { children: React.Re
       else clearLocalWalletKeyMaterial(previousMaterial);
     }
     materialRef.current = material;
+    // Every unlock publishes a new identity, even when the key is the same one: the state change is what makes
+    // React re-render, and a swap while the provider is already unlocked is exactly the case that changed
+    // nothing else.
+    setIdentity((previous) => identityAfterUnlock(previous, material.address));
     pendingLockRef.current = false;
     if (wallet) {
       storedWalletRef.current = wallet;
@@ -163,7 +173,7 @@ export default function WalletSessionProvider({ children }: { children: React.Re
   const value = useMemo<WalletSessionContextValue>(() => ({
     sessionState,
     externalWalletStatus,
-    walletAddress: materialRef.current?.address ?? null,
+    walletAddress: identity?.address ?? null,
     storedWallet,
     storageError,
     localProvider,
@@ -175,6 +185,7 @@ export default function WalletSessionProvider({ children }: { children: React.Re
     beginSigning,
     endSigning,
     externalWalletStatus,
+    identity,
     localProvider,
     lock,
     sessionState,

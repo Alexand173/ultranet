@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   GamesSessionError,
+  REWARDS_WALLET_NOTICE,
   logoutGamesSession,
   requestGamesChallenge,
   sessionProblem,
   sessionRemainingSeconds,
+  signInRefusal,
   verifyGamesChallenge,
   type GamesChallenge,
   type GamesSession,
@@ -169,6 +171,32 @@ describe("a refusal is never invented", () => {
   it("keeps the service's code for a 413 the client could not have predicted", async () => {
     stubFetch(() => jsonResponse({ success: false, code: "payload_too_large", message: "the request body is larger than the 2162688 bytes this route accepts" }, 413));
     await expect(requestGamesChallenge(ADDRESS)).rejects.toBeInstanceOf(GamesApiError);
+  });
+});
+
+describe("saying why a sign-in was refused", () => {
+  it("turns the rewards-wallet refusal into something the developer can act on", () => {
+    const refused = new GamesApiError(
+      "that address belongs to the rewards wallet and cannot take part",
+      400,
+      "invalid_request",
+    );
+    expect(signInRefusal(refused)).toBe(REWARDS_WALLET_NOTICE);
+    expect(REWARDS_WALLET_NOTICE).toMatch(/rewards wallet/);
+    expect(REWARDS_WALLET_NOTICE).toMatch(/key that owns your AppChain/);
+  });
+
+  it("leaves every other refusal to the service's own words", () => {
+    expect(signInRefusal(new GamesApiError("the proof did not verify", 401, "auth_failed"))).toBeNull();
+    expect(
+      signInRefusal(new GamesApiError("address must be 64 hexadecimal characters", 400, "invalid_request")),
+    ).toBeNull();
+  });
+
+  it("says nothing when the failure never reached the service", () => {
+    expect(signInRefusal(new GamesSessionError("That is not an UltraNet address."))).toBeNull();
+    expect(signInRefusal(new Error("Failed to fetch"))).toBeNull();
+    expect(signInRefusal(null)).toBeNull();
   });
 });
 

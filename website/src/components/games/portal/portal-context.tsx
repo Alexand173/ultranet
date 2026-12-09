@@ -17,6 +17,7 @@ import {
   logoutGamesSession,
   requestGamesChallenge,
   sessionRemainingSeconds,
+  signInRefusal,
   verifyGamesChallenge,
   type GamesSession,
 } from "@/lib/games-session";
@@ -157,11 +158,15 @@ export function PortalProvider({
     } catch (error) {
       setPhase("signed-out");
       setSessionError(
-        isGamesApiError(error)
-          ? error.message
-          : error instanceof Error
+        // The rewards wallet is refused before a signature is ever checked, and the service's sentence for it
+        // reads like a fault. This says what the developer can do about it; every other refusal keeps the
+        // service's own words.
+        signInRefusal(error) ??
+          (isGamesApiError(error)
             ? error.message
-            : "The sign-in could not be completed.",
+            : error instanceof Error
+              ? error.message
+              : "The sign-in could not be completed."),
       );
     }
   }, [signer, walletAddress]);
