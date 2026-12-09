@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { Check, LogOut, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Check, LockKeyhole, LogOut, ShieldCheck, TriangleAlert } from "lucide-react";
 import { usePortal } from "@/components/games/portal/portal-context";
 import { Button, Callout, CopyButton, EmptyState, KeyValue, Panel } from "@/components/games/portal/PortalUi";
 import WalletLocked from "@/components/transactions/WalletLocked";
@@ -29,7 +29,7 @@ export default function IdentitySteps({ step }: { step: Extract<PortalStepId, "w
 
 function WalletStep() {
   const portal = usePortal();
-  const { storedWallet, unlock } = useWalletSession();
+  const { storedWallet, unlock, lock } = useWalletSession();
 
   const handleUnlocked = (material: LocalWalletKeyMaterial) => unlock(material);
   const handleCreated = async (wallet: StoredWallet, password: string) => {
@@ -87,15 +87,23 @@ function WalletStep() {
             title="Connected wallet"
             eyebrow="Step 1"
             actions={
-              portal.phase === "live" ? (
-                <Button variant="ghost" onClick={() => void portal.signOut()}>
-                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" /> Sign out
+              <span className="flex flex-wrap items-center gap-2">
+                {portal.phase === "live" ? (
+                  <Button variant="ghost" onClick={() => void portal.signOut()}>
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" /> Sign out
+                  </Button>
+                ) : (
+                  <Button variant="primary" busy={portal.phase === "signing"} onClick={() => void portal.signIn()}>
+                    {portal.phase === "signing" ? "Signing" : "Sign the challenge"}
+                  </Button>
+                )}
+                {/* The lock the Portfolio offers, in the place the session lives: it wipes the key, the session
+                    ends with it, and this panel asks for the password again instead of showing a session the page
+                    can no longer prove. */}
+                <Button variant="ghost" onClick={lock}>
+                  <LockKeyhole className="h-3.5 w-3.5" aria-hidden="true" /> Lock wallet
                 </Button>
-              ) : (
-                <Button variant="primary" busy={portal.phase === "signing"} onClick={() => void portal.signIn()}>
-                  {portal.phase === "signing" ? "Signing" : "Sign the challenge"}
-                </Button>
-              )
+              </span>
             }
           >
             <KeyValue

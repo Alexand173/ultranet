@@ -120,6 +120,40 @@ export function sessionRemainingSeconds(session: GamesSession, now = Math.floor(
 }
 
 /**
+ * What the wallet looks like to a session: whether a key is held in memory at all, and whose it is.
+ *
+ * Two plain facts rather than the provider's own state type, so this rule stays a function of what the page can
+ * observe and reads here without a component in scope.
+ */
+export interface WalletStanding {
+  /** True only while a key is unlocked in memory. A lock, a wipe, and the startup read are all false. */
+  unlocked: boolean;
+  address: string | null;
+}
+
+/** The session ended because no unlocked key could prove it any more. */
+export const WALLET_LOCKED_NOTICE =
+  "The wallet is locked, so the games session has ended. Unlock it and sign in again with the challenge.";
+
+/** The session ended because the unlocked key is not the one it was issued to. */
+export const WALLET_CHANGED_NOTICE = "The unlocked wallet changed. Sign in again with the new key.";
+
+/**
+ * Whether a session must end now that the wallet stands as given, and the sentence the page gives for it.
+ *
+ * The provider is the one place a lock lands: `lock()` performs it at once, and a lock asked for while a
+ * signature is in flight is held until `endSigning()` performs it. Both arrive here as "not unlocked", so a
+ * session can never outlive the key it names — and equally never ends while that key is still held, which would
+ * abort a change that is halfway through being signed.
+ */
+export function sessionEndingReason(session: GamesSession | null, wallet: WalletStanding): string | null {
+  if (!session) return null;
+  if (!wallet.unlocked || !wallet.address) return WALLET_LOCKED_NOTICE;
+  if (wallet.address !== session.address) return WALLET_CHANGED_NOTICE;
+  return null;
+}
+
+/**
  * The one refusal a developer can meet before any signature exists, said in the developer's terms.
  *
  * The service refuses the rewards wallet by name, because that wallet pays players: crediting it would queue a

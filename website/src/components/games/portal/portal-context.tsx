@@ -16,6 +16,7 @@ import type { AuditEntryRecord, CatalogGameRecord, VerifierVersionRecord } from 
 import {
   logoutGamesSession,
   requestGamesChallenge,
+  sessionEndingReason,
   sessionRemainingSeconds,
   signInRefusal,
   verifyGamesChallenge,
@@ -132,16 +133,6 @@ export function PortalProvider({
     if (session && session.expiresAt <= clock && phase === "live") setPhase("expired");
   }, [clock, phase, session]);
 
-  // The wallet was locked or replaced underneath the session: the session names an address nobody can prove any
-  // more, so it is dropped rather than shown as live.
-  useEffect(() => {
-    if (session && walletAddress && session.address !== walletAddress) {
-      setSession(null);
-      setPhase("signed-out");
-      setSessionError("The unlocked wallet changed. Sign in again with the new key.");
-    }
-  }, [session, walletAddress]);
-
   const signIn = useCallback(async () => {
     setSessionError(null);
     const address = walletAddress;
@@ -198,6 +189,29 @@ export function PortalProvider({
     setSessionError(message);
     setCatalogUnauthenticated(true);
   }, []);
+
+  /**
+   * Locking the wallet, or unlocking a different one, ends the session at once.
+   *
+   * This is the same fence the service would apply later, moved to the moment the key goes away: `lock()` wipes
+   * it immediately, and a lock asked for during a signature is held until `endSigning()` wipes it — both arrive
+   * here as "not unlocked", so a session never outlives the key it names, and a deferred lock ends it as surely
+   * as a click does. Ending it on the spot is what makes step 1 ask for the challenge again instead of showing a
+   * session the page could no longer prove.
+   */
+  useEffect(() => {
+    const reason = sessionEndingReason(session, {
+      unlocked: sessionState === "unlocked",
+      address: walletAddress,
+    });
+    if (!session || !reason) return;
+    const { token } = session;
+    endSession(reason);
+    // The token is revoked rather than only forgotten: a copy would otherwise outlive the key that was issued
+    // it. The service answers the same way whether or not the token was live, so a failure here is not worth a
+    // message — and it must not keep the page showing a session nobody holds.
+    void logoutGamesSession(token).catch(() => undefined);
+  }, [endSession, session, sessionState, walletAddress]);
 
   useEffect(() => {
     const controller = new AbortController();
