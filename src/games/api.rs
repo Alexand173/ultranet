@@ -60,16 +60,20 @@ use tokio::sync::watch;
 pub(super) const MAX_JSON_BODY_BYTES: usize = 32 * 1024;
 
 /// The JSON body rules shared by both services: a size limit, and a malformed body is our own 400.
+///
+/// The extractor runs before the handler, so a body it refuses never reaches the code that decorates a
+/// response. Left undecorated, the browser would report it as a bare "Failed to fetch" instead of the reason
+/// the service gave — the same blindness the CORS work exists to remove, on the shared body path.
 pub(super) fn json_config() -> web::JsonConfig {
     web::JsonConfig::default()
         .limit(MAX_JSON_BODY_BYTES)
-        .error_handler(|error, _| {
+        .error_handler(|error, request| {
             let response = error_body(
                 "invalid_request",
                 &format!("the request body is not valid: {error}"),
                 None,
             );
-            actix_web::error::InternalError::from_response(error, response).into()
+            actix_web::error::InternalError::from_response(error, cors::apply(request, response)).into()
         })
 }
 
@@ -309,13 +313,18 @@ async fn verifier_submit(
             .await
         {
             Ok(body) => body,
-            Err(error) => return error_response(&error),
+            Err(error) => return cors::apply(&request, error_response(&error)),
         };
     let (submission, nonce, timestamp, public_key, signature) = match body.into_parts() {
         Ok(parts) => parts,
-        Err(error) => return error_response(&error),
+        Err(error) => return cors::apply(&request, error_response(&error)),
     };
-    respond(service.submit_verifier(submission, nonce, timestamp, public_key, signature).await)
+    // Decorated on the refusal as well as on the success: a page that cannot read its own refusal cannot tell
+    // "the proof was refused" from "the network is down".
+    cors::apply(
+        &request,
+        respond(service.submit_verifier(submission, nonce, timestamp, public_key, signature).await),
+    )
 }
 
 async fn verifier_approve(
@@ -395,29 +404,42 @@ fn verifier_view(verifier: &super::verifier::Verifier) -> serde_json::Value {
     })
 }
 
-async fn verifier_listing(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+async fn verifier_listing(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
     let game_id = id.into_inner();
-    match service.verifier_listing(&game_id) {
+    // Decorated because the Developer Portal reads these in a browser. A GET carrying only `accept` is a simple
+    // request, so no preflight is asked for — but the response still has to name the origin, or the page sees
+    // "Failed to fetch" instead of the versions it asked for.
+    let response = match service.verifier_listing(&game_id) {
         Ok(versions) => {
             let payload: Vec<serde_json::Value> =
                 versions.iter().map(verifier_view).collect();
             respond(Ok(serde_json::json!({ "success": true, "game_id": game_id, "verifiers": payload })))
         }
         Err(error) => error_response(&error),
-    }
+    };
+    cors::apply(&request, response)
 }
 
 /// One version by the id a submission returned, for a client that holds the id rather than the game.
-async fn verifier_public(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+async fn verifier_public(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
     let verifier_id = id.into_inner();
-    match service.verifier(&verifier_id) {
+    let response = match service.verifier(&verifier_id) {
         Ok(Some(verifier)) => respond(Ok(serde_json::json!({
             "success": true,
             "verifier": verifier_view(&verifier),
         }))),
         Ok(None) => error_response(&GamesError::NotFound("no such verifier".into())),
         Err(error) => error_response(&error),
-    }
+    };
+    cors::apply(&request, response)
 }
 
 /// The published test vectors of one version: exactly what an approval executed.
@@ -425,9 +447,13 @@ async fn verifier_public(service: web::Data<GamesService>, id: web::Path<String>
 /// These are the module's public expectations — an independent implementation is meant to reproduce them —
 /// so the bytes are served. The module itself is not: a vector describes what a judge answers, and the
 /// judge's bytes are the thing the registry exists to keep out of reach.
-async fn verifier_vectors(service: web::Data<GamesService>, id: web::Path<String>) -> HttpResponse {
+async fn verifier_vectors(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
     let verifier_id = id.into_inner();
-    match service.verifier_vectors(&verifier_id) {
+    let response = match service.verifier_vectors(&verifier_id) {
         Ok(vectors) if vectors.is_empty() => {
             error_response(&GamesError::NotFound("that verifier published no test vectors".into()))
         }
@@ -446,7 +472,8 @@ async fn verifier_vectors(service: web::Data<GamesService>, id: web::Path<String
                 .collect::<Vec<_>>(),
         }))),
         Err(error) => error_response(&error),
-    }
+    };
+    cors::apply(&request, response)
 }
 
 pub fn configure_routes(config: &mut web::ServiceConfig) {
@@ -501,6 +528,10 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
         .route("/api/games/withdraw", web::method(Method::OPTIONS).to(cors::preflight_session))
+        // A verifier submission is written by an owner-signed page, not by an operator: the body carries the
+        // owner's proof and the service stores it pending approval, which a browser cannot perform. It is a POST
+        // with `content-type`, so the browser asks first, and without this route it never sends the body.
+        .route("/api/games/verifiers", web::method(Method::OPTIONS).to(cors::preflight_session))
         // The Developer Portal's surface: it signs a wallet in and then lists, registers, configures and
         // publishes the games its AppChain owns. Those are owner-*authenticated* (a signed proof in the
         // body) rather than operator-only, so the developer's browser is exactly who they are for.
@@ -526,9 +557,10 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
             "/api/games/catalog/{game_id}/history",
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
-        // Verifier submission, approval and revocation, and `/internal/*`, are deliberately absent: they
-        // carry the operator token or a game host's HMAC key, and a preflight for them is refused by having
-        // no route. A route that is not in this table cannot be reached from another origin.
+        // Approval and revocation, and `/internal/*`, are deliberately absent: they carry the operator token
+        // or a game host's HMAC key, and a preflight for them is refused by having no route. A route that is
+        // not in this table cannot be reached from another origin. Verifier *submission* is in the table above
+        // because it is a developer's owner-signed write, not an operator action.
         // Internal, not public: reached on loopback only, and authenticated before a byte of the body is
         // parsed. The reverse proxy does not route `/internal/*` to this service.
         .route("/internal/v1/game/{game_id}/availability", web::post().to(internal_availability))
@@ -1444,6 +1476,9 @@ mod tests {
             "/api/games/events",
             "/api/games/matches",
             "/api/games/withdraw",
+            // Verifier submission, because it is a developer's owner-signed write and not an operator action:
+            // the body carries the proof and what it creates waits for an operator to approve.
+            "/api/games/verifiers",
             // The Developer Portal's own surface: pick a chain, prove ownership, register and publish.
             "/api/games/catalog",
             "/api/games/catalog/00000000000000000000000000000000",
@@ -1476,14 +1511,15 @@ mod tests {
         }
     }
 
+    /// The operator half of the verifier prefix, and `/internal/*`, stay same-origin: a developer's browser may
+    /// submit a verifier (the test above) and may not approve or revoke one.
     #[actix_web::test]
-    async fn the_owner_and_internal_routes_do_not_answer_a_preflight() {
+    async fn the_approval_and_internal_routes_do_not_answer_a_preflight() {
         let service = init_service(app_with_origins(vec![
             "https://dashboard.ultranetwork.cc".into(),
         ]))
         .await;
         for path in [
-            "/api/games/verifiers",
             "/api/games/verifiers/00000000000000000000000000000000/approve",
             "/api/games/verifiers/00000000000000000000000000000000/revoke",
             "/internal/v1/game/00000000000000000000000000000000/availability",
@@ -1497,6 +1533,34 @@ mod tests {
             assert!(
                 response.headers().get("access-control-allow-origin").is_none(),
                 "{path} must not be told it may proceed"
+            );
+        }
+    }
+
+    /// A preflight is not authorization: it lets the portal's browser send the body, and the body's owner proof
+    /// is what decides. So the same path is still refused to any other origin, and for any method but a read or
+    /// a post — the route answers an ask, it does not grant the submission.
+    #[actix_web::test]
+    async fn a_verifier_submission_preflight_grants_nothing_by_itself() {
+        let service = init_service(app_with_origins(vec![
+            "https://dashboard.ultranetwork.cc".into(),
+        ]))
+        .await;
+        for (origin, method) in [
+            ("https://evil.example", "POST"),
+            ("null", "POST"),
+            ("https://dashboard.ultranetwork.cc", "PUT"),
+            ("https://dashboard.ultranetwork.cc", "DELETE"),
+        ] {
+            let response = call_service(
+                &service,
+                preflight(origin, "/api/games/verifiers", method).to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin} {method}");
+            assert!(
+                response.headers().get("access-control-allow-origin").is_none(),
+                "{origin} {method} must not be told it may proceed"
             );
         }
     }

@@ -21,8 +21,9 @@
 //! * **read** — `status`, `explore`, `explore/{id}`. `GET` only, and the only header a preflight may ask
 //!   for is `accept`. This is the catalog, and a page that may read it may not post anything.
 //! * **session** — the wallet surface: `/auth/*`, the wallet and payout reads, and the player's own writes
-//!   (answers, results, events, matches, withdrawal). `GET` and `POST`, with `content-type` and
-//!   `x-wallet-session`, because a signed-in page sends a JSON body and a bearer token in that header.
+//!   (answers, results, events, matches, withdrawal), plus the Developer Portal's own writes described
+//!   below. `GET` and `POST`, with `content-type` and `x-wallet-session`, because a signed-in page sends a
+//!   JSON body and a bearer token in that header.
 //!
 //! The second profile exists because the platform's own pages are served from a different origin than this
 //! API (`dashboard.ultranetwork.cc` and `ultranetwork.cc` against `api.ultranetwork.cc`). Without it, signing
@@ -35,10 +36,16 @@
 //! wallet-authenticated owner acting in a browser. It does not change what the public catalog shows: the
 //! portal is a different surface that reads the same rows.
 //!
-//! What stays same-origin and is deliberately **not** cross-origin usable: verifier submission, approval and
-//! revocation, and `/internal/*`. Those carry the operator token or a game host's HMAC key, and an operator
-//! surface reachable from a page is an operator surface reachable from any page that origin is ever made to
-//! load. A developer is not an operator, so a developer's browser has no business approving a verifier.
+//! What stays same-origin and is deliberately **not** cross-origin usable: verifier approval and revocation,
+//! and `/internal/*`. Those carry the operator token or a game host's HMAC key, and an operator surface
+//! reachable from a page is an operator surface reachable from any page that origin is ever made to load. A
+//! developer is not an operator, so a developer's browser has no business approving a verifier.
+//!
+//! Verifier *submission* is the one verifier route that is cross-origin usable, and only because it is the
+//! developer's own write: the body carries an owner proof over the submission's `chain_id`, which the service
+//! checks against that chain's current owner, and what the submission creates waits for an operator to
+//! approve. The preflight only lets the browser send the request; it grants nothing, and the proof — not the
+//! origin — is what decides.
 //!
 //! `Access-Control-Allow-Credentials` is still never sent: the session is a header the page sets, not a
 //! cookie the browser attaches, so there is nothing to credential and nothing a wildcard could combine with.

@@ -7858,18 +7858,44 @@ mod platform_catalog_http {
             assert_eq!(response.status(), 403, "{origin} asking for {method}");
             assert!(response.headers().get(ACAO).is_none());
         }
-        // The wallet and result routes answer no preflight at all: posting is not a cross-origin capability.
-        let response = call_service(
-            &app,
-            TestRequest::default()
-                .method(actix_web::http::Method::OPTIONS)
-                .uri("/api/games/withdraw")
-                .insert_header(("Origin", SITE))
-                .insert_header(("Access-Control-Request-Method", "POST"))
-                .to_request(),
-        )
-        .await;
-        assert!(response.headers().get(ACAO).is_none());
+        // The player's own writes answer the session preflight: a signed-in page posts its answers, its
+        // results and its withdrawal from the browser, so the preflight is what lets the body be sent at all.
+        // It is not authorization — the session header and the service's own checks still decide.
+        for path in [
+            "/api/games/withdraw",
+            "/api/games/grid/answers",
+            "/api/games/chess/results",
+        ] {
+            let response = call_service(
+                &app,
+                TestRequest::default()
+                    .method(actix_web::http::Method::OPTIONS)
+                    .uri(path)
+                    .insert_header(("Origin", SITE))
+                    .insert_header(("Access-Control-Request-Method", "POST"))
+                    .insert_header(("Access-Control-Request-Headers", "content-type, x-wallet-session"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), 204, "{path} must answer the session preflight");
+            assert_eq!(response.headers().get(ACAO).unwrap(), SITE, "{path}");
+            let offered = response
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            // The two headers the browser refuses to send without are offered by name, and only those.
+            for required in ["content-type", "x-wallet-session"] {
+                assert!(offered.contains(required), "{path} must offer {required}: {offered}");
+            }
+            // Still no credentials: the session is a header the page sets, not a cookie the browser attaches.
+            assert!(
+                response.headers().get("Access-Control-Allow-Credentials").is_none(),
+                "{path} must never be credentialed"
+            );
+        }
 
         // 5. A withdrawal is visible as a withdrawal, not as an unreachable service: the 404 is decorated.
         let (status, _) = call(
