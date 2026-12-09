@@ -7858,18 +7858,44 @@ mod platform_catalog_http {
             assert_eq!(response.status(), 403, "{origin} asking for {method}");
             assert!(response.headers().get(ACAO).is_none());
         }
-        // The wallet and result routes answer no preflight at all: posting is not a cross-origin capability.
-        let response = call_service(
-            &app,
-            TestRequest::default()
-                .method(actix_web::http::Method::OPTIONS)
-                .uri("/api/games/withdraw")
-                .insert_header(("Origin", SITE))
-                .insert_header(("Access-Control-Request-Method", "POST"))
-                .to_request(),
-        )
-        .await;
-        assert!(response.headers().get(ACAO).is_none());
+        // The player's own writes answer the session preflight: a signed-in page posts its answers, its
+        // results and its withdrawal from the browser, so the preflight is what lets the body be sent at all.
+        // It is not authorization — the session header and the service's own checks still decide.
+        for path in [
+            "/api/games/withdraw",
+            "/api/games/grid/answers",
+            "/api/games/chess/results",
+        ] {
+            let response = call_service(
+                &app,
+                TestRequest::default()
+                    .method(actix_web::http::Method::OPTIONS)
+                    .uri(path)
+                    .insert_header(("Origin", SITE))
+                    .insert_header(("Access-Control-Request-Method", "POST"))
+                    .insert_header(("Access-Control-Request-Headers", "content-type, x-wallet-session"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), 204, "{path} must answer the session preflight");
+            assert_eq!(response.headers().get(ACAO).unwrap(), SITE, "{path}");
+            let offered = response
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            // The two headers the browser refuses to send without are offered by name, and only those.
+            for required in ["content-type", "x-wallet-session"] {
+                assert!(offered.contains(required), "{path} must offer {required}: {offered}");
+            }
+            // Still no credentials: the session is a header the page sets, not a cookie the browser attaches.
+            assert!(
+                response.headers().get("Access-Control-Allow-Credentials").is_none(),
+                "{path} must never be credentialed"
+            );
+        }
 
         // 5. A withdrawal is visible as a withdrawal, not as an unreachable service: the 404 is decorated.
         let (status, _) = call(
@@ -10010,6 +10036,35 @@ mod shipped_grid_verifier {
             generated.push(started.elapsed());
         }
         report("host-side seed + puzzle generation", generated);
+    }
+}
+
+/// Ultra Chess's referee, pinned the same way Grid's is, so a rebuild that changes its bytes is caught instead of
+/// drifting in silence.
+///
+/// `adapters.rs` explains that this module is not registered and no operator approves it, so its identity decides no
+/// payout. That is why the pin protects the committed artefact rather than a money decision: the repository says which
+/// bytes the service executes, and this test keeps that sentence true. The behavioural vectors live with the play
+/// pipeline; this one is only about identity.
+mod shipped_chess_referee {
+    use crate::games::adapter::{AdapterModule, RuntimeLimits};
+
+    #[test]
+    fn the_shipped_chess_referee_is_a_module_the_runtime_accepts() {
+        let module = AdapterModule::compile(crate::games::adapters::CHESS_REFEREE, RuntimeLimits::default())
+            .expect("the shipped module compiles");
+        // Pinned: a changed module must change this hash deliberately, in a commit that says so. The full digest,
+        // not a prefix, so two modules cannot share a pin by accident.
+        assert_eq!(
+            hex::encode(module.hash()),
+            "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+            "the shipped Chess referee's bytes changed: rebuild with scripts/build-adapters.sh and update this pin and the runbook's identity table"
+        );
+        assert_eq!(
+            module.hash(),
+            <[u8; 32]>::from(<sha3::Sha3_256 as sha3::Digest>::digest(crate::games::adapters::CHESS_REFEREE)),
+            "the pin is the SHA3-256 of the bytes in the repository, recomputed, not copied from a note"
+        );
     }
 }
 

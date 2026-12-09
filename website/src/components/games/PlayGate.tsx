@@ -1,0 +1,124 @@
+"use client";
+
+import { useCallback, useMemo, useState } from "react";
+import { ExternalLink, Loader2, Lock } from "lucide-react";
+import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
+import { providerSigner } from "@/lib/games-admin-signing";
+import { launchTarget, playErrorMessage, playReadiness } from "@/lib/games-play";
+import {
+  requestGamesChallenge,
+  verifyGamesChallenge,
+  type GamesSession,
+} from "@/lib/games-session";
+import type { GameSummary } from "@/lib/games.types";
+
+/**
+ * The one action on a game's page that needs a wallet.
+ *
+ * The page itself is public: this button is what asks for a signature, and it asks at the moment a player says
+ * they want to play, not when they arrive. A refused or cancelled signature leaves the page exactly as it was
+ * and never opens the game — the only thing a launch changes is a new tab to the owner's server.
+ *
+ * The session this creates is the games session (`/api/games/auth/*`), which proves one address and grants no
+ * authority over any game. Developer operations are a different page, behind a different set of signed proofs.
+ */
+export default function PlayGate({ game }: { game: GameSummary }) {
+  const { walletAddress, sessionState, localProvider } = useWalletSession();
+  const [session, setSession] = useState<GamesSession | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const signer = useMemo(() => (localProvider ? providerSigner(localProvider) : null), [localProvider]);
+
+  const target = launchTarget(game);
+  const readiness = playReadiness(game, session, {
+    address: walletAddress,
+    unlocked: sessionState === "unlocked",
+  });
+
+  const launch = useCallback((url: string) => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }, []);
+
+  const play = useCallback(async () => {
+    setError(null);
+    if (readiness.kind === "blocked") {
+      setError(readiness.reason);
+      return;
+    }
+    if (readiness.kind === "unlock") {
+      setError("Unlock the browser wallet first. The challenge is signed with its key, so a locked wallet cannot play.");
+      return;
+    }
+    if (readiness.kind === "ready" && target) {
+      launch(target);
+      return;
+    }
+    // `sign-in`: a wallet is unlocked and there is no live session for it.
+    const address = walletAddress;
+    if (!signer || !address) {
+      setError("Unlock the browser wallet first. The challenge is signed with its key.");
+      return;
+    }
+    setPending(true);
+    try {
+      const challenge = await requestGamesChallenge(address);
+      const created = await verifyGamesChallenge(challenge, signer);
+      setSession(created);
+      // Only after the service has issued a session does the game open. A failure below opens nothing.
+      if (target) launch(target);
+    } catch (caught) {
+      // A refused or cancelled signature lands here. Nothing is launched and the session is dropped, so a
+      // second attempt starts from the challenge again rather than reusing a token the service never issued.
+      setSession(null);
+      setError(playErrorMessage(caught));
+    } finally {
+      setPending(false);
+    }
+  }, [launch, readiness, signer, target, walletAddress]);
+
+  const label =
+    readiness.kind === "blocked"
+      ? "Unavailable"
+      : pending
+        ? "Signing in"
+        : session && readiness.kind === "ready"
+          ? "Play"
+          : "Play";
+
+  const hint =
+    readiness.kind === "ready"
+      ? "A session is live. This opens the owner's server in a new tab."
+      : readiness.kind === "sign-in"
+        ? "Sign the challenge with your wallet, then the game opens."
+        : readiness.kind === "unlock"
+          ? "Unlock your browser wallet to play. Browsing needs no wallet."
+          : readiness.reason;
+
+  return (
+    <div className="shrink-0 lg:text-right">
+      <button
+        type="button"
+        onClick={() => void play()}
+        disabled={pending}
+        aria-busy={pending}
+        className="inline-flex items-center justify-center gap-2 border border-cyan-glow bg-cyan-glow px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.16em] text-ink-black transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-70"
+      >
+        {pending ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+        ) : readiness.kind === "unlock" ? (
+          <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : (
+          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+        {label}
+      </button>
+      <p className="mt-2 max-w-sm text-xs leading-5 text-platinum/60 lg:ml-auto">{hint}</p>
+      {error ? (
+        <p role="alert" className="mt-2 max-w-sm border border-amber-300/40 px-3 py-2 text-sm leading-6 text-amber-300/90 lg:ml-auto">
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
