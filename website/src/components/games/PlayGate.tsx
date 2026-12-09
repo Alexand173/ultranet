@@ -1,12 +1,14 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ExternalLink, Loader2, Lock } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import { providerSigner } from "@/lib/games-admin-signing";
 import { launchTarget, playErrorMessage, playReadiness } from "@/lib/games-play";
 import {
+  logoutGamesSession,
   requestGamesChallenge,
+  sessionEndingReason,
   verifyGamesChallenge,
   type GamesSession,
 } from "@/lib/games-session";
@@ -29,6 +31,27 @@ export default function PlayGate({ game }: { game: GameSummary }) {
   const [error, setError] = useState<string | null>(null);
 
   const signer = useMemo(() => (localProvider ? providerSigner(localProvider) : null), [localProvider]);
+
+  // A locked wallet ends this session too, on the same rule the portal uses: while the key is held the session
+  // stands — a signature in flight must be allowed to finish — and the moment it is wiped the token is dropped
+  // here and the service is asked to revoke it. Without this, locking and unlocking the same wallet came straight
+  // back to "ready" on a token minted before the lock, which is exactly the re-prove a lock exists to force.
+  //
+  // The revocation is a request, not a guarantee: a lock is a local event and the service is never told about it,
+  // so if this call fails the token stays live until its own expiry. Dropping it here is what the page can
+  // promise; the hour-long lifetime is what bounds the rest.
+  useEffect(() => {
+    const reason = sessionEndingReason(session, {
+      unlocked: sessionState === "unlocked",
+      address: walletAddress,
+    });
+    if (!session || !reason) return;
+    const { token } = session;
+    setSession(null);
+    // Best effort, as in the portal: the service answers logout the same way whether or not the token was live,
+    // so a failure here is nothing to report and must not keep the button saying a session exists.
+    void logoutGamesSession(token).catch(() => undefined);
+  }, [session, sessionState, walletAddress]);
 
   const target = launchTarget(game);
   const readiness = playReadiness(game, session, {

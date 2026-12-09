@@ -57,12 +57,18 @@ export function playReadiness(
   if (!wallet.address) {
     return { kind: "unlock" };
   }
+  // A locked wallet is not signed in, whatever token the page may still be holding. A session is a bearer
+  // credential — the service checks the token, not a signature — so treating one as live while the key is out of
+  // memory would launch on a session nobody can prove, and would quietly survive a lock.
+  if (!wallet.unlocked) {
+    return { kind: "unlock" };
+  }
   // A session naming a different wallet is not this player's session. Treating it as one would sign someone in
   // as somebody else, which is the one thing a session exists to prevent.
   if (session && session.address.toLowerCase() === wallet.address.toLowerCase()) {
     return sessionProblem(session, now) === null ? { kind: "ready" } : { kind: "sign-in" };
   }
-  return wallet.unlocked ? { kind: "sign-in" } : { kind: "unlock" };
+  return { kind: "sign-in" };
 }
 
 /** The message a failed `PLAY` shows. A failure never launches the game. */

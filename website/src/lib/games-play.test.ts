@@ -69,6 +69,27 @@ describe("PLAY without a session", () => {
   });
 });
 
+describe("a locked wallet holds no session", () => {
+  it("is never ready, even holding a live session for its own address", () => {
+    // A session is a bearer credential: the service checks the token on its own, never a signature, so a token
+    // whose key has been wiped is still spendable. A page that treated one as live would launch a player into a
+    // game on a session nobody can prove, and the lock would have changed nothing.
+    expect(playReadiness(game(), session(), lockedWallet, NOW)).toEqual({ kind: "unlock" });
+  });
+
+  it("asks for the key back rather than reporting an expired session", () => {
+    expect(playReadiness(game(), session({ expiresAt: NOW - 1 }), lockedWallet, NOW)).toEqual({ kind: "unlock" });
+  });
+
+  it("needs a fresh challenge after the lock dropped the token, even for the same wallet", () => {
+    // Before the lock: the session carries PLAY straight through.
+    expect(playReadiness(game(), session(), unlockedWallet, NOW)).toEqual({ kind: "ready" });
+    // After it: PlayGate has dropped the token, so unlocking the same wallet asks for a new challenge instead of
+    // reusing the one minted before the lock — which is the re-prove a lock exists to force.
+    expect(playReadiness(game(), null, unlockedWallet, NOW)).toEqual({ kind: "sign-in" });
+  });
+});
+
 describe("PLAY with a live session", () => {
   it("goes straight through", () => {
     expect(playReadiness(game(), session(), unlockedWallet, NOW)).toEqual({ kind: "ready" });
