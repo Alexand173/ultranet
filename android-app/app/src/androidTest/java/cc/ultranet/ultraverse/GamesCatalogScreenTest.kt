@@ -125,6 +125,8 @@ class GamesCatalogScreenTest {
         compose.waitUntil(WAIT_MS) { tagExists("games-catalog-unavailable") }
         compose.onNodeWithTag("games-catalog-status").assertTextEquals("Offline")
         compose.onNodeWithText("Connected").assertDoesNotExist()
+        // And no count at all: "0 PUBLISHED" is a statement about the marketplace, which an outage cannot make.
+        compose.onNodeWithTag("games-catalog-count").assertDoesNotExist()
     }
 
     // --- C. an unavailable catalog is never shown as an empty one ------------------------------

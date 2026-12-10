@@ -238,7 +238,9 @@ private fun rewardsBadge(address: String?, wallet: GamesResult<WalletReport>?): 
     address == null -> RewardsBadge("No wallet", ToolStatusTone.NEUTRAL)
     wallet == null -> RewardsBadge("Reading…", ToolStatusTone.NEUTRAL)
     wallet is GamesResult.Ok -> RewardsBadge("Connected", ToolStatusTone.POSITIVE)
-    wallet is GamesResult.Refused -> RewardsBadge("Not connected", ToolStatusTone.NEGATIVE)
+    // A refusal is an answer. Calling it "Not connected" would blame the network for what the service decided,
+    // and the card body below already quotes the service's own reason.
+    wallet is GamesResult.Refused -> RewardsBadge("Refused", ToolStatusTone.NEGATIVE)
     else -> RewardsBadge("Offline", ToolStatusTone.NEGATIVE)
 }
 

@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -145,8 +146,14 @@ internal fun GamesScreen(
                 onOpenEndpoint = { url -> openEndpoint(context, url) },
                 onRetry = { reload++ },
             )
-            Spacer(Modifier.height(12.dp))
-            CatalogPublishingNote()
+            // Where a published game will appear is the question an *empty* card leaves open. With rows on
+            // screen the answer is already above, and during an outage it would be a note about a catalog the
+            // reader cannot reach — so it is shown only when the service answered with nothing.
+            val live = catalog as? CatalogState.Live
+            if (live != null && live.snapshot.games.isEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                CatalogPublishingNote()
+            }
             Spacer(Modifier.height(16.dp))
         }
     }
@@ -244,16 +251,25 @@ private fun CatalogUnavailable(message: String, onRetry: () -> Unit) {
             modifier = Modifier.testTag("games-catalog-unavailable"),
         )
         Spacer(Modifier.height(4.dp))
+        // The service's own words on their own line. Glued to the sentence below they read as one broken
+        // sentence — "maintenance Nothing is listed…" — which is exactly how a short refusal code looks.
+        Text(text = message, color = UltraVerseColors.muted, fontSize = 12.sp, lineHeight = 17.sp)
+        Spacer(Modifier.height(6.dp))
         Text(
-            text = "$message Nothing is listed while the service cannot be read, because a game withdrawn a " +
-                "minute ago would still look playable.",
+            text = "Nothing is listed while the service cannot be read, because a game withdrawn a minute ago " +
+                "would still look playable.",
             color = UltraVerseColors.dim,
             fontSize = 12.sp,
             lineHeight = 17.sp,
         )
         // Deliberately not "Try again": the rewards card above carries that label for its own retry, and two
-        // identical buttons on one screen make the reader guess which one they pressed.
-        TextButton(onClick = onRetry, modifier = Modifier.testTag("games-catalog-retry")) {
+        // identical buttons on one screen make the reader guess which one they pressed. The zero padding puts
+        // the label on the same left edge as the text above it instead of a text-button's inset.
+        TextButton(
+            onClick = onRetry,
+            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 8.dp),
+            modifier = Modifier.testTag("games-catalog-retry").padding(top = 2.dp),
+        ) {
             Text("Read it again", fontSize = 12.sp)
         }
     }
