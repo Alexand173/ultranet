@@ -63,7 +63,7 @@ the mechanism that ran, matching `STEP4B-STAGE3-APPROVAL-REQUEST.md` §7.1. It d
 earlier difference, and it changes no recorded result.
 
 ```bash
-CANONICAL=/root/gate2-backup/Caddyfile.<timestamp>
+CANONICAL=/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z   # the 2026-12-10 baseline, §1.3
 LIVE=/etc/caddy/Caddyfile
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 STAGED="/etc/caddy/.Caddyfile.rollback.${STAMP}.$$"

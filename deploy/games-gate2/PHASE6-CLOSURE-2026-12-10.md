@@ -1,9 +1,21 @@
 # Deployment Gate 2 — closure record (2026-12-10)
 
-**Verdict: `GATE 2 — PASS`.** Phases 0–6 are complete. This document **supersedes**
-`PHASE6-ACCEPTANCE-2026-12-10.md`, which stays in place unchanged; that record said Phase 6 was `PARTIAL` because
-the only canonical proxy backup predated the Records route. The owner chose the first of its two options — refresh
-the canonical copy rather than rehearse a rollback — and that is the one production change recorded here.
+**Verdict: `GATE 2 — PASS`.** Two results, kept separate on purpose:
+
+| Result | State |
+|---|---|
+| Deployment Gate 2 — LIVE acceptance: phases 0–5 proven, LIVE checks green (§3) | **PASS** |
+| Rollback procedure executed against this release | **NOT TESTED — accepted limitation** (§4) |
+
+The PASS is a verdict on what was proven. It is **not** a claim that a rollback was rehearsed: none has been run
+against this release, and §4 records that as the closure's one accepted limit instead of counting it as a passed
+check. A reader who needs the rollback tested must treat that line as open, whatever the Gate 2 verdict says.
+
+This document **supersedes** `PHASE6-ACCEPTANCE-2026-12-10.md`, which stays in place unchanged. That record's
+`Phase 6 — PARTIAL — WARNING` remains an accurate description of the same fact — rollback assets verified, procedure
+never executed — and nothing here contradicts it. What the owner changed was the rollback **source**: the only
+canonical proxy backup predated the Records route, so the first of that record's two options was taken — refresh the
+canonical copy rather than rehearse a rollback. That single copy is the one production change recorded here.
 
 ## 1. The change that closed Phase 6
 
@@ -39,7 +51,8 @@ No reload, no `daemon-reload`, no `restart`, no configuration edit, no Cloudflar
 | 3 — CORS | **PASS** | measured 2026-12-10: apex `204` + `access-control-allow-origin`, dashboard and `evil.example` `403` with no header |
 | 4 — Edge / Caddy | **PASS** | live file `eb4f4448…c725b6`, `5 698` B; `caddy active`, `MainPID 1328682`, `NRestarts 0` |
 | 5 — Enable | **PASS** | `STEP4B-ENABLE-EVIDENCE.md` — `ENABLE — PASS`; unit `active`+`enabled` |
-| 6 — Rollback / Acceptance | **PASS** | this document: canonical source refreshed (§1), procedure and assets verified (§4) |
+| 6 — Rollback readiness: source and assets | **PASS** | canonical source refreshed (§1); assets verified present, readable and restorable (§4) |
+| 6 — Rollback execution | **NOT TESTED — accepted limit** | no rollback run against this release (§4); the superseded record's `PARTIAL — WARNING` describes this line |
 
 ## 3. LIVE verification, unchanged since the acceptance record
 
@@ -60,7 +73,7 @@ No reload, no `daemon-reload`, no `restart`, no configuration edit, no Cloudflar
 Repeating a green test produces a second result rather than a confirmation of the first, so Phases 0–5 were cited,
 not re-run.
 
-## 4. Rollback readiness as accepted
+## 4. Rollback readiness — verified; rollback execution — not tested
 
 | Asset | Value |
 |---|---|
@@ -83,20 +96,18 @@ verified present, readable and restorable; what is unproven is the execution.
 * Android readiness — a separate document, and not a Gate 2 phase.
 * Cloudflare: the 10/10 rule stays exactly as it is; the POST-only 60/60 proposal remains rejected.
 
-## 6. The amendment to `ROLLBACK.md` that should land with this document
+## 6. The amendment to `ROLLBACK.md`, applied with this record
 
-`ROLLBACK.md` §1.3 still names the 2026-12-03 copy. The one-line change, not applied here because this record was
-written without touching a procedure an operator follows:
+`ROLLBACK.md` now names the 2026-12-10 baseline wherever an operator would act on it, in the same branch as this
+record rather than in a follow-up:
 
-```diff
--**The source is the canonical copy and nothing else:** `/root/gate2-backup/Caddyfile.<the timestamp taken in
--INSTALL.md §6>`. The `/etc/caddy/Caddyfile.pre-<timestamp>` copy taken in the same step is a secondary
--convenience copy, not an equal authority — it is not restored from, and it is not promoted to canon.
-+**The source is the canonical copy and nothing else:** `/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z`
-+(sha256 `eb4f4448…c725b6`, `5 698` B), which is the baseline as of 2026-12-10 — it includes both the Games route and
-+the Records route. The `/etc/caddy/Caddyfile.pre-<timestamp>` copies are secondary convenience copies, not equal
-+authority — they are not restored from, and they are not promoted to canon.
- ```
+| Place | What it now says |
+|---|---|
+| §1.3 source | `/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z`, `5 698` B, sha256 `eb4f4448…c725b6` |
+| §1.3 restore script | `CANONICAL=/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z` |
+| §2 hash check | expects `eb4f4448…c725b6` for the current baseline; the retired 2026-12-03 digest stays listed beside it |
+| Retired baseline | `Caddyfile.20261203T110339Z`, `3 214` B — still on disk, not restored from, not promoted to canon |
 
-Until that lands, an operator reading §1.3 literally would restore `Caddyfile.20261203T110339Z` (`3 214` B) and
-lose Records routing along with the Games route.
+The amendment is dated inside §1.3 rather than back-dated, and no earlier copy was deleted. Before it, an operator
+reading §1.3 literally would have restored `Caddyfile.20261203T110339Z` and lost Records routing along with the Games
+route — a wider rollback than §1 describes.

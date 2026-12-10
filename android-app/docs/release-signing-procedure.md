@@ -12,7 +12,8 @@ ANDROID_RELEASE_* is not set: the release variant is debug-signed and must not b
 ```
 
 That warning is the only thing standing between a debug-signed artefact and a distribution channel, so step 4 exists
-to prove the signature rather than trust the absence of a warning.
+to prove **which key** signed the artefact — against a fingerprint recorded before the build — rather than trust the
+absence of a warning, or a tool that was never designed to tell the two keys apart.
 
 ## 0. Decisions that must exist first
 
@@ -70,13 +71,36 @@ Expected: the `ANDROID_RELEASE_* is not set` warning is **absent** from the outp
 
 ```bash
 APK=app/build/outputs/apk/release/app-release.apk
-"$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify --print-certs "$APK"
+BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+"$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
 ```
 
-- The printed **SHA-256 certificate digest** must equal the value recorded in step 1. A mismatch means the wrong key
-  was used; stop, do not publish.
-- `apksigner verify` fails on a debug-signed APK, which is the second, independent check that step 3 did not fall
-  back.
+**What `verify` proves, and what it does not.** It proves the APK carries a signature that is cryptographically valid
+over the bytes on disk — nothing was altered after signing — and it exits non-zero when a signature is missing or
+broken. It says nothing about *whose* key signed the artefact: a debug-signed APK verifies exactly as successfully as
+a release-signed one, because `apksigner` has no notion of "debug" or "release". **So a zero exit code is not
+evidence that step 3 avoided the fallback**, and a passing `verify` must never be read as one.
+
+**The check that decides is the certificate digest, compared mechanically.** The printed `Signer #1 certificate
+SHA-256 digest` must equal the value recorded in step 1:
+
+```bash
+normalise() { tr -d ':' | tr 'A-F' 'a-f' | tr -d '[:space:]'; }
+EXPECTED=$(printf '%s' '<the SHA256 value from step 1>' | normalise)
+ACTUAL=$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK" \
+         | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | normalise)
+[ -n "$ACTUAL" ] && [ "$ACTUAL" = "$EXPECTED" ] \
+  || { echo "REFUSING: signer ${ACTUAL:-<none>} is not the recorded release certificate"; exit 1; }
+```
+
+A debug certificate reaches that comparison as a different digest (`CN=Android Debug, O=Android, C=US` is the
+default debug certificate, and its digest is not the recorded one), so the command above stops the build rather than
+letting it through. The printed **DN** is a useful diagnostic — seeing `CN=Android Debug` tells you the fallback
+happened — but the digest is the authority, never the DN, which anyone can put any text into.
+
+A different property worth checking separately, if the distribution channel cares: `aapt2 dump badging "$APK"` lists
+`application-debuggable` when the APK is debuggable. That is the `debuggable` flag, not the signing key, so it neither
+proves nor replaces the digest comparison above.
 
 ## 5. Record the artefact
 
