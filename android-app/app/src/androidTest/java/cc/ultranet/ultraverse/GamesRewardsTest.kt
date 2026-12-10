@@ -351,7 +351,9 @@ class GamesRewardsTest {
         showGames(address)
         compose.waitUntil(10_000) { textExists("0.000030 \$ULTRA") }
         compose.onNodeWithTag("rewards-withdraw").assertIsNotEnabled()
-        compose.onNodeWithText("Withdrawals start from 0.000100 \$ULTRA.").assertExists()
+        // The threshold is stated whether or not the button is on, so the reader knows what is missing.
+        compose.onNodeWithText("Minimum withdrawal: 0.000100 \$ULTRA.").assertExists()
+        compose.onNodeWithTag("rewards-connection").assertExists()
     }
 
     @Test

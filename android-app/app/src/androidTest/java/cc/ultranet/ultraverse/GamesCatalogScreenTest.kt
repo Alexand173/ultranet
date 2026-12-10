@@ -2,6 +2,7 @@ package cc.ultranet.ultraverse
 
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -102,6 +103,28 @@ class GamesCatalogScreenTest {
         compose.onNodeWithTag("games-catalog-empty").assertExists()
         compose.onNodeWithTag("games-catalog-unavailable").assertDoesNotExist()
         compose.onNodeWithText("0 PUBLISHED").assertExists()
+    }
+
+    @Test
+    fun anEmptyCatalogIsBadgedConnectedAndSaysTheServiceAnswered() {
+        // The other half of an empty answer: not only "no games", but "the catalog is reachable". The badge
+        // and the sentence must agree with the read that produced them.
+        showDirectory()
+
+        compose.waitUntil(WAIT_MS) { textExists("No published games available") }
+        compose.onNodeWithTag("games-catalog-card").assertExists()
+        compose.onNodeWithTag("games-catalog-status").assertTextEquals("Connected")
+        compose.onNodeWithText("The Games catalog is connected and responding", substring = true).assertExists()
+    }
+
+    @Test
+    fun anUnreachableCatalogIsNeverBadgedAsConnected() {
+        server.handler = { 503 to """{"success":false,"code":"unavailable","message":"maintenance"}""" }
+        showDirectory()
+
+        compose.waitUntil(WAIT_MS) { tagExists("games-catalog-unavailable") }
+        compose.onNodeWithTag("games-catalog-status").assertTextEquals("Offline")
+        compose.onNodeWithText("Connected").assertDoesNotExist()
     }
 
     // --- C. an unavailable catalog is never shown as an empty one ------------------------------

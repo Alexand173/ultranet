@@ -3,6 +3,7 @@ package cc.ultranet.ultraverse.ui.tool
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,9 +27,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,15 +80,57 @@ internal fun ToolTopBar(
 }
 
 @Composable
-internal fun ToolSectionLabel(text: String, modifier: Modifier = Modifier) {
+internal fun ToolSectionLabel(
+    text: String,
+    modifier: Modifier = Modifier,
+    /** Set only where the label belongs to a card whose subject has its own accent; default is the chrome grey. */
+    color: Color? = null,
+) {
     Text(
         text = text,
         modifier = modifier,
-        color = UltraVerseColors.dim,
+        color = color ?: UltraVerseColors.dim,
         fontSize = 11.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = 0.8.sp,
     )
+}
+
+/** What a badge is allowed to assert: a read that came back, one that did not, or nothing yet. */
+internal enum class ToolStatusTone { POSITIVE, NEGATIVE, NEUTRAL }
+
+/**
+ * A one-line connection badge: a dot, a word, and the tone that says whether the last read answered.
+ *
+ * The word is real text, not an icon, so it survives a screen reader and a black-and-white screenshot. It is
+ * merged into a single semantics node because "Connected" split from its dot is two readings of one fact.
+ */
+@Composable
+internal fun ToolStatusPill(
+    text: String,
+    tone: ToolStatusTone,
+    modifier: Modifier = Modifier,
+) {
+    val accent = when (tone) {
+        ToolStatusTone.POSITIVE -> UltraVerseColors.supported
+        ToolStatusTone.NEGATIVE -> UltraVerseColors.unavailable
+        ToolStatusTone.NEUTRAL -> UltraVerseColors.dim
+    }
+    Row(
+        modifier = modifier
+            .background(accent.copy(alpha = 0.14f), RoundedCornerShape(percent = 50))
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(accent, RoundedCornerShape(percent = 50)),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(text = text, color = accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
 }
 
 /** A labelled action row: the tool entry points are a list of literal verbs, not a card grid. */
@@ -184,6 +229,8 @@ internal fun ToolPrimaryAction(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     busy: Boolean = false,
+    /** Optional leading glyph. Decorative: the label is what the button says, so it is never the only cue. */
+    icon: ImageVector? = null,
 ) {
     Button(
         onClick = onClick,
@@ -206,6 +253,15 @@ internal fun ToolPrimaryAction(
                 color = UltraVerseColors.backgroundDeep,
             )
             Spacer(Modifier.width(10.dp))
+        }
+        if (!busy && icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (enabled) UltraVerseColors.backgroundDeep else UltraVerseColors.dim,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
         }
         Text(text = label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
