@@ -2,12 +2,19 @@ package cc.ultranet.ultraverse.ui.games
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.CardGiftcard
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -18,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +52,8 @@ import cc.ultranet.ultraverse.wallet.WalletController
 import cc.ultranet.ultraverse.ui.tool.ToolInlineMessage
 import cc.ultranet.ultraverse.ui.tool.ToolPrimaryAction
 import cc.ultranet.ultraverse.ui.tool.ToolSectionLabel
+import cc.ultranet.ultraverse.ui.tool.ToolStatusPill
+import cc.ultranet.ultraverse.ui.tool.ToolStatusTone
 import cc.ultranet.ultraverse.ui.tool.shortAddress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -217,6 +227,24 @@ private val TESTING_NOTE =
         "your phone, so chess prizes are capped and can stop at any time."
 
 /**
+ * The card's badge: what the last wallet read proved, and nothing beyond it.
+ *
+ * "Connected" is reserved for an answer that carried a balance. A refusal from a reachable service is not an
+ * outage and does not read as one, and a phone with no wallet is not "offline" — it has nothing to ask about.
+ */
+private data class RewardsBadge(val label: String, val tone: ToolStatusTone)
+
+private fun rewardsBadge(address: String?, wallet: GamesResult<WalletReport>?): RewardsBadge = when {
+    address == null -> RewardsBadge("No wallet", ToolStatusTone.NEUTRAL)
+    wallet == null -> RewardsBadge("Reading…", ToolStatusTone.NEUTRAL)
+    wallet is GamesResult.Ok -> RewardsBadge("Connected", ToolStatusTone.POSITIVE)
+    // A refusal is an answer. Calling it "Not connected" would blame the network for what the service decided,
+    // and the card body below already quotes the service's own reason.
+    wallet is GamesResult.Refused -> RewardsBadge("Refused", ToolStatusTone.NEGATIVE)
+    else -> RewardsBadge("Offline", ToolStatusTone.NEGATIVE)
+}
+
+/**
  * What the player has earned, and the one thing they can do with it. The balance is read from the
  * server, never kept here, so the screen cannot show money the server does not owe.
  */
@@ -255,7 +283,22 @@ internal fun RewardsCard(address: String?, api: UltraNetGamesApi, modifier: Modi
             .padding(14.dp)
             .testTag("rewards-card"),
     ) {
-        ToolSectionLabel("YOUR REWARDS")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Outlined.CardGiftcard,
+                contentDescription = null,
+                tint = UltraVerseColors.cyan,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            ToolSectionLabel("YOUR REWARDS", color = UltraVerseColors.cyan, modifier = Modifier.weight(1f))
+            val badge = rewardsBadge(address, wallet)
+            ToolStatusPill(
+                text = badge.label,
+                tone = badge.tone,
+                modifier = Modifier.testTag("rewards-connection"),
+            )
+        }
         Spacer(Modifier.height(6.dp))
         when {
             address == null -> Text(
@@ -371,16 +414,16 @@ private fun WalletBody(
                 onClick = onWithdraw,
                 enabled = report.canWithdraw,
                 busy = withdrawing,
+                icon = Icons.Outlined.AccountBalanceWallet,
                 modifier = Modifier.testTag("rewards-withdraw"),
             )
-            if (!report.canWithdraw) {
-                Text(
-                    text = "Withdrawals start from ${formatUnits(report.minWithdrawUnits)} \$ULTRA.",
-                    modifier = Modifier.padding(top = 6.dp),
-                    color = UltraVerseColors.dim,
-                    fontSize = 11.sp,
-                )
-            }
+            // Stated whether or not the button is on: the threshold answers "how much do I need" either way.
+            Text(
+                text = "Minimum withdrawal: ${formatUnits(report.minWithdrawUnits)} \$ULTRA.",
+                modifier = Modifier.padding(top = 6.dp),
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+            )
         }
     }
     withdrawNote?.let {

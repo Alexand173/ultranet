@@ -3,6 +3,7 @@ package cc.ultranet.ultraverse
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -351,7 +352,9 @@ class GamesRewardsTest {
         showGames(address)
         compose.waitUntil(10_000) { textExists("0.000030 \$ULTRA") }
         compose.onNodeWithTag("rewards-withdraw").assertIsNotEnabled()
-        compose.onNodeWithText("Withdrawals start from 0.000100 \$ULTRA.").assertExists()
+        // The threshold is stated whether or not the button is on, so the reader knows what is missing.
+        compose.onNodeWithText("Minimum withdrawal: 0.000100 \$ULTRA.").assertExists()
+        compose.onNodeWithTag("rewards-connection").assertExists()
     }
 
     @Test
@@ -380,5 +383,35 @@ class GamesRewardsTest {
         server.handler = { 200 to FakeGamesServer.wallet(available = 110) }
         compose.onNodeWithText("Try again").performClick()
         compose.waitUntil(10_000) { textExists("0.000110 \$ULTRA") }
+    }
+
+    @Test
+    fun aRefusalIsBadgedRefusedAndNeverOffline() {
+        // The service answered and said no. That is not an outage, so the badge must not report one — the card
+        // body quotes the service's own reason instead.
+        //
+        // Only the wallet read is refused: the catalog answers normally. A handler that refuses everything puts
+        // the same sentence in the catalog card as well, and "find this text" then means two nodes, not one.
+        server.handler = { request ->
+            if (request.path.endsWith("/explore")) {
+                200 to FakeGamesServer.emptyCatalog()
+            } else {
+                200 to FakeGamesServer.refusal("unknown_address", "No rewards are recorded for this address")
+            }
+        }
+        showGames(address)
+
+        compose.waitUntil(WAIT_MS) { textExists("No rewards are recorded for this address") }
+        compose.onNodeWithTag("rewards-connection").assertTextEquals("Refused")
+        // The catalog is unaffected by a rewards refusal, and must not borrow its wording.
+        compose.onNodeWithTag("games-catalog-status").assertTextEquals("Connected")
+    }
+
+    @Test
+    fun aWalletWithNoSessionIsBadgedNoWalletRatherThanOffline() {
+        // Nothing was asked, so nothing failed: a phone without a wallet has no connection state to report.
+        showGames(null)
+        compose.waitUntil(5_000) { textExists("Create a wallet to collect rewards.") }
+        compose.onNodeWithTag("rewards-connection").assertTextEquals("No wallet")
     }
 }

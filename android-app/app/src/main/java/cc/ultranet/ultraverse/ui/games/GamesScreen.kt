@@ -4,18 +4,27 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,9 +35,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.CatalogGame
@@ -44,6 +56,8 @@ import cc.ultranet.ultraverse.data.tokenLabel
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.ui.tool.ToolActionRow
 import cc.ultranet.ultraverse.ui.tool.ToolSectionLabel
+import cc.ultranet.ultraverse.ui.tool.ToolStatusPill
+import cc.ultranet.ultraverse.ui.tool.ToolStatusTone
 import cc.ultranet.ultraverse.ui.tool.ToolTopBar
 
 /**
@@ -80,6 +94,9 @@ private sealed interface CatalogState {
  * [LaunchVerdict]: a game this build carries a screen for opens inside the app, an owner-hosted game whose
  * server the platform has *confirmed answering* opens on that server, and everything else says why it
  * cannot be opened instead of pretending to be tappable.
+ *
+ * The rewards card stays on top whether or not anything is published: what a player has earned does not
+ * depend on what is on sale, and hiding the balance until a game appears would hide money.
  */
 @Composable
 internal fun GamesScreen(
@@ -121,33 +138,90 @@ internal fun GamesScreen(
                 api = gamesApi,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
-            Spacer(Modifier.height(16.dp))
-            ToolSectionLabel(
-                when (val state = catalog) {
-                    is CatalogState.Live -> "${state.snapshot.games.size} PUBLISHED"
-                    else -> "PUBLISHED GAMES"
-                },
-                modifier = Modifier.padding(horizontal = 16.dp),
+            Spacer(Modifier.height(14.dp))
+            CatalogCard(
+                state = catalog,
+                nativeScreens = nativeScreens,
+                onOpenNative = onOpen,
+                onOpenEndpoint = { url -> openEndpoint(context, url) },
+                onRetry = { reload++ },
             )
-            Spacer(Modifier.height(4.dp))
-            when (val state = catalog) {
-                CatalogState.Loading -> CatalogLoading()
-                is CatalogState.Unavailable -> CatalogUnavailable(message = state.message, onRetry = { reload++ })
-                is CatalogState.Live -> CatalogList(
-                    snapshot = state.snapshot,
-                    nativeScreens = nativeScreens,
-                    onOpenNative = onOpen,
-                    onOpenEndpoint = { url -> openEndpoint(context, url) },
-                )
+            // Where a published game will appear is the question an *empty* card leaves open. With rows on
+            // screen the answer is already above, and during an outage it would be a note about a catalog the
+            // reader cannot reach — so it is shown only when the service answered with nothing.
+            val live = catalog as? CatalogState.Live
+            if (live != null && live.snapshot.games.isEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                CatalogPublishingNote()
             }
             Spacer(Modifier.height(16.dp))
-            Text(
-                text = "This is the same public catalog the website shows. A game appears here once its " +
-                    "owner has registered it against their AppChain and published it.",
-                modifier = Modifier.padding(horizontal = 16.dp),
-                color = UltraVerseColors.dim,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
+        }
+    }
+}
+
+/** The badge is a claim about the read, so it only ever says what the read proved. */
+private data class ConnectionBadge(val label: String, val tone: ToolStatusTone)
+
+private fun badgeFor(state: CatalogState): ConnectionBadge = when (state) {
+    CatalogState.Loading -> ConnectionBadge("Reading…", ToolStatusTone.NEUTRAL)
+    is CatalogState.Live -> ConnectionBadge("Connected", ToolStatusTone.POSITIVE)
+    is CatalogState.Unavailable -> ConnectionBadge("Offline", ToolStatusTone.NEGATIVE)
+}
+
+/**
+ * The catalog as its own card: what the platform lists, whether the service answered at all, and — when it
+ * did — how many games that is. The count sits above the content because it answers the first question a
+ * visitor has, and "0 PUBLISHED" is a complete answer rather than a missing list.
+ */
+@Composable
+private fun CatalogCard(
+    state: CatalogState,
+    nativeScreens: Map<String, String>,
+    onOpenNative: (String) -> Unit,
+    onOpenEndpoint: (String) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val badge = badgeFor(state)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .background(UltraVerseColors.surface, RoundedCornerShape(16.dp))
+            .testTag("games-catalog-card"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.SportsEsports,
+                contentDescription = null,
+                tint = UltraVerseColors.cyan,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            ToolSectionLabel(
+                text = "GAMES CATALOG",
+                color = UltraVerseColors.cyan,
+                modifier = Modifier.weight(1f),
+            )
+            ToolStatusPill(
+                text = badge.label,
+                tone = badge.tone,
+                modifier = Modifier.testTag("games-catalog-status"),
+            )
+        }
+        HorizontalDivider(color = UltraVerseColors.outline.copy(alpha = 0.55f))
+        when (state) {
+            CatalogState.Loading -> CatalogLoading()
+            is CatalogState.Unavailable -> CatalogUnavailable(message = state.message, onRetry = onRetry)
+            is CatalogState.Live -> CatalogList(
+                snapshot = state.snapshot,
+                nativeScreens = nativeScreens,
+                onOpenNative = onOpenNative,
+                onOpenEndpoint = onOpenEndpoint,
             )
         }
     }
@@ -155,7 +229,7 @@ internal fun GamesScreen(
 
 @Composable
 private fun CatalogLoading() {
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp)) {
         LinearProgressIndicator(modifier = Modifier.fillMaxWidth().testTag("games-catalog-loading"))
         Spacer(Modifier.height(8.dp))
         Text(
@@ -168,24 +242,34 @@ private fun CatalogLoading() {
 
 @Composable
 private fun CatalogUnavailable(message: String, onRetry: () -> Unit) {
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp)) {
         Text(
             text = "Games catalog unavailable",
             color = UltraVerseColors.ink,
-            fontSize = 13.sp,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
             modifier = Modifier.testTag("games-catalog-unavailable"),
         )
         Spacer(Modifier.height(4.dp))
+        // The service's own words on their own line. Glued to the sentence below they read as one broken
+        // sentence — "maintenance Nothing is listed…" — which is exactly how a short refusal code looks.
+        Text(text = message, color = UltraVerseColors.muted, fontSize = 12.sp, lineHeight = 17.sp)
+        Spacer(Modifier.height(6.dp))
         Text(
-            text = "$message Nothing is listed while the service cannot be read, because a game withdrawn a " +
-                "minute ago would still look playable.",
+            text = "Nothing is listed while the service cannot be read, because a game withdrawn a minute ago " +
+                "would still look playable.",
             color = UltraVerseColors.dim,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
         )
         // Deliberately not "Try again": the rewards card above carries that label for its own retry, and two
-        // identical buttons on one screen make the reader guess which one they pressed.
-        TextButton(onClick = onRetry, modifier = Modifier.testTag("games-catalog-retry")) {
+        // identical buttons on one screen make the reader guess which one they pressed. The zero padding puts
+        // the label on the same left edge as the text above it instead of a text-button's inset.
+        TextButton(
+            onClick = onRetry,
+            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 8.dp),
+            modifier = Modifier.testTag("games-catalog-retry").padding(top = 2.dp),
+        ) {
             Text("Read it again", fontSize = 12.sp)
         }
     }
@@ -198,25 +282,22 @@ private fun CatalogList(
     onOpenNative: (String) -> Unit,
     onOpenEndpoint: (String) -> Unit,
 ) {
+    Text(
+        text = "${snapshot.games.size} PUBLISHED",
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 16.dp)
+            .testTag("games-catalog-count"),
+        color = UltraVerseColors.ink,
+        fontSize = 22.sp,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+    )
     if (snapshot.games.isEmpty()) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Text(
-                text = "No published games available",
-                color = UltraVerseColors.ink,
-                fontSize = 13.sp,
-                modifier = Modifier.testTag("games-catalog-empty"),
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "The catalog is connected and answering — it is simply empty. A game appears here " +
-                    "after its owner registers it against their AppChain and publishes it.",
-                color = UltraVerseColors.dim,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-            )
-        }
+        CatalogEmpty()
         return
     }
+    Spacer(Modifier.height(6.dp))
     snapshot.games.forEachIndexed { position, game ->
         if (position > 0) {
             HorizontalDivider(
@@ -238,6 +319,77 @@ private fun CatalogList(
             },
             enabled = verdict !is LaunchVerdict.NotOffered,
             modifier = Modifier.testTag("games-catalog-row-${game.gameId}"),
+        )
+    }
+}
+
+/**
+ * What an empty marketplace is, said plainly: the service answered, the answer was zero, and that is not a
+ * fault. The illustration carries no information — the words do — so it is decorative and hidden from
+ * screen readers.
+ */
+@Composable
+private fun CatalogEmpty() {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(116.dp)
+                .background(UltraVerseColors.cyan.copy(alpha = 0.10f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.SportsEsports,
+                contentDescription = null,
+                tint = UltraVerseColors.cyan,
+                modifier = Modifier.size(54.dp),
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = "No published games available",
+            color = UltraVerseColors.ink,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.testTag("games-catalog-empty"),
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "The Games catalog is connected and responding, but no games have been published yet.",
+            color = UltraVerseColors.muted,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** Where a published game will show up, said below the card so the empty state is not the last word. */
+@Composable
+private fun CatalogPublishingNote() {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .background(UltraVerseColors.cyan.copy(alpha = 0.09f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Info,
+            contentDescription = null,
+            tint = UltraVerseColors.cyan,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = "This is the same public catalog the website shows. A game published there appears here " +
+                "automatically once this build supports it on Android.",
+            color = UltraVerseColors.ink,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
         )
     }
 }
