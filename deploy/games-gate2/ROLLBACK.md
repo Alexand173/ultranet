@@ -43,9 +43,17 @@ exactly where they were.
 
 ### 1.3 Restore the proxy file
 
-**The source is the canonical copy and nothing else:** `/root/gate2-backup/Caddyfile.<the timestamp taken in
-INSTALL.md §6>`. The `/etc/caddy/Caddyfile.pre-<timestamp>` copy taken in the same step is a secondary
-convenience copy, not an equal authority — it is not restored from, and it is not promoted to canon.
+**The source is the canonical copy and nothing else:** `/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z`
+(`5 698` B, sha256 `eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6`), which is the baseline as of
+**2026-12-10**. It is the only copy that carries **both** routes: the Games handler and the Records handler added on
+2026-12-04. The `/etc/caddy/Caddyfile.pre-<timestamp>` copies are secondary convenience copies, not equal authority —
+they are not restored from, and they are not promoted to canon.
+
+**Why this line changed, dated rather than back-dated.** Until 2026-12-10 this paragraph named the 2026-12-03 baseline
+(`Caddyfile.20261203T110339Z`, `3 214` B, `52111a8c…7578bf`), which predates Records routing. Restoring it would have
+removed the Records handler along with the Games route — a wider rollback than §1 describes. The fresh copy was taken
+on 2026-12-10 under `PHASE6-CLOSURE-2026-12-10.md` §1: one `cp -p`, no reload, `caddy` `MainPID` unchanged before and
+after, no configuration edit. The earlier baseline copies stay where they are; nothing was deleted.
 
 **This restore step was realigned on 2026-12-03, and the alignment is dated rather than back-dated.** Until then this
 section prescribed `cp -a "$CANONICAL" /etc/caddy/Caddyfile` — a copy straight onto the live path. The rollback that
@@ -79,7 +87,8 @@ sudo sha256sum "$STAGED"                       # printed, not merely compared
 sudo stat -c '%U:%G %a %s' "$STAGED"           # root:root 644, same byte count as the canonical copy
 ```
 
-The hash must equal the canonical baseline — for the 2026-12-03 baseline that value is
+The hash must equal the canonical baseline — for the 2026-12-10 baseline that value is
+`eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6`, and for the retired 2026-12-03 baseline it is
 `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` — and the values are echoed into the capture. A
 check whose result is never written down leaves nothing to review later
 (`STEP4B-ROLLBACK-VERIFICATION.md` row 2). **If the staged hash differs, delete the staged file and stop; nothing is
@@ -157,7 +166,7 @@ The restore is §1.3 with nothing done to the service: same canonical source, sa
 single reload. It is reproduced here so this section can be followed without reading the other one.
 
 ```bash
-CANONICAL=/root/gate2-backup/Caddyfile.<timestamp>
+CANONICAL=/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z   # the 2026-12-10 baseline, §1.3
 LIVE=/etc/caddy/Caddyfile
 STAGED="/etc/caddy/.Caddyfile.rollback.$(date -u +%Y%m%dT%H%M%SZ).$$"
 
