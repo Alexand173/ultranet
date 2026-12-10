@@ -193,11 +193,13 @@ export function PortalProvider({
   /**
    * Locking the wallet, or unlocking a different one, ends the session at once.
    *
-   * This is the same fence the service would apply later, moved to the moment the key goes away: `lock()` wipes
-   * it immediately, and a lock asked for during a signature is held until `endSigning()` wipes it — both arrive
-   * here as "not unlocked", so a session never outlives the key it names, and a deferred lock ends it as surely
-   * as a click does. Ending it on the spot is what makes step 1 ask for the challenge again instead of showing a
-   * session the page could no longer prove.
+   * `lock()` wipes the key immediately, and a lock asked for during a signature is held until `endSigning()`
+   * wipes it — both arrive here as "not unlocked", so the page stops honouring the session in the same breath as
+   * the key, and a deferred lock ends it as surely as a click does. That is what makes step 1 ask for the
+   * challenge again instead of showing a session the page could no longer prove.
+   *
+   * The service is not told that a key was locked. It is asked to revoke the token below, and if that request
+   * fails the token stays live until its own expiry: a page can stop using a session, it cannot retire one.
    */
   useEffect(() => {
     const reason = sessionEndingReason(session, {
@@ -207,9 +209,9 @@ export function PortalProvider({
     if (!session || !reason) return;
     const { token } = session;
     endSession(reason);
-    // The token is revoked rather than only forgotten: a copy would otherwise outlive the key that was issued
-    // it. The service answers the same way whether or not the token was live, so a failure here is not worth a
-    // message — and it must not keep the page showing a session nobody holds.
+    // The token is dropped here and the service is asked to revoke it: a copy would otherwise outlive the key it
+    // was issued for. The service answers the same way whether or not the token was live, so a failure here is
+    // not worth a message — and it must not keep the page showing a session nobody holds.
     void logoutGamesSession(token).catch(() => undefined);
   }, [endSession, session, sessionState, walletAddress]);
 
