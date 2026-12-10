@@ -1,46 +1,41 @@
 package cc.ultranet.ultraverse
 
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToIndex
-import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import org.junit.After
+import cc.ultranet.ultraverse.ui.chess.ChessScreen
+import cc.ultranet.ultraverse.ui.theme.UltraVerseTheme
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * The game as a player meets it: the tile opens the board, the three modes are there, a move lands,
- * the computer answers, and New game clears the plate.
+ * The game as a player meets it: the board, the three modes, a move that lands, the computer answering, and
+ * New game clearing the plate.
+ *
+ * The screen is composed directly. It used to be reached through the Games directory, but that directory is
+ * now the published catalog and Ultra Chess is not published — so a test that walked through it would be
+ * asserting the catalogue, not the game. The game itself is unchanged and is what these tests are about.
  */
 @RunWith(AndroidJUnit4::class)
 class ChessScreenTest {
     @get:Rule
-    val compose = createEmptyComposeRule()
-
-    private var scenario: ActivityScenario<MainActivity>? = null
-
-    @After
-    fun close() = scenario?.close() ?: Unit
+    val compose = createComposeRule()
 
     private fun openChess() {
-        scenario = ActivityScenario.launch(MainActivity::class.java)
-        compose.waitUntil(30_000) { tagExists("ultraverse-home") }
-        // The Applications group is the last one, after the three payments/build groups.
-        compose.onNodeWithTag("ultraverse-home").performScrollToIndex(6)
-        // Ultra Chess now sits in the Games directory, one tap behind the Applications tile.
-        compose.onNodeWithContentDescription("Games. Supported path.", substring = true).performClick()
-        compose.waitUntil(15_000) { tagExists("games-entry-ultra-chess") }
-        compose.onNodeWithTag("games-entry-ultra-chess").performClick()
+        compose.setContent {
+            UltraVerseTheme(darkTheme = true) {
+                ChessScreen(onBack = {})
+            }
+        }
         compose.waitUntil(15_000) { tagExists("chess-board") }
     }
 
     @Test
-    fun tileOpensTheBoardWithAllThreeModes() {
+    fun theBoardOpensWithAllThreeModes() {
         openChess()
         compose.onNodeWithText("Ultra Chess").assertExists()
         compose.onNodeWithTag("chess-mode-Classic").assertExists()

@@ -58,7 +58,7 @@ import cc.ultranet.ultraverse.ui.chess.ChessScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
 import cc.ultranet.ultraverse.ui.games.GamesSigner
-import cc.ultranet.ultraverse.ui.games.GameCatalog
+import cc.ultranet.ultraverse.ui.games.NativeGameScreens
 import cc.ultranet.ultraverse.ui.games.resignChessGame
 import cc.ultranet.ultraverse.ui.games.submitChessReward
 import cc.ultranet.ultraverse.ui.games.GamesScreen
@@ -167,6 +167,20 @@ internal fun UltraVerseApp(
             }
         }
         onDispose { ScreenOffLock.unregister(context.applicationContext, receiver) }
+    }
+
+    // A locked wallet must not leave a games session behind it. The token was issued for the key that just
+    // went out of memory, and a bearer credential that outlives it can still write as this player — the same
+    // rule the website applies. The effect fires only on the transition, so a cold start with a locked wallet
+    // does not spend a request signing out of nothing.
+    var sawUnlockedWallet by remember { mutableStateOf(false) }
+    LaunchedEffect(controller.state.unlocked) {
+        if (controller.state.unlocked) {
+            sawUnlockedWallet = true
+        } else if (sawUnlockedWallet) {
+            sawUnlockedWallet = false
+            gamesApi.endSessionOnLock()
+        }
     }
 
     // An unlocked session that is left alone locks itself. Backgrounding is already covered above;
@@ -395,8 +409,8 @@ internal fun UltraVerseApp(
                 onBack = { section = HomeSection.Apps },
                 onOpen = { gameId ->
                     when (gameId) {
-                        GameCatalog.CHESS_ID -> section = HomeSection.Chess
-                        GameCatalog.GRID_ID -> section = HomeSection.Grid
+                        NativeGameScreens.CHESS -> section = HomeSection.Chess
+                        NativeGameScreens.GRID -> section = HomeSection.Grid
                     }
                 },
                 modifier = Modifier.padding(scaffoldPadding),

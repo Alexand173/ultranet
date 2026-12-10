@@ -181,6 +181,38 @@ internal class UltraNetGamesApi(
     }
 
     /**
+     * The wallet was locked, so the session it authorised must stop being used.
+     *
+     * The token is dropped in every branch, including a failure: a bearer credential that outlives the key it
+     * was issued for is the one thing a lock exists to prevent. Telling the service is best-effort, because
+     * the token is never used again either way and expires on its own an hour after it was issued.
+     */
+    suspend fun endSessionOnLock() {
+        if (session.current() == null) {
+            session.clear()
+            return
+        }
+        authLogout()
+    }
+
+    /**
+     * The public catalog: `GET /api/games/explore`, the same read the website makes.
+     *
+     * Returned as [GamesResult] rather than thrown, because the three outcomes mean different things to a
+     * player: `Refused` is the service applying a rule, `Unavailable` is an outage or an answer this app
+     * cannot read, and only `Ok` with an empty list is an empty marketplace.
+     */
+    suspend fun explore(): GamesResult<CatalogSnapshot> =
+        when (val answer = call("GET", "/explore", null, ::parseCatalogEnvelope)) {
+            is GamesResult.Ok -> when (val read = answer.value) {
+                is CatalogRead.Readable -> GamesResult.Ok(read.snapshot)
+                is CatalogRead.Unreadable -> GamesResult.Unavailable(read.reason)
+            }
+            is GamesResult.Refused -> answer
+            is GamesResult.Unavailable -> answer
+        }
+
+    /**
      * Declare a match, or accept one that is waiting for this player.
      *
      * A match is a signed statement by its players, not a session: the service derives the signer from the
