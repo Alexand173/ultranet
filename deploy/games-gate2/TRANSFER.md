@@ -51,7 +51,7 @@ in neither is listed as unresolved at the end rather than invented.
 | Configuration directory | `/etc/ultranet-games` and `/etc/ultranet-games/secrets`, `root:ultranet-games 0750` | `INSTALL.md` §3 |
 | Caddyfile | `/etc/caddy/Caddyfile` | Phase A, measured 2026-12-01 |
 | Caddyfile baseline hash | `52111a8c9192cc8147db553e34dfb3784e2c63a7931646f5a8d53970217578bf` | Phase A, `WINDOW-EVIDENCE.md` row 4 |
-| **Canonical** rollback backup | `/root/gate2-backup/Caddyfile.<timestamp>` — the only source `ROLLBACK.md` restores from | `INSTALL.md` §6; `ROLLBACK.md` §1.3, §2 |
+| **Canonical** rollback backup | `/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z` — the only source `ROLLBACK.md` restores from | `PHASE6-CLOSURE-2026-12-10.md` §1; `ROLLBACK.md` §1.3, §2 |
 | **Secondary** operational copy | `/etc/caddy/Caddyfile.pre-<timestamp>` — a convenience copy, **not** an equal authority | the host's existing `Caddyfile.pre-*` convention |
 
 **Correction 1 — the binary is not owned by the service user.** A draft of this transfer installed it with
@@ -68,8 +68,15 @@ pointing at a file that would not exist. The policy adopted here, and applied ac
 
 | Copy | Path | Authority |
 |---|---|---|
-| **Canonical** | `/root/gate2-backup/Caddyfile.<timestamp>` | **the authoritative rollback source**; `ROLLBACK.md` restores only from this |
+| **Canonical** | `/root/gate2-backup/Caddyfile.pre-backuprefresh.20261210T110155Z` | **the authoritative rollback source**; `ROLLBACK.md` restores only from this |
 | **Secondary** | `/etc/caddy/Caddyfile.pre-<timestamp>` | a convenience copy next to the file it copies. It is **not** an equal authority |
+
+**Which file that path resolves to changed on 2026-12-10.** The canonical copy is now
+`Caddyfile.pre-backuprefresh.20261210T110155Z` (`5 698` B, `eb4f4448…c725b6`) — the first one that carries both the
+Games route and the Records route added on 2026-12-04. Its predecessor, `Caddyfile.20261203T110339Z` (`3 214` B,
+`52111a8c…7578bf`, the hash still recorded in the row above as the Gate 2 starting point), stays on disk and is no
+longer restored from: restoring it would remove Records routing as well. `PHASE6-CLOSURE-2026-12-10.md` §1 records the
+copy and why it was taken; `ROLLBACK.md` §1.3 dates the change inside the procedure.
 
 Both are created from the same verified pre-change source, in the same step, and both must be byte-identical to
 it and to each other (`cmp`), hash-identical (`sha256sum`), and carry the same owner, group and mode as the
