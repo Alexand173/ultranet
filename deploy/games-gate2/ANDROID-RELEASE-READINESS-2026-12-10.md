@@ -54,11 +54,19 @@ and credential refusal, dropping bad rows, newest-first ordering, and "a declare
 enabled one"). Whole suite: **91 tests, 0 failures**; `assembleDebug` succeeds; `compileDebugAndroidTestKotlin`
 succeeds. The instrumented suite was **not executed** — the emulator was not started for this change.
 
+> **Superseded later the same day (14:01 UTC).** The instrumented suite was executed after this record was written:
+> **33 of 33 classes, 191 tests, all passing** — and the JVM suite stood at **103 tests, not 91**, because twelve
+> were added to `GamesCatalogTest` when the reader's type handling was tightened. The paragraph above and the first
+> bullet of §4 describe the state *before* that run; they are kept as the historical record rather than rewritten,
+> and are not to be read as the current state. The raw output — 13 JUnit XML reports, `summary.txt`, one `am
+> instrument` log per class, and a SHA-256 manifest — is in the review pack for 2026-12-10. Nothing else in this
+> record moved: no release APK was built, no keystore exists, and the signing steps still wait on the owner.
+
 ## 4. Still open on the phone, stated plainly
 
 * **Instrumented tests not run** for the new catalog section. The fake server in `FakeGamesServer` now answers
   `/explore` with an empty catalog by default, so the screen is deterministic in tests, but that has not been
-  exercised on a device.
+  exercised on a device. *(Closed later the same day — see the note in §3: 33 of 33 classes, 191 tests.)*
 * **A full sign-in round trip** (challenge → the wallet signs the 32 bytes → verify → session) has not been executed
   against production from this workstation. The route is live and refuses an empty body (`400`), the preflight
   answers `204` for the apex origin, and the orchestration exists (`GamesAuth.signIn`), but the signed exchange is
