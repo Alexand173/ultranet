@@ -156,17 +156,35 @@ class FakeGamesServer : AutoCloseable {
         fun emptyCatalog(): String =
             """{"success":true,"economics":{"entry_payments_enabled":false,"rewards_enabled":false},"games":[]}"""
 
-        /** One published, owner-hosted game, for tests that need a row to render. */
-        fun catalog(
+        /** One published row, in the shape `PublicGame` serialises to. */
+        fun row(
             gameId: String = "0123456789abcdef0123456789abcdef",
             name: String = "Signal Run",
-            endpoint: String = "https://games.example/signal",
-            status: String = "healthy",
-        ): String =
-            """{"success":true,"economics":{"entry_payments_enabled":false,"rewards_enabled":false},"games":[""" +
-                """{"game_id":"$gameId","chain_id":1,"name":"$name","description":"Route the signal",""" +
-                """"category":"puzzle","hosting_model":"owner_hosted","token_model":"reward",""" +
-                """"endpoint":"$endpoint","results_verified":true,"published_at":1766000000,""" +
-                """"endpoint_status":"$status","endpoint_checked_at":1766000100,"endpoint_source":"probe"}]}"""
+            hosting: String = "owner_hosted",
+            endpoint: String? = "https://games.example/signal",
+            status: String? = "healthy",
+            category: String = "puzzle",
+            tokenModel: String = "reward",
+            publishedAt: Long = 1_766_000_000,
+        ): String = buildString {
+            append("""{"game_id":"$gameId","chain_id":1,"name":"$name","description":"Route the signal",""")
+            append(""""category":"$category","hosting_model":"$hosting","token_model":"$tokenModel",""")
+            append(""""endpoint":${endpoint?.let { "\"$it\"" } ?: "null"},"results_verified":true,""")
+            append(""""published_at":$publishedAt,""")
+            append(""""endpoint_status":${status?.let { "\"$it\"" } ?: "null"},""")
+            append(""""endpoint_checked_at":1766000100,"endpoint_source":"probe"}""")
+        }
+
+        /** A catalog envelope holding exactly these rows — no more, no fewer. */
+        fun catalog(vararg rows: String): String =
+            """{"success":true,"economics":{"entry_payments_enabled":false,"rewards_enabled":false},""" +
+                """"games":[${rows.joinToString(",")}]}"""
+
+        /** A catalog of [count] published games, for the "however many the service lists" cases. */
+        fun catalogOf(count: Int): String = catalog(
+            *Array(count) { index ->
+                row(gameId = "%032x".format(index + 1), name = "Game ${index + 1}", publishedAt = 1_766_000_000L + index)
+            },
+        )
     }
 }

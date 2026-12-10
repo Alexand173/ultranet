@@ -58,7 +58,7 @@ import cc.ultranet.ultraverse.ui.chess.ChessScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
 import cc.ultranet.ultraverse.ui.games.GamesSigner
-import cc.ultranet.ultraverse.ui.games.GameCatalog
+import cc.ultranet.ultraverse.ui.games.NativeGameScreens
 import cc.ultranet.ultraverse.ui.games.resignChessGame
 import cc.ultranet.ultraverse.ui.games.submitChessReward
 import cc.ultranet.ultraverse.ui.games.GamesScreen
@@ -409,8 +409,8 @@ internal fun UltraVerseApp(
                 onBack = { section = HomeSection.Apps },
                 onOpen = { gameId ->
                     when (gameId) {
-                        GameCatalog.CHESS_ID -> section = HomeSection.Chess
-                        GameCatalog.GRID_ID -> section = HomeSection.Grid
+                        NativeGameScreens.CHESS -> section = HomeSection.Chess
+                        NativeGameScreens.GRID -> section = HomeSection.Grid
                     }
                 },
                 modifier = Modifier.padding(scaffoldPadding),
