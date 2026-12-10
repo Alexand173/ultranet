@@ -309,7 +309,7 @@ class GamesRewardsTest {
         compose.onNodeWithTag("rewards-withdraw").assertIsEnabled()
         // The disclaimer is always on screen: these are small test rewards, and chess is reported by the phone.
         compose.onNodeWithText("chess results are reported by your phone", substring = true).assertExists()
-        assertEquals("/api/games/wallet/$address", server.requests.first().path)
+        assertEquals("/api/games/wallet/$address", server.requestsExceptCatalog().first().path)
     }
 
     @Test
@@ -366,7 +366,10 @@ class GamesRewardsTest {
     fun withoutAWalletTheCardInvitesOneAndAsksTheServerNothing() {
         showGames(null)
         compose.waitUntil(5_000) { textExists("Create a wallet to collect rewards.") }
-        assertTrue(server.requests.isEmpty())
+        // The published catalog is a public read and is asked whether or not a wallet exists — that is what makes
+        // the Games directory useful before anyone signs in. What must not happen without a wallet is a wallet,
+        // session or result request: this asserts the card, not the whole screen.
+        assertTrue(server.requestsExceptCatalog().isEmpty())
     }
 
     @Test

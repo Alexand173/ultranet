@@ -169,6 +169,20 @@ internal fun UltraVerseApp(
         onDispose { ScreenOffLock.unregister(context.applicationContext, receiver) }
     }
 
+    // A locked wallet must not leave a games session behind it. The token was issued for the key that just
+    // went out of memory, and a bearer credential that outlives it can still write as this player — the same
+    // rule the website applies. The effect fires only on the transition, so a cold start with a locked wallet
+    // does not spend a request signing out of nothing.
+    var sawUnlockedWallet by remember { mutableStateOf(false) }
+    LaunchedEffect(controller.state.unlocked) {
+        if (controller.state.unlocked) {
+            sawUnlockedWallet = true
+        } else if (sawUnlockedWallet) {
+            sawUnlockedWallet = false
+            gamesApi.endSessionOnLock()
+        }
+    }
+
     // An unlocked session that is left alone locks itself. Backgrounding is already covered above;
     // what this bounds is how long a seed stays in memory on a device that was put down mid-screen.
     LaunchedEffect(controller.state.unlocked) {

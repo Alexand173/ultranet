@@ -27,9 +27,21 @@ class FakeGamesServer : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val requests = CopyOnWriteArrayList<Request>()
 
-    /** Status and JSON body for a request. Replace it mid-test to change the server's mind. */
+    /**
+     * Status and JSON body for a request. Replace it mid-test to change the server's mind.
+     *
+     * `/explore` answers an empty catalog out of the box, because the Games screen reads it on composition:
+     * a test that says nothing about the catalog then gets the honest "no games are published yet" state
+     * instead of a `no route` refusal it never asked for.
+     */
     @Volatile
-    var handler: (Request) -> Pair<Int, String> = { 404 to """{"success":false,"code":"not_found","message":"no route"}""" }
+    var handler: (Request) -> Pair<Int, String> = { request ->
+        if (request.method == "GET" && request.path.endsWith("/explore")) {
+            200 to emptyCatalog()
+        } else {
+            404 to """{"success":false,"code":"not_found","message":"no route"}"""
+        }
+    }
 
     val baseUrl: String get() = "http://127.0.0.1:${server.localPort}/api/games"
 
@@ -89,6 +101,15 @@ class FakeGamesServer : AutoCloseable {
 
     fun posts(path: String): List<Request> = requests.filter { it.method == "POST" && it.path.endsWith(path) }
 
+    /**
+     * Everything except the public catalog read.
+     *
+     * The Games directory asks `/explore` whenever it is on screen, wallet or not, so a test that asserts what
+     * the rewards card did or did not ask for is about the other requests. Filtering here keeps that assertion
+     * exact instead of weakening it to "at least one request happened".
+     */
+    fun requestsExceptCatalog(): List<Request> = requests.filterNot { it.path.endsWith("/explore") }
+
     override fun close() {
         server.close()
     }
@@ -130,5 +151,22 @@ class FakeGamesServer : AutoCloseable {
 
         fun refusal(code: String, message: String, extra: String = ""): String =
             """{"success":false,"code":"$code","message":"$message"$extra}"""
+
+        /** The catalog as the deployed service answers it today: connected, and empty. */
+        fun emptyCatalog(): String =
+            """{"success":true,"economics":{"entry_payments_enabled":false,"rewards_enabled":false},"games":[]}"""
+
+        /** One published, owner-hosted game, for tests that need a row to render. */
+        fun catalog(
+            gameId: String = "0123456789abcdef0123456789abcdef",
+            name: String = "Signal Run",
+            endpoint: String = "https://games.example/signal",
+            status: String = "healthy",
+        ): String =
+            """{"success":true,"economics":{"entry_payments_enabled":false,"rewards_enabled":false},"games":[""" +
+                """{"game_id":"$gameId","chain_id":1,"name":"$name","description":"Route the signal",""" +
+                """"category":"puzzle","hosting_model":"owner_hosted","token_model":"reward",""" +
+                """"endpoint":"$endpoint","results_verified":true,"published_at":1766000000,""" +
+                """"endpoint_status":"$status","endpoint_checked_at":1766000100,"endpoint_source":"probe"}]}"""
     }
 }
