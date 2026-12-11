@@ -138,11 +138,112 @@ gh workflow run deploy-website.yml -f commit_sha=484e611372d52fc6cd80a628c164216
 fails and leaves a staged archive behind. Re-dispatch is the right tool only for a commit whose release directory
 retention has already pruned.
 
-## 7. Post-merge verification checklist (for when the merge is approved)
+## 7. Post-merge verification checklist (executed 2026-12-11 — evidence in §8.1)
 
-- [ ] Deploy run for the merge commit reaches `success`, and its log shows `deployment succeeded:` for that SHA.
-- [ ] `active build id:` in that log differs from `0bBy2FUEIqIDod9V3xVqZ`.
-- [ ] `https://ultranetwork.cc/` returns `200` and contains `GTM-TVFS4JHT` exactly once.
-- [ ] `https://www.googletagmanager.com/gtm.js?id=GTM-TVFS4JHT` is fetched by the page (browser network panel).
-- [ ] The deployed site's a11y gate in the same run reports 0 violations.
-- [ ] The rollback slot `previous` exists on the host and can be swapped back with §6a if any line above fails.
+- [x] Deploy run for the merge commit reaches `success`, and its log shows `deployment succeeded:` for that SHA.
+- [x] `active build id:` in that log differs from `0bBy2FUEIqIDod9V3xVqZ`.
+- [x] `https://ultranetwork.cc/` returns `200` and contains `GTM-TVFS4JHT` exactly once.
+- [x] `https://www.googletagmanager.com/gtm.js?id=GTM-TVFS4JHT` is fetched by the page (browser network panel).
+- [x] The deployed site's a11y gate in the same run reports 0 violations.
+- [x] The rollback slot `previous` exists on the host and can be swapped back with §6a if any line above fails.
+
+## 8. Post-merge record — PR #37 deployed, consent gap OPEN
+
+The deploy is complete and verified. **This does not close the integration.** The same deploy put analytics on the
+live site with no consent gate: GA4 receives a `page_view` and writes its cookies before the visitor decides
+anything. §8.1 records what worked, §8.2 what it opened, §8.3 where the fix is tracked, §8.4 the decision that
+cannot be made in code.
+
+### 8.1 What succeeded
+
+| Field | Value |
+|---|---|
+PR | [#37](https://github.com/Alexand173/ultranet/pull/37), 2 files, `+161/−0` |
+Approved and merged | 2026-12-11T10:18:25Z |
+Merge commit | `082fd0e8c506454db606f7e66228ebe9e3142711` |
+Deploy run | [48762378494](https://github.com/Alexand173/ultranet/actions/runs/48762378494) — `success`, all 24 steps |
+Deployed commit | `082fd0e8c506454db606f7e66228ebe9e3142711` (helper log: `deployment succeeded:`) |
+Build id | `fWQ8HIn0ozNNxfFlDbP7j`, from the run log and `cat /opt/ultranet/website/.next/BUILD_ID` |
+Previous build id | `0bBy2FUEIqIDod9V3xVqZ` |
+Accessibility gate in that run | 21 routes, 0 violations |
+Dashboard / validator | `active` / `active` |
+
+| Live check | Before | After |
+|---|---|---|
+`GTM-TVFS4JHT` occurrences in `/` HTML | 0 | 1 |
+Home page `sha256` | `2745b22e…` | `5d8b5a68…` |
+`/`, `/download`, `/docs/whitepaper`, whitepaper `.html` and `.pdf`, `/games` | 200 | 200 |
+
+In a browser: `dataLayer` holds `gtm.js`, `gtm.dom`, `gtm.load`; `window.google_tag_manager` contains
+`GTM-TVFS4JHT`; the network shows `gtm.js?id=GTM-TVFS4JHT` and a GA4 `collect` hit; no console errors, no failed
+requests. The container executes — it is not merely embedded.
+
+**The rollback slot has moved.** `/opt/ultranet/releases/previous` now holds the `dd41dde` tree (mtime
+`Dec 9 21:24`), the site before GTM. Releases on the host: `082fd0e8…` (live), `dd41dde…`, `484e611…`, plus
+`previous-20261211T102213Z` and `previous-20261209T212404Z`. §6a is unchanged and restores the GTM-less site.
+
+### 8.2 What this deploy opened: analytics runs before consent
+
+Measured on the live site, fresh profile, no interaction, immediately after the deploy:
+
+| Observation | Value |
+|---|---|
+`_ga` on `.ultranetwork.cc` | set, `GA1.1.2027387726.1796985305` |
+`_ga_273SCHNZY2` on `.ultranetwork.cc` | set |
+GA4 `collect` request | sent before any choice, `en=page_view`, `cid=2027387726.1796985305` |
+`consent` default in the document | absent |
+`window.gtag` | not defined |
+`consent` entry in `dataLayer` | absent |
+consent, cookie or privacy code under `website/src` | none — zero matches |
+Consent calls inside the container itself | 0 `default`, 0 `update` |
+
+The container audit (fetched `gtm.js`, 557,798 B) found one measurement id, `G-273SCHNZY2`, no `AW-`, `UA-` or
+`DC-` identifiers, and no consent commands. Strings for `doubleclick`, `googleadservices` and `googlesyndication`
+plus the template tokens `"img"`, `"html"`, `"cl"` are part of GTM's standard library, so they neither prove nor
+exclude further tags: the authoritative audit is the Tags list in the GTM UI.
+
+Three consequences that code alone does not fix:
+
+- **Consent Mode does not block tags.** It changes what a consent-aware tag does with storage. Only a per-tag
+  *Require additional consent* check stops a tag from firing, and this container declares none.
+- **Withdrawal is a state transition, not an unmount.** `gtm.js` is already in the page; removing a React
+  component stops future injection and nothing else. A real withdrawal needs `consent update` with
+  `analytics_storage: 'denied'`, the GA4 client-side kill switch (`ga-disable-G-273SCHNZY2`), cookie removal, and a
+  reload to drop the runtime.
+- **Deleting `_ga` does not retract what already reached Google.** That is a separate action inside the GA4
+  property — see §8.4.
+
+### 8.3 Where the fix is tracked
+
+Branch `feat/website-consent-gate`, cut from `082fd0e8`. Order, with each commit leaving the site correct:
+
+1. `chore(website): stop loading GTM until a consent gate exists` — the only change is `layout.tsx`.
+2. `feat(website): add consent store and an accept/reject banner` — equal weight, both reachable, non-modal so the
+   skip link stays the first focusable element in the document.
+3. `feat(website): load GTM only behind granted consent` — consent default and the container loader in **one**
+   inline script, so ordering is guaranteed by execution, not by JSX order.
+4. `feat(website): withdraw consent, purge GA cookies, allow changing the choice` — persistent "Cookie settings"
+   entry point, `consent update`, `ga-disable-…`, cookie purge, reload.
+5. `test(website): repeatable consent check` — fresh context, accept, reject, reload, withdrawal, modelled on
+   `scripts/a11y-scan.mjs` and exiting non-zero on the first violation.
+
+Nothing merges until the a11y gate and the consent check both pass on a production build.
+
+### 8.4 GA4 data deletion — a decision, not a code change
+
+Everything GA4 received between this deploy (2026-12-11T10:22Z) and the moment the kill switch or the consent gate
+is deployed has **no basis under ePrivacy Art. 5(3)** for visitors in the EU/EEA/UK, because the cookies were
+written before any consent existed. A banner added afterwards does not retroactively legitimise that window.
+
+What has to be decided before analytics is turned back on:
+
+| Question | Why it blocks |
+|---|---|
+Is any EU/EEA/UK visitor plausibly in scope? | if the answer is "no", the deletion request is unnecessary and the record explains why |
+Which date range exactly? | from the first `collect` after the 10:22Z deploy to the deploy that removes the script, inclusive |
+Property and data streams | `G-273SCHNZY2`, its web stream and any linked destinations (Ads, BigQuery export) |
+Who executes it | GA4 Admin → Data deletion requests, irreversible, requires the property's administrator |
+What is recorded afterwards | the request id, the date submitted, and the range, in this document — the request is the artefact |
+
+Deletion is irreversible and also removes the aggregate reporting for that range, so it is not something to run on
+a hunch. The honest default, while that decision is open: keep analytics off, which is what step 1 of §8.3 does.
