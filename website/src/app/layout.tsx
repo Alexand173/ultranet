@@ -18,6 +18,10 @@ import VisualNoise from "@/components/ui/VisualNoise";
 import GlobalCommandSearch from "@/components/ui/GlobalCommandSearch";
 import WalletSessionProvider from "@/components/wallet/WalletSessionProvider";
 import WalletBalancePill from "@/components/wallet/WalletBalancePill";
+import ConsentProvider from "@/components/consent/ConsentProvider";
+import ConsentBanner from "@/components/consent/ConsentBanner";
+import ConsentSettingsBar from "@/components/consent/ConsentSettingsBar";
+import GoogleTagManager from "@/components/consent/GoogleTagManager";
 
 export default function RootLayout({
   children,
@@ -29,29 +33,34 @@ export default function RootLayout({
   return (
     <html lang="en" data-scroll-behavior="smooth">
       <body className="antialiased relative bg-ink-black noise-bg">
-        {/*
-          Google Tag Manager is deliberately absent. There is no consent gate yet, and without one the container
-          writes _ga cookies and sends a GA4 page_view before the visitor has decided anything. It comes back only
-          behind a gate that keeps it out of the document until analytics_storage is granted — see
-          deploy/WEBSITE-ROLLBACK-2026-12-11.md §8.3.
-        */}
-        {/* Must stay the first focusable element in the document. */}
-        <SkipToContent />
-        <VisualNoise />
-        <GlobalCommandSearch />
-        {/* Global High-Density Background Flash Overlay */}
-        <div data-global-visual-overlay className="fixed inset-0 pointer-events-none z-[60] overflow-hidden opacity-10 mix-blend-screen">
-          <div className="absolute top-0 left-0 w-full h-[1px] bg-cyan-glow/50 animate-[scanline_10s_linear_infinite]" />
-        </div>
-        
-        <WalletSessionProvider>
-          <SmoothScroll>
-            <Navbar />
-            <GlobalCoin />
-            <WalletBalancePill />
-            {children}
-          </SmoothScroll>
-        </WalletSessionProvider>
+        <ConsentProvider>
+          {/*
+            Google Tag Manager is not in this document. `GoogleTagManager` appends the container only after the
+            visitor grants analytics, and pushes the consent default in the same script body — so there is no
+            gtm.js request, no _ga cookie and no GA4 hit before a choice exists.
+          */}
+          {/* Must stay the first focusable element in the document. */}
+          <SkipToContent />
+          <VisualNoise />
+          <GlobalCommandSearch />
+          {/* Global High-Density Background Flash Overlay */}
+          <div data-global-visual-overlay className="fixed inset-0 pointer-events-none z-[60] overflow-hidden opacity-10 mix-blend-screen">
+            <div className="absolute top-0 left-0 w-full h-[1px] bg-cyan-glow/50 animate-[scanline_10s_linear_infinite]" />
+          </div>
+
+          <WalletSessionProvider>
+            <SmoothScroll>
+              <Navbar />
+              <GlobalCoin />
+              <WalletBalancePill />
+              {children}
+              <ConsentSettingsBar />
+            </SmoothScroll>
+          </WalletSessionProvider>
+
+          <GoogleTagManager />
+          <ConsentBanner />
+        </ConsentProvider>
       </body>
     </html>
   );
