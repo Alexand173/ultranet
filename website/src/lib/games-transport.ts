@@ -15,6 +15,19 @@ export const GAMES_READ_TIMEOUT_MS = 8_000;
 /** A verifier submission can be megabytes of hex. It gets longer than a read, not forever. */
 export const GAMES_WRITE_TIMEOUT_MS = 45_000;
 
+/**
+ * What is said when `fetch` produced no response at all.
+ *
+ * Deliberately not "CORS": the browser reports a page address the service refuses, a connection that never
+ * opened, an offline device and a blocked request with the same bare `TypeError`, and it says nothing about
+ * which one it was. Naming one would be a guess dressed as a diagnosis, so this states the only fact common
+ * to all of them — the request was not sent — and the two things a reader can check.
+ */
+export const UNSENT_REQUEST_MESSAGE =
+  "The request was not sent, so nothing was signed in and nothing changed. A blocked connection, a browser " +
+  "restriction on this page's address, or an offline device all look the same from here: check the connection " +
+  "and that the page is open on ultranetwork.cc, then try again.";
+
 export class GamesApiError extends Error {
   constructor(
     message: string,
@@ -91,6 +104,12 @@ async function call(
       !(signal?.aborted ?? false)
     ) {
       throw new GamesApiError("The games service did not answer in time.", 504, "timeout");
+    }
+    // No response was produced at all. The browser does not say why, so this reports what is true for every
+    // cause rather than asserting one: a page address the service refuses and a dropped connection are
+    // indistinguishable here. Status 0 is "no answer", which is not a refusal by the service.
+    if (error instanceof TypeError) {
+      throw new GamesApiError(UNSENT_REQUEST_MESSAGE, 0, "request_not_sent");
     }
     throw error;
   } finally {
