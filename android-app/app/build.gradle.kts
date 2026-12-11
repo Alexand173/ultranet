@@ -53,8 +53,9 @@ android {
     // same data, so the stored wallet survives), and it is not debuggable, so the platform AOT-compiles it at install
     // time. That is the local UI-walk build; keep the debug build for tests and debugging.
     // The four ANDROID_RELEASE_* variables read above are what sign a release: with them `assembleRelease` produces a
-    // distributable, v1-v4 signed APK. Without them the release variant is left unsigned and every task that packages
-    // it fails; a debug-signed release exists only when ANDROID_RELEASE_ALLOW_DEBUG_SIGNING is set.
+    // distributable, v1-v4 signed APK. Without them the release variant is left unsigned and the three tasks that
+    // package it — `assembleRelease`, `packageRelease`, `bundleRelease` — fail; a debug-signed release exists only when
+    // ANDROID_RELEASE_ALLOW_DEBUG_SIGNING is set.
     signingConfigs {
         create("release") {
             if (releaseSigningConfigured) {

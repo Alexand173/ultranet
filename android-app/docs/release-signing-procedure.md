@@ -4,8 +4,9 @@ What to run, in order, when a signed APK is approved. Nothing in this document h
 exists, no `ANDROID_RELEASE_*` variable is set anywhere, and no release APK has been built.
 
 The build reads four environment variables (`android-app/app/build.gradle.kts`). With all four present, `release` is
-signed with that key. With any missing, the release variant is left unsigned and every task that packages it fails;
-the debug key is used only when it is asked for by name, with `ANDROID_RELEASE_ALLOW_DEBUG_SIGNING=1`, which prints:
+signed with that key. With any missing, the release variant is left unsigned and `assembleRelease`, `packageRelease`
+and `bundleRelease` fail before packaging; the debug key is used only when it is asked for by name, with
+`ANDROID_RELEASE_ALLOW_DEBUG_SIGNING=1`, which prints:
 
 ```
 ANDROID_RELEASE_ALLOW_DEBUG_SIGNING is set: the release variant is debug-signed for a local UI walk and must not be
