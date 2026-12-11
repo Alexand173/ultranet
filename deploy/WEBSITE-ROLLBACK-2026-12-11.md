@@ -247,3 +247,49 @@ What is recorded afterwards | the request id, the date submitted, and the range,
 
 Deletion is irreversible and also removes the aggregate reporting for that range, so it is not something to run on
 a hunch. The honest default, while that decision is open: keep analytics off, which is what step 1 of §8.3 does.
+
+### 8.5 Consent withdrawal: legacy analytics cookies (2026-12-11)
+
+PR #39 was merged into `main` as merge commit `65c25582f811e0e0a853a350f78213e1927a6097`.
+
+The production deployment completed successfully:
+
+| Field | Value |
+|---|---|
+PR | [#39](https://github.com/Alexand173/ultranet/pull/39), 2 files, `+18/−0` |
+Merge commit | `65c25582f811e0e0a853a350f78213e1927a6097` |
+Deploy run | [48806923679](https://github.com/Alexand173/ultranet/actions/runs/48806923679) — `success` |
+Deployed commit | `65c25582f811e0e0a853a350f78213e1927a6097` (helper log: `deployment succeeded:`) |
+Active build id | `Dn5Lqzn9ZDGDTjtPe0uau` |
+
+Why the change: the gate added in §8.3 purges the cookies the **current** build writes, but a visitor who loaded the
+site between the §8.1 deploy and the gate carries the pre-gate identifiers for two years, and neither name is derived
+from the current ids. Measured on the live site before this merge: after a grant and then a withdrawal, `_ga` was gone
+and `_ga_273SCHNZY2` was still there.
+
+The consent withdrawal purge list explicitly includes the legacy cookies:
+
+- `_ga_273SCHNZY2` — property `G-273SCHNZY2` (§8.1, §8.2, §8.4)
+- `_dc_gtm_GTM-TVFS4JHT` — container `GTM-TVFS4JHT` (§8.1)
+
+They sit in `GA_COOKIE_NAMES` as explicit `LEGACY` entries, pinned by a unit test, and are not to be removed as
+"unrelated to the current property" while a pre-gate visitor can still hold them.
+
+Self-review on `https://ultranetwork.cc/` confirmed that all 7 configured cookie names, tested in both host-only and
+`Domain=ultranetwork.cc` scopes (14 cookies total), were removed after consent withdrawal. Both legacy names are also
+present in the deployed client chunk `/_next/static/chunks/app/layout-1943ba8370039cbf.js`, so the purge is in what
+Cloudflare serves, not only in the repository.
+
+Because GA4 is paused, an unseeded test would pass vacuously; the names were written to `document.cookie` first and
+14 were visible before the grant.
+
+After withdrawal:
+
+- `document.cookie` was empty.
+- Consent choice was `denied`.
+- `window.dataLayer` was `undefined` after reload.
+- No new Google analytics requests were observed.
+
+GA4 remains paused until a GA4 tag is configured in `GTM-PWLB4BJW`. Flipping `ANALYTICS_PAUSED` in
+`website/scripts/consent-check.mjs` to `false` is what turns the two skipped assertions in that script into real
+`_ga` checks; doing it before the tag exists makes them fail for the wrong reason.
