@@ -3,17 +3,18 @@
 What to run, in order, when a signed APK is approved. Nothing in this document has been executed: no keystore
 exists, no `ANDROID_RELEASE_*` variable is set anywhere, and no release APK has been built.
 
-The build already reads four environment variables (`android-app/app/build.gradle.kts`). With all four present,
-`release` is signed with that key; with any missing, the release variant falls back to the **debug** key and Gradle
-prints, on every build:
+The build reads four environment variables (`android-app/app/build.gradle.kts`). With all four present, `release` is
+signed with that key. With any missing, the release variant is left unsigned and every task that packages it fails;
+the debug key is used only when it is asked for by name, with `ANDROID_RELEASE_ALLOW_DEBUG_SIGNING=1`, which prints:
 
 ```
-ANDROID_RELEASE_* is not set: the release variant is debug-signed and must not be distributed.
+ANDROID_RELEASE_ALLOW_DEBUG_SIGNING is set: the release variant is debug-signed for a local UI walk and must not be
+distributed.
 ```
 
-That warning is the only thing standing between a debug-signed artefact and a distribution channel, so step 4 exists
-to prove **which key** signed the artefact — against a fingerprint recorded before the build — rather than trust the
-absence of a warning, or a tool that was never designed to tell the two keys apart.
+Neither outcome decides anything by itself: a build that did not fail proves nothing, an opt-in that was not set
+proves nothing, and a tool that cannot tell the two keys apart proves nothing. Step 4 exists because the certificate
+digest, compared against a fingerprint recorded before the build, is what does.
 
 ## 0. Decisions that must exist first
 
@@ -64,8 +65,9 @@ cd android-app
 ./gradlew --no-daemon clean assembleRelease
 ```
 
-Expected: the `ANDROID_RELEASE_* is not set` warning is **absent** from the output, and
-`app/build/outputs/apk/release/app-release.apk` exists.
+Expected: the `ANDROID_RELEASE_ALLOW_DEBUG_SIGNING` warning is **absent** from the output, and
+`app/build/outputs/apk/release/app-release.apk` exists. If any of the four variables is missing, the build fails
+before packaging instead of producing a debug-signed file.
 
 ## 4. Prove the signature before the artefact leaves the machine
 

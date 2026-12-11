@@ -1,8 +1,9 @@
 # Release signing addendum
 
-Adds to `android-app/docs/release-signing-procedure.md` (138 lines, `sha256 c0cc01d7…`, as merged in PR #30 and
-corrected in `52ce987`). That document stays the procedure; this one carries the four things it does not say, and two
-configuration gaps found while reading it.
+Adds to `android-app/docs/release-signing-procedure.md` (`sha256 59a181b9…`, 140 lines, the version that ships with
+this document). The procedure came in with PR #30 and was corrected in `52ce987`; the part of it that described the
+fallback was rewritten alongside this addendum, because the build no longer behaves that way. That document stays the
+procedure; this one carries the four things it does not say, and the two configuration gaps found while reading it.
 
 Nothing here has been executed: no keystore was created or used, no `ANDROID_RELEASE_*` variable was set, and no APK
 was built. A signature that exists is not an authorization to distribute it.
@@ -16,13 +17,13 @@ order and stop at the first failure; each one is cheap, and each one has already
 |---|---|---|---|
 | 1 | The checkout is the approved `main` commit | `git rev-parse HEAD` against the SHA named in the approval | `fe39b89` |
 | 2 | The working tree is clean | `git status --porcelain` prints nothing | passes — checked rather than assumed: a build from a dirty tree cannot be tied to a commit |
-| 3 | The release signing configuration is the expected one | `sed -n '45,64p' android-app/app/build.gradle.kts` | passes — reads four `ANDROID_RELEASE_*` variables, enables v1–v4 signing |
+| 3 | The release signing configuration is the expected one | `grep -n 'ANDROID_RELEASE_' android-app/app/build.gradle.kts` shows four reads, and `grep -c 'enableV[1-4]Signing'` returns 4 | passes — four `ANDROID_RELEASE_*` reads and four v-signing flags |
 | 4 | The keystore exists at the approved location | `test -f "$ANDROID_RELEASE_STORE_FILE"` | **fails** — no keystore outside the toolchain |
 | 5 | All four variables are set, without printing them | `grep -c '^ANDROID_RELEASE_' <(env)` returns 4; never `echo` a value | **fails** — none set |
 | 6 | No password file is under the working tree | the build reads the environment, not a file; if one is introduced it is `0600` and outside the tree | passes by construction |
-| 7 | `keystore.properties` cannot be committed | `git check-ignore -q android-app/keystore.properties` exits 0 | **fails** — see gap G1 |
+| 7 | `keystore.properties` cannot be committed | `git check-ignore -q android-app/keystore.properties` exits 0 | passes — gap G1 is closed |
 | 8 | The expected certificate fingerprint is at hand | read from the owner's trusted record, written down before the build | **fails** — no fingerprint is recorded in this repository |
-| 9 | The absence of the fallback warning is not treated as proof | `sed -n '66,79p' android-app/app/build.gradle.kts` | gap G2 — the build warns and falls back to the debug key; §4 of the procedure is what decides |
+| 9 | A build that did not fail is not treated as proof either | `grep -n 'taskGraph.whenReady' android-app/app/build.gradle.kts` finds the guard | passes — gap G2 is closed; the debug key needs the opt-in, and §4 of the procedure is still what decides |
 
 A pre-existing file at `app/build/outputs/apk/release/app-release.apk` proves nothing about the key: `assembleRelease`
 writes over that path, so the file that was already there and the file that comes out are different artefacts under
@@ -76,16 +77,21 @@ unproven, not "mostly done".
 - [ ] No keystore, password, `.jks`, `.keystore` or password file entered the repository, a commit, a log or a
       message.
 
-## 5. Configuration gaps, recorded and not fixed
+## 5. The two configuration gaps, and how they were closed
 
-Both are build-configuration changes and neither was made here: this addendum documents the procedure, it does not
-change the build.
+Both were build-configuration changes. They were recorded here first, and they are fixed now: this section keeps what
+the build did, because a reader of a procedure should know what used to be silently possible.
 
-| | Gap | Evidence | Effect |
+| | Gap | What the build did | Closed by |
 |---|---|---|---|
-| G1 | `keystore.properties` is not ignored by Git | `git check-ignore android-app/keystore.properties` finds no matching rule; `android-app/.gitignore` ignores `*.jks` and `*.keystore` only | a password file placed there would be committed. The build never reads that file (`android-app/app/build.gradle.kts:45–63` reads the four environment variables), so it would be both unprotected and useless |
-| G2 | The release variant falls back to the debug signing key | `android-app/app/build.gradle.kts:69–77`: when the variables are missing the build type takes `signingConfigs.getByName("debug")` and only logs a warning | nothing in the build refuses a debug-signed release. The only gate is the digest comparison in §4 of the procedure, which is why that step is mandatory rather than advisory |
+| G1 | `keystore.properties` was not ignored by Git | `git check-ignore android-app/keystore.properties` found no matching rule; `android-app/.gitignore` ignored `*.jks` and `*.keystore` only, so a password file placed there would have been committed. The build never read that file anyway — it reads the four environment variables — so the file would have been both unprotected and useless | `keystore.properties` is now in `android-app/.gitignore` |
+| G2 | The release variant fell back to the debug signing key | With any of the four variables missing, the release build type took `signingConfigs.getByName("debug")` and only logged a warning, so nothing in the build refused a debug-signed release | Without the four variables the release variant is unsigned and every task that packages it fails, naming what to set. The debug key is used only with `ANDROID_RELEASE_ALLOW_DEBUG_SIGNING=1`, and `android-app/README.md` names that switch in the command it documents |
 
-A future change could close G2 by failing the release task when the variables are absent, with an explicit switch for
-the local UI-walk build that depends on the current fallback. That is a code change with its own approval, not part of
-this document.
+Both gaps are closed by what the Closed by column names; nothing in this section remains a proposal.
+
+Neither closure changes the rule: the certificate digest compared against the fingerprint recorded before the build is
+still what decides which key signed an artefact (§4 of the procedure).
+
+One property worth knowing: the guard runs in `gradle.taskGraph.whenReady`, which is incompatible with Gradle's
+configuration cache. That cache is not enabled in this project; if it is turned on, the check has to move into a task
+that packaging depends on.
