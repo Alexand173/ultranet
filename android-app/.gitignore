@@ -11,3 +11,6 @@
 .cxx/
 *.jks
 *.keystore
+# Release signing is read from the ANDROID_RELEASE_* environment variables, never from a file in the tree. Ignore the
+# conventional Gradle file too, so one created out of habit cannot be committed.
+keystore.properties

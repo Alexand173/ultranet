@@ -3,6 +3,22 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Production signing comes from the environment, never from the tree. All four values are required for the release
+// variant to be signed at all: a partial set counts as none, so a half-configured shell cannot produce an APK.
+val releaseStoreFilePath = System.getenv("ANDROID_RELEASE_STORE_FILE")
+val releaseStorePasswordValue = System.getenv("ANDROID_RELEASE_STORE_PASSWORD")
+val releaseKeyAliasValue = System.getenv("ANDROID_RELEASE_KEY_ALIAS")
+val releaseKeyPasswordValue = System.getenv("ANDROID_RELEASE_KEY_PASSWORD")
+val releaseSigningConfigured =
+    listOf(releaseStoreFilePath, releaseStorePasswordValue, releaseKeyAliasValue, releaseKeyPasswordValue)
+        .none { it.isNullOrBlank() }
+
+// A release artefact is never debug-signed by default. The local UI walk still needs a release variant signed with the
+// debug key (it installs in place of the debug build and is AOT-compiled at install time), so that case has to be
+// asked for by name.
+val allowDebugSignedRelease =
+    System.getenv("ANDROID_RELEASE_ALLOW_DEBUG_SIGNING")?.lowercase() in setOf("1", "true", "yes")
+
 android {
     namespace = "cc.ultranet.ultraverse"
     compileSdk = 37
@@ -32,29 +48,20 @@ android {
     // A debug build is always interpreted: ART caps the compiler filter for debuggable apps, so
     // `pm compile -m speed` is a no-op and first composition costs ~30 s of main-thread CPU plus
     // ~30 s of JIT on a software-rendered emulator. That is enough for the CPU-starved SystemUI to
-    // ANR and for `am start -W` / ActivityScenario to time out. This release variant is signed with
-    // the debug key so it installs in place of the debug build (same applicationId, same data, so
-    // the stored wallet survives), but it is not debuggable, so the platform AOT-compiles it at
-    // install time. Use it to walk UI flows locally; keep the debug build for tests and debugging.
-    // Production signing comes from the environment, never from the tree:
-    //   ANDROID_RELEASE_STORE_FILE  ANDROID_RELEASE_STORE_PASSWORD
-    //   ANDROID_RELEASE_KEY_ALIAS   ANDROID_RELEASE_KEY_PASSWORD
-    // With those set, `assembleRelease` produces a distributable, v1-v4 signed APK. Without them it
-    // falls back to the debug key so the local UI-walk workflow still works — visible in the signer
-    // certificate, so a debug-signed artefact cannot be mistaken for a release one.
+    // ANR and for `am start -W` / ActivityScenario to time out. With ANDROID_RELEASE_ALLOW_DEBUG_SIGNING set, the
+    // release variant is signed with the debug key so it installs in place of the debug build (same applicationId,
+    // same data, so the stored wallet survives), and it is not debuggable, so the platform AOT-compiles it at install
+    // time. That is the local UI-walk build; keep the debug build for tests and debugging.
+    // The four ANDROID_RELEASE_* variables read above are what sign a release: with them `assembleRelease` produces a
+    // distributable, v1-v4 signed APK. Without them the release variant is left unsigned and every task that packages
+    // it fails; a debug-signed release exists only when ANDROID_RELEASE_ALLOW_DEBUG_SIGNING is set.
     signingConfigs {
         create("release") {
-            val storePath = System.getenv("ANDROID_RELEASE_STORE_FILE")
-            val storePass = System.getenv("ANDROID_RELEASE_STORE_PASSWORD")
-            val alias = System.getenv("ANDROID_RELEASE_KEY_ALIAS")
-            val keyPass = System.getenv("ANDROID_RELEASE_KEY_PASSWORD")
-            if (!storePath.isNullOrBlank() && !storePass.isNullOrBlank() &&
-                !alias.isNullOrBlank() && !keyPass.isNullOrBlank()
-            ) {
-                storeFile = file(storePath)
-                storePassword = storePass
-                keyAlias = alias
-                keyPassword = keyPass
+            if (releaseSigningConfigured) {
+                storeFile = file(releaseStoreFilePath!!)
+                storePassword = releaseStorePasswordValue
+                keyAlias = releaseKeyAliasValue
+                keyPassword = releaseKeyPasswordValue
                 enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true
@@ -66,15 +73,17 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig =
-                if (signingConfigs.getByName("release").storeFile != null) {
-                    signingConfigs.getByName("release")
-                } else {
+            signingConfig = when {
+                releaseSigningConfigured -> signingConfigs.getByName("release")
+                allowDebugSignedRelease -> {
                     logger.warn(
-                        "ANDROID_RELEASE_* is not set: the release variant is debug-signed and must not be distributed.",
+                        "ANDROID_RELEASE_ALLOW_DEBUG_SIGNING is set: the release variant is debug-signed for a local " +
+                            "UI walk and must not be distributed.",
                     )
                     signingConfigs.getByName("debug")
                 }
+                else -> null
+            }
         }
     }
 
@@ -89,6 +98,19 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+    }
+}
+
+// Nothing packages a release artefact without a release key, unless the debug signing was asked for by name: an APK
+// signed with the debug key is not a release, so the build refuses here instead of at the distribution step.
+gradle.taskGraph.whenReady {
+    val packagingRelease = allTasks.any { it.name in setOf("assembleRelease", "packageRelease", "bundleRelease") }
+    if (packagingRelease && !releaseSigningConfigured && !allowDebugSignedRelease) {
+        throw GradleException(
+            "Release signing is not configured: set ANDROID_RELEASE_STORE_FILE, ANDROID_RELEASE_STORE_PASSWORD, " +
+                "ANDROID_RELEASE_KEY_ALIAS and ANDROID_RELEASE_KEY_PASSWORD. To build a debug-signed release for a " +
+                "local UI walk, set ANDROID_RELEASE_ALLOW_DEBUG_SIGNING=1 as well.",
+        )
     }
 }
 

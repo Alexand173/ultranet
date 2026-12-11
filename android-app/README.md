@@ -46,7 +46,7 @@ source ./env.sh
 ./gradlew assembleDebug
 ```
 
-`assembleDebug` produces an APK that ART always interprets: the platform caps the compiler filter for debuggable apps, so `cmd package compile -m speed -f` reports `Success` and changes nothing. On a software-emulated host that made first composition cost ~30 s of main-thread CPU plus ~30 s of JIT — enough for `am start -W` to time out and for SystemUI to ANR. `./gradlew assembleRelease` builds a second variant signed with the debug key: it keeps the same `applicationId`, so it installs over the debug build and preserves the stored wallet, but because it is not debuggable the platform AOT-compiles it. Use that one to walk UI flows by hand; keep the debug build for instrumentation and debugging.
+`assembleDebug` produces an APK that ART always interprets: the platform caps the compiler filter for debuggable apps, so `cmd package compile -m speed -f` reports `Success` and changes nothing. On a software-emulated host that made first composition cost ~30 s of main-thread CPU plus ~30 s of JIT — enough for `am start -W` to time out and for SystemUI to ANR. `ANDROID_RELEASE_ALLOW_DEBUG_SIGNING=1 ./gradlew assembleRelease` builds a second variant signed with the debug key: it keeps the same `applicationId`, so it installs over the debug build and preserves the stored wallet, but because it is not debuggable the platform AOT-compiles it. Use that one to walk UI flows by hand; keep the debug build for instrumentation and debugging. The switch is required: without it, and without the four `ANDROID_RELEASE_*` variables that sign a real release, the build refuses to package a release artefact instead of quietly debug-signing one.
 
 Run local JVM and device tests with:
 
