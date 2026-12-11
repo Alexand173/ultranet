@@ -30,6 +30,12 @@ export const GTM_SCRIPT_ID = "gtm-consent-gate";
  * `_dc_gtm_<container>` are named literally because they cannot be enumerated
  * reliably: a name written by a pointer suffix on one build must stay removable
  * by a later one.
+ *
+ * The two `LEGACY` names are here on purpose. The build before the consent gate
+ * shipped container `GTM-TVFS4JHT` with property `G-273SCHNZY2`, and those
+ * cookies are already on visitors' devices for two years. A withdrawal has to be
+ * able to remove them even though this build never writes them — otherwise
+ * "withdraw your consent" would quietly leave the older identifiers behind.
  */
 export const GA_COOKIE_NAMES: readonly string[] = [
   "_ga",
@@ -37,6 +43,9 @@ export const GA_COOKIE_NAMES: readonly string[] = [
   "_gid",
   "_gat",
   `_dc_gtm_${GTM_CONTAINER_ID}`,
+  // LEGACY: pre-consent-gate container and property.
+  "_ga_273SCHNZY2",
+  "_dc_gtm_GTM-TVFS4JHT",
 ];
 
 export type ConsentChoice = "granted" | "denied";
