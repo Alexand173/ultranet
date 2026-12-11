@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Script from "next/script";
 
 import "@/styles/globals.css";
 
@@ -30,18 +29,13 @@ export default function RootLayout({
   return (
     <html lang="en" data-scroll-behavior="smooth">
       <body className="antialiased relative bg-ink-black noise-bg">
+        {/*
+          Google Tag Manager is deliberately absent. There is no consent gate yet, and without one the container
+          writes _ga cookies and sends a GA4 page_view before the visitor has decided anything. It comes back only
+          behind a gate that keeps it out of the document until analytics_storage is granted — see
+          deploy/WEBSITE-ROLLBACK-2026-12-11.md §8.3.
+        */}
         {/* Must stay the first focusable element in the document. */}
-        {/* Google Tag Manager */}
-        <Script id="google-tag-manager" strategy="afterInteractive">
-          {`
-            (function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
-            new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
-            j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
-            'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
-            })(window,document,'script','dataLayer','GTM-TVFS4JHT');
-          `}
-        </Script>
-        {/* End Google Tag Manager */}
         <SkipToContent />
         <VisualNoise />
         <GlobalCommandSearch />
