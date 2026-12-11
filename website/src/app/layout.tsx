@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Script from "next/script";
 
 import "@/styles/globals.css";
 
@@ -19,6 +18,10 @@ import VisualNoise from "@/components/ui/VisualNoise";
 import GlobalCommandSearch from "@/components/ui/GlobalCommandSearch";
 import WalletSessionProvider from "@/components/wallet/WalletSessionProvider";
 import WalletBalancePill from "@/components/wallet/WalletBalancePill";
+import ConsentProvider from "@/components/consent/ConsentProvider";
+import ConsentBanner from "@/components/consent/ConsentBanner";
+import ConsentSettingsBar from "@/components/consent/ConsentSettingsBar";
+import GoogleTagManager from "@/components/consent/GoogleTagManager";
 
 export default function RootLayout({
   children,
@@ -30,34 +33,34 @@ export default function RootLayout({
   return (
     <html lang="en" data-scroll-behavior="smooth">
       <body className="antialiased relative bg-ink-black noise-bg">
-        {/* Must stay the first focusable element in the document. */}
-        {/* Google Tag Manager */}
-        <Script id="google-tag-manager" strategy="afterInteractive">
-          {`
-            (function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
-            new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
-            j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
-            'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
-            })(window,document,'script','dataLayer','GTM-TVFS4JHT');
-          `}
-        </Script>
-        {/* End Google Tag Manager */}
-        <SkipToContent />
-        <VisualNoise />
-        <GlobalCommandSearch />
-        {/* Global High-Density Background Flash Overlay */}
-        <div data-global-visual-overlay className="fixed inset-0 pointer-events-none z-[60] overflow-hidden opacity-10 mix-blend-screen">
-          <div className="absolute top-0 left-0 w-full h-[1px] bg-cyan-glow/50 animate-[scanline_10s_linear_infinite]" />
-        </div>
-        
-        <WalletSessionProvider>
-          <SmoothScroll>
-            <Navbar />
-            <GlobalCoin />
-            <WalletBalancePill />
-            {children}
-          </SmoothScroll>
-        </WalletSessionProvider>
+        <ConsentProvider>
+          {/*
+            Google Tag Manager is not in this document. `GoogleTagManager` appends the container only after the
+            visitor grants analytics, and pushes the consent default in the same script body — so there is no
+            gtm.js request, no _ga cookie and no GA4 hit before a choice exists.
+          */}
+          {/* Must stay the first focusable element in the document. */}
+          <SkipToContent />
+          <VisualNoise />
+          <GlobalCommandSearch />
+          {/* Global High-Density Background Flash Overlay */}
+          <div data-global-visual-overlay className="fixed inset-0 pointer-events-none z-[60] overflow-hidden opacity-10 mix-blend-screen">
+            <div className="absolute top-0 left-0 w-full h-[1px] bg-cyan-glow/50 animate-[scanline_10s_linear_infinite]" />
+          </div>
+
+          <WalletSessionProvider>
+            <SmoothScroll>
+              <Navbar />
+              <GlobalCoin />
+              <WalletBalancePill />
+              {children}
+              <ConsentSettingsBar />
+            </SmoothScroll>
+          </WalletSessionProvider>
+
+          <GoogleTagManager />
+          <ConsentBanner />
+        </ConsentProvider>
       </body>
     </html>
   );
