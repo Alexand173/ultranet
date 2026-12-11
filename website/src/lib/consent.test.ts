@@ -82,6 +82,15 @@ describe("analyticsCookiePurgeCommands", () => {
     expect(commands.some((c) => c.startsWith(`_ga_${GA_MEASUREMENT_ID.replace(/^G-/, "")}=`))).toBe(true);
   });
 
+  it("still removes identifiers the pre-gate build handed out", () => {
+    // A visitor who loaded the site before the consent gate exists has these on
+    // their device for two years; withdrawal must not leave them behind.
+    const commands = analyticsCookiePurgeCommands("ultranetwork.cc");
+    expect(GA_COOKIE_NAMES).toContain("_ga_273SCHNZY2");
+    expect(GA_COOKIE_NAMES).toContain("_dc_gtm_GTM-TVFS4JHT");
+    expect(commands).toContain("_ga_273SCHNZY2=; Max-Age=0; Path=/");
+  });
+
   it("does not repeat a domain when the host is already the apex", () => {
     const commands = analyticsCookiePurgeCommands("ultranetwork.cc");
     const domainCommands = commands.filter((c) => c.includes("Domain="));
