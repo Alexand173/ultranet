@@ -17,8 +17,8 @@ export const CONSENT_STORAGE_KEY = "ultranet.consent.v1";
 /** Fired on window with the new choice as `detail`, so every consumer agrees. */
 export const CONSENT_EVENT = "ultranet:consent";
 
-export const GTM_CONTAINER_ID = "GTM-TVFS4JHT";
-export const GA_MEASUREMENT_ID = "G-273SCHNZY2";
+export const GTM_CONTAINER_ID = "GTM-PWLB4BJW";
+export const GA_MEASUREMENT_ID = "G-Z9NSM3G0W4";
 
 /**
  * The container id is the script's DOM id, so a second injection is detectable.
