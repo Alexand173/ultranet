@@ -15,6 +15,12 @@
 #     naming one origin, and this redirect is what keeps the site on it;
 #   * `dashboard.ultranetwork.cc` and the faucet block are unaffected.
 #
+# `www` is not left with nothing: it keeps serving `/move-wallet` and nothing else. That page reads
+# the wallet stored on the www origin and offers it as an encrypted file to import on the apex,
+# because a browser shares no storage between two origins and the redirect would otherwise take the
+# only route to a wallet created there. The carve-out is removed in a later, separate decision, once
+# the migration has run its course.
+#
 # Why it is needed: `www.ultranetwork.cc` and `ultranetwork.cc` both served the same
 # application, but the games service allows only `https://ultranetwork.cc`. Measured
 # 2026-12-11: the preflight for `POST /api/games/auth/challenge` answers `204` with
@@ -26,8 +32,9 @@
 #
 # `{uri}` is the request's path **and** its query string, so
 #   /games/chess?tab=reviews  →  https://ultranetwork.cc/games/chess?tab=reviews
-# `permanent` is HTTP 301. The apex block keeps the proxy it already had; www serves
-# nothing itself, so nothing can be reached on the wrong origin by accident.
+# `permanent` is HTTP 301. The apex block keeps the proxy it already had. On www the only
+# thing served is `/move-wallet`; every other path redirects, so a wallet created on www can
+# still be taken off it while nothing else can be reached on the wrong origin.
 #
 # Validate before any reload (the reload belongs to an approved window):
 #   caddy validate --config <this-copy> --adapter caddyfile
@@ -38,5 +45,13 @@ ultranetwork.cc {
 }
 
 www.ultranetwork.cc {
-	redir https://ultranetwork.cc{uri} permanent
+	# The migration page, and nothing else. Matched before the redirect, and only on this host.
+	@move path /move-wallet /move-wallet/*
+	handle @move {
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	handle {
+		redir https://ultranetwork.cc{uri} permanent
+	}
 }

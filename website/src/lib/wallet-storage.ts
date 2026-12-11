@@ -1,4 +1,4 @@
-import type { StoredWallet } from "@/lib/wallet-crypto";
+import { normalizeWalletAddress, type StoredWallet } from "@/lib/wallet-crypto";
 
 const DATABASE_NAME = "ultranet-wallet";
 const DATABASE_VERSION = 1;
@@ -55,6 +55,31 @@ export async function saveStoredWallet(wallet: StoredWallet): Promise<void> {
       reject(new Error("This browser could not securely save the wallet."));
     };
   });
+}
+
+/**
+ * Write a record that arrived from a file, under the rule that a wallet is never replaced by an import.
+ *
+ * `saveStoredWallet` puts unconditionally, which is right for the wallet this browser just created and wrong for
+ * one that arrived from somewhere else: replaced by an import, the previous record is only recoverable from its
+ * own recovery phrase. `importDecision` decides which case this is, and this function enforces the answer again
+ * at the storage layer, so a caller that skipped the check still cannot overwrite.
+ *
+ * Importing the same wallet again is a no-op rather than a rewrite: the record already there is the same key.
+ */
+export async function importStoredWallet(wallet: StoredWallet): Promise<"imported" | "already-present"> {
+  const existing = await loadStoredWallet();
+  if (existing) {
+    const sameWallet =
+      normalizeWalletAddress(existing.address) === normalizeWalletAddress(wallet.address) &&
+      existing.publicKey === wallet.publicKey;
+    if (sameWallet) return "already-present";
+    throw new Error(
+      "This browser already holds a different wallet. Importing would replace it, and that wallet can only be restored from its own recovery phrase, so nothing was changed.",
+    );
+  }
+  await saveStoredWallet(wallet);
+  return "imported";
 }
 
 export async function removeStoredWallet(): Promise<void> {
