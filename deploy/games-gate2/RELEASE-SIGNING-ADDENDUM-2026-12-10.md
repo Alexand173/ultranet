@@ -15,7 +15,7 @@ order and stop at the first failure; each one is cheap, and each one has already
 | # | Check | How | Status on 2026-12-10 |
 |---|---|---|---|
 | 1 | The checkout is the approved `main` commit | `git rev-parse HEAD` against the SHA named in the approval | `fe39b89` |
-| 2 | The working tree is clean | `git status --porcelain` prints nothing | **fails** — one tracked file is modified; a build from a dirty tree cannot be tied to a commit |
+| 2 | The working tree is clean | `git status --porcelain` prints nothing | passes — checked rather than assumed: a build from a dirty tree cannot be tied to a commit |
 | 3 | The release signing configuration is the expected one | `sed -n '45,64p' android-app/app/build.gradle.kts` | passes — reads four `ANDROID_RELEASE_*` variables, enables v1–v4 signing |
 | 4 | The keystore exists at the approved location | `test -f "$ANDROID_RELEASE_STORE_FILE"` | **fails** — no keystore outside the toolchain |
 | 5 | All four variables are set, without printing them | `grep -c '^ANDROID_RELEASE_' <(env)` returns 4; never `echo` a value | **fails** — none set |
@@ -57,9 +57,10 @@ explicit approval:
 - Changing production configuration, services or data.
 - Funding wallets, enabling rewards, or enabling payouts.
 
-This repository is public, so the keystore and its passwords cannot live in a CI secret either: a fork can read
-workflow secrets it is allowed to reference, and a leaked release key cannot be replaced without publishing under a
-new identity.
+This repository is public, so the keystore and its passwords cannot live in a CI secret either. GitHub withholds
+secrets from a workflow run started by a fork's pull request, but anyone may open a pull request that edits a
+workflow, and a leaked release key cannot be replaced without publishing under a new identity. The key is exported on
+the signing machine for the length of the build and lives nowhere else.
 
 ## 4. Completion criteria
 
@@ -70,7 +71,7 @@ unproven, not "mostly done".
 - [ ] `apksigner verify` succeeded on the artefact this build produced.
 - [ ] The signer certificate SHA-256 digest equals the fingerprint recorded before the build.
 - [ ] The APK SHA-256 and byte size are recorded.
-- [ ] During which build, `versionCode` and `versionName` were read from the built commit and recorded.
+- [ ] The `versionCode` and `versionName` of the built commit were recorded with the artefact.
 - [ ] The artefact is named and stored so nothing can mistake it for a debug build.
 - [ ] No keystore, password, `.jks`, `.keystore` or password file entered the repository, a commit, a log or a
       message.
