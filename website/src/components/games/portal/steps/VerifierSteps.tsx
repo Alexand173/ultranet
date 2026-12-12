@@ -15,6 +15,7 @@ import {
   TextArea,
   TextInput,
 } from "@/components/games/portal/PortalUi";
+import { verifierTargetGameId } from "@/lib/builtin-games";
 import {
   MAX_VERIFIER_SUBMIT_BODY_BYTES,
   VECTOR_TEMPLATE,
@@ -121,6 +122,10 @@ function VerifierSubmitStep() {
     );
   }
 
+  // A built-in game is filed under its derived registry identity, so that an approval lands where the
+  // checkpoint code and the grid producer look for it. A catalog game keeps its own id.
+  const verifierTarget = verifierTargetGameId(game) ?? game.gameId;
+
   const commit = () => {
     setBusy(true);
     setError(null);
@@ -146,7 +151,7 @@ function VerifierSubmitStep() {
         });
 
         const body = await buildVerifierSubmitBody(portal.signer, {
-          gameId: game.gameId,
+          gameId: verifierTarget,
           chainId: game.chainId ?? portal.chain!.id,
           version: Number(version),
           moduleHash: moduleHash.trim().toLowerCase(),
@@ -207,6 +212,18 @@ function VerifierSubmitStep() {
           </Button>
         }
       >
+        <p className="mb-5 font-mono text-[11px] leading-6 text-platinum-muted">
+          Filed under <span className="break-all text-platinum">{verifierTarget}</span>
+          {verifierTarget !== game.gameId && (
+            <>
+              {" "}
+              — the engine identity of {game.name}, because a built-in game is named by its engine rather than by
+              its catalog listing. The catalog game stays{" "}
+              <span className="break-all text-platinum">{game.gameId}</span>.
+            </>
+          )}
+        </p>
+
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Version" htmlFor="verifier-version" hint="Increments per game." error={versionIssue}>
             <TextInput id="verifier-version" value={version} onChange={(event) => setVersion(event.target.value)} inputMode="numeric" />

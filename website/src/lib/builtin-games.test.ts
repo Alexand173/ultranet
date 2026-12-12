@@ -1,0 +1,86 @@
+import { describe, expect, it } from "vitest";
+
+import { BUILTIN_GAMES, isRegistryGameId, verifierTargetGameId } from "@/lib/builtin-games";
+
+/**
+ * The one value Step 8 must not get wrong: a verifier filed under a catalog id is an approval nothing reads,
+ * so the identity is pinned here the way `src/games/identity.rs` pins it on the service.
+ */
+describe("verifierTargetGameId", () => {
+  it("files UltraGrid under its derived registry identity, not its catalog id", () => {
+    expect(
+      verifierTargetGameId({
+        name: "UltraGrid",
+        adapterRef: null,
+        chainId: 1,
+      }),
+    ).toBe("7a358592d71c98b2d4682f4fda79ebbe");
+  });
+
+  it("pins the grid identity to the value the service derives", () => {
+    const grid = BUILTIN_GAMES.find((entry) => entry.internal === "grid");
+    expect(grid?.registryGameId).toBe("7a358592d71c98b2d4682f4fda79ebbe");
+    expect(grid ? isRegistryGameId(grid.registryGameId) : false).toBe(true);
+  });
+
+  it("prefers adapter_ref over the label, so the mapping can become data-driven", () => {
+    expect(
+      verifierTargetGameId({
+        name: "UltraGrid",
+        adapterRef: "grid",
+        chainId: 1,
+      }),
+    ).toBe("7a358592d71c98b2d4682f4fda79ebbe");
+  });
+
+  it("leaves an ordinary catalog game on its own id", () => {
+    expect(
+      verifierTargetGameId({
+        name: "Someone else's game",
+        adapterRef: null,
+        chainId: 1,
+      }),
+    ).toBeNull();
+  });
+
+  it("maps UltraGrid only: UltraChess and every other game keep their own id", () => {
+    expect(
+      verifierTargetGameId({
+        name: "UltraChess",
+        adapterRef: null,
+        chainId: 3,
+      }),
+    ).toBeNull();
+    expect(
+      verifierTargetGameId({
+        name: "UltraChess",
+        adapterRef: "chess",
+        chainId: 3,
+      }),
+    ).toBeNull();
+    expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid"]);
+  });
+
+  it("refuses the mapping on another chain, because the submission signs its chain", () => {
+    expect(
+      verifierTargetGameId({
+        name: "UltraGrid",
+        adapterRef: "grid",
+        chainId: 3,
+      }),
+    ).toBeNull();
+  });
+
+  it("answers null for nothing, so a caller keeps the id it already had", () => {
+    expect(verifierTargetGameId(null)).toBeNull();
+    expect(verifierTargetGameId(undefined)).toBeNull();
+  });
+
+  it("never returns anything but a 32-character lowercase hex id", () => {
+    for (const entry of BUILTIN_GAMES) {
+      expect(isRegistryGameId(entry.registryGameId)).toBe(true);
+    }
+    expect(isRegistryGameId("7A358592D71C98B2D4682F4FDA79EBBE")).toBe(false);
+    expect(isRegistryGameId("grid")).toBe(false);
+  });
+});
