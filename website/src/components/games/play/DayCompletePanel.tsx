@@ -7,10 +7,10 @@ import type { GridDay, GridDayProgress } from "@/lib/grid-play";
 /**
  * Where the day stands once every board is won.
  *
- * The service records a win per level and keeps no "day finished" record, so this panel is the page's own summary
- * of verdicts it already holds — and it says that, rather than implying the platform stored a completion. It also
- * takes the place of the "Next level" button the last win used to leave behind: there is no level after ten, and
- * today's boards do not change until midnight UTC.
+ * The service records a win per level and keeps no "day finished" row, so this panel is the summary of ten wins
+ * the service holds — read back from the day when the page loads, not remembered by the tab. It also takes the
+ * place of the "Next level" button the last win used to leave behind: there is no level after ten, and today's
+ * boards do not change until midnight UTC.
  */
 export default function DayCompletePanel({
   day,
@@ -33,9 +33,9 @@ export default function DayCompletePanel({
         {progress.solved} of {progress.total} connected
       </h2>
       <p className="mt-3 max-w-2xl text-sm leading-6 text-platinum/80">
-        The service replayed every level and recorded each win as you solved it: {progress.moves} moves across the{" "}
-        {progress.total} boards, against a par of {progress.par}. No ULTRA was paid — this deployment keeps the game
-        free.
+        The service holds a recorded win for every one of the {progress.total} boards: {progress.moves} moves across
+        them, against a par of {progress.par}. Nothing is left to play today, and no ULTRA was paid — this
+        deployment keeps the game free.
       </p>
 
       <dl className="mt-4 grid gap-2 border border-platinum/10 bg-ink-black px-4 py-3 font-mono text-[11px] sm:grid-cols-3">
@@ -72,8 +72,8 @@ export default function DayCompletePanel({
       </div>
 
       <p className="mt-3 font-mono text-[10px] leading-5 tracking-[0.12em] text-platinum-muted">
-        New boards for this wallet at 00:00 UTC. Wins stay with the service; this page forgets today&apos;s verdicts
-        when it closes.
+        New boards for this wallet at 00:00 UTC. Every win stays with the service, so this day reads as finished
+        whenever the page is opened again.
       </p>
     </section>
   );

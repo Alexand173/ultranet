@@ -14,6 +14,7 @@ import {
   freshTurns,
   movesFor,
   parseGridDay,
+  recordedVerdicts,
   rotate,
   verdictFromResponse,
   type GridDay,
@@ -40,6 +41,8 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   const [turns, setTurns] = useState<number[][]>([]);
   const [selected, setSelected] = useState(0);
   const [verdicts, setVerdicts] = useState<Record<number, GridVerdict>>({});
+  /** Looking at the boards again after the day is done; viewing is allowed, playing is not. */
+  const [reviewing, setReviewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,10 +85,14 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
             "This games service does not publish the boards for a day yet, so there is nothing to play here.",
           );
         }
+        // The day carries the wins the service already holds, so a day finished elsewhere — another tab, or
+        // before this page was opened — reads as finished here rather than being offered again.
+        const recorded = recordedVerdicts(published);
         setDay(published);
         setTurns(published.levels.map(freshTurns));
-        setSelected(0);
-        setVerdicts({});
+        setVerdicts(recorded);
+        setSelected(dayProgress(published, recorded).nextLevel ?? 0);
+        setReviewing(false);
         setSubmitError(null);
       } catch (problem) {
         setError(reasonOf(problem, "The day could not be read, so nothing was started."));
@@ -252,7 +259,7 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
         ) : null}
       </section>
 
-      {day && level ? (
+      {day && level && (!progress?.complete || reviewing) ? (
         <section aria-labelledby="play-level" className="mt-6 border border-platinum/10 bg-ink-black p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-3">
             <h2 id="play-level" className="font-mono text-[10px] uppercase tracking-[0.18em] text-platinum-muted">
@@ -262,6 +269,12 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
               moves {moves} · par {level.par} · {level.width}×{level.height}
             </p>
           </div>
+
+          {verdicts[level.level]?.recorded ? (
+            <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.12em] text-cyan-glow/80">
+              Recorded today · {verdicts[level.level].moves ?? "?"} moves · par {level.par} · not played again
+            </p>
+          ) : null}
 
           <div>
             <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Levels">
@@ -347,7 +360,15 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
       ) : null}
 
       {day && progress && progress.complete ? (
-        <DayCompletePanel day={day} progress={progress} onReview={() => setSelected(0)} gameId={gameId} />
+        <DayCompletePanel
+          day={day}
+          progress={progress}
+          onReview={() => {
+            setSelected(0);
+            setReviewing(true);
+          }}
+          gameId={gameId}
+        />
       ) : null}
 
       <p className="mt-6 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
@@ -363,7 +384,7 @@ function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: (() =
       <div role="status" className="mt-4 border border-cyan-glow/40 bg-cyan-glow/[0.06] px-4 py-3">
         <p className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.14em] text-cyan-glow">
           <Check className="h-3.5 w-3.5" aria-hidden="true" />
-          {verdict.verified ? "Verified win" : "Win recorded"}
+          {verdict.recorded ? "Recorded today" : verdict.verified ? "Verified win" : "Win recorded"}
           {verdict.duplicate ? " · already recorded" : ""}
         </p>
         <p className="mt-2 text-sm leading-6 text-platinum/80">

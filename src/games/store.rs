@@ -784,6 +784,25 @@ impl GamesStore {
         rows.map(|row| row?).collect()
     }
 
+    /// Every win one address has for one game on one day, oldest first.
+    ///
+    /// A Grid win is one level: `item` is the level the answer named (`submit_grid_answer`), and the unique
+    /// index on `(game, address, day, item)` is what makes a second submission for that level a no-op. So this
+    /// is one player's progress through a day, which `wins_for_day` — every player, for the anchor — is not.
+    pub fn wins_for_player_day(
+        &self,
+        game: &str,
+        day: &str,
+        address: &str,
+    ) -> Result<Vec<WinRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT {WIN_COLUMNS} FROM wins WHERE game = ?1 AND day = ?2 AND address = ?3 ORDER BY id"
+        ))?;
+        let rows = statement.query_map(params![game, day, address], |row| Ok(win_from_row(row)))?;
+        rows.map(|row| row?).collect()
+    }
+
     // --- wallets -------------------------------------------------------------------------
 
     pub fn wallet(&self, address: &str, today: &str) -> Result<WalletView, StoreError> {

@@ -18,6 +18,7 @@ import {
   isRotatable,
   movesFor,
   parseGridDay,
+  recordedVerdicts,
   rotate,
   verdictFromResponse,
   type GridLevel,
@@ -321,6 +322,7 @@ describe("reading the service's verdict", () => {
       connected: true,
       par: 2,
       limit: 40,
+      recorded: false,
     });
   });
 
@@ -360,6 +362,7 @@ function verdict(win: boolean, moves: number | null, par: number) {
     connected: win,
     par,
     limit: par + 2,
+    recorded: false,
   };
 }
 
@@ -406,5 +409,76 @@ describe("the day as a whole", () => {
       nextLevel: 0,
       complete: false,
     });
+  });
+});
+
+describe("a day the service has already recorded", () => {
+  function recorded(levels: number[]): Record<string, unknown> {
+    return {
+      ...board(),
+      solved: levels.map((level) => ({ level, moves: 2, verified: true, outcome: "recorded" })),
+    };
+  }
+
+  it("reads the levels this player already won, and none from a service that does not publish them", () => {
+    const day = parseGridDay(recorded([0]));
+    expect(day?.solved).toEqual([{ level: 0, moves: 2, verified: true, outcome: "recorded" }]);
+    // A service that predates the field leaves the boards readable, with nothing recorded.
+    expect(parseGridDay(board())?.solved).toEqual([]);
+  });
+
+  it("drops an entry it cannot read instead of blanking the boards", () => {
+    const day = parseGridDay({
+      ...board(),
+      solved: [
+        { level: 0, moves: 2, verified: true, outcome: "recorded" },
+        { level: 9, moves: 2, verified: true, outcome: "recorded" },
+        { level: "0", moves: 2 },
+        { level: 0, moves: 3, verified: false, outcome: "rewarded" },
+        "junk",
+      ],
+    });
+    expect(day?.levels).toHaveLength(2);
+    // The same level answered twice is one level; the level outside this day's set is not progress on it.
+    expect(day?.solved).toHaveLength(1);
+    expect(day?.solved[0]).toMatchObject({ level: 0, moves: 2 });
+  });
+
+  it("counts a recorded win as a win, so a reloaded day is complete with nothing submitted", () => {
+    const day = parseGridDay(recorded([0, 1]));
+    if (!day) throw new Error("the fixture must parse");
+    const seeded = recordedVerdicts(day);
+
+    expect(seeded[0]).toMatchObject({
+      win: true,
+      verified: true,
+      moves: 2,
+      par: 2,
+      recorded: true,
+      duplicate: false,
+    });
+    expect(seeded[1]).toMatchObject({ win: true, par: 5, recorded: true });
+    expect(dayProgress(day, seeded)).toMatchObject({
+      solved: 2,
+      total: 2,
+      complete: true,
+      nextLevel: null,
+      moves: 4,
+      par: 7,
+    });
+  });
+
+  it("opens a partly recorded day on the first level without a win", () => {
+    const day = parseGridDay(recorded([0]));
+    if (!day) throw new Error("the fixture must parse");
+    expect(dayProgress(day, recordedVerdicts(day))).toMatchObject({
+      solved: 1,
+      complete: false,
+      nextLevel: 1,
+    });
+  });
+
+  it("does not label a live verdict as recorded, so the panel can tell the two apart", () => {
+    expect(verdictFromResponse({ win: true, grid: { moves: 2 } })?.recorded).toBe(false);
   });
 });

@@ -646,6 +646,19 @@ pub struct GridDay {
     pub puzzles: Arc<Vec<Puzzle>>,
 }
 
+/// One level of a day's board this player already has a win for.
+///
+/// The service records a win per level and keeps no "day finished" row, so a page that has to show a completed
+/// day reads these back instead of remembering what it saw. They come from `wins` and never from the cached
+/// board: a day's boards never change, but its wins arrive while the day is played.
+pub struct SolvedLevelView {
+    pub level: u8,
+    pub moves: u32,
+    pub verified: bool,
+    /// `rewarded` or `recorded`, as the win was recorded.
+    pub outcome: &'static str,
+}
+
 pub struct DailyReport {
     pub anchored: Vec<(String, String)>,
     pub confirmed: Vec<(String, String)>,
@@ -2004,6 +2017,45 @@ impl GamesService {
         }
         days.insert(key, day.clone());
         Ok(day)
+    }
+
+    /// The levels of `date` this player has already won, as the service recorded them.
+    ///
+    /// Deliberately not part of [`GridDay`]: that value is cached per `(date, player)` because the boards never
+    /// change, while wins keep arriving until the day closes. Reading them on every request is what lets a page
+    /// opened a second time report the day as finished, instead of offering boards that are already recorded.
+    ///
+    /// A row whose `item` is not a level of this set is skipped rather than reported: it is a win for something
+    /// else, and counting it would claim progress the player does not have.
+    pub fn solved_levels(
+        &self,
+        date: &str,
+        player: &[u8; 32],
+    ) -> Result<Vec<SolvedLevelView>, GamesError> {
+        if !ultragrid::valid_date(date) {
+            return Err(GamesError::Invalid("date must look like 2026-11-16".into()));
+        }
+        let address = hex::encode(player);
+        let mut solved = Vec::new();
+        for win in self.store.wins_for_player_day(GAME_GRID, date, &address)? {
+            let Ok(level) = win.item.parse::<u8>() else {
+                continue;
+            };
+            if usize::from(level) >= LEVELS_PER_DAY {
+                continue;
+            }
+            solved.push(SolvedLevelView {
+                level,
+                moves: win.moves,
+                verified: win.verified,
+                outcome: match win.outcome {
+                    WinOutcome::Rewarded => "rewarded",
+                    WinOutcome::Recorded => "recorded",
+                },
+            });
+        }
+        solved.sort_by_key(|entry| entry.level);
+        Ok(solved)
     }
 
     pub async fn submit_grid_answer(
