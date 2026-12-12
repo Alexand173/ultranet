@@ -106,6 +106,11 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   const levelTurns = turns[selected] ?? [];
   const solved = verdicts[selected]?.win === true;
   const moves = level ? movesFor(level, levelTurns) : 0;
+  // One number per thing: a recorded level shows what its win cost, not the turns the board is resting at.
+  const shownMoves = level && verdicts[level.level]?.recorded ? verdicts[level.level].moves ?? "?" : moves;
+  // A verdict this session received, as opposed to one the day carried when it loaded. The day panel appears the
+  // moment the tenth level is won, and it must not take the confirmation of that tenth answer with it.
+  const liveVerdict = verdicts[selected] !== undefined && !verdicts[selected].recorded;
   // Counted from the service's verdicts, never from the boards: a level the page has not asked about is unsolved.
   const progress = day ? dayProgress(day, verdicts) : null;
 
@@ -259,20 +264,20 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
         ) : null}
       </section>
 
-      {day && level && (!progress?.complete || reviewing) ? (
+      {day && level && (!progress?.complete || reviewing || liveVerdict) ? (
         <section aria-labelledby="play-level" className="mt-6 border border-platinum/10 bg-ink-black p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-3">
             <h2 id="play-level" className="font-mono text-[10px] uppercase tracking-[0.18em] text-platinum-muted">
               {day.date} · level {level.level + 1} of {day.levels.length}
             </h2>
             <p className="font-mono text-[11px] text-platinum/75">
-              moves {moves} · par {level.par} · {level.width}×{level.height}
+              moves {shownMoves} · par {level.par} · {level.width}×{level.height}
             </p>
           </div>
 
           {verdicts[level.level]?.recorded ? (
             <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.12em] text-cyan-glow/80">
-              Recorded today · {verdicts[level.level].moves ?? "?"} moves · par {level.par} · not played again
+              Recorded today · shown as published · not played again
             </p>
           ) : null}
 
