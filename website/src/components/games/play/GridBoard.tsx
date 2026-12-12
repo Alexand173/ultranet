@@ -74,10 +74,13 @@ export default function GridBoard({ level, turns, onTurn, disabled }: GridBoardP
               disabled ? "opacity-90" : "",
             ].join(" ")}
           >
-            <Bar open={cell.arms & OPEN_NORTH} tone={tone} className="left-1/2 top-0 h-[46%] w-[14%] -translate-x-1/2" />
-            <Bar open={cell.arms & OPEN_SOUTH} tone={tone} className="bottom-0 left-1/2 h-[46%] w-[14%] -translate-x-1/2" />
-            <Bar open={cell.arms & OPEN_EAST} tone={tone} className="right-0 top-1/2 h-[14%] w-[46%] -translate-y-1/2" />
-            <Bar open={cell.arms & OPEN_WEST} tone={tone} className="left-0 top-1/2 h-[14%] w-[46%] -translate-y-1/2" />
+            {/* Each bar runs from its edge to the tile's centre, so the arms of one tile meet at the middle and
+                a route reads as one line. Half-length bars stopped short of the centre, which made every tile
+                look like disconnected fragments and hid whether the route the player was building connected. */}
+            <Bar open={cell.arms & OPEN_NORTH} tone={tone} className="left-1/2 top-0 h-1/2 w-[14%] -translate-x-1/2" />
+            <Bar open={cell.arms & OPEN_SOUTH} tone={tone} className="bottom-0 left-1/2 h-1/2 w-[14%] -translate-x-1/2" />
+            <Bar open={cell.arms & OPEN_EAST} tone={tone} className="right-0 top-1/2 h-[14%] w-1/2 -translate-y-1/2" />
+            <Bar open={cell.arms & OPEN_WEST} tone={tone} className="left-0 top-1/2 h-[14%] w-1/2 -translate-y-1/2" />
             {cell.isSource || cell.isTarget ? (
               <span
                 aria-hidden="true"
