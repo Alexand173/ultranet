@@ -2678,6 +2678,372 @@ mod http {
         );
     }
 
+    /// The board a published row describes, rebuilt as the engine's own type, so a test can ask the engine
+    /// whether it is playable. A row that cannot be rebuilt faithfully is a failed assertion, not a skip.
+    fn published_puzzle(row: &Value) -> ultragrid::Puzzle {
+        fn kind_of(cell: &Value) -> ultragrid::TileKind {
+            match cell["k"].as_u64() {
+                Some(0) => ultragrid::TileKind::Wall,
+                Some(1) => ultragrid::TileKind::Terminal,
+                Some(2) => ultragrid::TileKind::Straight,
+                Some(3) => ultragrid::TileKind::Bend,
+                Some(4) => ultragrid::TileKind::Tee,
+                Some(5) => ultragrid::TileKind::Cross,
+                other => panic!("a tile kind the engine does not have: {other:?}"),
+            }
+        }
+        ultragrid::Puzzle {
+            level: row["level"].as_u64().expect("level") as u8,
+            width: row["width"].as_u64().expect("width") as u8,
+            height: row["height"].as_u64().expect("height") as u8,
+            cells: row["cells"]
+                .as_array()
+                .expect("cells")
+                .iter()
+                .map(|cell| ultragrid::Tile {
+                    kind: kind_of(cell),
+                    orientation: cell["o"].as_u64().expect("orientation") as u8,
+                })
+                .collect(),
+            source: row["source"].as_u64().expect("source") as u16,
+            target: row["target"].as_u64().expect("target") as u16,
+            par: row["par"].as_u64().expect("par") as u16,
+        }
+    }
+
+    /// The seed the service derives for `A` on `DAY`, used to hold the route against the engine itself.
+    fn day_seed() -> [u8; 32] {
+        let player = roots::address_bytes(A).unwrap();
+        ultragrid::daily_seed_v2(1, DAY, &[0x44; 32], &player).unwrap()
+    }
+
+    /// Every board the route publishes is the board the engine generated, cell for cell. The route is allowed
+    /// to be slower than a phone's own copy; it is not allowed to be a different board.
+    #[actix_web::test]
+    async fn the_day_route_publishes_the_boards_the_engine_generated() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+        let body = {
+            let (status, body) = json_of(
+                call_service(
+                    &app,
+                    TestRequest::get()
+                        .uri(&format!("/api/games/grid/day?address={A}"))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+
+        let expected = ultragrid::daily_set(&day_seed());
+        let published = body["puzzles"].as_array().expect("the boards are published");
+        assert_eq!(
+            published.len(),
+            ultragrid::LEVELS_PER_DAY,
+            "one board per level, and no fewer"
+        );
+        assert_eq!(
+            body["levels"].as_u64(),
+            Some(ultragrid::LEVELS_PER_DAY as u64)
+        );
+
+        for (level, puzzle) in expected.iter().enumerate() {
+            let row = &published[level];
+            assert_eq!(row["level"].as_u64(), Some(level as u64), "level {level}");
+            assert_eq!(row["width"].as_u64(), Some(puzzle.width as u64), "level {level} width");
+            assert_eq!(row["height"].as_u64(), Some(puzzle.height as u64), "level {level} height");
+            assert_eq!(row["source"].as_u64(), Some(puzzle.source as u64), "level {level} source");
+            assert_eq!(row["target"].as_u64(), Some(puzzle.target as u64), "level {level} target");
+            assert_eq!(row["par"].as_u64(), Some(puzzle.par as u64), "level {level} par");
+
+            let cells = row["cells"].as_array().expect("cells");
+            assert_eq!(
+                cells.len(),
+                puzzle.cells.len(),
+                "level {level} is published whole, not truncated to fit a row limit"
+            );
+            for (index, tile) in puzzle.cells.iter().enumerate() {
+                let cell = &cells[index];
+                let period = tile.kind.period();
+                assert_eq!(
+                    cell["k"].as_u64(),
+                    Some(tile.kind as u8 as u64),
+                    "level {level} cell {index} kind"
+                );
+                assert_eq!(
+                    cell["o"].as_u64(),
+                    Some(tile.orientation as u64),
+                    "level {level} cell {index} orientation"
+                );
+                assert_eq!(
+                    cell["p"].as_u64(),
+                    Some(period as u64),
+                    "level {level} cell {index} period is the engine's own"
+                );
+                let arms = cell["a"].as_array().expect("arms for every quarter turn");
+                assert_eq!(arms.len(), 4, "level {level} cell {index} offers four turns");
+                for turn in 0..4u8 {
+                    // The published arms are the engine's arms, for every turn a player may take. A client
+                    // that indexes this array cannot disagree with the rules, and a rotation bug shows up here.
+                    let turned = ultragrid::Tile {
+                        kind: tile.kind,
+                        orientation: (tile.orientation + turn) % period,
+                    };
+                    assert_eq!(
+                        arms[turn as usize].as_u64(),
+                        Some(turned.arms() as u64),
+                        "level {level} cell {index} turn {turn}"
+                    );
+                    assert!(
+                        arms[turn as usize].as_u64().expect("arms") <= 0b1111,
+                        "arms are four bits"
+                    );
+                }
+                if !tile.kind.rotatable() {
+                    assert!(
+                        arms.iter().all(|arm| arm == &arms[0]),
+                        "level {level} cell {index} cannot be turned, so no turn changes it"
+                    );
+                }
+                assert!(
+                    tile.orientation < period,
+                    "orientation stays inside the period the client is told"
+                );
+            }
+            // Source and target are terminals: the client marks them by kind, so the two must agree.
+            let source = puzzle.source as usize;
+            let target = puzzle.target as usize;
+            assert_eq!(
+                cells[source]["k"].as_u64(),
+                Some(ultragrid::TileKind::Terminal as u8 as u64)
+            );
+            assert_eq!(
+                cells[target]["k"].as_u64(),
+                Some(ultragrid::TileKind::Terminal as u8 as u64)
+            );
+            assert!(source < puzzle.cells.len() && target < puzzle.cells.len());
+        }
+    }
+
+    /// A published board is one the engine can still win on. If serialising dropped or moved a single field, the
+    /// reference route would stop being a win here.
+    #[actix_web::test]
+    async fn a_published_board_is_a_board_the_engine_can_still_win_on() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+        let body = {
+            let (status, body) = json_of(
+                call_service(
+                    &app,
+                    TestRequest::get()
+                        .uri(&format!("/api/games/grid/day?address={A}"))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let seed = day_seed();
+
+        for (level, row) in body["puzzles"].as_array().expect("boards").iter().enumerate() {
+            let puzzle = published_puzzle(row);
+            assert_eq!(puzzle.level as usize, level);
+            let generated = ultragrid::generate(&seed, level as u8);
+            assert_eq!(
+                puzzle.par, generated.puzzle.par,
+                "level {level} publishes the par the engine measured"
+            );
+            let outcome = ultragrid::verify(&puzzle, &generated.reference)
+                .unwrap_or_else(|error| panic!("level {level} is not playable: {error:?}"));
+            assert!(outcome.win, "level {level} has a winning route by construction");
+            assert_eq!(outcome.moves as u16, puzzle.par, "level {level} costs its par");
+            // The same board refuses an empty answer: the route being a win is a property of this board, not of
+            // the verifier answering "win" to everything.
+            assert!(
+                !ultragrid::verify(&puzzle, &[]).expect("an empty answer is judged").win,
+                "level {level} is not won by doing nothing"
+            );
+        }
+    }
+
+    /// Nothing a phone reads today disappeared, and nothing changed type. `puzzles` is the only addition.
+    #[actix_web::test]
+    async fn the_day_payload_keeps_every_key_the_phone_already_reads() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+        let body = {
+            let (status, body) = json_of(
+                call_service(
+                    &app,
+                    TestRequest::get()
+                        .uri(&format!("/api/games/grid/day?address={A}"))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        assert_eq!(body["date"], DAY);
+        assert_eq!(body["player"], A);
+        assert_eq!(body["server_date"], h.service.today());
+        assert_eq!(body["chain_id"], 1);
+        assert_eq!(body["previous_anchor"]["sequence"], 4);
+        assert_eq!(body["previous_anchor"]["root"], "44".repeat(32));
+        assert_eq!(body["seed"], hex::encode(day_seed()));
+        assert_eq!(body["levels"].as_u64(), Some(ultragrid::LEVELS_PER_DAY as u64));
+        assert_eq!(body["closes_at"], midnight + 86_400);
+        assert!(
+            body["commitment"].as_str().is_some_and(|value| value.len() == 64),
+            "the commitment is still 32 bytes of hex"
+        );
+        assert!(body["puzzles"].is_array(), "the only new key is the boards");
+    }
+
+    /// Reading the same day twice publishes the same boards and writes nothing: the freeze is idempotent, and
+    /// this route adds no write of its own.
+    #[actix_web::test]
+    async fn reading_the_day_twice_publishes_the_same_boards_and_writes_nothing_new() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+        let first = {
+            let (status, body) = json_of(
+                call_service(
+                    &app,
+                    TestRequest::get()
+                        .uri(&format!("/api/games/grid/day?address={A}"))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let boards_after_first = h.service.store().grid_boards_for_day(DAY).unwrap().len();
+        let second = {
+            let (status, body) = json_of(
+                call_service(
+                    &app,
+                    TestRequest::get()
+                        .uri(&format!("/api/games/grid/day?address={A}"))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let boards_after_second = h.service.store().grid_boards_for_day(DAY).unwrap().len();
+        assert_eq!(first["puzzles"], second["puzzles"], "a day does not drift between reads");
+        assert_eq!(
+            boards_after_first, boards_after_second,
+            "publishing the boards adds no row"
+        );
+    }
+
+    /// Start to finish over HTTP: read the day, rebuild a board from what was published, play the engine's own
+    /// route through the answers route, and be credited with a verified win and exactly one record.
+    #[actix_web::test]
+    async fn a_published_board_can_be_played_to_a_win_over_http() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+        let body = {
+            let (status, body) = json_of(
+                call_service(
+                    &app,
+                    TestRequest::get()
+                        .uri(&format!("/api/games/grid/day?address={A}"))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let published = published_puzzle(&body["puzzles"][0]);
+        let reference = ultragrid::generate(&day_seed(), 0).reference;
+        assert!(
+            ultragrid::verify(&published, &reference).expect("playable").win,
+            "the route played below is a win on the board that was published"
+        );
+        let answer = json!({
+            "address": A,
+            "date": DAY,
+            "level": 0,
+            "answer": reference
+                .iter()
+                .map(|turn| json!({"cell": turn.cell, "turns": turn.turns}))
+                .collect::<Vec<_>>(),
+        });
+        let (status, win) = json_of(
+            call_service(
+                &app,
+                TestRequest::post()
+                    .uri("/api/games/grid/answers")
+                    .set_json(&answer)
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{win}");
+        assert_eq!(win["win"].as_bool(), Some(true), "the server confirms the win: {win}");
+        assert_eq!(
+            win["verified"].as_bool(),
+            Some(true),
+            "the engine replayed the answer, so the win is proved rather than reported"
+        );
+        let rows = h.service.store().wins_for_day("grid", DAY).unwrap();
+        assert_eq!(rows.len(), 1, "one win, one row");
+        assert_eq!(rows[0].address, A);
+    }
+
+    /// An answer that does not connect is not a win and leaves no record, so "complete a game" cannot be faked by
+    /// posting anything at all.
+    #[actix_web::test]
+    async fn an_answer_that_does_not_connect_is_not_a_win_over_http() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+        let (status, win) = json_of(
+            call_service(
+                &app,
+                TestRequest::post()
+                    .uri("/api/games/grid/answers")
+                    .set_json(&json!({"address": A, "date": DAY, "level": 1, "answer": []}))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{win}");
+        assert_eq!(win["win"].as_bool(), Some(false));
+        assert!(
+            h.service.store().wins_for_day("grid", DAY).unwrap().is_empty(),
+            "a refused answer records nothing"
+        );
+    }
+
     #[actix_web::test]
     async fn a_whole_game_over_http_answer_reward_withdraw_paid() {
         let h = harness(Options::default());

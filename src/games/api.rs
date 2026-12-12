@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! GET  /api/games/status                  the rules in force, and whether results and payouts are open
-//! GET  /api/games/grid/day?date=          the seed inputs of a Grid day, so a phone can check its own copy
+//! GET  /api/games/grid/day?date=          a Grid day: its seed inputs and the boards themselves
 //! POST /api/games/auth/challenge          {address, purpose}  a one-time challenge for a wallet to sign
 //! POST /api/games/auth/verify             {challenge_id, public_key, signature}  a session for that wallet
 //! POST /api/games/auth/logout             (X-Wallet-Session)  end the session
@@ -694,6 +694,55 @@ struct DayQuery {
     address: Option<String>,
 }
 
+/// The boards the day already generated, as JSON.
+///
+/// Nothing is decided here that the engine has not already decided: `k`/`o`/`p` are the tile as it stands, and
+/// `a` is the engine's own `arms()` for each quarter turn, so a browser indexes an array instead of repeating the
+/// rules. The reference route is deliberately absent: the seed is public and a player may derive it, but this
+/// route does not hand out an answer.
+fn grid_puzzles_json(puzzles: &[ultragrid::Puzzle]) -> Value {
+    Value::Array(
+        puzzles
+            .iter()
+            .map(|puzzle| {
+                let cells: Vec<Value> = puzzle
+                    .cells
+                    .iter()
+                    .map(|tile| {
+                        // `period` is 1 for a tile that cannot be turned, so all four entries agree and a client
+                        // can still index without special-casing it.
+                        let period = tile.kind.period();
+                        let arms: Vec<u8> = (0..4u8)
+                            .map(|turn| {
+                                ultragrid::Tile {
+                                    kind: tile.kind,
+                                    orientation: (tile.orientation + turn) % period,
+                                }
+                                .arms()
+                            })
+                            .collect();
+                        json!({
+                            "k": tile.kind as u8,
+                            "o": tile.orientation,
+                            "p": period,
+                            "a": arms,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "level": puzzle.level,
+                    "width": puzzle.width,
+                    "height": puzzle.height,
+                    "source": puzzle.source,
+                    "target": puzzle.target,
+                    "par": puzzle.par,
+                    "cells": cells,
+                })
+            })
+            .collect(),
+    )
+}
+
 async fn grid_day(
     service: web::Data<GamesService>,
     request: HttpRequest,
@@ -732,6 +781,9 @@ async fn grid_day(
             })),
             "seed": hex::encode(day.seed),
             "commitment": hex::encode(day.commitment),
+            // The boards themselves, so a browser can draw one. A phone keeps deriving its own copy from the
+            // seed, which is why this key is additive: nothing a phone reads has changed.
+            "puzzles": grid_puzzles_json(day.puzzles.as_slice()),
             "levels": ultragrid::LEVELS_PER_DAY,
             "closes_at": closes_at,
         })
