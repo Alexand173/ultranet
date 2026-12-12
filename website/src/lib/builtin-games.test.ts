@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { BUILTIN_GAMES, isRegistryGameId, verifierTargetGameId } from "@/lib/builtin-games";
+import {
+  BUILTIN_GAMES,
+  builtinGameForCatalogId,
+  isRegistryGameId,
+  runtimePath,
+  verifierTargetGameId,
+} from "@/lib/builtin-games";
 
 /**
  * The one value Step 8 must not get wrong: a verifier filed under a catalog id is an approval nothing reads,
@@ -82,5 +88,34 @@ describe("verifierTargetGameId", () => {
     }
     expect(isRegistryGameId("7A358592D71C98B2D4682F4FDA79EBBE")).toBe(false);
     expect(isRegistryGameId("grid")).toBe(false);
+  });
+});
+
+/**
+ * The published listing and the engine's name, joined once. The catalog id is pinned because it is the id players'
+ * links, bookmarks and the catalog page all use — a typo here would make a playable game unplayable without
+ * breaking a single type.
+ */
+describe("the listing this site plays", () => {
+  const CATALOG_ID = "b32ac38661adf4ef7ed5c39213a03af1";
+
+  it("links the published UltraGrid listing to the engine identity, without renaming either", () => {
+    const grid = builtinGameForCatalogId(CATALOG_ID);
+    expect(grid?.internal).toBe("grid");
+    expect(grid?.registryGameId).toBe("7a358592d71c98b2d4682f4fda79ebbe");
+    expect(grid?.catalogGameId).toBe(CATALOG_ID);
+    expect(grid?.chainId).toBe(1);
+  });
+
+  it("answers null for a game this site does not run", () => {
+    expect(builtinGameForCatalogId("9".repeat(32))).toBeNull();
+    expect(builtinGameForCatalogId("grid")).toBeNull();
+    // The registry identity is not a listing: only catalog ids name a page.
+    expect(builtinGameForCatalogId("7a358592d71c98b2d4682f4fda79ebbe")).toBeNull();
+  });
+
+  it("gives the play page's path for that listing and nothing else", () => {
+    expect(runtimePath(CATALOG_ID)).toBe(`/games/${CATALOG_ID}/play`);
+    expect(runtimePath("9".repeat(32))).toBeNull();
   });
 });

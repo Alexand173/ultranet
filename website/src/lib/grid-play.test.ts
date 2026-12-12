@@ -1,0 +1,273 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  OPEN_EAST,
+  OPEN_NORTH,
+  OPEN_SOUTH,
+  OPEN_WEST,
+  TILE_BEND,
+  TILE_TERMINAL,
+  TILE_WALL,
+  answerFor,
+  armsAfter,
+  boardView,
+  buildAnswerRequest,
+  freshTurns,
+  isRotatable,
+  movesFor,
+  parseGridDay,
+  rotate,
+  verdictFromResponse,
+  type GridLevel,
+} from "@/lib/grid-play";
+
+function cell(kind: number, orientation: number, period: number, arms: number[]) {
+  return { k: kind, o: orientation, p: period, a: arms };
+}
+
+/** A 3×1 board: terminal, a turnable bend, terminal. */
+function board(): Record<string, unknown> {
+  return {
+    date: "2026-12-12",
+    levels: 10,
+    puzzles: [
+      {
+        level: 0,
+        width: 3,
+        height: 1,
+        source: 0,
+        target: 2,
+        par: 2,
+        cells: [
+          cell(TILE_TERMINAL, 0, 1, [15, 15, 15, 15]),
+          // A bend at orientation 0 is north+east; each quarter turn moves the pair clockwise.
+          cell(TILE_BEND, 0, 4, [
+            OPEN_NORTH | OPEN_EAST,
+            OPEN_EAST | OPEN_SOUTH,
+            OPEN_SOUTH | OPEN_WEST,
+            OPEN_WEST | OPEN_NORTH,
+          ]),
+          cell(TILE_TERMINAL, 0, 1, [15, 15, 15, 15]),
+        ],
+      },
+      {
+        level: 1,
+        width: 4,
+        height: 4,
+        source: 0,
+        target: 15,
+        par: 5,
+        cells: Array.from({ length: 16 }, () => cell(TILE_WALL, 0, 1, [0, 0, 0, 0])),
+      },
+    ],
+  };
+}
+
+function level(payload = board()): GridLevel {
+  const day = parseGridDay(payload);
+  if (!day) throw new Error("the fixture must parse");
+  return day.levels[0];
+}
+
+describe("reading a published day", () => {
+  it("reads every board, with the arms the engine sent for each quarter turn", () => {
+    const day = parseGridDay(board());
+    expect(day?.date).toBe("2026-12-12");
+    expect(day?.levels).toHaveLength(2);
+    const first = day!.levels[0];
+    expect(first).toMatchObject({ level: 0, width: 3, height: 1, source: 0, target: 2, par: 2 });
+    expect(first.cells).toHaveLength(3);
+    expect(first.cells[1]).toEqual({
+      kind: TILE_BEND,
+      orientation: 0,
+      period: 4,
+      arms: [OPEN_NORTH | OPEN_EAST, OPEN_EAST | OPEN_SOUTH, OPEN_SOUTH | OPEN_WEST, OPEN_WEST | OPEN_NORTH],
+    });
+  });
+
+  it("answers null for a service that does not publish boards yet", () => {
+    const withoutBoards = board();
+    delete withoutBoards.puzzles;
+    expect(parseGridDay(withoutBoards)).toBeNull();
+    expect(parseGridDay({ ...board(), puzzles: [] })).toBeNull();
+    expect(parseGridDay(null)).toBeNull();
+    expect(parseGridDay("not a day")).toBeNull();
+  });
+
+  it("refuses a board it cannot draw, rather than drawing part of it", () => {
+    const short = board();
+    (short.puzzles as Record<string, unknown>[])[0].cells = [cell(TILE_TERMINAL, 0, 1, [15, 15, 15, 15])];
+    expect(parseGridDay(short)).toBeNull();
+
+    const badOrientation = board();
+    ((badOrientation.puzzles as Record<string, unknown>[])[0].cells as Record<string, unknown>[])[1].o = 4;
+    expect(parseGridDay(badOrientation)).toBeNull();
+
+    const badArms = board();
+    ((badArms.puzzles as Record<string, unknown>[])[0].cells as Record<string, unknown>[])[1].a = [0, 0, 0];
+    expect(parseGridDay(badArms)).toBeNull();
+
+    const outOfRange = board();
+    (outOfRange.puzzles as Record<string, unknown>[])[0].source = 9;
+    expect(parseGridDay(outOfRange)).toBeNull();
+  });
+});
+
+describe("drawing a tile", () => {
+  it("shows the arms the service sent for the turn the player is on", () => {
+    const bend = level().cells[1];
+    expect(armsAfter(bend, 0)).toBe(OPEN_NORTH | OPEN_EAST);
+    expect(armsAfter(bend, 1)).toBe(OPEN_EAST | OPEN_SOUTH);
+    expect(armsAfter(bend, 3)).toBe(OPEN_WEST | OPEN_NORTH);
+    // A full period is the board the player started with, and so is a period and a quarter.
+    expect(armsAfter(bend, 4)).toBe(OPEN_NORTH | OPEN_EAST);
+    expect(armsAfter(bend, 5)).toBe(OPEN_EAST | OPEN_SOUTH);
+  });
+
+  it("cannot be turned when the service says the tile has a period of one", () => {
+    const fixed = level().cells[0];
+    expect(isRotatable(fixed)).toBe(false);
+    expect(isRotatable(level().cells[1])).toBe(true);
+  });
+});
+
+describe("applying the player's turns", () => {
+  it("wraps at the tile's period instead of counting forever", () => {
+    const board = level();
+    let turns = freshTurns(board);
+    for (let press = 0; press < 5; press += 1) turns = rotate(board, turns, 1);
+    // Five quarter turns on a four-turn tile is one quarter turn: the drawn board and the move count agree.
+    expect(turns[1]).toBe(1);
+    expect(armsAfter(board.cells[1], turns[1])).toBe(OPEN_EAST | OPEN_SOUTH);
+    expect(movesFor(board, turns)).toBe(1);
+  });
+
+  it("leaves a fixed tile alone, even when it is pressed", () => {
+    const board = level();
+    const turns = rotate(board, freshTurns(board), 0);
+    expect(turns[0]).toBe(0);
+    expect(movesFor(board, turns)).toBe(0);
+  });
+
+  it("counts the turns that still stand, not the presses", () => {
+    const board = level();
+    let turns = freshTurns(board);
+    turns = rotate(board, rotate(board, rotate(board, rotate(board, turns, 1), 1), 1), 1);
+    expect(movesFor(board, turns)).toBe(0);
+    expect(answerFor(board, turns)).toEqual([]);
+  });
+
+  it("sends only the cells that were turned, in ascending order", () => {
+    const board = level();
+    let turns = freshTurns(board);
+    turns = rotate(board, turns, 1);
+    turns = rotate(board, turns, 1);
+    expect(answerFor(board, turns)).toEqual([{ cell: 1, turns: 2 }]);
+  });
+});
+
+describe("the board the page draws", () => {
+  it("draws every cell, with its row, column, arms and whether it can be turned", () => {
+    const board = level();
+    const view = boardView(board, freshTurns(board));
+    expect(view).toHaveLength(3);
+    expect(view[0]).toMatchObject({ index: 0, row: 1, column: 1, isSource: true, isTarget: false, rotatable: false });
+    expect(view[1]).toMatchObject({ index: 1, row: 1, column: 2, isSource: false, isTarget: false, rotatable: true });
+    expect(view[1].arms).toBe(OPEN_NORTH | OPEN_EAST);
+    expect(view[2]).toMatchObject({ index: 2, row: 1, column: 3, isSource: false, isTarget: true });
+  });
+
+  it("follows the player's turns, so what is drawn is what would be sent", () => {
+    const board = level();
+    const turned = rotate(board, freshTurns(board), 1);
+    const view = boardView(board, turned);
+    expect(view[1].arms).toBe(OPEN_EAST | OPEN_SOUTH);
+    expect(view[0].arms).toBe(15);
+    expect(answerFor(board, turned)).toEqual([{ cell: 1, turns: 1 }]);
+  });
+
+  it("carries the row and column of a wider board, not just its index", () => {
+    const wider = parseGridDay({
+      date: "2026-12-12",
+      puzzles: [
+        {
+          level: 0,
+          width: 4,
+          height: 4,
+          source: 0,
+          target: 15,
+          par: 4,
+          cells: Array.from({ length: 16 }, () => cell(TILE_BEND, 0, 4, [3, 6, 12, 9])),
+        },
+      ],
+    });
+    expect(wider).not.toBeNull();
+    if (!wider) throw new Error("the fixture must parse");
+    const view = boardView(wider.levels[0], freshTurns(wider.levels[0]));
+    expect(view[5]).toMatchObject({ index: 5, row: 2, column: 2 });
+    expect(view[15]).toMatchObject({ row: 4, column: 4, isTarget: true });
+  });
+});
+
+describe("the answer the service is asked to judge", () => {
+  it("is the shape POST /api/games/grid/answers documents", () => {
+    const board = level();
+    const turns = rotate(board, freshTurns(board), 1);
+    const request = buildAnswerRequest("2026-12-12", board, "ab".repeat(32), turns);
+    expect(Object.keys(request).sort()).toEqual(["address", "answer", "date", "level"]);
+    expect(request).toEqual({
+      address: "ab".repeat(32),
+      date: "2026-12-12",
+      level: 0,
+      answer: [{ cell: 1, turns: 1 }],
+    });
+  });
+});
+
+describe("reading the service's verdict", () => {
+  it("reports a win with the numbers the service measured", () => {
+    const verdict = verdictFromResponse({
+      game: "grid",
+      win: true,
+      verified: true,
+      outcome: "recorded",
+      reward_units: 0,
+      duplicate: false,
+      grid: { moves: 2, connected: true, par: 2, limit: 40 },
+    });
+    expect(verdict).toEqual({
+      win: true,
+      verified: true,
+      outcome: "recorded",
+      reason: null,
+      message: null,
+      duplicate: false,
+      moves: 2,
+      connected: true,
+      par: 2,
+      limit: 40,
+    });
+  });
+
+  it("reports a refusal in the service's own words", () => {
+    const verdict = verdictFromResponse({
+      game: "grid",
+      win: false,
+      verified: true,
+      outcome: null,
+      reason: null,
+      message: "the answer does not connect the source to the target",
+      duplicate: false,
+      grid: { moves: 3, connected: false, par: 2, limit: 40 },
+    });
+    expect(verdict?.win).toBe(false);
+    expect(verdict?.message).toContain("does not connect");
+    expect(verdict?.connected).toBe(false);
+  });
+
+  it("answers null for a body that is not a verdict, rather than inventing a loss", () => {
+    expect(verdictFromResponse({ success: true })).toBeNull();
+    expect(verdictFromResponse({ win: "yes" })).toBeNull();
+    expect(verdictFromResponse(null)).toBeNull();
+  });
+});
