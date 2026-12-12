@@ -4,11 +4,13 @@ import Link from "next/link";
 import { useCallback, useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Lock, RotateCcw, ShieldAlert, ShieldCheck, Send } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
+import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
 import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
 import { providerSigner } from "@/lib/games-admin-signing";
 import {
   buildAnswerRequest,
+  dayProgress,
   freshTurns,
   movesFor,
   parseGridDay,
@@ -97,6 +99,8 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   const levelTurns = turns[selected] ?? [];
   const solved = verdicts[selected]?.win === true;
   const moves = level ? movesFor(level, levelTurns) : 0;
+  // Counted from the service's verdicts, never from the boards: a level the page has not asked about is unsolved.
+  const progress = day ? dayProgress(day, verdicts) : null;
 
   const turn = (index: number) => {
     if (!level || solved) return;
@@ -327,10 +331,23 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
             ) : null}
 
             {verdicts[level.level] ? (
-              <VerdictPanel verdict={verdicts[level.level]} onNext={() => setSelected((at) => Math.min(at + 1, (day?.levels.length ?? 1) - 1))} />
+              <VerdictPanel
+                verdict={verdicts[level.level]}
+                onNext={
+                  // A win on the last level used to leave a "Next level" button that went nowhere: there is no
+                  // level after ten, and the day's boards are fixed until 00:00 UTC. The day panel says so.
+                  progress && progress.nextLevel !== null && progress.nextLevel !== level.level
+                    ? () => setSelected(progress.nextLevel as number)
+                    : null
+                }
+              />
             ) : null}
           </div>
         </section>
+      ) : null}
+
+      {day && progress && progress.complete ? (
+        <DayCompletePanel day={day} progress={progress} onReview={() => setSelected(0)} gameId={gameId} />
       ) : null}
 
       <p className="mt-6 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
@@ -340,7 +357,7 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   );
 }
 
-function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: () => void }) {
+function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: (() => void) | null }) {
   if (verdict.win) {
     return (
       <div role="status" className="mt-4 border border-cyan-glow/40 bg-cyan-glow/[0.06] px-4 py-3">
@@ -354,13 +371,15 @@ function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: () =>
           {verdict.limit === null ? "" : ` and a limit of ${verdict.limit}`}. No ULTRA was paid: this deployment keeps
           the game free.
         </p>
-        <button
-          type="button"
-          onClick={onNext}
-          className="mt-3 inline-flex items-center gap-2 border border-platinum/15 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum/75 transition-colors hover:border-cyan-glow/60 hover:text-cyan-glow"
-        >
-          Next level
-        </button>
+        {onNext ? (
+          <button
+            type="button"
+            onClick={onNext}
+            className="mt-3 inline-flex items-center gap-2 border border-platinum/15 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum/75 transition-colors hover:border-cyan-glow/60 hover:text-cyan-glow"
+          >
+            Next level
+          </button>
+        ) : null}
       </div>
     );
   }

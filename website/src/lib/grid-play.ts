@@ -205,6 +205,45 @@ export function boardView(level: GridLevel, turns: readonly number[]): BoardCell
   }));
 }
 
+/**
+ * How far through the day the player is, counted only from verdicts the service returned.
+ *
+ * A level counts as solved when the service said `win`; a level this page has not asked about is not solved, and
+ * nothing here infers it from the board. `moves` and `par` cover the solved levels only, so a partly finished day
+ * is not measured against a par it has not played yet.
+ */
+export interface GridDayProgress {
+  readonly solved: number;
+  readonly total: number;
+  /** Every level of the day has a win: there is nothing left to play today. */
+  readonly complete: boolean;
+  readonly moves: number;
+  readonly par: number;
+  /** The first level without a win, or `null` when the day is complete. */
+  readonly nextLevel: number | null;
+}
+
+export function dayProgress(
+  day: GridDay,
+  verdicts: Readonly<Record<number, GridVerdict>>,
+): GridDayProgress {
+  let solved = 0;
+  let moves = 0;
+  let par = 0;
+  let nextLevel: number | null = null;
+  for (const level of day.levels) {
+    const verdict = verdicts[level.level];
+    if (verdict?.win !== true) {
+      if (nextLevel === null) nextLevel = level.level;
+      continue;
+    }
+    solved += 1;
+    moves += verdict.moves ?? 0;
+    par += level.par;
+  }
+  return { solved, total: day.levels.length, complete: solved === day.levels.length && solved > 0, moves, par, nextLevel };
+}
+
 /** The body `POST /api/games/grid/answers` expects. Field names are the service's, not this page's. */
 export interface GridAnswerRequest {
   readonly address: string;

@@ -13,6 +13,7 @@ import {
   armsAfter,
   boardView,
   buildAnswerRequest,
+  dayProgress,
   freshTurns,
   isRotatable,
   movesFor,
@@ -343,5 +344,67 @@ describe("reading the service's verdict", () => {
     expect(verdictFromResponse({ success: true })).toBeNull();
     expect(verdictFromResponse({ win: "yes" })).toBeNull();
     expect(verdictFromResponse(null)).toBeNull();
+  });
+});
+
+/** A verdict as the service returns it, trimmed to what the day summary reads. */
+function verdict(win: boolean, moves: number | null, par: number) {
+  return {
+    win,
+    verified: win,
+    outcome: win ? "recorded" : null,
+    reason: null,
+    message: null,
+    duplicate: false,
+    moves,
+    connected: win,
+    par,
+    limit: par + 2,
+  };
+}
+
+describe("the day as a whole", () => {
+  it("counts only levels the service called a win", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(dayProgress(day, {})).toMatchObject({ solved: 0, total: 2, complete: false, nextLevel: 0 });
+    // A board that was replayed and did not connect is not progress, whatever the page drew.
+    expect(dayProgress(day, { 0: verdict(false, 3, 2) })).toMatchObject({ solved: 0, moves: 0, nextLevel: 0 });
+    expect(dayProgress(day, { 0: verdict(true, 2, 2) })).toMatchObject({
+      solved: 1,
+      complete: false,
+      moves: 2,
+      par: 2,
+      nextLevel: 1,
+    });
+  });
+
+  it("is complete only when every level of the day has a win", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(dayProgress(day, { 0: verdict(true, 2, 2), 1: verdict(true, 5, 5) })).toMatchObject({
+      solved: 2,
+      total: 2,
+      complete: true,
+      moves: 7,
+      par: 7,
+      nextLevel: null,
+    });
+  });
+
+  it("measures par over the levels that were solved, not over the whole day", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    // Level 2 of this fixture is the 4×4: solving it first leaves level 1 as the next one to play.
+    expect(dayProgress(day, { 1: verdict(true, 5, 5) })).toMatchObject({
+      solved: 1,
+      moves: 5,
+      par: 5,
+      nextLevel: 0,
+      complete: false,
+    });
   });
 });
