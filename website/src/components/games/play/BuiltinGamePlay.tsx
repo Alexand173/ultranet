@@ -4,14 +4,17 @@ import Link from "next/link";
 import { useCallback, useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Lock, RotateCcw, ShieldAlert, ShieldCheck, Send } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
+import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
 import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
 import { providerSigner } from "@/lib/games-admin-signing";
 import {
   buildAnswerRequest,
+  dayProgress,
   freshTurns,
   movesFor,
   parseGridDay,
+  recordedVerdicts,
   rotate,
   verdictFromResponse,
   type GridDay,
@@ -38,6 +41,8 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   const [turns, setTurns] = useState<number[][]>([]);
   const [selected, setSelected] = useState(0);
   const [verdicts, setVerdicts] = useState<Record<number, GridVerdict>>({});
+  /** Looking at the boards again after the day is done; viewing is allowed, playing is not. */
+  const [reviewing, setReviewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -80,10 +85,14 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
             "This games service does not publish the boards for a day yet, so there is nothing to play here.",
           );
         }
+        // The day carries the wins the service already holds, so a day finished elsewhere — another tab, or
+        // before this page was opened — reads as finished here rather than being offered again.
+        const recorded = recordedVerdicts(published);
         setDay(published);
         setTurns(published.levels.map(freshTurns));
-        setSelected(0);
-        setVerdicts({});
+        setVerdicts(recorded);
+        setSelected(dayProgress(published, recorded).nextLevel ?? 0);
+        setReviewing(false);
         setSubmitError(null);
       } catch (problem) {
         setError(reasonOf(problem, "The day could not be read, so nothing was started."));
@@ -97,6 +106,13 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   const levelTurns = turns[selected] ?? [];
   const solved = verdicts[selected]?.win === true;
   const moves = level ? movesFor(level, levelTurns) : 0;
+  // One number per thing: a recorded level shows what its win cost, not the turns the board is resting at.
+  const shownMoves = level && verdicts[level.level]?.recorded ? verdicts[level.level].moves ?? "?" : moves;
+  // A verdict this session received, as opposed to one the day carried when it loaded. The day panel appears the
+  // moment the tenth level is won, and it must not take the confirmation of that tenth answer with it.
+  const liveVerdict = verdicts[selected] !== undefined && !verdicts[selected].recorded;
+  // Counted from the service's verdicts, never from the boards: a level the page has not asked about is unsolved.
+  const progress = day ? dayProgress(day, verdicts) : null;
 
   const turn = (index: number) => {
     if (!level || solved) return;
@@ -248,16 +264,22 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
         ) : null}
       </section>
 
-      {day && level ? (
+      {day && level && (!progress?.complete || reviewing || liveVerdict) ? (
         <section aria-labelledby="play-level" className="mt-6 border border-platinum/10 bg-ink-black p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-3">
             <h2 id="play-level" className="font-mono text-[10px] uppercase tracking-[0.18em] text-platinum-muted">
               {day.date} · level {level.level + 1} of {day.levels.length}
             </h2>
             <p className="font-mono text-[11px] text-platinum/75">
-              moves {moves} · par {level.par} · {level.width}×{level.height}
+              moves {shownMoves} · par {level.par} · {level.width}×{level.height}
             </p>
           </div>
+
+          {verdicts[level.level]?.recorded ? (
+            <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.12em] text-cyan-glow/80">
+              Recorded today · shown as published · not played again
+            </p>
+          ) : null}
 
           <div>
             <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Levels">
@@ -327,10 +349,31 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
             ) : null}
 
             {verdicts[level.level] ? (
-              <VerdictPanel verdict={verdicts[level.level]} onNext={() => setSelected((at) => Math.min(at + 1, (day?.levels.length ?? 1) - 1))} />
+              <VerdictPanel
+                verdict={verdicts[level.level]}
+                onNext={
+                  // A win on the last level used to leave a "Next level" button that went nowhere: there is no
+                  // level after ten, and the day's boards are fixed until 00:00 UTC. The day panel says so.
+                  progress && progress.nextLevel !== null && progress.nextLevel !== level.level
+                    ? () => setSelected(progress.nextLevel as number)
+                    : null
+                }
+              />
             ) : null}
           </div>
         </section>
+      ) : null}
+
+      {day && progress && progress.complete ? (
+        <DayCompletePanel
+          day={day}
+          progress={progress}
+          onReview={() => {
+            setSelected(0);
+            setReviewing(true);
+          }}
+          gameId={gameId}
+        />
       ) : null}
 
       <p className="mt-6 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
@@ -340,13 +383,13 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   );
 }
 
-function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: () => void }) {
+function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: (() => void) | null }) {
   if (verdict.win) {
     return (
       <div role="status" className="mt-4 border border-cyan-glow/40 bg-cyan-glow/[0.06] px-4 py-3">
         <p className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.14em] text-cyan-glow">
           <Check className="h-3.5 w-3.5" aria-hidden="true" />
-          {verdict.verified ? "Verified win" : "Win recorded"}
+          {verdict.recorded ? "Recorded today" : verdict.verified ? "Verified win" : "Win recorded"}
           {verdict.duplicate ? " · already recorded" : ""}
         </p>
         <p className="mt-2 text-sm leading-6 text-platinum/80">
@@ -354,13 +397,15 @@ function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: () =>
           {verdict.limit === null ? "" : ` and a limit of ${verdict.limit}`}. No ULTRA was paid: this deployment keeps
           the game free.
         </p>
-        <button
-          type="button"
-          onClick={onNext}
-          className="mt-3 inline-flex items-center gap-2 border border-platinum/15 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum/75 transition-colors hover:border-cyan-glow/60 hover:text-cyan-glow"
-        >
-          Next level
-        </button>
+        {onNext ? (
+          <button
+            type="button"
+            onClick={onNext}
+            className="mt-3 inline-flex items-center gap-2 border border-platinum/15 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum/75 transition-colors hover:border-cyan-glow/60 hover:text-cyan-glow"
+          >
+            Next level
+          </button>
+        ) : null}
       </div>
     );
   }

@@ -13,10 +13,12 @@ import {
   armsAfter,
   boardView,
   buildAnswerRequest,
+  dayProgress,
   freshTurns,
   isRotatable,
   movesFor,
   parseGridDay,
+  recordedVerdicts,
   rotate,
   verdictFromResponse,
   type GridLevel,
@@ -320,6 +322,7 @@ describe("reading the service's verdict", () => {
       connected: true,
       par: 2,
       limit: 40,
+      recorded: false,
     });
   });
 
@@ -343,5 +346,139 @@ describe("reading the service's verdict", () => {
     expect(verdictFromResponse({ success: true })).toBeNull();
     expect(verdictFromResponse({ win: "yes" })).toBeNull();
     expect(verdictFromResponse(null)).toBeNull();
+  });
+});
+
+/** A verdict as the service returns it, trimmed to what the day summary reads. */
+function verdict(win: boolean, moves: number | null, par: number) {
+  return {
+    win,
+    verified: win,
+    outcome: win ? "recorded" : null,
+    reason: null,
+    message: null,
+    duplicate: false,
+    moves,
+    connected: win,
+    par,
+    limit: par + 2,
+    recorded: false,
+  };
+}
+
+describe("the day as a whole", () => {
+  it("counts only levels the service called a win", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(dayProgress(day, {})).toMatchObject({ solved: 0, total: 2, complete: false, nextLevel: 0 });
+    // A board that was replayed and did not connect is not progress, whatever the page drew.
+    expect(dayProgress(day, { 0: verdict(false, 3, 2) })).toMatchObject({ solved: 0, moves: 0, nextLevel: 0 });
+    expect(dayProgress(day, { 0: verdict(true, 2, 2) })).toMatchObject({
+      solved: 1,
+      complete: false,
+      moves: 2,
+      par: 2,
+      nextLevel: 1,
+    });
+  });
+
+  it("is complete only when every level of the day has a win", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(dayProgress(day, { 0: verdict(true, 2, 2), 1: verdict(true, 5, 5) })).toMatchObject({
+      solved: 2,
+      total: 2,
+      complete: true,
+      moves: 7,
+      par: 7,
+      nextLevel: null,
+    });
+  });
+
+  it("measures par over the levels that were solved, not over the whole day", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    // Level 2 of this fixture is the 4×4: solving it first leaves level 1 as the next one to play.
+    expect(dayProgress(day, { 1: verdict(true, 5, 5) })).toMatchObject({
+      solved: 1,
+      moves: 5,
+      par: 5,
+      nextLevel: 0,
+      complete: false,
+    });
+  });
+});
+
+describe("a day the service has already recorded", () => {
+  function recorded(levels: number[]): Record<string, unknown> {
+    return {
+      ...board(),
+      solved: levels.map((level) => ({ level, moves: 2, verified: true, outcome: "recorded" })),
+    };
+  }
+
+  it("reads the levels this player already won, and none from a service that does not publish them", () => {
+    const day = parseGridDay(recorded([0]));
+    expect(day?.solved).toEqual([{ level: 0, moves: 2, verified: true, outcome: "recorded" }]);
+    // A service that predates the field leaves the boards readable, with nothing recorded.
+    expect(parseGridDay(board())?.solved).toEqual([]);
+  });
+
+  it("drops an entry it cannot read instead of blanking the boards", () => {
+    const day = parseGridDay({
+      ...board(),
+      solved: [
+        { level: 0, moves: 2, verified: true, outcome: "recorded" },
+        { level: 9, moves: 2, verified: true, outcome: "recorded" },
+        { level: "0", moves: 2 },
+        { level: 0, moves: 3, verified: false, outcome: "rewarded" },
+        "junk",
+      ],
+    });
+    expect(day?.levels).toHaveLength(2);
+    // The same level answered twice is one level; the level outside this day's set is not progress on it.
+    expect(day?.solved).toHaveLength(1);
+    expect(day?.solved[0]).toMatchObject({ level: 0, moves: 2 });
+  });
+
+  it("counts a recorded win as a win, so a reloaded day is complete with nothing submitted", () => {
+    const day = parseGridDay(recorded([0, 1]));
+    if (!day) throw new Error("the fixture must parse");
+    const seeded = recordedVerdicts(day);
+
+    expect(seeded[0]).toMatchObject({
+      win: true,
+      verified: true,
+      moves: 2,
+      par: 2,
+      recorded: true,
+      duplicate: false,
+    });
+    expect(seeded[1]).toMatchObject({ win: true, par: 5, recorded: true });
+    expect(dayProgress(day, seeded)).toMatchObject({
+      solved: 2,
+      total: 2,
+      complete: true,
+      nextLevel: null,
+      moves: 4,
+      par: 7,
+    });
+  });
+
+  it("opens a partly recorded day on the first level without a win", () => {
+    const day = parseGridDay(recorded([0]));
+    if (!day) throw new Error("the fixture must parse");
+    expect(dayProgress(day, recordedVerdicts(day))).toMatchObject({
+      solved: 1,
+      complete: false,
+      nextLevel: 1,
+    });
+  });
+
+  it("does not label a live verdict as recorded, so the panel can tell the two apart", () => {
+    expect(verdictFromResponse({ win: true, grid: { moves: 2 } })?.recorded).toBe(false);
   });
 });

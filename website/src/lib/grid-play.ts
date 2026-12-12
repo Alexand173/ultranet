@@ -5,6 +5,9 @@
  * the service, which derives them from the engine (`src/ultragrid`). This module indexes what it was given: a tile
  * turned `n` times shows `arms[(orientation + n) % period]`. Legality, connectivity and the verdict are decided by
  * `POST /api/games/grid/answers` and by nothing on this page.
+ *
+ * Nor is the day's progress this page's own memory: `GET /api/games/grid/day` reports the levels the service has
+ * already recorded for this address, which is how a day finished in another tab is still finished here.
  */
 
 /** Open sides, as the engine numbers them: north 1, east 2, south 4, west 8. */
@@ -45,9 +48,26 @@ export interface GridLevel {
   readonly cells: readonly GridCell[];
 }
 
+/**
+ * One level of the day this player already has a win for, as the service recorded it.
+ *
+ * The page does not decide this. `GET /api/games/grid/day` reads it from the wins the service stored, so a page
+ * opened a second time knows which boards are done — the session is not the record, the service is.
+ */
+export interface SolvedLevel {
+  readonly level: number;
+  /** What the recorded win cost, or null when the service did not say. */
+  readonly moves: number | null;
+  readonly verified: boolean;
+  /** `rewarded` or `recorded`, or null when the service named neither. */
+  readonly outcome: string | null;
+}
+
 export interface GridDay {
   readonly date: string;
   readonly levels: readonly GridLevel[];
+  /** The levels this player has already won, oldest first. Empty for a service that does not publish them. */
+  readonly solved: readonly SolvedLevel[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -111,7 +131,34 @@ export function parseGridDay(payload: unknown): GridDay | null {
     }
     levels.push({ level, width, height, source, target, par, cells });
   }
-  return { date, levels };
+  return { date, levels, solved: readSolved(payload, levels) };
+}
+
+/**
+ * The levels this player has already won, or none when the service does not publish them.
+ *
+ * An entry this client cannot read is dropped rather than failing the day. The boards are what gets drawn, so a
+ * malformed entry must not blank them; and under-reporting progress is the safe direction, because the level is
+ * then offered again and the service refuses the second record as a duplicate.
+ */
+function readSolved(payload: Record<string, unknown>, levels: readonly GridLevel[]): SolvedLevel[] {
+  if (!Array.isArray(payload.solved)) return [];
+  const known = new Set(levels.map((level) => level.level));
+  const seen = new Set<number>();
+  const solved: SolvedLevel[] = [];
+  for (const row of payload.solved) {
+    if (!isRecord(row)) continue;
+    const level = readInteger(row.level);
+    if (level === null || !known.has(level) || seen.has(level)) continue;
+    seen.add(level);
+    solved.push({
+      level,
+      moves: readInteger(row.moves),
+      verified: row.verified === true,
+      outcome: readText(row.outcome),
+    });
+  }
+  return solved.sort((left, right) => left.level - right.level);
 }
 
 /**
@@ -205,6 +252,46 @@ export function boardView(level: GridLevel, turns: readonly number[]): BoardCell
   }));
 }
 
+/**
+ * How far through the day the player is, counted only from wins the service holds.
+ *
+ * A level counts as solved when the service said `win`, whether that answer came back from this page's submission
+ * or was read from the day when it loaded (`recordedVerdicts`). A level the service has no win for is not solved,
+ * and nothing here infers it from the board. `moves` and `par` cover the solved levels only, so a partly finished
+ * day is not measured against a par it has not played yet.
+ */
+export interface GridDayProgress {
+  readonly solved: number;
+  readonly total: number;
+  /** Every level of the day has a win: there is nothing left to play today. */
+  readonly complete: boolean;
+  readonly moves: number;
+  readonly par: number;
+  /** The first level without a win, or `null` when the day is complete. */
+  readonly nextLevel: number | null;
+}
+
+export function dayProgress(
+  day: GridDay,
+  verdicts: Readonly<Record<number, GridVerdict>>,
+): GridDayProgress {
+  let solved = 0;
+  let moves = 0;
+  let par = 0;
+  let nextLevel: number | null = null;
+  for (const level of day.levels) {
+    const verdict = verdicts[level.level];
+    if (verdict?.win !== true) {
+      if (nextLevel === null) nextLevel = level.level;
+      continue;
+    }
+    solved += 1;
+    moves += verdict.moves ?? 0;
+    par += level.par;
+  }
+  return { solved, total: day.levels.length, complete: solved === day.levels.length && solved > 0, moves, par, nextLevel };
+}
+
 /** The body `POST /api/games/grid/answers` expects. Field names are the service's, not this page's. */
 export interface GridAnswerRequest {
   readonly address: string;
@@ -235,6 +322,13 @@ export interface GridVerdict {
   readonly connected: boolean | null;
   readonly par: number | null;
   readonly limit: number | null;
+  /**
+   * The service already held this win when the page loaded, so nothing was submitted in this session.
+   *
+   * It still counts as a win everywhere a verdict is counted; it only changes what the page says about it, and
+   * it is why the board for that level is not offered again.
+   */
+  readonly recorded: boolean;
 }
 
 function readText(value: unknown): string | null {
@@ -262,5 +356,35 @@ export function verdictFromResponse(payload: unknown): GridVerdict | null {
     connected: grid && typeof grid.connected === "boolean" ? grid.connected : null,
     par: grid ? readInteger(grid.par) : null,
     limit: grid ? readInteger(grid.limit) : null,
+    recorded: false,
   };
+}
+
+/**
+ * The day's already-recorded wins, as the per-level state the page starts from.
+ *
+ * `recorded: true` says the service held this win before the page was opened, so the panel reports it as
+ * recorded rather than as the answer just submitted. `connected` is true because the service accepted the
+ * answer — a route it refuses is never stored — and `duplicate` stays false, since nothing was sent here.
+ */
+export function recordedVerdicts(day: GridDay): Record<number, GridVerdict> {
+  const recorded: Record<number, GridVerdict> = {};
+  for (const entry of day.solved) {
+    const level = day.levels.find((candidate) => candidate.level === entry.level);
+    if (!level) continue;
+    recorded[entry.level] = {
+      win: true,
+      verified: entry.verified,
+      outcome: entry.outcome,
+      reason: null,
+      message: null,
+      duplicate: false,
+      moves: entry.moves,
+      connected: true,
+      par: level.par,
+      limit: null,
+      recorded: true,
+    };
+  }
+  return recorded;
 }

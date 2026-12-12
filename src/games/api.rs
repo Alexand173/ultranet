@@ -768,6 +768,12 @@ async fn grid_day(
         Ok(player) => player,
         Err(error) => return cors::apply(&request, error_response(&error)),
     };
+    // Read outside the cached day: the boards for `(date, player)` never change, the wins do. A page that asks
+    // again after a win has to be told, or it offers a level the service has already recorded.
+    let solved = match service.solved_levels(&date, &player) {
+        Ok(solved) => solved,
+        Err(error) => return cors::apply(&request, error_response(&error)),
+    };
     cors::apply(&request, respond(service.grid_day(&date, &player).await.map(|day| {
         let closes_at = date_start(&date).map(|start| start + 86_400);
         json!({
@@ -784,6 +790,17 @@ async fn grid_day(
             // The boards themselves, so a browser can draw one. A phone keeps deriving its own copy from the
             // seed, which is why this key is additive: nothing a phone reads has changed.
             "puzzles": grid_puzzles_json(day.puzzles.as_slice()),
+            // What this player has already won on this day. The boards say what to play; this says what is
+            // done, so a page opened later shows the day as finished rather than inviting a second play.
+            "solved": solved
+                .iter()
+                .map(|entry| json!({
+                    "level": entry.level,
+                    "moves": entry.moves,
+                    "verified": entry.verified,
+                    "outcome": entry.outcome,
+                }))
+                .collect::<Vec<_>>(),
             "levels": ultragrid::LEVELS_PER_DAY,
             "closes_at": closes_at,
         })

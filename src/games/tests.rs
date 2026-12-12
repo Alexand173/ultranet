@@ -2713,8 +2713,7 @@ mod http {
 
     /// The seed the service derives for `A` on `DAY`, used to hold the route against the engine itself.
     fn day_seed() -> [u8; 32] {
-        let player = roots::address_bytes(A).unwrap();
-        ultragrid::daily_seed_v2(1, DAY, &[0x44; 32], &player).unwrap()
+        seed_for(A)
     }
 
     /// Every board the route publishes is the board the engine generated, cell for cell. The route is allowed
@@ -3015,6 +3014,215 @@ mod http {
         let rows = h.service.store().wins_for_day("grid", DAY).unwrap();
         assert_eq!(rows.len(), 1, "one win, one row");
         assert_eq!(rows[0].address, A);
+    }
+
+    /// The seed the service derives for one address on `DAY`.
+    fn seed_for(address: &str) -> [u8; 32] {
+        let player = roots::address_bytes(address).unwrap();
+        ultragrid::daily_seed_v2(1, DAY, &[0x44; 32], &player).unwrap()
+    }
+
+    /// The answer that wins one level of `address`'s board, built by the engine so the route has to accept it.
+    fn winning_answer(day: &str, address: &str, level: u8) -> Value {
+        let reference = ultragrid::generate(&seed_for(address), level).reference;
+        json!({
+            "address": address,
+            "date": day,
+            "level": level,
+            "answer": reference
+                .iter()
+                .map(|turn| json!({"cell": turn.cell, "turns": turn.turns}))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// Posts one winning answer over HTTP and returns the service's response.
+    macro_rules! win_level {
+        ($app:expr, $address:expr, $level:expr) => {{
+            let answer = winning_answer(DAY, $address, $level);
+            let (status, body) = json_of(
+                call_service(
+                    &$app,
+                    TestRequest::post()
+                        .uri("/api/games/grid/answers")
+                        .set_json(&answer)
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                body["win"].as_bool(),
+                Some(true),
+                "the engine's own route is a win: {body}"
+            );
+            body
+        }};
+    }
+
+    /// A page that is opened a second time has to be told which levels are already won. The boards are cached
+    /// per day and player; the wins are not, so they are read on every request — otherwise the panel shows
+    /// "day complete" only in the tab where the last level happened to be won.
+    #[actix_web::test]
+    async fn the_day_route_reports_the_levels_this_player_has_already_won() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+
+        // Before any win the key is present and empty, so a page can tell "nothing solved yet" from "a service
+        // that predates this field".
+        let (status, before) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={A}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{before}");
+        assert_eq!(before["solved"], json!([]), "a fresh day has no wins");
+
+        let win = win_level!(&app, A, 0);
+
+        // Asked again after the win, on a day the service has already cached.
+        let (status, after) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={A}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{after}");
+        let par = published_puzzle(&after["puzzles"][0]).par;
+        let solved = after["solved"].as_array().expect("solved is a list");
+        assert_eq!(solved.len(), 1, "{after}");
+        assert_eq!(solved[0]["level"].as_u64(), Some(0));
+        assert_eq!(
+            solved[0]["moves"].as_u64(),
+            Some(par as u64),
+            "the recorded win costs the par the engine measured"
+        );
+        assert_eq!(solved[0]["verified"], json!(true));
+        assert_eq!(
+            solved[0]["outcome"], win["outcome"],
+            "the day reports the outcome the win was recorded with, not one this route invents"
+        );
+        assert_eq!(
+            after["puzzles"], before["puzzles"],
+            "reporting progress does not change the boards"
+        );
+    }
+
+    /// One player's wins are not another's progress: a board belongs to an address, and so does what is solved.
+    #[actix_web::test]
+    async fn a_level_another_player_won_is_not_this_players_progress() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+
+        win_level!(&app, B, 0);
+
+        let (status, body) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={A}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["solved"], json!([]), "A has won nothing: {body}");
+
+        // And B's own day does carry it, so the empty answer above is about the address, not the day.
+        let (status, own) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={B}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{own}");
+        assert_eq!(own["solved"][0]["level"].as_u64(), Some(0), "{own}");
+    }
+
+    /// Progress is keyed by the day it was won on: yesterday's board is a different day, and today's wins are
+    /// not its progress. This is what makes 00:00 UTC a fresh challenge rather than a re-run.
+    #[actix_web::test]
+    async fn todays_wins_are_not_yesterdays_progress() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+
+        let yesterday = shift_date(DAY, -1).unwrap();
+        win_level!(&app, A, 0);
+
+        let (status, body) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!(
+                        "/api/games/grid/day?date={yesterday}&address={A}"
+                    ))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["solved"],
+            json!([]),
+            "a win on {DAY} is not progress on {yesterday}: {body}"
+        );
+    }
+
+    /// A level can only be recorded once, so a player who sends the same winning answer again keeps one entry
+    /// in the day's progress rather than counting it twice.
+    #[actix_web::test]
+    async fn a_level_recorded_twice_is_still_one_solved_level() {
+        let h = harness(Options::default());
+        let midnight = date_start(DAY).unwrap();
+        h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
+        let app = app!(h);
+
+        win_level!(&app, A, 0);
+        let second = win_level!(&app, A, 0);
+        assert_eq!(
+            second["duplicate"],
+            json!(true),
+            "the second submission is recognised as already recorded: {second}"
+        );
+
+        let (status, body) = json_of(
+            call_service(
+                &app,
+                TestRequest::get()
+                    .uri(&format!("/api/games/grid/day?address={A}"))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["solved"].as_array().expect("solved").len(),
+            1,
+            "one level, one entry: {body}"
+        );
     }
 
     /// An answer that does not connect is not a win and leaves no record, so "complete a game" cannot be faked by
