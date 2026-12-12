@@ -6,6 +6,7 @@ import {
   OPEN_SOUTH,
   OPEN_WEST,
   TILE_BEND,
+  TILE_STRAIGHT,
   TILE_TERMINAL,
   TILE_WALL,
   answerFor,
@@ -128,6 +129,79 @@ describe("drawing a tile", () => {
     const fixed = level().cells[0];
     expect(isRotatable(fixed)).toBe(false);
     expect(isRotatable(level().cells[1])).toBe(true);
+  });
+
+  it("draws the board as published, however the tile arrived oriented", () => {
+    // `a[0]` is the tile where the service put it: the engine builds the four masks as
+    // `Tile { kind, orientation: (o + turn) % period }.arms()`, so the array is indexed by *turns*, not by
+    // absolute orientation. Indexing it with `o + turns` draws a different quarter turn than the one the
+    // player is on — the board on screen stops being the board the answer is judged against.
+    // A bend that arrived at south+west: the engine sends the four masks from there, so `a[0]` is south+west
+    // even though `o` is 2. Reading `a[o]` drew north+east — a quarter turn the player was not on.
+    const bend = {
+      kind: TILE_BEND,
+      orientation: 2,
+      period: 4,
+      arms: [
+        OPEN_SOUTH | OPEN_WEST,
+        OPEN_WEST | OPEN_NORTH,
+        OPEN_NORTH | OPEN_EAST,
+        OPEN_EAST | OPEN_SOUTH,
+      ],
+    };
+    expect(armsAfter(bend, 0)).toBe(OPEN_SOUTH | OPEN_WEST);
+    expect(armsAfter(bend, 1)).toBe(OPEN_WEST | OPEN_NORTH);
+    expect(armsAfter(bend, 2)).toBe(OPEN_NORTH | OPEN_EAST);
+    expect(armsAfter(bend, 3)).toBe(OPEN_EAST | OPEN_SOUTH);
+
+    // A two-state tile shows the same split: orientation 1 is not "one turn already applied".
+    const straight = {
+      kind: TILE_STRAIGHT,
+      orientation: 1,
+      period: 2,
+      arms: [OPEN_EAST | OPEN_WEST, OPEN_NORTH | OPEN_SOUTH],
+    };
+    expect(armsAfter(straight, 0)).toBe(OPEN_EAST | OPEN_WEST);
+    expect(armsAfter(straight, 1)).toBe(OPEN_NORTH | OPEN_SOUTH);
+    expect(armsAfter(straight, 2)).toBe(OPEN_EAST | OPEN_WEST);
+  });
+
+  it("sends the turns that solve the board it drew", () => {
+    // The whole defect in one assertion: a tile that arrives turned is drawn at rest, one quarter turn
+    // later it is drawn turned once, and the answer names exactly that cell and count.
+    const day = parseGridDay({
+      date: "2026-12-12",
+      puzzles: [
+        {
+          level: 0,
+          width: 3,
+          height: 1,
+          source: 0,
+          target: 2,
+          par: 1,
+          cells: [
+            cell(TILE_TERMINAL, 0, 1, [15, 15, 15, 15]),
+            // Arrived at orientation 1: east+south. One turn makes it south+west.
+            cell(TILE_BEND, 1, 4, [
+              OPEN_EAST | OPEN_SOUTH,
+              OPEN_SOUTH | OPEN_WEST,
+              OPEN_WEST | OPEN_NORTH,
+              OPEN_NORTH | OPEN_EAST,
+            ]),
+            cell(TILE_TERMINAL, 0, 1, [15, 15, 15, 15]),
+          ],
+        },
+      ],
+    });
+    if (!day) throw new Error("the fixture must parse");
+    const board = day.levels[0];
+
+    const atRest = boardView(board, freshTurns(board));
+    expect(atRest[1].arms).toBe(OPEN_EAST | OPEN_SOUTH);
+
+    const turned = rotate(board, freshTurns(board), 1);
+    expect(boardView(board, turned)[1].arms).toBe(OPEN_SOUTH | OPEN_WEST);
+    expect(answerFor(board, turned)).toEqual([{ cell: 1, turns: 1 }]);
   });
 });
 

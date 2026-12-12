@@ -114,9 +114,19 @@ export function parseGridDay(payload: unknown): GridDay | null {
   return { date, levels };
 }
 
-/** How a tile looks at the of turns the player has applied so far. */
+/**
+ * How a tile looks after the turns the player has applied to it.
+ *
+ * `arms` is indexed by **quarter turns from where the board arrived**, not by absolute orientation: the service
+ * builds the four masks as `Tile { kind, orientation: (o + turn) % period }.arms()` (`grid_puzzles_json` in
+ * `src/games/api.rs`), so `arms[0]` is the tile exactly as published and `arms[n]` is that tile turned `n` times
+ * clockwise — which is also what `POST /grid/answers` replays. Adding `orientation` to the index here drew a
+ * different quarter turn than the one being played, so the board on screen was not the board the answer was
+ * judged against: a route that connected in the picture was refused as "does not connect".
+ */
 export function armsAfter(cell: GridCell, turns: number): number {
-  const step = (cell.orientation + ((turns % cell.period) + cell.period) % cell.period) % cell.period;
+  const period = cell.period;
+  const step = ((turns % period) + period) % period;
   return cell.arms[step] ?? 0;
 }
 
