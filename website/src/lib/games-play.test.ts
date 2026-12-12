@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { launchTarget, lockOfferable, playErrorMessage, playReadiness, type PlayWallet } from "@/lib/games-play";
+import {
+  internalLaunchPath,
+  launchTarget,
+  lockOfferable,
+  playErrorMessage,
+  playLaunch,
+  playReadiness,
+  type PlayWallet,
+} from "@/lib/games-play";
 import { GamesApiError } from "@/lib/games-transport";
 import type { GamesSession } from "@/lib/games-session";
 import type { GameSummary } from "@/lib/games.types";
@@ -172,5 +180,59 @@ describe("what a failed PLAY says", () => {
   it("falls back to a plain sentence for anything else", () => {
     expect(playErrorMessage(null)).toContain("not started");
     expect(playErrorMessage(new Error("offline"))).toBe("offline");
+  });
+});
+
+/**
+ * The one game this site runs itself. PLAY is a route change rather than a new tab, and no session is minted on the
+ * game page: a token lives in memory, so it would be gone before the play page asked for a board. The play page
+ * proves the wallet with the same challenge.
+ */
+describe("PLAY on a game this site runs", () => {
+  const CATALOG_ID = "b32ac38661adf4ef7ed5c39213a03af1";
+
+  function builtin(overrides: Partial<GameSummary> = {}): GameSummary {
+    return game({
+      gameId: CATALOG_ID,
+      chainId: 1,
+      hosting: "ultranet_hosted",
+      hostingLabel: "UltraNet-hosted",
+      endpoint: null,
+      endpointStatus: "unknown",
+      endpointCheckedAt: null,
+      endpointSource: "unknown",
+      ...overrides,
+    });
+  }
+
+  it("resolves an internal path for the built-in listing", () => {
+    expect(internalLaunchPath(builtin())).toBe(`/games/${CATALOG_ID}/play`);
+    expect(playLaunch(builtin())).toEqual({ kind: "internal", path: `/games/${CATALOG_ID}/play` });
+  });
+
+  it("does not open the built-in runtime for a catalog game that is not in the table", () => {
+    const other = builtin({ gameId: "9".repeat(32) });
+    expect(internalLaunchPath(other)).toBeNull();
+    expect(playLaunch(other)).toBeNull();
+    const readiness = playReadiness(other, null, unlockedWallet, NOW);
+    expect(readiness.kind).toBe("blocked");
+    expect(readiness.kind === "blocked" ? readiness.reason : "").toContain("not open in this build");
+  });
+
+  it("keeps the owner's server as an external target, so the two are never confused", () => {
+    expect(internalLaunchPath(game())).toBeNull();
+    expect(playLaunch(game())).toEqual({ kind: "external", url: "https://game.example/play" });
+  });
+
+  it("still asks for a key it can sign with, before any route change", () => {
+    expect(playReadiness(builtin(), null, noWallet, NOW)).toEqual({ kind: "unlock" });
+    expect(playReadiness(builtin(), null, lockedWallet, NOW)).toEqual({ kind: "unlock" });
+  });
+
+  it("sends an unlocked wallet straight to the play page", () => {
+    expect(playReadiness(builtin(), null, unlockedWallet, NOW)).toEqual({ kind: "ready" });
+    // A session held on the game page is not carried across the route; the play page proves the wallet itself.
+    const foreign = session({ address: OTHER_ADDRESS });
+    expect(playReadiness(builtin(), foreign, unlockedWallet, NOW)).toEqual({ kind: "ready" });
   });
 });

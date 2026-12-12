@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import GameCover from "@/components/games/GameCover";
 import PlayGate from "@/components/games/PlayGate";
+import { internalLaunchPath } from "@/lib/games-play";
 import {
   GamesRequestError,
   catalogEconomicsSummary,
@@ -116,6 +117,8 @@ export default function GameDetail({ gameId }: GameDetailProps) {
 
   const { game, economics } = state;
   const ownerHosted = game.hosting === "owner_hosted";
+  // A built-in game is played by this site, so the page says so instead of claiming the build has no runtime for it.
+  const playsHere = internalLaunchPath(game) !== null;
   const HostingIcon = ownerHosted ? Server : Cpu;
   const observed = game.endpointCheckedAt;
   const statusTone =
@@ -188,7 +191,9 @@ export default function GameDetail({ gameId }: GameDetailProps) {
               <span className="text-platinum-muted">endpoint not usable</span>
             )
           ) : game.hosting === "ultranet_hosted" ? (
-            <span className="text-platinum-muted">runtime not open in this build</span>
+            <span className="text-platinum-muted">
+              {playsHere ? "plays in this browser" : "runtime not open in this build"}
+            </span>
           ) : (
             <span className="text-platinum-muted">hosting not reported</span>
           )}
@@ -245,7 +250,9 @@ export default function GameDetail({ gameId }: GameDetailProps) {
               ) : (
                 <div className="flex flex-wrap justify-between gap-2">
                   <dt className="text-platinum-muted">Runtime</dt>
-                  <dd className="text-platinum/85">Not open in this build</dd>
+                  <dd className="text-platinum/85">
+                    {playsHere ? "This site, in this browser" : "Not open in this build"}
+                  </dd>
                 </div>
               )}
               <div className="flex flex-wrap justify-between gap-2">

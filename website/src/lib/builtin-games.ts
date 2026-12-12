@@ -27,11 +27,42 @@ export interface BuiltinGame {
   readonly registryGameId: string;
   /** The chain that game's policy names, so a row on another chain never resolves to it. */
   readonly chainId: number;
+  /**
+   * The listing this built-in game was published under. It is a catalog id, so it is not an identity: the row may
+   * come and go, and the game is still `internal`. Used only to recognise the published page as one this site plays.
+   */
+  readonly catalogGameId: string;
 }
 
 export const BUILTIN_GAMES: readonly BuiltinGame[] = [
-  { internal: "grid", label: "UltraGrid", registryGameId: "7a358592d71c98b2d4682f4fda79ebbe", chainId: 1 },
+  {
+    internal: "grid",
+    label: "UltraGrid",
+    registryGameId: "7a358592d71c98b2d4682f4fda79ebbe",
+    chainId: 1,
+    catalogGameId: "b32ac38661adf4ef7ed5c39213a03af1",
+  },
 ];
+
+/**
+ * The built-in game a catalog listing belongs to, or `null` for an ordinary catalog game.
+ *
+ * This is the second place the two names meet: a listing is one game, and a game here is played by this site rather
+ * than on its owner's server. Nothing is inferred — an id that is not in the table is a catalog game.
+ */
+export function builtinGameForCatalogId(gameId: string): BuiltinGame | null {
+  return BUILTIN_GAMES.find((entry) => entry.catalogGameId === gameId) ?? null;
+}
+
+/**
+ * Where this site plays that built-in game, or `null` when it does not play it.
+ *
+ * A path rather than a URL: the game runs on this origin, behind this site's own session, so a player is never sent
+ * anywhere else to play it.
+ */
+export function runtimePath(gameId: string): string | null {
+  return builtinGameForCatalogId(gameId) === null ? null : `/games/${gameId}/play`;
+}
 
 /** The catalog fields this decision needs. `CatalogGameRecord` satisfies it. */
 export interface VerifierTargetGame {

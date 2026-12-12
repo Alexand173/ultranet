@@ -1,0 +1,256 @@
+/**
+ * What this site reads from a Grid day, and the little arithmetic a board needs to be drawn and played.
+ *
+ * The rules are not here. `par`, the tile kind, the period and the open sides in every quarter turn all come from
+ * the service, which derives them from the engine (`src/ultragrid`). This module indexes what it was given: a tile
+ * turned `n` times shows `arms[(orientation + n) % period]`. Legality, connectivity and the verdict are decided by
+ * `POST /api/games/grid/answers` and by nothing on this page.
+ */
+
+/** Open sides, as the engine numbers them: north 1, east 2, south 4, west 8. */
+export const OPEN_NORTH = 1;
+export const OPEN_EAST = 2;
+export const OPEN_SOUTH = 4;
+export const OPEN_WEST = 8;
+
+/** Tile kinds, as the service publishes them (`TileKind` in `src/ultragrid/mod.rs`). */
+export const TILE_WALL = 0;
+export const TILE_TERMINAL = 1;
+export const TILE_STRAIGHT = 2;
+export const TILE_BEND = 3;
+export const TILE_TEE = 4;
+export const TILE_CROSS = 5;
+
+export interface GridCell {
+  /** Which tile this is; drawn, never interpreted. */
+  readonly kind: number;
+  /** The orientation the board arrived in. */
+  readonly orientation: number;
+  /** Quarter turns that bring the tile back to where it started. 1 means it cannot be turned. */
+  readonly period: number;
+  /** The engine's open sides for each quarter turn, indexed 0..4. */
+  readonly arms: readonly number[];
+}
+
+export interface GridLevel {
+  readonly level: number;
+  readonly width: number;
+  readonly height: number;
+  /** Index of the terminal a route starts at. */
+  readonly source: number;
+  /** Index of the terminal the route must reach. */
+  readonly target: number;
+  /** Quarter turns the reference route costs. Achievable by construction; not claimed to be the minimum. */
+  readonly par: number;
+  readonly cells: readonly GridCell[];
+}
+
+export interface GridDay {
+  readonly date: string;
+  readonly levels: readonly GridLevel[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function readCell(value: unknown): GridCell | null {
+  if (!isRecord(value)) return null;
+  const kind = readInteger(value.k);
+  const orientation = readInteger(value.o);
+  const period = readInteger(value.p);
+  if (kind === null || kind > TILE_CROSS) return null;
+  if (period === null || period < 1 || period > 4) return null;
+  if (orientation === null || orientation >= period) return null;
+  if (!Array.isArray(value.a) || value.a.length !== 4) return null;
+  const arms: number[] = [];
+  for (const arm of value.a) {
+    const bits = readInteger(arm);
+    if (bits === null || bits > 0b1111) return null;
+    arms.push(bits);
+  }
+  return { kind, orientation, period, arms };
+}
+
+/**
+ * The day as the page uses it, or `null` when the answer does not carry boards.
+ *
+ * `null` is also what a service that predates the boards returns. The page says that rather than drawing ten empty
+ * levels, because an empty board is a claim that there is a game here.
+ */
+export function parseGridDay(payload: unknown): GridDay | null {
+  if (!isRecord(payload)) return null;
+  const date = typeof payload.date === "string" ? payload.date.trim() : "";
+  if (!date) return null;
+  if (!Array.isArray(payload.puzzles) || payload.puzzles.length === 0) return null;
+
+  const levels: GridLevel[] = [];
+  for (const row of payload.puzzles) {
+    if (!isRecord(row)) return null;
+    const level = readInteger(row.level);
+    const width = readInteger(row.width);
+    const height = readInteger(row.height);
+    const source = readInteger(row.source);
+    const target = readInteger(row.target);
+    const par = readInteger(row.par);
+    if (level === null || width === null || height === null) return null;
+    if (source === null || target === null || par === null) return null;
+    if (!Array.isArray(row.cells)) return null;
+    if (row.cells.length !== width * height) return null;
+    if (source >= row.cells.length || target >= row.cells.length) return null;
+
+    const cells: GridCell[] = [];
+    for (const raw of row.cells) {
+      const cell = readCell(raw);
+      if (!cell) return null;
+      cells.push(cell);
+    }
+    levels.push({ level, width, height, source, target, par, cells });
+  }
+  return { date, levels };
+}
+
+/** How a tile looks at the of turns the player has applied so far. */
+export function armsAfter(cell: GridCell, turns: number): number {
+  const step = (cell.orientation + ((turns % cell.period) + cell.period) % cell.period) % cell.period;
+  return cell.arms[step] ?? 0;
+}
+
+/** Whether a player may turn this tile at all. A period of one means every turn is the same board. */
+export function isRotatable(cell: GridCell): boolean {
+  return cell.period > 1;
+}
+
+/** A fresh board: every tile where the service put it. */
+export function freshTurns(level: GridLevel): number[] {
+  return level.cells.map(() => 0);
+}
+
+/**
+ * One quarter turn clockwise on `index`, modulo that tile's period.
+ *
+ * A tile whose period is one is returned untouched rather than counted: the service would net four turns on it to
+ * zero, and a move counter that charged for that would overstate what the player did.
+ */
+export function rotate(level: GridLevel, turns: readonly number[], index: number): number[] {
+  const next = [...turns];
+  const cell = level.cells[index];
+  if (!cell || !isRotatable(cell)) return next;
+  next[index] = ((next[index] ?? 0) + 1) % cell.period;
+  return next;
+}
+
+/** The turns that count, per cell: a tile turned a whole period is back where it started, so it is not a move. */
+export function effectiveTurns(level: GridLevel, turns: readonly number[]): number[] {
+  return level.cells.map((cell, index) => ((turns[index] ?? 0) % cell.period + cell.period) % cell.period);
+}
+
+/** What the player has spent so far, by the service's own count of quarter turns. */
+export function movesFor(level: GridLevel, turns: readonly number[]): number {
+  return effectiveTurns(level, turns).reduce((total, count) => total + count, 0);
+}
+
+/** The answer as the service takes it: one entry per cell actually turned, ascending. */
+export function answerFor(level: GridLevel, turns: readonly number[]): { cell: number; turns: number }[] {
+  const answer: { cell: number; turns: number }[] = [];
+  effectiveTurns(level, turns).forEach((count, cell) => {
+    if (count > 0) answer.push({ cell, turns: count });
+  });
+  return answer;
+}
+
+/** One cell as the board draws it. Everything here is read from the published tile, not decided. */
+export interface BoardCellView {
+  readonly index: number;
+  readonly row: number;
+  readonly column: number;
+  readonly kind: number;
+  /** The open sides for the turn the player is on. */
+  readonly arms: number;
+  readonly rotatable: boolean;
+  readonly isSource: boolean;
+  readonly isTarget: boolean;
+}
+
+/**
+ * The whole board for the turns the player has applied.
+ *
+ * This is the one place the drawing is worked out, so the component is a map over it and a test can check what would
+ * be drawn without a browser.
+ */
+export function boardView(level: GridLevel, turns: readonly number[]): BoardCellView[] {
+  return level.cells.map((cell, index) => ({
+    index,
+    row: Math.floor(index / level.width) + 1,
+    column: (index % level.width) + 1,
+    kind: cell.kind,
+    arms: armsAfter(cell, turns[index] ?? 0),
+    rotatable: isRotatable(cell),
+    isSource: index === level.source,
+    isTarget: index === level.target,
+  }));
+}
+
+/** The body `POST /api/games/grid/answers` expects. Field names are the service's, not this page's. */
+export interface GridAnswerRequest {
+  readonly address: string;
+  readonly date: string;
+  readonly level: number;
+  readonly answer: readonly { cell: number; turns: number }[];
+}
+
+export function buildAnswerRequest(
+  date: string,
+  level: GridLevel,
+  address: string,
+  turns: readonly number[],
+): GridAnswerRequest {
+  return { address, date, level: level.level, answer: answerFor(level, turns) };
+}
+
+/** What the service said about one submitted answer. Every field is the service's own; nothing is inferred. */
+export interface GridVerdict {
+  readonly win: boolean;
+  readonly verified: boolean;
+  /** `rewarded` or `recorded`; null when it was not a win. */
+  readonly outcome: string | null;
+  readonly reason: string | null;
+  readonly message: string | null;
+  readonly duplicate: boolean;
+  readonly moves: number | null;
+  readonly connected: boolean | null;
+  readonly par: number | null;
+  readonly limit: number | null;
+}
+
+function readText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+/**
+ * The verdict, or `null` when the answer is not one this page can report.
+ *
+ * `null` here is not "you lost": it means the service answered something this client cannot read, and the page says
+ * so instead of showing a win or a loss it invented.
+ */
+export function verdictFromResponse(payload: unknown): GridVerdict | null {
+  if (!isRecord(payload)) return null;
+  if (typeof payload.win !== "boolean") return null;
+  const grid = isRecord(payload.grid) ? payload.grid : null;
+  return {
+    win: payload.win,
+    verified: payload.verified === true,
+    outcome: readText(payload.outcome),
+    reason: readText(payload.reason),
+    message: readText(payload.message),
+    duplicate: payload.duplicate === true,
+    moves: grid ? readInteger(grid.moves) : null,
+    connected: grid && typeof grid.connected === "boolean" ? grid.connected : null,
+    par: grid ? readInteger(grid.par) : null,
+    limit: grid ? readInteger(grid.limit) : null,
+  };
+}

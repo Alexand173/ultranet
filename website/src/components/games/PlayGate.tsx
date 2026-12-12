@@ -1,10 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ExternalLink, Loader2, Lock, LockKeyhole } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { ExternalLink, Loader2, Lock, LockKeyhole, Play } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import { providerSigner } from "@/lib/games-admin-signing";
-import { launchTarget, lockOfferable, playErrorMessage, playReadiness } from "@/lib/games-play";
+import { internalLaunchPath, launchTarget, lockOfferable, playErrorMessage, playReadiness } from "@/lib/games-play";
 import {
   logoutGamesSession,
   requestGamesChallenge,
@@ -25,6 +26,7 @@ import type { GameSummary } from "@/lib/games.types";
  * authority over any game. Developer operations are a different page, behind a different set of signed proofs.
  */
 export default function PlayGate({ game }: { game: GameSummary }) {
+  const router = useRouter();
   const { walletAddress, sessionState, localProvider, lock } = useWalletSession();
   const [session, setSession] = useState<GamesSession | null>(null);
   const [pending, setPending] = useState(false);
@@ -54,6 +56,10 @@ export default function PlayGate({ game }: { game: GameSummary }) {
   }, [session, sessionState, walletAddress]);
 
   const target = launchTarget(game);
+  // A built-in game is played on this site, so PLAY changes route instead of opening a tab. The two are kept apart
+  // because one is a path on this origin and the other is the owner's URL: opening the wrong one either takes a
+  // player off the site for no reason, or asks the router to navigate to an absolute URL.
+  const internal = internalLaunchPath(game);
   const readiness = playReadiness(game, session, {
     address: walletAddress,
     unlocked: sessionState === "unlocked",
@@ -73,8 +79,12 @@ export default function PlayGate({ game }: { game: GameSummary }) {
       setError("Unlock the browser wallet first. The challenge is signed with its key, so a locked wallet cannot play.");
       return;
     }
-    if (readiness.kind === "ready" && target) {
-      launch(target);
+    if (readiness.kind === "ready") {
+      if (internal) {
+        router.push(internal);
+        return;
+      }
+      if (target) launch(target);
       return;
     }
     // `sign-in`: a wallet is unlocked and there is no live session for it.
@@ -98,7 +108,7 @@ export default function PlayGate({ game }: { game: GameSummary }) {
     } finally {
       setPending(false);
     }
-  }, [launch, readiness, signer, target, walletAddress]);
+  }, [internal, launch, readiness, router, signer, target, walletAddress]);
 
   const label =
     readiness.kind === "blocked"
@@ -111,7 +121,9 @@ export default function PlayGate({ game }: { game: GameSummary }) {
 
   const hint =
     readiness.kind === "ready"
-      ? "A session is live. This opens the owner's server in a new tab."
+      ? internal
+        ? "This game runs here. The play page asks the wallet for the session, then loads the board."
+        : "A session is live. This opens the owner's server in a new tab."
       : readiness.kind === "sign-in"
         ? "Sign the challenge with your wallet, then the game opens."
         : readiness.kind === "unlock"
@@ -131,6 +143,8 @@ export default function PlayGate({ game }: { game: GameSummary }) {
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
         ) : readiness.kind === "unlock" ? (
           <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : internal ? (
+          <Play className="h-3.5 w-3.5" aria-hidden="true" />
         ) : (
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
         )}
