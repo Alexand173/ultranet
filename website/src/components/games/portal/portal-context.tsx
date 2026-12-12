@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { fetchAppChainOverview } from "@/lib/appchains";
 import type { AppChainSummary } from "@/lib/appchains.types";
 import { providerSigner, type GameAdminSigner } from "@/lib/games-admin-signing";
+import { verifierTargetGameId } from "@/lib/builtin-games";
 import {
   fetchCatalogGame,
   fetchChainGames,
@@ -298,8 +299,15 @@ export function PortalProvider({
     Promise.all([
       fetchCatalogGame(gameId, { sessionToken, signal: controller.signal }),
       fetchGameHistory(gameId, { sessionToken, signal: controller.signal }),
-      fetchVerifierVersions(gameId, controller.signal),
     ])
+      // The verifier registry knows a built-in game by its derived identity, not by its catalog id, so the
+      // record is read first: this is the one place the two ids are connected, and doing it here keeps every
+      // step below agreeing about which game it is looking at.
+      .then(async ([record, trail]) => {
+        const target = verifierTargetGameId(record) ?? gameId;
+        const verifierVersions = await fetchVerifierVersions(target, controller.signal);
+        return [record, trail, verifierVersions] as const;
+      })
       .then(([record, trail, verifierVersions]) => {
         if (controller.signal.aborted) return;
         setGame(record);
