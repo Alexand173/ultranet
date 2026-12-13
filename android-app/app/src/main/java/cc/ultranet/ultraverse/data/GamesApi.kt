@@ -33,6 +33,14 @@ internal sealed interface GamesResult<out T> {
 
 internal data class GridOutcome(val moves: Int, val connected: Boolean, val par: Int, val limit: Int)
 
+/**
+ * One level of a day the games service has a recorded win for, as the day route reports it.
+ *
+ * [moves] is what that win cost, or null when the service did not say — a level is still recorded then, but
+ * a phone that shows "solved in N turns" must not invent the N.
+ */
+internal data class RecordedLevel(val level: Int, val moves: Int?)
+
 internal data class WinReport(
     val game: String,
     /** False when the answer did not solve the puzzle: nothing was recorded. */
@@ -297,6 +305,16 @@ internal class UltraNetGamesApi(
 
     suspend fun payout(id: String): GamesResult<PayoutReport> = call("GET", "/payouts/$id", null, ::parsePayout)
 
+    /**
+     * The levels of [date] this wallet's board already has a recorded win for.
+     *
+     * `GET /grid/day` belongs to a player: the service reads the wins it stored for `(date, address)` and
+     * answers them beside the boards. A service that predates that field answers without `solved`, which is
+     * not a failure — it means nothing is known, and what this phone holds stands.
+     */
+    suspend fun recordedLevels(address: String, date: String): GamesResult<List<RecordedLevel>> =
+        call("GET", "/grid/day?address=$address&date=$date", null, ::parseRecordedLevels)
+
     private suspend fun <T> call(
         method: String,
         path: String,
@@ -431,6 +449,29 @@ internal class UltraNetGamesApi(
             GridOutcome(it.getInt("moves"), it.getBoolean("connected"), it.getInt("par"), it.getInt("limit"))
         },
     )
+
+    /**
+     * What the day says is already won, read leniently.
+     *
+     * An entry this build cannot read is dropped rather than failing the read: these are merged into progress
+     * the player already has, and refusing everything because one row is odd would hide wins the service did
+     * record. A level named twice is one level, and a level below zero is not a level.
+     */
+    internal fun parseRecordedLevels(json: JSONObject): List<RecordedLevel> {
+        val rows = json.optJSONArray("solved") ?: return emptyList()
+        val seen = mutableSetOf<Int>()
+        val levels = mutableListOf<RecordedLevel>()
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: continue
+            val level = row.optInt("level", -1)
+            if (level < 0 || !seen.add(level)) continue
+            levels += RecordedLevel(
+                level = level,
+                moves = if (row.has("moves") && !row.isNull("moves")) row.optInt("moves") else null,
+            )
+        }
+        return levels.sortedBy { it.level }
+    }
 
     internal fun parsePayout(json: JSONObject): PayoutReport = PayoutReport(
         id = json.getString("id"),

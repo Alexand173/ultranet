@@ -444,6 +444,11 @@ internal fun UltraVerseApp(
                 modifier = Modifier.padding(scaffoldPadding),
                 walletAddress = controller.state.storedWallet?.address,
                 gamesApi = gamesApi,
+                // The day route answers for a wallet, so reading what today already holds needs the games
+                // session this signs. A locked wallet has none, and the screen plays practice boards instead.
+                signer = controller.state.storedWallet?.let { held ->
+                    GamesSigner(held.publicKeyHex) { digest -> controller.signDigest(digest) }
+                },
             )
 
             HomeSection.Mining -> MiningScreen(
