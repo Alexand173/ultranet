@@ -35,6 +35,7 @@ import cc.ultranet.ultraverse.data.AnswerTurn
 import cc.ultranet.ultraverse.data.signIn
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.PayoutReport
+import cc.ultranet.ultraverse.data.RecordedLevel
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.data.WalletReport
 import cc.ultranet.ultraverse.data.WinReport
@@ -197,6 +198,29 @@ private suspend fun ensureSession(
     if (api.session.current() != null) return true
     if (signer == null) return false
     return signIn(api, address, signer.publicKeyHex, signer.signDigest) is GamesResult.Ok
+}
+
+/**
+ * The wins the service already holds for this day's board, or null when it could not be asked.
+ *
+ * Signed in first, because the day route answers for a wallet rather than for the world: an existing session
+ * is reused and one is minted only when the wallet is unlocked and can sign. Every other outcome — a locked
+ * wallet, no network, an older service, a refused read — is null, and what this phone holds stands. Telling a
+ * finished day from a fresh one is a convenience, never a gate on play.
+ */
+internal suspend fun fetchRecordedLevels(
+    api: UltraNetGamesApi,
+    address: String?,
+    day: GridDay,
+    signer: GamesSigner?,
+): List<RecordedLevel>? {
+    if (!day.official || address == null) return null
+    if (!ensureSession(api, address, signer)) return null
+    return when (val result = api.recordedLevels(address, day.date)) {
+        is GamesResult.Ok -> result.value
+        is GamesResult.Refused -> null
+        is GamesResult.Unavailable -> null
+    }
 }
 
 internal suspend fun submitChessReward(

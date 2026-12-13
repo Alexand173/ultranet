@@ -4,14 +4,22 @@ import {
   parseAuthLoginPayload,
 } from "./auth-payload";
 
-const FUTURE_EXPIRATION = () => Math.floor(Date.now() / 1000) + 60 * 60;
+/**
+ * A fixture must not derive a value from the wall clock if another fixture is compared against it.
+ *
+ * `now + 3600` recomputed per call made two fixtures disagree by one whenever the build straddled a second
+ * boundary, and the assertion then reported a difference the parser never made: the release of 2026-12-12
+ * failed with `expected 1797098036, received 1797098035`. The parser only requires an expiry **strictly after
+ * now**, so the fixture names one instant instead — 2100-01-01T00:00:00Z, still a safe integer.
+ */
+const VALID_EXPIRES_AT = 4_102_444_800;
 
 function createValidPayload() {
   return {
     challenge_id: "challenge-id",
     challenge: "challenge-value",
     node_identifier: "a".repeat(64),
-    expires_at: FUTURE_EXPIRATION(),
+    expires_at: VALID_EXPIRES_AT,
     public_key: [1, 2, 3],
     signature: [4, 5, 6],
     version: 1,
@@ -28,7 +36,10 @@ function expectRejected(raw: string, message: string) {
 
 describe("parseAuthLoginPayload", () => {
   it("accepts a valid public CLI payload and returns exactly its seven fields", () => {
-    const payload = parseAuthLoginPayload(asJson(createValidPayload()));
+    // The exact object that was serialised is the expectation: a second fixture would be a second sample of
+    // whatever the fixture reads, and comparing two samples is what made this test flaky.
+    const expected = createValidPayload();
+    const payload = parseAuthLoginPayload(asJson(expected));
 
     expect(Object.keys(payload).sort()).toEqual([
       "challenge",
@@ -39,7 +50,7 @@ describe("parseAuthLoginPayload", () => {
       "signature",
       "version",
     ]);
-    expect(payload).toMatchObject(createValidPayload());
+    expect(payload).toMatchObject(expected);
   });
 
   it("returns independent byte arrays for the public key and signature", () => {

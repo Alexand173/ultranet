@@ -49,7 +49,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.AnswerTurn
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
+import cc.ultranet.ultraverse.ui.games.GamesSigner
 import cc.ultranet.ultraverse.ui.games.RewardNote
+import cc.ultranet.ultraverse.ui.games.fetchRecordedLevels
 import cc.ultranet.ultraverse.ui.games.submitGridReward
 import cc.ultranet.ultraverse.ui.grid.GridEngine.Puzzle
 import cc.ultranet.ultraverse.ui.grid.GridEngine.Tile
@@ -84,6 +86,11 @@ internal fun GridScreen(
      */
     walletAddress: String? = null,
     gamesApi: UltraNetGamesApi = remember { UltraNetGamesApi() },
+    /**
+     * Signs the games session this screen needs to read what the service already recorded for the day. A
+     * null signer is a locked wallet: the board is practice and nothing is read or sent.
+     */
+    signer: GamesSigner? = null,
 ) {
     val context = LocalContext.current
     val practiceSalts = remember(context) { GridPracticeSaltStore(context) }
@@ -121,7 +128,14 @@ internal fun GridScreen(
                 )
             }
         } else {
-            PlayArea(day = current, puzzles = set, progress = progress, walletAddress = walletAddress, api = gamesApi)
+            PlayArea(
+                day = current,
+                puzzles = set,
+                progress = progress,
+                walletAddress = walletAddress,
+                api = gamesApi,
+                signer = signer,
+            )
         }
     }
 }
@@ -138,13 +152,35 @@ private fun PlayArea(
     progress: GridProgressStore,
     walletAddress: String?,
     api: UltraNetGamesApi,
+    signer: GamesSigner?,
 ) {
     val games = remember(puzzles) { puzzles.map { GridGame(it) } }
     var solved by remember(day) { mutableStateOf(progress.solved(day.progressKey)) }
     var level by rememberSaveable(day.progressKey) { mutableIntStateOf(-1) }
+    // Whether the player has chosen a level in this visit. Until they have, the screen may move to the first
+    // level still open — including after the service's answer below adds levels this phone had not seen.
+    var picked by rememberSaveable(day.progressKey) { mutableStateOf(false) }
     if (level < 0) {
         // First time here today: land on the first level not yet solved.
         level = (0 until GridEngine.LEVELS_PER_DAY).firstOrNull { it !in solved } ?: 0
+    }
+
+    // What the service already holds for this day, read once per day and merged into the phone's progress: a
+    // reinstall or a second phone must not restart a day the wallet has finished. Every failure leaves local
+    // progress alone, so play never depends on this read.
+    var recordedByService by remember(day) { mutableStateOf(emptySet<Int>()) }
+    LaunchedEffect(day, puzzles) {
+        val held = fetchRecordedLevels(api, walletAddress, day, signer) ?: return@LaunchedEffect
+        val known = held.mapNotNull { entry ->
+            // A level with no recorded cost is still not ticked here: the strip says "solved in N turns", and
+            // inventing the N would be the only lie on the screen.
+            val turns = entry.moves ?: return@mapNotNull null
+            entry.level.takeIf { it in puzzles.indices }?.let { it to turns }
+        }.toMap()
+        if (known.isEmpty()) return@LaunchedEffect
+        solved = progress.merge(day.progressKey, known)
+        recordedByService = known.keys
+        if (!picked) level = (0 until puzzles.size).firstOrNull { it !in solved } ?: level
     }
     val game = games[level]
     val verdict = game.verdict()
@@ -193,9 +229,17 @@ private fun PlayArea(
             solved = solved,
             selected = level,
             sides = puzzles.map { it.width },
-            onSelect = { level = it },
+            onSelect = {
+                level = it
+                picked = true
+            },
         )
         Spacer(Modifier.height(12.dp))
+
+        if (puzzles.isNotEmpty() && solved.size >= puzzles.size) {
+            DayCompleteCard(byService = recordedByService.size >= puzzles.size, date = day.date)
+            Spacer(Modifier.height(12.dp))
+        }
 
         ToolSectionLabel("LEVEL ${level + 1} · ${game.puzzle.width}×${game.puzzle.height}")
         Spacer(Modifier.height(6.dp))
@@ -285,6 +329,44 @@ private fun RewardLine(state: RewardState, onRetry: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+/**
+ * What a phone shows once the wallet's ten boards are done.
+ *
+ * Two sentences, because the two sources differ: the service recorded them, in which case a reinstall or another
+ * phone learns the same, or only this device has them, in which case the service has reported nothing and the
+ * count is this phone's. Saying the first when only the second is true would claim a record nobody made.
+ */
+@Composable
+private fun DayCompleteCard(byService: Boolean, date: String) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(UltraVerseColors.cyan.copy(alpha = 0.10f))
+            .padding(14.dp)
+            .testTag("grid-day-complete"),
+    ) {
+        Text(
+            text = "DAY COMPLETE",
+            color = UltraVerseColors.cyan,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = if (byService) {
+                "The games service holds all ten wins for $date. New boards for this wallet at 00:00 UTC."
+            } else {
+                "All ten levels are solved on this phone. The service has not reported today's wins, so this is " +
+                    "this device's count."
+            },
+            color = UltraVerseColors.ink,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
     }
 }
 

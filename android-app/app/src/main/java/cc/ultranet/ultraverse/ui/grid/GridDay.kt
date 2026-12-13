@@ -186,8 +186,28 @@ internal class GridPracticeSaltStore(context: Context) {
 }
 
 /**
- * Best verified turn count per level, kept on this phone only. It is a convenience for ticking off
- * levels, not a proof of anything: nothing here is sent to a server or recorded on the chain.
+ * The better of what this phone holds and what the service recorded, per level.
+ *
+ * Neither number is a claim about the other: a win proved here may be cheaper than the one that was recorded,
+ * and a level recorded on another device is one this phone has never seen. The smaller count is kept, because
+ * a tick means "this level is done", not "this is what the service thinks it cost".
+ */
+internal fun mergeRecorded(existing: Map<Int, Int>, recorded: Map<Int, Int>): Map<Int, Int> {
+    if (recorded.isEmpty()) return existing
+    val merged = existing.toMutableMap()
+    recorded.forEach { (level, turns) ->
+        if (level < 0 || turns < 0) return@forEach
+        val previous = merged[level]
+        if (previous == null || turns < previous) merged[level] = turns
+    }
+    return merged
+}
+
+/**
+ * Best verified turn count per level, kept on this phone. It is a convenience for ticking off levels, not a
+ * proof of anything: nothing here is sent to a server or recorded on the chain. What the service recorded for
+ * today arrives through [GridProgressStore.merge], which is the only way a level this phone never played can
+ * still be ticked.
  */
 internal class GridProgressStore(context: Context) {
     private val preferences = context.applicationContext
@@ -204,16 +224,37 @@ internal class GridProgressStore(context: Context) {
         }.filter { it.second >= 0 }.toMap()
     }
 
-    /** Keeps the better of the stored and the new count, and forgets days older than the last fourteen. */
+    /** Keeps the better of the stored and the new count, and forgets days older than [MAX_DAYS]. */
     fun record(progressKey: String, level: Int, turns: Int): Map<Int, Int> {
         val all = load()
         val day = all.optJSONObject(progressKey) ?: JSONObject().also { all.put(progressKey, it) }
         val previous = day.optInt(level.toString(), Int.MAX_VALUE)
         if (turns < previous) day.put(level.toString(), turns)
-        val keep = all.keys().asSequence().toList().sortedDescending().take(MAX_DAYS).toSet()
-        all.keys().asSequence().toList().filterNot { it in keep }.forEach { all.remove(it) }
+        prune(all)
         preferences.edit().putString(KEY, all.toString()).commit()
         return solved(progressKey)
+    }
+
+    /**
+     * Takes in the wins the games service recorded for the day.
+     *
+     * The service is the authority for what was recorded, so this is how a reinstall or a second phone learns
+     * that today's board is finished. Where both sides know a level the cheaper count is kept
+     * ([mergeRecorded]); no merge here can make a level unsolved that either side holds.
+     */
+    fun merge(progressKey: String, recorded: Map<Int, Int>): Map<Int, Int> {
+        if (recorded.isEmpty()) return solved(progressKey)
+        val all = load()
+        val day = all.optJSONObject(progressKey) ?: JSONObject().also { all.put(progressKey, it) }
+        mergeRecorded(solved(progressKey), recorded).forEach { (level, turns) -> day.put(level.toString(), turns) }
+        prune(all)
+        preferences.edit().putString(KEY, all.toString()).commit()
+        return solved(progressKey)
+    }
+
+    private fun prune(all: JSONObject) {
+        val keep = all.keys().asSequence().toList().sortedDescending().take(MAX_DAYS).toSet()
+        all.keys().asSequence().toList().filterNot { it in keep }.forEach { all.remove(it) }
     }
 
     fun clear() {
