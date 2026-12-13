@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.AnswerTurn
+import cc.ultranet.ultraverse.data.RecordedLevel
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.games.GamesSigner
 import cc.ultranet.ultraverse.ui.games.RewardNote
@@ -91,6 +92,11 @@ internal fun GridScreen(
      * null signer is a locked wallet: the board is practice and nothing is read or sent.
      */
     signer: GamesSigner? = null,
+    /**
+     * Where the day's recorded wins come from. Tests pass a fixed answer; the app reads the service, which
+     * needs a session only a real wallet can mint. Null means read the service.
+     */
+    recordedLoader: (suspend () -> List<RecordedLevel>?)? = null,
 ) {
     val context = LocalContext.current
     val practiceSalts = remember(context) { GridPracticeSaltStore(context) }
@@ -135,6 +141,7 @@ internal fun GridScreen(
                 walletAddress = walletAddress,
                 api = gamesApi,
                 signer = signer,
+                recordedLoader = recordedLoader,
             )
         }
     }
@@ -153,6 +160,7 @@ private fun PlayArea(
     walletAddress: String?,
     api: UltraNetGamesApi,
     signer: GamesSigner?,
+    recordedLoader: (suspend () -> List<RecordedLevel>?)?,
 ) {
     val games = remember(puzzles) { puzzles.map { GridGame(it) } }
     var solved by remember(day) { mutableStateOf(progress.solved(day.progressKey)) }
@@ -170,7 +178,11 @@ private fun PlayArea(
     // progress alone, so play never depends on this read.
     var recordedByService by remember(day) { mutableStateOf(emptySet<Int>()) }
     LaunchedEffect(day, puzzles) {
-        val held = fetchRecordedLevels(api, walletAddress, day, signer) ?: return@LaunchedEffect
+        val held = if (recordedLoader != null) {
+            recordedLoader()
+        } else {
+            fetchRecordedLevels(api, walletAddress, day, signer)
+        } ?: return@LaunchedEffect
         val known = held.mapNotNull { entry ->
             // A level with no recorded cost is still not ticked here: the strip says "solved in N turns", and
             // inventing the N would be the only lie on the screen.
