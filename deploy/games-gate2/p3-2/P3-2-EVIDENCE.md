@@ -69,7 +69,13 @@ vectors under the row's own values.
 ## 4. The 17 vectors
 
 Stable id is the name: it is what `verifier_registry`/`verifier_test_vectors` store, what an approval lists, and
-what the commitment hashes. `#` is the position in canonical order and carries no identity of its own.
+what the commitment hashes. `#` is the position in canonical order and carries no identity of its own. The
+canonical order is ascending ASCII over the names, and it is the order of `test_vectors` in the body, which
+`validate_submission` refuses to accept in any other order.
+
+`src/games/chess_vectors.rs`, by contrast, lists the same scenarios in the order the generator explains them —
+mate, refusals, the special rules, the long game — so a vector's position in that file is not its `#`. Compare
+the two by name, never by line.
 
 | # | id | outcome | in B | SHA-256(input) | SHA-256(expected output) | provenance |
 |---|---|---|---|---|---|---|

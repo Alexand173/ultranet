@@ -183,7 +183,7 @@ POST /api/games/verifiers/{game_id}/revoke      # same operator token
 
 ## Blockers before P3 can run
 
-1. **The submission is unsigned.** The body, its 16 vectors (17 since 2026-12-13) and the commitment exist as of P3.2
+1. **The submission is unsigned.** The body, its 17 vectors and the commitment exist as of P3.2
    ([`p3-2/`](p3-2/)), but no wallet has signed it: `nonce`, `timestamp`, `public_key` and `signature` are empty,
    and the submitter's address is the address that signature proves. Submission must come first, and before that
    a key must be designated.

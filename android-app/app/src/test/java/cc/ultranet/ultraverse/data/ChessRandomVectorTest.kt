@@ -73,26 +73,33 @@ class ChessRandomVectorTest {
 
     @Test
     fun thePhoneEmitsTheVectorsPayloadByteForByte() {
-        val payload = ChessPayload.forWin(
-            mode = ChessMode.Random,
-            chainId = CHESS_CHAIN_ID,
-            day = vectorDay,
-            startFen = shuffledStart,
-            moves = play(),
+        val payload = requireNotNull(
+            ChessPayload.forWin(
+                mode = ChessMode.Random,
+                chainId = CHESS_CHAIN_ID,
+                day = vectorDay,
+                startFen = shuffledStart,
+                moves = play(),
+            ),
+        ) { "Random is a royal-king mode, so it must carry a payload" }
+        assertEquals(
+            "the phone and the verifier disagree about this game's bytes",
+            vectorPayloadHex,
+            GameEventSigner.toHex(payload),
         )
-        assertEquals("Random is a royal-king mode, so it must carry a payload", true, payload != null)
-        assertEquals("the phone and the verifier disagree about this game's bytes", vectorPayloadHex, GameEventSigner.toHex(payload!!))
     }
 
     @Test
     fun aClassicGameFromTheSamePositionIsNotEncodedAsRandom() {
         // The mode is not in the payload: the same position and plies encode identically whether the phone calls
         // it Random or Classic. Stated as a test so nobody later believes the mode is evidence of anything.
-        val asRandom = ChessPayload.forWin(ChessMode.Random, CHESS_CHAIN_ID, vectorDay, shuffledStart, play())
-        val asClassic = ChessPayload.forWin(ChessMode.Classic, CHESS_CHAIN_ID, vectorDay, shuffledStart, play())
-        assertEquals(
-            asClassic?.let(GameEventSigner::toHex),
-            asRandom?.let(GameEventSigner::toHex),
-        )
+        val asRandom = requireNotNull(
+            ChessPayload.forWin(ChessMode.Random, CHESS_CHAIN_ID, vectorDay, shuffledStart, play()),
+        ) { "Random is a royal-king mode, so it must carry a payload" }
+        val asClassic = requireNotNull(
+            ChessPayload.forWin(ChessMode.Classic, CHESS_CHAIN_ID, vectorDay, shuffledStart, play()),
+        ) { "Classic is a royal-king mode, so it must carry a payload" }
+        // Both sides are non-null above: the assertion is about the bytes, not about two nulls agreeing.
+        assertEquals(GameEventSigner.toHex(asClassic), GameEventSigner.toHex(asRandom))
     }
 }
