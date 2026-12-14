@@ -272,6 +272,19 @@ def build():
             must_be=OUTCOME_WIN,
             note="e8=Q# — a rook mates too, a bishop or knight does not",
         ),
+        # 6a. A Random start: a shuffled back rank the phone's own generator can emit, and a mate that does
+        # not depend on the shuffle. It proves the referee judges a game from a legal FEN start, which is the
+        # mechanism Random relies on. It does NOT prove the position came from the generator — the FEN is
+        # client-supplied, so a player could send any legal position, and that stays a separate problem.
+        scenario(
+            "random-start/scholars-mate-from-a-shuffled-back-rank",
+            ["e2e4", "e7e5", "d1h5", "b8c6", "f1c4", "g8f6", "h5f7"],
+            fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RKBQNBNR w - - 0 1",
+            claimed=CLAIM_WIN,
+            must_be=OUTCOME_WIN,
+            note="Scholar's mate from a shuffled back rank (Kb1, Ne1, bishops c1/f1); the mate does not"
+                 " depend on the shuffle",
+        ),
         # 7. Repetition: knights out and back twice returns the start position for the third time.
         scenario(
             "repetition/threefold-knight-shuffle",

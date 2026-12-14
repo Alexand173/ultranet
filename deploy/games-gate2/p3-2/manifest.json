@@ -46,17 +46,17 @@
     "memory_pages": 16,
     "max_input_bytes": 4096,
     "max_run_ms": 2000,
-    "test_vectors_hash": "ba17d9a616ee02c40ef779680152b5c0cf2b88102e5dea5904ee2b5af37e27ab",
+    "test_vectors_hash": "f13eae20f9de1224926107413a0678506fe0483cc0f9ac5356dc6609613b8035",
     "test_vectors_hash_encoding": "SHA3-256 over \"UltraNet/verifier-vectors/v1\", then per vector in the order below: u32le(len(name)) ‖ name ‖ sha3(input) ‖ sha3(expected_output)",
     "ordering": "ascending name order (ASCII byte order), which `validate_submission` requires",
-    "vector_count": 16,
-    "vector_bytes": 2156,
+    "vector_count": 17,
+    "vector_bytes": 2321,
     "limits_are": "the three the host enforces are its own default ceilings (fuel, memory pages, payload bytes); max_run_ms is the in-tree row's value, because the host enforces no wall-clock limit. Declared so an approval states what it approved",
     "body": {
       "path": "deploy/games-gate2/p3-2/submission-body.json",
-      "bytes": 9443,
-      "sha256": "a4802dce8a23de5f4c1064ac0ae799fc0d4871aab55048961e3137f1e7efcf6c",
-      "sha3_256": "4c7eadd6697f6b336f04e0572c21d251149b5517c035c2c1f8e86ab5334f8d11",
+      "bytes": 10089,
+      "sha256": "4b9c584ce10cb370d481c05b8058716f557fd61cd1d52a7112463a13c53d9ceb",
+      "sha3_256": "9913a89c0fa178d55997efa7826aed9e992beee94f05fb1cf0251ed9a20c86fc",
       "canonical_encoding": "UTF-8, 2-space indent, keys in api::VerifierSubmitBody order, LF, one trailing newline — byte-identical on every run",
       "wallet_fields_left_empty": [
         "nonce",
@@ -69,7 +69,7 @@
       "domain": "UltraNet/verifier-admin/v1",
       "nonce": "00000000000000000000000000000000",
       "timestamp": 0,
-      "digest": "136671f6a6e9432e6e2f32f495b17a512e7ff535a09032ed34df056ab49a2f63",
+      "digest": "b60d258700f593575ea4f9f27434a4831f762e1f301989c926fba84a6e39b6a6",
       "note": "an example, not a valid submission: the service refuses a timestamp more than 300 s from its clock. `--digest NONCE TIMESTAMP` prints the digest for a live nonce"
     }
   },
@@ -370,8 +370,29 @@
       "provenance": "chess-oracle"
     },
     {
-      "id": "repetition/threefold-knight-shuffle",
+      "id": "random-start/scholars-mate-from-a-shuffled-back-rank",
       "index": 14,
+      "name": "random-start/scholars-mate-from-a-shuffled-back-rank",
+      "note": "Scholar's mate from a shuffled back rank (Kb1, Ne1, bishops c1/f1); the mate does not depend on the shuffle",
+      "outcome": 1,
+      "outcome_name": "win",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b5a000000010203000000204e0000000101070035726e62716b626e722f70707070707070702f382f382f382f382f50505050505050502f524b42514e424e522077202d202d203020310c1c00342400032700392a00051a003e2d00273500",
+        "bytes": 127,
+        "sha256": "d2fa0cc085cb4050ba4a6ab160b6b19c028a819c279777e908b905e080ecd3a9",
+        "sha3_256": "ca352ddc7751d7d32ca676dafd76579d6b62836dae1d43d2b66f084d4e16017f"
+      },
+      "expected_output": {
+        "hex": "01010700000010d6654d3142346f2837ed1e2b2bc93dd87e4823e133ce6c16a75710cedceccc",
+        "bytes": 38,
+        "sha256": "97ea845ff2a999a4f102453bb5aee8ef0681b03ab1550e0e1943c8285299a214",
+        "sha3_256": "15a394088dfc514260eca9072439d5f76c83aee7a42df340cf105ad99f7c4159"
+      },
+      "provenance": "chess-oracle"
+    },
+    {
+      "id": "repetition/threefold-knight-shuffle",
+      "index": 15,
       "name": "repetition/threefold-knight-shuffle",
       "note": "the standard position occurs three times",
       "outcome": 3,
@@ -392,7 +413,7 @@
     },
     {
       "id": "stalemate/cornered-king",
-      "index": 15,
+      "index": 16,
       "name": "stalemate/cornered-king",
       "note": "black to move, not in check, no legal move",
       "outcome": 3,
@@ -413,7 +434,7 @@
     },
     {
       "id": "unfinished/two-plies",
-      "index": 16,
+      "index": 17,
       "name": "unfinished/two-plies",
       "note": "no terminal condition, so the result is not decided",
       "outcome": 4,

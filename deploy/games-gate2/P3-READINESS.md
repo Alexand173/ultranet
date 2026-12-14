@@ -85,6 +85,10 @@ A submission may declare tighter limits; approval executes the vectors under the
 draw by each rule that has one, an undecided board, two illegal requests, castling, en passant, promotion, one
 120-ply game) and 2 hand-built malformed frames — each with `input`, `expected_output` and both hashes:
 
+*(2026-12-13: the set is **17** — `random-start/scholars-mate-from-a-shuffled-back-rank` was added through the
+existing `FEN_START` mechanism, and neither the module nor the ABI changed. The figures above and the quoted
+output below are this assessment's 2026-12-06 state.)*
+
 ```bash
 python3 scripts/chess-vectors.py --check
 # src/games/chess_vectors.rs matches the generator (16 vectors)
@@ -179,7 +183,7 @@ POST /api/games/verifiers/{game_id}/revoke      # same operator token
 
 ## Blockers before P3 can run
 
-1. **The submission is unsigned.** The body, its 16 vectors and the commitment exist as of P3.2
+1. **The submission is unsigned.** The body, its 17 vectors and the commitment exist as of P3.2
    ([`p3-2/`](p3-2/)), but no wallet has signed it: `nonce`, `timestamp`, `public_key` and `signature` are empty,
    and the submitter's address is the address that signature proves. Submission must come first, and before that
    a key must be designated.

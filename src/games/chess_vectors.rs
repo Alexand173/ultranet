@@ -111,6 +111,15 @@ pub const VECTORS: &[Vector] = &[
         expected_output_hash: "88f21262d860d8c88f36cdea18c90daae471dd93af9da96bafa3bbff3f7bdc7e",
     },
     Vector {
+        name: "random-start/scholars-mate-from-a-shuffled-back-rank",
+        note: "Scholar's mate from a shuffled back rank (Kb1, Ne1, bishops c1/f1); the mate does not depend on the shuffle",
+        outcome: 1,
+        input: "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b5a000000010203000000204e0000000101070035726e62716b626e722f70707070707070702f382f382f382f382f50505050505050502f524b42514e424e522077202d202d203020310c1c00342400032700392a00051a003e2d00273500",
+        expected_output: "01010700000010d6654d3142346f2837ed1e2b2bc93dd87e4823e133ce6c16a75710cedceccc",
+        input_hash: "ca352ddc7751d7d32ca676dafd76579d6b62836dae1d43d2b66f084d4e16017f",
+        expected_output_hash: "15a394088dfc514260eca9072439d5f76c83aee7a42df340cf105ad99f7c4159",
+    },
+    Vector {
         name: "repetition/threefold-knight-shuffle",
         note: "the standard position occurs three times",
         outcome: 3,

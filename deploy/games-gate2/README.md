@@ -10,7 +10,7 @@ and recorded in `STEP3-EVIDENCE.md`. The unit has since been enabled, and the re
 **2026-12-06** (binary `d8f12fc`, SHA-256 `862fd470…428d8`, database migrated 21 → 22) — see
 [`P1-CLOSEOUT.md`](./P1-CLOSEOUT.md), which is the authoritative record of that deployment. P3 (verifier
 registration and approval) has not been executed; see [`P3-READINESS.md`](./P3-READINESS.md). Its first step, the
-P3.2 submission package, is **prepared and unsigned** — the module identity, all 16 vectors and the commitment a
+P3.2 submission package, is **prepared and unsigned** — the module identity, all 17 vectors and the commitment a
 wallet would sign are in [`p3-2/`](./p3-2/P3-2-EVIDENCE.md), with one independent oracle behind the expectations
 and two vectors behind none.
 
@@ -44,8 +44,8 @@ that is not the one it looks like.
 | `README.md` | this |
 | `P1-CLOSEOUT.md` | the authoritative record of the 2026-12-06 release: release identity and hashes, what was executed, post-deployment state, evidence index, what evidence is not persisted, and what P1 did not do |
 | `P3-READINESS.md` | read-only assessment for verifier registration and approval: module identity, ABI, limits, vectors, live registry state, the exact commands this branch implements, how the approved module is proved, why an unapproved verification cannot pay, and the blockers that precede P3 |
-| [`p3-2/P3-2-EVIDENCE.md`](./p3-2/P3-2-EVIDENCE.md) | the P3.2 package report: what is submitted, the module and ABI, the 16 vectors with their SHA-256, the commitment and its encoding, what the expectations rest on and what they do not, the determinism proof, how a wallet signs it, and the approved versus unapproved result flows |
-| [`p3-2/submission-body.json`](./p3-2/submission-body.json) | the request body for `POST /api/games/verifiers`: every fixed field and all 16 vectors in ascending name order, with `nonce`, `timestamp`, `public_key` and `signature` empty for the signer |
+| [`p3-2/P3-2-EVIDENCE.md`](./p3-2/P3-2-EVIDENCE.md) | the P3.2 package report: what is submitted, the module and ABI, the 17 vectors with their SHA-256, the commitment and its encoding, what the expectations rest on and what they do not, the determinism proof, how a wallet signs it, and the approved versus unapproved result flows |
+| [`p3-2/submission-body.json`](./p3-2/submission-body.json) | the request body for `POST /api/games/verifiers`: every fixed field and all 17 vectors in ascending name order, with `nonce`, `timestamp`, `public_key` and `signature` empty for the signer |
 | [`p3-2/manifest.json`](./p3-2/manifest.json) | the audit view of the same package: module digests, ABI, limits, the commitment, and per vector its bytes, SHA-256, SHA3-256 and provenance class |
 | `../ultranet-games.service` | the unit to install (one source of truth; the changed comment is the review diff) |
 | `../caddy/api.ultranetwork.cc.games.example` | the production-shaped site block, corrected and validated |
