@@ -9,6 +9,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import cc.ultranet.ultraverse.data.DayCompletion
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.data.WinReport
@@ -63,8 +64,9 @@ class GamesRewardsTest {
         win: Boolean = true,
         message: String? = null,
         reward: Long = 10,
+        completion: DayCompletion? = null,
     ) = GamesResult.Ok(
-        WinReport("grid", win, verified, outcome, reward, null, message, false, reward, null),
+        WinReport("grid", win, verified, outcome, reward, null, message, false, reward, null, completion),
     )
 
     @Test
@@ -96,6 +98,38 @@ class GamesRewardsTest {
         val note = rewardNote(report(outcome = "recorded", message = "You have collected today's rewarded wins for this game. Your win is recorded.", reward = 0))
         assertFalse(note.positive)
         assertEquals("You have collected today's rewarded wins for this game. Your win is recorded.", note.text)
+    }
+
+    @Test
+    fun theTenthAnswerReportsTheDayAndNotTheLevel() {
+        // The level itself pays nothing, but the day it finished did: the note must be about the day.
+        val note = rewardNote(
+            report(
+                outcome = "recorded",
+                message = "A level does not pay on its own.",
+                reward = 0,
+                completion = DayCompletion(30, "rewarded", null, null),
+            ),
+        )
+        assertTrue(note.positive)
+        assertTrue(note.text.contains("+30 units"))
+        assertTrue(note.text.contains("0.000030 \$ULTRA"))
+        assertTrue(note.text.contains("game's pool"))
+        assertFalse(note.text.contains("A level does not pay"))
+    }
+
+    @Test
+    fun aFinishedDayThatWasNotPaidSaysSoWithTheServersReason() {
+        val note = rewardNote(
+            report(
+                outcome = "recorded",
+                reward = 0,
+                completion = DayCompletion(0, "recorded", "pool_low", "The rewards pool is low."),
+            ),
+        )
+        assertFalse(note.positive)
+        assertTrue(note.text.contains("All ten boards are recorded"))
+        assertTrue(note.text.contains("The rewards pool is low."))
     }
 
     @Test

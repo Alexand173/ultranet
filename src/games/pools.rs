@@ -1092,6 +1092,30 @@ impl GamesService {
         Ok(self.store().pool_view(game_id)?)
     }
 
+    /// The most a policy may promise for one finished Grid day, or zero for a game that has no such thing.
+    ///
+    /// Grid's day pays once for ten boards, so its amount is a policy's; this is the platform's ceiling on that
+    /// policy. Every other game pays per result, and its amount is the platform's own `reward_units` — an owner
+    /// cannot set it, so there is nothing to bound here.
+    fn completion_ceiling(&self, game_id: &str) -> Option<u64> {
+        (game_id == crate::games::identity::GRID_REGISTRY_ID)
+            .then_some(self.policy().grid.completion_ceiling_units)
+    }
+
+    /// Refuse terms that promise a Grid day more than the platform allows. A ceiling of zero means the
+    /// deployment pays nothing for a finished day, and then every non-zero proposal is refused with it.
+    fn check_completion_ceiling(&self, game_id: &str, reward_units: u64) -> Result<(), GamesError> {
+        let Some(ceiling) = self.completion_ceiling(game_id) else {
+            return Ok(());
+        };
+        if reward_units <= ceiling {
+            return Ok(());
+        }
+        Err(GamesError::Invalid(format!(
+            "the platform ceiling for one finished Grid day is {ceiling} units"
+        )))
+    }
+
     /// Claim an L1 transfer as a deposit into a game's pool. Owner-signed; the ledger must show a confirmed
     /// transfer from that owner to the payout address, and it counts once.
     pub async fn pool_fund(&self, game_id: &str, tx_hash: &str, proof: AdminProof) -> Result<PoolView, GamesError> {
@@ -1127,6 +1151,7 @@ impl GamesService {
     /// ceilings; stored, and inert until the platform approves it.
     pub async fn policy_propose(&self, game_id: &str, terms: PolicyTerms, proof: AdminProof) -> Result<PolicyRow, GamesError> {
         check_platform_limits(&terms)?;
+        self.check_completion_ceiling(game_id, terms.reward_units)?;
         let game = self.known(game_id)?;
         let summary = format!("{}|{}|{}|{}|{}", terms.reward_units, terms.eligible_outcomes, terms.per_player_per_day, terms.per_game_per_day, terms.effective_from);
         let (actor, owner, digest) = self.authorize_admin(ACTION_POLICY_PROPOSE, game.chain_id, game_id, &summary, "", "", &proof).await?;
@@ -1155,6 +1180,7 @@ impl GamesService {
                 per_game_per_day: row.per_game_per_day,
                 effective_from: row.effective_from,
             })?;
+            self.check_completion_ceiling(game_id, row.reward_units)?;
             let pool = self.store().pool_view(game_id)?;
             if pool.available < row.reward_units {
                 return Err(GamesError::Forbidden("the game's pool cannot pay even one reward at this level".into()));

@@ -3,6 +3,7 @@
 import Link from "next/link";
 
 import type { GridDay, GridDayProgress } from "@/lib/grid-play";
+import { formatUltraAmount } from "@/lib/transaction-format";
 
 /**
  * Where the day stands once every board is won.
@@ -23,6 +24,17 @@ export default function DayCompletePanel({
   onReview: () => void;
   gameId: string;
 }) {
+  // The reward is the service's figure, read from the day. Three states, and the panel says which one it is: paid
+  // from the game's own pool, finished but not paid (with the service's reason), or a service that publishes no
+  // reward at all — which is not the same as "free", and is not described as a prize either.
+  const units = progress.rewardUnits;
+  const rewarded = progress.rewardState === "rewarded" && units !== null && units > 0;
+  const recorded = progress.rewardState === "recorded";
+  const reward = rewarded
+    ? `The day paid ${units} base units (${formatUltraAmount(units)} ULTRA), reserved from the game's own pool and queued for payout.`
+    : recorded
+      ? `The day is recorded and was not paid. ${day.completion?.message ?? "The game's pool could not cover it."}`
+      : null;
   return (
     <section aria-labelledby="play-day" className="mt-6 border border-cyan-glow/40 bg-cyan-glow/[0.06] px-5 py-5">
       <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-cyan-glow">Day complete</p>
@@ -34,11 +46,13 @@ export default function DayCompletePanel({
       </h2>
       <p className="mt-3 max-w-2xl text-sm leading-6 text-platinum/80">
         The service holds a recorded win for every one of the {progress.total} boards: {progress.moves} moves across
-        them, against a par of {progress.par}. Nothing is left to play today, and no ULTRA was paid — this
-        deployment keeps the game free.
+        them, against a par of {progress.par}. Nothing is left to play today.
       </p>
+      {reward ? (
+        <p className="mt-2 max-w-2xl text-sm leading-6 text-platinum/70">{reward}</p>
+      ) : null}
 
-      <dl className="mt-4 grid gap-2 border border-platinum/10 bg-ink-black px-4 py-3 font-mono text-[11px] sm:grid-cols-3">
+      <dl className="mt-4 grid gap-2 border border-platinum/10 bg-ink-black px-4 py-3 font-mono text-[11px] sm:grid-cols-2 lg:grid-cols-4">
         <div>
           <dt className="text-platinum-muted">Day</dt>
           <dd className="mt-1 text-platinum/85">{day.date}</dd>
@@ -47,6 +61,12 @@ export default function DayCompletePanel({
           <dt className="text-platinum-muted">Moves · par</dt>
           <dd className="mt-1 text-platinum/85">
             {progress.moves} · {progress.par}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-platinum-muted">Reward</dt>
+          <dd className="mt-1 text-platinum/85">
+            {rewarded ? `${formatUltraAmount(units)} ULTRA` : recorded ? "Not paid" : "—"}
           </dd>
         </div>
         <div>

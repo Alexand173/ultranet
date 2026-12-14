@@ -39,9 +39,22 @@ pub const MAX_CHESS_PLIES: u32 = 1_000;
 pub fn validate_policy(policy: &Policy) -> Result<(), String> {
     for game in [&policy.grid, &policy.chess] {
         let name = game.game;
-        if game.reward_units == 0 || game.reward_units > MAX_REWARD_UNITS {
+        // Zero is legal only where the game is paid for something else: Grid's levels are worth nothing and its
+        // day pays once from the game's own pool, so its per-result figure is zero by design. For a game paid
+        // per result, zero would quietly switch the rewards off — a configuration mistake, not a policy.
+        if game.reward_units == 0 && game.completion_ceiling_units == 0 {
             return Err(format!(
                 "{name}: the reward must be 1 to {MAX_REWARD_UNITS} base units"
+            ));
+        }
+        if game.reward_units > MAX_REWARD_UNITS {
+            return Err(format!(
+                "{name}: the reward must be 0 to {MAX_REWARD_UNITS} base units"
+            ));
+        }
+        if game.completion_ceiling_units > MAX_REWARD_UNITS {
+            return Err(format!(
+                "{name}: the completion ceiling must be 0 to {MAX_REWARD_UNITS} base units"
             ));
         }
         if game.rewarded_per_address_per_day == 0
@@ -247,6 +260,20 @@ impl GamesConfig {
                     base.rewarded_per_day,
                 )?,
                 pays: boolean(&format!("GAMES_{prefix}_PAYS"), base.pays)?,
+                // Only Grid has a completion to bound, and it is the one amount a deployment may still set: a
+                // ceiling on what the game's own policy can promise for ten boards. The paid amount itself is
+                // the approved policy's, never this number.
+                completion_ceiling_units: if prefix == "GRID" {
+                    let ceiling = number("GAMES_GRID_COMPLETION_REWARD_UNITS", base.completion_ceiling_units)?;
+                    if ceiling > MAX_REWARD_UNITS {
+                        return Err(format!(
+                            "GAMES_GRID_COMPLETION_REWARD_UNITS must not exceed the platform ceiling of {MAX_REWARD_UNITS} units"
+                        ));
+                    }
+                    ceiling
+                } else {
+                    base.completion_ceiling_units
+                },
             })
         };
         let policy = Policy {
@@ -512,9 +539,13 @@ mod tests {
 
     #[test]
     fn a_rule_cannot_be_loosened_past_its_ceiling() {
+        // Grid's zero is not a looseness: it is how the game says "a level pays nothing, the day pays once".
+        assert_eq!(config(&[("GAMES_GRID_REWARD_UNITS", "0")]).unwrap().policy.grid.reward_units, 0);
         let refused = [
-            ("GAMES_GRID_REWARD_UNITS", "1001"),
+            // A game paid per result may not be switched off by setting its amount to zero.
             ("GAMES_CHESS_REWARD_UNITS", "0"),
+            ("GAMES_GRID_REWARD_UNITS", "1001"),
+            ("GAMES_GRID_COMPLETION_REWARD_UNITS", "1001"),
             ("GAMES_GRID_REWARDED_PER_ADDRESS_PER_DAY", "11"),
             ("GAMES_CHESS_REWARDED_PER_DAY", "10001"),
             ("GAMES_REWARDED_GLOBAL_PER_DAY", "100001"),

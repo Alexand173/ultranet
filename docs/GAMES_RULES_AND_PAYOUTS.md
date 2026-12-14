@@ -19,16 +19,21 @@ numbers bound which loss, and which risks no number bounds.
 | | UltraGrid | Ultra Chess |
 |---|---|---|
 | What the server can prove | **Everything.** It replays the answer on the puzzle it generated itself | **Nothing.** The opponent runs on the phone; the server is told the result |
-| Reward per rewarded win | **10 units** (0.00001 `$ULTRA`), a *test* reward (V2 R4b) | **Nothing — record-only by default** (P1). 100 units (0.0001 `$ULTRA`) only once switched on |
-| Rewarded wins per address per day | 3 | none, while it pays nothing; 3 once switched on |
+| Reward | **Nothing per level.** **30 units** (0.000030 `$ULTRA`) for a finished day — all ten boards — reserved from Grid's own pool (V2 R4b, kept at the same daily maximum) | **Nothing — record-only by default** (P1). 100 units (0.0001 `$ULTRA`) per result only once switched on |
+| Rewarded wins per address per day | one finished day | none, while it pays nothing; 3 once switched on |
 | Recorded wins per address per day | unlimited (up to 10 levels) | unlimited |
 | What a win must be | connected within `par + max(2, par/4)` turns | a player win, 10 to 600 plies, a game id never seen before |
 | What the day anchors | the puzzle set **and** every accepted win | every accepted win |
 | Anchored to | AppChain #1 (live) | AppChain #3 (registered; set `GAMES_CHESS_CHAIN_ID=3`, which is required) |
 | Marked in every receipt | `verified = true` | `verified = false`, and the app says so |
 
-Most one address can earn in a day, as shipped: `3 × 10 =` **30 units = 0.00003 `$ULTRA`**. With chess
-switched on it becomes `30 + 300 =` **330 units = 0.00033 `$ULTRA`**, and never more than that.
+Most one address can earn in a day, as shipped: **30 units = 0.000030 `$ULTRA`**, for finishing the day. The
+figure did not change when the rule did — three rewarded levels of 10 became one finished day of 30 — and with
+chess switched on it becomes `30 + 300 =` **330 units = 0.00033 `$ULTRA`**, and never more than that.
+
+Grid's reward is **reserved from Grid's own pool**, which the game's owner funds on the chain. It is not a balance
+the platform credits: a pool with no approved policy, or one that cannot cover the reward, records the finished day
+and pays nothing.
 
 ---
 
@@ -44,11 +49,20 @@ switched on it becomes `30 + 300 =` **330 units = 0.00033 `$ULTRA`**, and never 
   net turn per tile, so five taps on a bend are one turn.
 - A **win** is *connected within the move limit*. `par` is what the puzzle was built around and is not a
   claimed minimum; a shorter route beats it.
-- **One reward per `(address, date, level)`**, by a database constraint. Re-sending the same win returns
-  the stored result and adds nothing.
-- The first **three** levels an address solves in a UTC day are rewarded. The rest are recorded, anchored
-  and unpaid, and the response says `recorded` and why. Which three is the player's choice: the rule rewards
-  *solving*, not difficulty.
+- **One receipt per `(address, date, level)`**, by a database constraint. Re-sending the same win returns the
+  stored result and adds nothing.
+- **A level does not pay, at all.** Every level is recorded, anchored, and answered with `outcome: "recorded"`
+  and `reason: "levels_do_not_pay"`. There is no per-level reward, so there is no "first three" and no choice of
+  which levels pay.
+- **The day pays once, when all ten are done.** The tenth win reserves the approved policy's amount — 30 units at
+  the platform's ceiling — from Grid's own pool, in the same transaction as the level's receipt, and records a
+  `completion` receipt that the day route reports. Eleven answers, a repeated level, or two simultaneous tenth
+  answers still produce exactly one reservation.
+- **A short pool pays nothing, and is never topped up from the platform.** The finished day is recorded with
+  `outcome: "recorded"` and the reason the reservation gave (`pool_low`, `not_paying`, `not_on_chain`), the boards
+  stay anchored, and topping the pool up afterwards does not reopen a decided day.
+- **The pool's books are its own.** A completion credits no balance: it is a reservation in the game's pool ledger,
+  paid by the payout worker once the chain confirms it.
 - The day is the **server's UTC date**. An answer for any other date is refused with the server's date, and
   the phone tells the player to fix their clock. Nothing is silently shifted.
 - A practice set (the phone could not read the chain) is never sent and never rewarded.
@@ -86,9 +100,10 @@ clamped. Tightening is always allowed.
 
 | Rule | Default | Ceiling | Why this number |
 |---|---:|---:|---|
-| Grid reward | 10 | 1,000 | V2 R4b: a test value until the pool ends |
+| Grid level reward | 0 | 1,000 | A level pays nothing; the entry stays so a deployment can see it is off |
+| Grid day completion (platform ceiling) | 30 | 1,000 | V2 R4b's test value, now once per finished day. `GAMES_GRID_COMPLETION_REWARD_UNITS` bounds what Grid's approved policy may promise; the amount paid is the policy's |
 | Chess reward | 0 (record-only) | 1,000 | Not paid at all unless `GAMES_CHESS_PAYS=true` (P1). 100 is V2 R4's value for the day it is switched on |
-| Rewarded wins per address per day, per game | 3 | 10 | V2 R4; bounds one address's day at 330 units |
+| Rewarded wins per address per day, per game | 1 Grid (one finished day) / 3 Chess | 10 | V2 R4; bounds one address's day at 330 units. Grid's 1 is about the day's shape, not a cap to tune |
 | Rewarded wins per game per day | 2,000 Grid / 200 Chess | 10,000 | V2 R4; one game cannot monopolise the budget. Chess is 200 because that is the ceiling the review argues for (P1), and switching it on should not depend on remembering a second number |
 | Rewarded wins per day, all games | 20,000 | 100,000 | V2 R4: the backstop whatever the number of games |
 | Rewarded wins per client per day | 30 | 1,000 | A *flood* limit. Mobile carriers share addresses, so a tight per-IP cap punishes real players; the per-address cap does the farming work |
@@ -107,6 +122,12 @@ Every balance is three numbers per address: **credited** (rewards), **paid** (co
 rewarded win, in the same transaction that records it. `paid + reserved ≤ credited` is also a database
 `CHECK`, independent of the code. `ultranet-games audit` re-derives every balance from the wins and payouts
 that should explain it and exits non-zero on any disagreement; run it before trusting a restored backup.
+
+**Two books, and Grid is in the second one.** A balance is money the platform's payout wallet owes; a pool is
+money a game's owner put up for that game. Grid's finished day is a reservation in `game_pool_credits` and moves
+`game_pools.reserved` — never `balances` — so the reward is paid by the pool's own payout and the older balance path
+and the pool path cannot both pay the same day. Chess still pays (once switched on) from a balance; migrating it is
+the next step, not this one.
 
 ### 3.2 A payout's life
 

@@ -549,6 +549,19 @@ pub struct GridOutcomeView {
     pub limit: u32,
 }
 
+/// What a finished Grid day was worth, as the service recorded it.
+///
+/// `units` is the reservation's amount when `outcome` is `rewarded`, and zero when it is `recorded`: a day whose
+/// pool had no approved policy, or could not cover the reward, is still recorded and still anchored, and the
+/// reason says why it paid nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompletionView {
+    pub units: u64,
+    pub outcome: &'static str,
+    pub reason: Option<&'static str>,
+    pub message: Option<&'static str>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WinResponse {
     pub game: &'static str,
@@ -566,6 +579,8 @@ pub struct WinResponse {
     /// What a withdrawal would pay now.
     pub balance_units: u64,
     pub grid: Option<GridOutcomeView>,
+    /// The day's own reward, once all ten boards are recorded. `None` until then.
+    pub completion: Option<CompletionView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2147,6 +2162,7 @@ impl GamesService {
                 duplicate: false,
                 balance_units: self.balance_after(&address, &today)?,
                 grid: Some(grid),
+                completion: None,
             });
         }
 
@@ -2169,14 +2185,27 @@ impl GamesService {
             // A Grid day is ten levels, not a match: there is nothing to name and no match to be one of.
             match_id: None,
             chain_id: None,
+            // A level is worth nothing on its own. The day pays once, when all ten are recorded.
+            kind: rules::WinKind::Level,
         };
         let recorded = self
             .store
             .record_win(&input, &self.policy, on_chain, pool, self.now())?;
+        // The tenth board is where the day becomes complete. The reservation happens here, inside the same
+        // request, rather than on a later one nobody sends — and `record_grid_completion` is idempotent, so a
+        // replayed tenth answer or a page that asks again still ends with exactly one credit.
+        let completion = if self.solved_levels(&today, &player)?.len() == LEVELS_PER_DAY {
+            Some(self.record_completion(&address, &today, &day, client).await?)
+        } else {
+            None
+        };
         Ok(WinResponse {
             game: GAME_GRID,
             win: true,
             verified: true,
+            // The level answers for itself and says it does not pay; the day's reward is in `completion`. A
+            // client that shows one number for "what did I earn" reads `completion`, and a client that shows the
+            // level's own outcome reads this one. Both are true.
             outcome: Some(match recorded.win.outcome {
                 WinOutcome::Rewarded => "rewarded",
                 WinOutcome::Recorded => "recorded",
@@ -2187,7 +2216,103 @@ impl GamesService {
             duplicate: recorded.duplicate,
             balance_units: self.balance_after(&address, &today)?,
             grid: Some(grid),
+            completion,
         })
+    }
+
+    /// The day's reward: one reservation from the Grid pool, once all ten boards are recorded.
+    ///
+    /// The identity it presents is this build's Grid engine (`adapters::native_engine_ref`), the same value M1
+    /// wrote into the game's `adapter_ref` — so the pool's own check, which compares the two, is what says a Grid
+    /// result was judged by Grid's engine. Nothing here can substitute a module for it, and no caller supplies it.
+    async fn record_completion(
+        &self,
+        address: &str,
+        today: &str,
+        day: &GridDay,
+        client: Option<&str>,
+    ) -> Result<CompletionView, GamesError> {
+        let input = WinInput {
+            game: GAME_GRID,
+            address: address.to_string(),
+            day: today.to_string(),
+            item: rules::COMPLETION_ITEM.to_string(),
+            moves: 0,
+            detail: serde_json::json!({
+                "kind": "completion",
+                "levels": LEVELS_PER_DAY,
+                "commitment": hex::encode(day.commitment),
+            })
+            .to_string(),
+            verified: true,
+            client_digest: abuse::client_digest(&self.abuse_key, client),
+            match_id: None,
+            chain_id: None,
+            kind: rules::WinKind::Completion,
+        };
+        // What the engine judged, committed to: the day, the wallet and the board it was played on.
+        let mut judged = b"UltraNet/grid-completion/v1".to_vec();
+        judged.extend_from_slice(today.as_bytes());
+        judged.extend_from_slice(address.as_bytes());
+        judged.extend_from_slice(&day.commitment);
+        let validated = super::adapter::ValidatedResult {
+            output: super::adapter::AdapterOutput {
+                outcome: super::adapter::Outcome::Win,
+                score: LEVELS_PER_DAY as u32,
+                result_digest: super::verifier::sha3(&judged),
+            },
+            // No module ran. The engine in this binary did, and its identity is what the pool compares.
+            fuel_used: 0,
+            module_hash: super::adapters::native_engine_ref(super::adapters::GRID_ENGINE_DOMAIN),
+        };
+        let result_id = format!("grid/{address}/{today}/completion");
+        let mut fresh = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        let on_chain = self.on_chain(&self.policy.grid, address).await?;
+        let (recorded, _credit) = self.store.record_grid_completion(
+            crate::games::identity::GRID_REGISTRY_ID,
+            &input,
+            &self.policy,
+            on_chain,
+            &validated,
+            &result_id,
+            &hex::encode(fresh),
+            self.now(),
+        )?;
+        Ok(CompletionView {
+            units: recorded.win.reward_units,
+            outcome: match recorded.win.outcome {
+                WinOutcome::Rewarded => "rewarded",
+                WinOutcome::Recorded => "recorded",
+            },
+            reason: recorded.win.reason.map(RecordedReason::code),
+            message: recorded.win.reason.map(RecordedReason::message),
+        })
+    }
+
+    /// The day's completion as the service holds it, for the day route.
+    ///
+    /// Read, never written: a page opened after the tenth board sees the reward that was already reserved, and a
+    /// day the pool could not pay reads as recorded with its reason — not as a fresh chance to reserve.
+    pub fn grid_completion(&self, date: &str, player: &[u8; 32]) -> Result<Option<CompletionView>, GamesError> {
+        if !ultragrid::valid_date(date) {
+            return Err(GamesError::Invalid("date must look like 2026-11-16".into()));
+        }
+        let address = hex::encode(player);
+        Ok(self
+            .store
+            .wins_for_player_day(GAME_GRID, date, &address)?
+            .into_iter()
+            .find(|win| win.item == rules::COMPLETION_ITEM)
+            .map(|win| CompletionView {
+                units: win.reward_units,
+                outcome: match win.outcome {
+                    WinOutcome::Rewarded => "rewarded",
+                    WinOutcome::Recorded => "recorded",
+                },
+                reason: win.reason.map(RecordedReason::code),
+                message: win.reason.map(RecordedReason::message),
+            }))
     }
 
     // --- match registration ----------------------------------------------------------------
@@ -2527,6 +2652,7 @@ impl GamesService {
                     client_digest: None,
                     match_id: Some(request.match_id.clone()),
                     chain_id: Some(request.chain_id),
+                    kind: rules::WinKind::Result,
                 };
                 // What a judged result will be bound to. `evidence_id` is left at zero on purpose: the row it
                 // names is the one the transaction is about to insert, and the store assigns it there rather
@@ -2764,6 +2890,7 @@ impl GamesService {
             // result that arrives as a signed event carries the match, and only that path sets these.
             match_id: None,
             chain_id: None,
+            kind: rules::WinKind::Result,
         };
         let recorded = self
             .store
@@ -2782,6 +2909,7 @@ impl GamesService {
             duplicate: recorded.duplicate,
             balance_units: self.balance_after(&address, &today)?,
             grid: None,
+            completion: None,
         })
     }
 
@@ -3351,6 +3479,13 @@ impl GamesService {
             GAME_GRID => {
                 let mut results = Vec::with_capacity(wins.len());
                 for win in &wins {
+                    // A finished day writes one extra receipt — the completion — and it is deliberately not part
+                    // of the results root: the day's board is ten levels, and the reward for completing them is a
+                    // payment, not a result anybody played. Including it would change every anchored root the day
+                    // after this shipped, and the item is not a level, so `parse` would make it a 500 instead.
+                    if win.item == rules::COMPLETION_ITEM {
+                        continue;
+                    }
                     let detail: serde_json::Value = serde_json::from_str(&win.detail)?;
                     let puzzle_id: [u8; 32] = detail["puzzle_id"]
                         .as_str()

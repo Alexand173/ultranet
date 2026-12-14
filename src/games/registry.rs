@@ -1823,6 +1823,7 @@ mod tests {
                         client_digest: None,
                         match_id: None,
                         chain_id: None,
+                        kind: super::super::rules::WinKind::Result,
                     },
                     &super::super::rules::Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying(),
                     true,

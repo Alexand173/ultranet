@@ -799,6 +799,12 @@ async fn grid_day(
         Ok(solved) => solved,
         Err(error) => return cors::apply(&request, error_response(&error)),
     };
+    // The day's own reward, if it was reserved — or the reason it paid nothing. Read with the wins, because a page
+    // opened after the tenth board has to see the money that was already promised, not be offered a replay.
+    let completion = match service.grid_completion(&date, &player) {
+        Ok(completion) => completion,
+        Err(error) => return cors::apply(&request, error_response(&error)),
+    };
     cors::apply(&request, respond(service.grid_day(&date, &player).await.map(|day| {
         let closes_at = date_start(&date).map(|start| start + 86_400);
         json!({
@@ -827,6 +833,10 @@ async fn grid_day(
                 }))
                 .collect::<Vec<_>>(),
             "levels": ultragrid::LEVELS_PER_DAY,
+            // The day as a whole: every board has a win, and what that was worth. `completion` is null until the
+            // tenth board is recorded, and carries `recorded` with a reason when the pool could not pay.
+            "completed": solved.len() >= ultragrid::LEVELS_PER_DAY,
+            "completion": completion,
             "closes_at": closes_at,
         })
     })))
