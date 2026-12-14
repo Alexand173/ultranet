@@ -1,19 +1,28 @@
 name: Deploy UltraNet website
 
+# Publishing production is a decision, not a consequence of merging.
+#
+# This workflow used to run on every push to main that touched `website/**`, so a merge published the site
+# with no further step: four merges on 2026-12-09 deployed four releases, none of them approved one by one.
+# It is dispatch-only now. The part of it that belongs on every change — lint, type-check, test, build — lives
+# in `website-ci.yml`, which holds no deploy secret and cannot publish anything.
+#
+# A run needs three things, each deliberate:
+#   1. a person starting it with the 40-character SHA they intend to publish;
+#   2. the word `deploy` typed into `confirm`, refused before anything else happens;
+#   3. the `production` environment's protection rules — which today are EMPTY, so GitHub asks nobody. Add
+#      required reviewers once under Settings → Environments → production; until then the only gate is that
+#      somebody must start the run and confirm it.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "website/**"
-      - "deploy/README.md"
-      - "deploy/website.env.example"
-      - "ULTRA_NET_TECHNICAL_GUIDE.md"
   workflow_dispatch:
     inputs:
       commit_sha:
         description: "40-character commit SHA to deploy (blank uses the selected ref)"
         required: false
+        type: string
+      confirm:
+        description: 'Type "deploy" to confirm this is a production deployment'
+        required: true
         type: string
 
 permissions:
@@ -35,6 +44,7 @@ jobs:
       DEPLOY_SSH_KEY: ${{ secrets.ULTRANET_DEPLOY_SSH_KEY }}
       DEPLOY_KNOWN_HOSTS: ${{ secrets.ULTRANET_DEPLOY_KNOWN_HOSTS }}
       REQUESTED_COMMIT_SHA: ${{ inputs.commit_sha || github.sha }}
+      CONFIRM: ${{ inputs.confirm }}
     steps:
       # Everything that can be judged without a working tree is judged here, before anything
       # consumes the input. This check used to sit after checkout, which had already handed the
@@ -45,6 +55,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The confirmation word first: nothing else in this run should happen if the person driving it did not
+          # say, in words, that this is a production deployment.
+          if [[ "${CONFIRM}" != "deploy" ]]; then
+            echo "::error::confirm must be the word 'deploy'; got '${CONFIRM}'. Refusing to publish production without an explicit confirmation."
+            exit 1
+          fi
           if [[ ! "${REQUESTED_COMMIT_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "::error::commit_sha must be a 40-character commit SHA, but got '${REQUESTED_COMMIT_SHA}'. Resolve a short SHA with: git rev-parse <short sha>"
             exit 1
@@ -76,6 +92,25 @@ jobs:
             exit 1
           }
           echo "DEPLOY_SHA=${actual_sha}" >> "${GITHUB_ENV}"
+
+      # Only a commit that is already on `main` may be published. `compare` is asked with main as the base:
+      # `identical` and `behind` mean the commit is contained in main, while `ahead` and `diverged` mean it
+      # carries work that never landed — a branch tip, which is not something production should be running.
+      # This reads GitHub rather than the working tree, so it runs after the checkout is proven.
+      - name: Refuse a commit that is not on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${DEPLOY_SHA}" --jq .status)"
+          case "${status}" in
+            identical|behind) echo "::notice::${DEPLOY_SHA} is contained in main (compare status: ${status})" ;;
+            *)
+              echo "::error::${DEPLOY_SHA} is not on main (compare status: ${status}). Deploy a commit that has landed."
+              exit 1
+              ;;
+          esac
 
       - name: Set up Node.js
         uses: actions/setup-node@v5

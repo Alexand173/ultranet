@@ -1,0 +1,84 @@
+name: Verify UltraNet website
+
+# The half of the old deploy workflow that belongs on every change: lint, type-check, test and build.
+#
+# It exists because production deployment stopped running on merge (see deploy-website.yml). Splitting the
+# verification out keeps the evidence without the publication: this workflow holds no deploy secret, names no
+# environment, and has no step that reaches a server.
+#
+# The accessibility gate stays where it was — inside the deploy run, against the exact build about to be
+# published, because it blocks a release rather than reporting on a merge. Running it here as well would put a
+# Chromium download and a production build in front of every pull request for no extra decision.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "website/**"
+      - "deploy/README.md"
+      - "deploy/website.env.example"
+      - "ULTRA_NET_TECHNICAL_GUIDE.md"
+  pull_request:
+    paths:
+      - "website/**"
+      - "deploy/README.md"
+      - "deploy/website.env.example"
+      - "ULTRA_NET_TECHNICAL_GUIDE.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint, type-check, test and build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the change
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci --include=dev
+
+      - name: Lint website
+        working-directory: website
+        run: npm run lint
+
+      - name: Type-check website
+        working-directory: website
+        run: npx tsc --noEmit
+
+      - name: Test website
+        working-directory: website
+        run: npm test
+
+      - name: Build website
+        working-directory: website
+        run: npm run build
+
+      # The build step regenerates the reader from the technical guide, so a change that breaks the generator is
+      # caught here as well as at deploy time — same assertions, so the two cannot drift.
+      - name: Verify generated whitepaper asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          generated="website/public/docs/ultranet-whitepaper.html"
+          test -s "${generated}"
+          grep -Fq "UltraNet v7.1 Sovereign Technical Guide" "${generated}"
+          grep -Fq "34_CHAPTERS" "${generated}"
+          grep -Fq '<div class="mermaid"' "${generated}"
+          ! grep -Fq "THIS PAGE COULD NOT BE FOUND" "${generated}"
+          test -s website/public/docs/ultranet-whitepaper.pdf
