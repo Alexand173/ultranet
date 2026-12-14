@@ -8631,6 +8631,22 @@ mod reward_pools {
         hex::encode([n; 32])
     }
 
+    // --- built-in admission ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_builtin_games_get_the_pool_rows_they_need_and_a_second_call_changes_nothing() {
+        let h = harness(Options::default());
+        // A pool refuses a game it cannot find: the built-in games are catalogued in code, not registered.
+        assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_err());
+        h.service.ensure_builtin_games().unwrap();
+        // Grid is judged natively and has no module; chess is judged by the referee module. Both still need a
+        // row, or nothing could ever be reserved for either.
+        assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_ok());
+        assert!(h.service.pool(crate::games::identity::CHESS_REGISTRY_ID).is_ok());
+        h.service.ensure_builtin_games().unwrap();
+        assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_ok());
+    }
+
     // --- funding -------------------------------------------------------------------------------
 
     #[tokio::test]

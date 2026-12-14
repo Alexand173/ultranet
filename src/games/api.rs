@@ -586,6 +586,12 @@ pub async fn run_server(
     operator_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    // A pool refuses a game it cannot find, and the built-in games are catalogued in code rather than
+    // registered. Writing their rows here is what lets a reward be reserved for them at all. Failing closed is
+    // deliberate: a service that cannot describe its own games must not accept funding for them.
+    service
+        .ensure_builtin_games()
+        .map_err(|error| std::io::Error::other(format!("the built-in game rows could not be written: {error}")))?;
     let data = web::Data::from(service);
     // Registered even when absent: `OperatorToken(None)` is the fail-closed state, and the handlers answer
     // 404 rather than treating a missing configuration as permission.

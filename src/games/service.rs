@@ -1034,6 +1034,33 @@ impl GamesService {
         }
     }
 
+    /// Write the reward-pool rows the built-in games need.
+    ///
+    /// Built-in games are catalogued in code, so nothing registers them and a pool refuses a game it cannot
+    /// find (`require_game`). The row states the chain the policy names and the identity of the judge: a
+    /// module's SHA3-256 for chess, the engine's derived identity for Grid, which has no module at all.
+    /// Calling it twice is a no-op, because the write is an upsert.
+    pub fn ensure_builtin_games(&self) -> Result<(), GamesError> {
+        let now = self.now();
+        self.store.ensure_builtin_game(
+            crate::games::identity::GRID_REGISTRY_ID,
+            self.policy.grid.chain_id,
+            "UltraGrid",
+            crate::games::catalog::VERIFICATION_NATIVE,
+            &crate::games::adapters::native_engine_ref(crate::games::adapters::GRID_ENGINE_DOMAIN),
+            now,
+        )?;
+        self.store.ensure_builtin_game(
+            crate::games::identity::CHESS_REGISTRY_ID,
+            self.policy.chess.chain_id,
+            "Ultra Chess",
+            crate::games::catalog::VERIFICATION_ADAPTER,
+            &crate::games::adapters::module_hash(crate::games::adapters::CHESS_REFEREE),
+            now,
+        )?;
+        Ok(())
+    }
+
     /// Turn on owner-hosted availability: a prober, and the master key the per-game probe keys come from.
     ///
     /// Separate from `new` so a caller that has no hosting credential — every test that predates the

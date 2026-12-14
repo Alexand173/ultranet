@@ -332,11 +332,21 @@ fn fee_totals(tx: &Transaction<'_>, game_id: &str) -> Result<(u64, u64), PoolErr
     Ok((to_u64(row.0)?, to_u64(row.1)?))
 }
 
-pub(super) fn require_game(tx: &Transaction<'_>, game_id: &str) -> Result<(String, String, Option<String>), PoolError> {
+pub(super) fn require_game(
+    tx: &Transaction<'_>,
+    game_id: &str,
+) -> Result<(String, String, Option<String>, String), PoolError> {
     tx.query_row(
-        "SELECT status, validation_scheme, adapter_ref FROM platform_games WHERE game_id = ?1",
+        "SELECT status, validation_scheme, adapter_ref, verification_kind FROM platform_games WHERE game_id = ?1",
         params![game_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
     )
     .optional()?
     .ok_or_else(|| PoolError::NotFound("no such game".into()))
@@ -481,7 +491,7 @@ pub(super) fn reserve_in(
                 return Err(PoolError::NotFound("that evidence no longer exists".into()));
             }
         }
-        let (status, scheme, adapter_ref) = require_game(tx, game_id)?;
+        let (status, scheme, adapter_ref, verification_kind) = require_game(tx, game_id)?;
         // The AppChain is decided by two database rows, and both are read here — inside the write transaction
         // that is about to reserve money — so the answer cannot be stale and neither number is a caller's.
         // A result verified on one chain must never fund a game registered on another.
@@ -501,6 +511,12 @@ pub(super) fn reserve_in(
                     evidence: evidence.chain_id,
                 });
             }
+        }
+        // `adapter_ref` is the identity of the judge, whatever kind it is: a module's SHA3-256 for an adapter
+        // game, the engine's derived identity for a built-in one. The kind is checked first so a row nobody
+        // wrote is a refusal rather than being read as an adapter by default.
+        if verification_kind != catalog::VERIFICATION_ADAPTER && verification_kind != catalog::VERIFICATION_NATIVE {
+            return Err(PoolError::State("the game's verification_kind is not understood".into()));
         }
         let module_hex = hex::encode(validated.module_hash);
         if status != catalog::STATUS_ACTIVE || scheme != SCHEME_VERIFIED_ADAPTER || adapter_ref.as_deref() != Some(module_hex.as_str()) {
