@@ -28,11 +28,16 @@ use UltraNet::faucet::signer::FaucetSigner;
 use UltraNet::games::adapter::{AdapterModule, RuntimeLimits};
 use UltraNet::games::catalog::admin_digest;
 use UltraNet::games::chain::HttpChain;
+use UltraNet::games::operator::OperatorIdentity;
 use UltraNet::games::pools::PolicyTerms;
 use UltraNet::games::rules::Policy;
 use UltraNet::games::service::{system_clock, AdminProof, GamesError, GamesService, ServiceConfig};
 use UltraNet::games::store::GamesStore;
 use UltraNet::{api, storage::Storage, QuantumKeyPair, UltraBlockchain};
+
+/// The operator token this rehearsal configures. A secret of the length a deployment requires, generated here
+/// and thrown away with the rest of the rehearsal's keys.
+const REHEARSAL_OPERATOR_TOKEN: &str = "rehearsal-operator-token-0123456789abcdef";
 
 struct LossyNode {
     inner: NodeClient,
@@ -248,8 +253,11 @@ async fn game_pools_pay_real_transfers_exactly_once_through_lost_replies_restart
     let game_a = service.catalog_register(chain_a, "Game A", "", p).await.unwrap();
     let p = proof(&service, &owner_b, "register", chain_b, "", "Game B");
     let game_b = service.catalog_register(chain_b, "Game B", "", p).await.unwrap();
+    // The platform's two decisions in this rehearsal are made as the operator: a token is presented to the same
+    // check a request meets, so the rehearsal cannot take a shortcut a deployment does not have.
+    let ops = OperatorIdentity::authenticate(Some(REHEARSAL_OPERATOR_TOKEN), Some(REHEARSAL_OPERATOR_TOKEN)).unwrap();
     for game in [&game_a, &game_b] {
-        service.platform_approve_adapter(&game.game_id, module.hash(), 1, "ops").unwrap();
+        service.platform_approve_adapter(&game.game_id, module.hash(), 1, &ops).unwrap();
     }
 
     // ---- 3. the owners fund their own pools with real transfers, verified on the node -----------------
@@ -278,7 +286,7 @@ async fn game_pools_pay_real_transfers_exactly_once_through_lost_replies_restart
         let summary = format!("{}|{}|{}|{}|{}", t.reward_units, t.eligible_outcomes, t.per_player_per_day, t.per_game_per_day, t.effective_from);
         let p = proof(&service, owner, "policy-propose", chain, &game.game_id, &summary);
         let row = service.policy_propose(&game.game_id, t, p).await.unwrap();
-        service.platform_decide_policy(&game.game_id, row.version, true, "ops", "within the ceilings").unwrap();
+        service.platform_decide_policy(&game.game_id, row.version, true, &ops, "within the ceilings").unwrap();
     }
 
     // ---- 5. verified wins become credits with their payouts queued, once --------------------------------
