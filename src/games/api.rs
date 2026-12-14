@@ -490,6 +490,12 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/catalog/{game_id}/deployment", web::post().to(catalog_configure))
         .route("/api/games/catalog/{game_id}/publish", web::post().to(catalog_publish))
         .route("/api/games/catalog/{game_id}/history", web::get().to(catalog_history))
+        // A game's reward pool. The owner funds it, proposes what it pays, and takes back only what it has not
+        // promised; every write is owner-signed, and approval of a policy stays an operator action with no route.
+        .route("/api/games/pools/{game_id}", web::get().to(pool_status))
+        .route("/api/games/pools/{game_id}/funding", web::post().to(pool_funding))
+        .route("/api/games/pools/{game_id}/policy", web::post().to(pool_policy))
+        .route("/api/games/pools/{game_id}/withdraw", web::post().to(pool_withdraw))
         // The public surface, under its own prefix so it cannot be mistaken for a game id and so the
         // unpublished view above is never reachable from a player's request by a typo.
         .route("/api/games/verifiers", web::post().to(verifier_submit))
@@ -555,6 +561,21 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         )
         .route(
             "/api/games/catalog/{game_id}/history",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        // The pool surface is an owner's browser writing with a signed proof, so it answers a preflight like the
+        // catalog's own writes. Approval and anything operator-token-shaped stays absent on purpose.
+        .route("/api/games/pools/{game_id}", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route(
+            "/api/games/pools/{game_id}/funding",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/pools/{game_id}/policy",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/pools/{game_id}/withdraw",
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
         // Approval and revocation, and `/internal/*`, are deliberately absent: they carry the operator token
@@ -1000,6 +1021,45 @@ struct PublishBody {
     signature: String,
 }
 
+/// An owner claiming one L1 transfer for one game's pool. The hash is the claim's subject, so it is part of the
+/// signed digest (`pool-fund`) and not a value the server may take from anywhere else.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolFundingBody {
+    tx_hash: String,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+/// The owner's proposal. Every economic term is explicit, for the same reason the deployment body is: a signer
+/// must know exactly which bytes it signed, and a defaulted field would make the server's reading differ from
+/// the wallet's.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolPolicyBody {
+    reward_units: u64,
+    eligible_outcomes: String,
+    per_player_per_day: u32,
+    per_game_per_day: u64,
+    effective_from: u64,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolWithdrawBody {
+    amount_units: u64,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
 #[derive(Deserialize)]
 struct CatalogQuery {
     chain_id: Option<u32>,
@@ -1011,6 +1071,62 @@ struct ExploreQuery {
     category: Option<String>,
     #[serde(default)]
     q: Option<String>,
+}
+
+/// A game's reward pool, as its owner and the platform both read it: funded, reserved, paid, withdrawn and what
+/// is left. Public, because the books a player's reward rests on should not be a secret; nothing here moves.
+async fn pool_status(service: web::Data<GamesService>, request: HttpRequest, path: web::Path<String>) -> HttpResponse {
+    let game_id = path.into_inner();
+    cors::apply(&request, respond(service.pool(&game_id)))
+}
+
+/// Claim one confirmed L1 transfer for one game's pool. Owner-signed; the ledger must agree, and the hash can
+/// fund exactly one game once.
+async fn pool_funding(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    body: web::Json<PoolFundingBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let game_id = path.into_inner();
+    let proof = proof(body.nonce, body.timestamp, body.public_key, body.signature);
+    cors::apply(&request, respond(service.pool_fund(&game_id, &body.tx_hash, proof).await))
+}
+
+/// Register the owner's proposed reward policy. It is inert until the platform approves it, which is an operator
+/// action and has no route here.
+async fn pool_policy(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    body: web::Json<PoolPolicyBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let game_id = path.into_inner();
+    let terms = crate::games::pools::PolicyTerms {
+        reward_units: body.reward_units,
+        eligible_outcomes: body.eligible_outcomes,
+        per_player_per_day: body.per_player_per_day,
+        per_game_per_day: body.per_game_per_day,
+        effective_from: body.effective_from,
+    };
+    let proof = proof(body.nonce, body.timestamp, body.public_key, body.signature);
+    cors::apply(&request, respond(service.policy_propose(&game_id, terms, proof).await))
+}
+
+/// The owner takes back unreserved funds. The service refuses an amount the pool has already promised, so a
+/// withdrawal can never strand a reward that was reserved before it.
+async fn pool_withdraw(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    body: web::Json<PoolWithdrawBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let game_id = path.into_inner();
+    let proof = proof(body.nonce, body.timestamp, body.public_key, body.signature);
+    cors::apply(&request, respond(service.pool_withdraw(&game_id, body.amount_units, proof).await))
 }
 
 /// What this deployment actually does with ULTRA for catalog games. Both are false: entry payments and

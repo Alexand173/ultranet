@@ -8647,6 +8647,207 @@ mod reward_pools {
         assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_ok());
     }
 
+    // --- the pool routes ------------------------------------------------------------------------
+
+    use actix_web::{
+        http::StatusCode,
+        test::{call_service, init_service, read_body_json, TestRequest},
+        web, App,
+    };
+    use serde_json::Value;
+
+    macro_rules! pool_app {
+        ($harness:expr) => {
+            init_service(
+                App::new()
+                    .app_data(web::Data::from($harness.service.clone()))
+                    .configure(crate::games::api::configure_routes),
+            )
+            .await
+        };
+    }
+
+    /// The four fields a signer sends beside its subject, produced exactly as the wallet would.
+    fn signed(h: &Harness, keys: &QuantumKeyPair, action: &str, chain: u32, game_id: &str, name: &str) -> Value {
+        let p = proof(h, keys, action, chain, game_id, name);
+        serde_json::json!({ "nonce": p.nonce, "timestamp": p.timestamp, "public_key": p.public_key, "signature": p.signature })
+    }
+
+    fn body_with(subject: Value, signature: Value) -> Value {
+        let mut map = subject.as_object().unwrap().clone();
+        for (key, value) in signature.as_object().unwrap() {
+            map.insert(key.clone(), value.clone());
+        }
+        Value::Object(map)
+    }
+
+    /// A future, so a caller keeps its ordinary `.await`.
+    macro_rules! post {
+        ($app:expr, $uri:expr, $body:expr) => {
+            async {
+                let response = call_service(&$app, TestRequest::post().uri(&$uri).set_json($body).to_request()).await;
+                let status = response.status();
+                let payload: serde_json::Value = read_body_json(response).await;
+                (status, payload)
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_transfer_funds_a_pool_over_http_and_only_once() {
+        let h = harness(Options::default());
+        let (keys, owner, game) = game_on(&h, 7).await;
+        let tx = hex::encode([0x11u8; 32]);
+        h.chain.transfers.lock().unwrap().insert(
+            tx.clone(),
+            crate::games::chain::TransferView { sender: owner.clone(), recipient: h.payout_address.clone(), amount: 5_000, pending: false },
+        );
+        let app = pool_app!(h);
+        let uri = format!("/api/games/pools/{}/funding", game.game_id);
+        let body = body_with(
+            serde_json::json!({ "tx_hash": tx }),
+            signed(&h, &keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+        );
+        let (status, funded) = post!(app, &uri, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{funded}");
+        assert_eq!(funded["funded"], 5_000);
+
+        // The same transfer cannot fund the same game twice, and the refusal says so rather than adding again.
+        let (again, _) = post!(app, &uri, body).await;
+        assert_eq!(again, StatusCode::CONFLICT);
+        let read = call_service(&app, TestRequest::get().uri(&format!("/api/games/pools/{}", game.game_id)).to_request()).await;
+        let view: Value = read_body_json(read).await;
+        assert_eq!(view["funded"], 5_000, "the second claim added nothing");
+    }
+
+    #[tokio::test]
+    async fn a_claim_signed_by_a_wallet_that_is_not_the_owner_is_refused_over_http() {
+        let h = harness(Options::default());
+        let (_owner_keys, owner, game) = game_on(&h, 7).await;
+        let (stranger_keys, _) = wallet();
+        let tx = hex::encode([0x22u8; 32]);
+        h.chain.transfers.lock().unwrap().insert(
+            tx.clone(),
+            crate::games::chain::TransferView { sender: owner, recipient: h.payout_address.clone(), amount: 900, pending: false },
+        );
+        let app = pool_app!(h);
+        let body = body_with(
+            serde_json::json!({ "tx_hash": tx }),
+            signed(&h, &stranger_keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+        );
+        let (status, _) = post!(app, &format!("/api/games/pools/{}/funding", game.game_id), body).await;
+        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_pool_read_for_a_game_nobody_registered_is_a_404() {
+        let h = harness(Options::default());
+        let app = pool_app!(h);
+        let response = call_service(&app, TestRequest::get().uri("/api/games/pools/deadbeefdeadbeefdeadbeefdeadbeef").to_request()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_cannot_reach_a_reward_the_pool_already_promised() {
+        let h = harness(Options::default());
+        let (keys, owner, game) = game_on(&h, 7).await;
+        let tx = hex::encode([0x33u8; 32]);
+        h.chain.transfers.lock().unwrap().insert(
+            tx.clone(),
+            crate::games::chain::TransferView { sender: owner.clone(), recipient: h.payout_address.clone(), amount: 500, pending: false },
+        );
+        let app = pool_app!(h);
+        h.service
+            .pool_fund(
+                &game.game_id,
+                &tx,
+                proof(&h, &keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+            )
+            .await
+            .unwrap();
+        let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", "ok").unwrap();
+        h.service
+            .reserve_reward(&game.game_id, "result-1", &player(1), &verdict(Outcome::Win, ADAPTER))
+            .unwrap();
+
+        // 500 funded, 100 promised: 400 is the most the owner may take back.
+        let over = body_with(
+            serde_json::json!({ "amount_units": 500 }),
+            signed(&h, &keys, "pool-withdraw", game.chain_id, &game.game_id, "500"),
+        );
+        let (refused, _) = post!(app, &format!("/api/games/pools/{}/withdraw", game.game_id), over).await;
+        assert_eq!(refused, StatusCode::FORBIDDEN);
+
+        let allowed = body_with(
+            serde_json::json!({ "amount_units": 400 }),
+            signed(&h, &keys, "pool-withdraw", game.chain_id, &game.game_id, "400"),
+        );
+        let (taken, view) = post!(app, &format!("/api/games/pools/{}/withdraw", game.game_id), allowed).await;
+        assert_eq!(taken, StatusCode::OK, "{view}");
+        assert_eq!(view["withdrawn"], 400);
+        assert_eq!(view["reserved"], 100, "the promised reward is untouched");
+    }
+
+    #[tokio::test]
+    async fn one_games_pool_is_untouched_by_anothers_funding_and_withdrawal_over_http() {
+        let h = harness(Options::default());
+        let (keys_a, owner_a, game_a) = game_on(&h, 7).await;
+        let (keys_b, owner_b, game_b) = game_on(&h, 8).await;
+        let app = pool_app!(h);
+        for (keys, owner, game, tag, amount) in [
+            (&keys_a, owner_a.clone(), game_a.clone(), 0x44u8, 1_000u64),
+            (&keys_b, owner_b, game_b.clone(), 0x55u8, 200u64),
+        ] {
+            let tx = hex::encode([tag; 32]);
+            h.chain.transfers.lock().unwrap().insert(
+                tx.clone(),
+                crate::games::chain::TransferView { sender: owner, recipient: h.payout_address.clone(), amount, pending: false },
+            );
+            let body = body_with(
+                serde_json::json!({ "tx_hash": tx }),
+                signed(&h, keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+            );
+            let (status, _) = post!(app, &format!("/api/games/pools/{}/funding", game.game_id), body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let take = body_with(
+            serde_json::json!({ "amount_units": 1_000 }),
+            signed(&h, &keys_a, "pool-withdraw", game_a.chain_id, &game_a.game_id, "1000"),
+        );
+        let (status, _) = post!(app, &format!("/api/games/pools/{}/withdraw", game_a.game_id), take).await;
+        assert_eq!(status, StatusCode::OK);
+        let read = call_service(&app, TestRequest::get().uri(&format!("/api/games/pools/{}", game_b.game_id)).to_request()).await;
+        let b: Value = read_body_json(read).await;
+        assert_eq!(b["funded"], 200, "the other game's pool never moved");
+    }
+
+    #[tokio::test]
+    async fn a_policy_proposed_over_http_promises_nothing_until_the_platform_approves_it() {
+        let h = harness(Options::default());
+        let (keys, _owner, game) = game_on(&h, 7).await;
+        let app = pool_app!(h);
+        let uri = format!("/api/games/pools/{}/policy", game.game_id);
+        let terms_json = serde_json::json!({
+            "reward_units": 100, "eligible_outcomes": "win", "per_player_per_day": 3,
+            "per_game_per_day": 100, "effective_from": 0
+        });
+        // The summary is the bytes the owner signs, and it must be the terms the service reads back.
+        let summary = "100|win|3|100|0";
+        let valid = body_with(terms_json.clone(), signed(&h, &keys, "policy-propose", game.chain_id, &game.game_id, summary));
+        let (status, row) = post!(app, &uri, valid).await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        assert_eq!(row["status"], "proposed");
+        // Nothing is promised by a proposal: the pool has no active policy, so a win is worth nothing yet.
+        assert_eq!(h.service.promised_reward(&game.game_id).unwrap(), None);
+
+        // A stranger's signature proposes nothing, even with the same terms.
+        let (stranger_keys, _) = wallet();
+        let forged = body_with(terms_json, signed(&h, &stranger_keys, "policy-propose", game.chain_id, &game.game_id, summary));
+        let (refused, _) = post!(app, &uri, forged).await;
+        assert!(refused == StatusCode::FORBIDDEN || refused == StatusCode::UNAUTHORIZED, "{refused}");
+    }
+
     // --- funding -------------------------------------------------------------------------------
 
     #[tokio::test]
