@@ -49,7 +49,9 @@ impl OperatorIdentity {
             return Err(GamesError::NotFound("no such route".into()));
         };
         if !verifier::operator_token_matches(Some(configured), presented) {
-            return Err(GamesError::Forbidden("the operator token is not valid".into()));
+            return Err(GamesError::Forbidden(
+                "the operator token is not valid".into(),
+            ));
         }
         let mut bytes = IDENTITY_DOMAIN.to_vec();
         bytes.extend_from_slice(configured.as_bytes());
@@ -84,7 +86,10 @@ mod tests {
         assert_eq!(identity.as_str().len(), 64, "a sha3-256 hash, hex");
         assert_ne!(identity.as_str(), TOKEN, "the secret is never the identity");
         // The same secret always yields the same identity, so a decision can be attributed across restarts.
-        assert_eq!(identity, OperatorIdentity::authenticate(Some(TOKEN), Some(TOKEN)).unwrap());
+        assert_eq!(
+            identity,
+            OperatorIdentity::authenticate(Some(TOKEN), Some(TOKEN)).unwrap()
+        );
         // A different secret yields a different identity.
         let other = OperatorIdentity::authenticate(Some(TOKEN), Some(&format!("{TOKEN}x")));
         assert!(other.is_err());
@@ -106,7 +111,12 @@ mod tests {
 
     #[test]
     fn a_missing_wrong_or_prefix_token_is_refused() {
-        for presented in [None, Some(""), Some("wrong-token"), Some(&TOKEN[..TOKEN.len() - 1])] {
+        for presented in [
+            None,
+            Some(""),
+            Some("wrong-token"),
+            Some(&TOKEN[..TOKEN.len() - 1]),
+        ] {
             assert!(
                 matches!(
                     OperatorIdentity::authenticate(Some(TOKEN), presented),
@@ -119,7 +129,11 @@ mod tests {
 
     #[test]
     fn the_refusals_never_quote_the_token_or_its_length() {
-        for (configured, presented) in [(Some(TOKEN), Some("nope")), (Some(TOKEN), None), (None, Some(TOKEN))] {
+        for (configured, presented) in [
+            (Some(TOKEN), Some("nope")),
+            (Some(TOKEN), None),
+            (None, Some(TOKEN)),
+        ] {
             let message = match OperatorIdentity::authenticate(configured, presented) {
                 Ok(_) => panic!("that must be refused"),
                 Err(error) => error.to_string(),

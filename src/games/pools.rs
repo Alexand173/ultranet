@@ -987,7 +987,17 @@ impl GamesStore {
     ) -> Result<CatalogGame, PoolError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_game(&tx, game_id)?;
+        let (_, _, _, verification_kind) = require_game(&tx, game_id)?;
+        // A game judged by its own native engine has that engine's identity in `adapter_ref`, and naming a module
+        // for it would leave the row claiming one kind of judge while holding the identity of another. That is
+        // not a mistake to correct silently: the row's kind is what `reserve_in` reads before it promises money.
+        // The refusal is raised inside the write transaction and before any statement is executed, so nothing is
+        // written and nothing has to be undone.
+        if verification_kind == catalog::VERIFICATION_NATIVE {
+            return Err(PoolError::State(
+                "that game is verified by its own native engine, so no adapter can be named for it".into(),
+            ));
+        }
         tx.execute(
             "UPDATE platform_games SET validation_scheme = ?2, adapter_ref = ?3, adapter_version = ?4, updated_at = ?5 WHERE game_id = ?1",
             params![game_id, SCHEME_VERIFIED_ADAPTER, hex::encode(module_hash), i64::from(adapter_version), to_i64(now)?],

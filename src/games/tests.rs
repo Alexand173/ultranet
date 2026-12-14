@@ -8970,6 +8970,63 @@ mod reward_pools {
         assert_eq!(named, StatusCode::OK, "{answer}");
         assert_eq!(answer["validation_scheme"], catalog::SCHEME_VERIFIED_ADAPTER);
         assert_eq!(scheme(&h), catalog::SCHEME_VERIFIED_ADAPTER);
+
+        // An id that names no game is a 404, not a row.
+        let (unknown, answer) = post_as_operator!(
+            app,
+            &format!("/api/games/catalog/{}/adapter", "ab".repeat(16)),
+            serde_json::json!({ "module_hash": hex::encode(ADAPTER), "adapter_version": 1 }),
+            token
+        );
+        assert_eq!(unknown, StatusCode::NOT_FOUND, "{answer}");
+
+        // A built-in game is judged by its own native engine, so the route refuses it and writes nothing — the
+        // row it had is the row it keeps, down to `updated_at`.
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let before = h.service.catalog_game(grid).unwrap();
+        let (refused, answer) = post_as_operator!(
+            app,
+            &format!("/api/games/catalog/{grid}/adapter"),
+            serde_json::json!({ "module_hash": hex::encode(OTHER_ADAPTER), "adapter_version": 1 }),
+            token
+        );
+        assert_eq!(refused, StatusCode::BAD_REQUEST, "{answer}");
+        assert!(answer["message"].as_str().unwrap_or_default().contains("native engine"), "{answer}");
+        assert_eq!(h.service.catalog_game(grid).unwrap(), before, "a refusal changes no column");
+    }
+
+    /// The guard itself, at the service boundary: a native game is not re-pointed, an adapter game is, and a game
+    /// nobody registered is a 404. The native case is the one that protects `reserve_in`, which reads the row's
+    /// kind before it promises money.
+    #[tokio::test]
+    async fn only_an_adapter_game_can_be_named_as_its_verifier() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let before = h.service.catalog_game(grid).unwrap();
+        assert_eq!(before.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER, "the built-in row still pays only after verification");
+        assert_eq!(before.adapter_version, 1);
+
+        let refusal = h.service.platform_approve_adapter(grid, OTHER_ADAPTER, 2, &ops());
+        assert!(matches!(refusal, Err(GamesError::Invalid(_))), "{refusal:?}");
+        assert_eq!(
+            h.service.catalog_game(grid).unwrap(),
+            before,
+            "no column moved: not the scheme, not the identity, not the version, not the time"
+        );
+
+        // An ordinary adapter game is named, and stays an adapter game with the identity it was given.
+        let (_keys, _owner, game) = game_on(&h, 7).await;
+        let named = h.service.platform_approve_adapter(&game.game_id, OTHER_ADAPTER, 2, &ops()).unwrap();
+        assert_eq!(named.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(named.adapter_ref.as_deref(), Some(hex::encode(OTHER_ADAPTER).as_str()));
+        assert_eq!(named.adapter_version, 2);
+
+        assert!(matches!(
+            h.service.platform_approve_adapter(&"ab".repeat(16), ADAPTER, 1, &ops()),
+            Err(GamesError::NotFound(_))
+        ));
     }
 
     /// A deployment with no token configured answers as if neither route existed, so it cannot be probed for one
