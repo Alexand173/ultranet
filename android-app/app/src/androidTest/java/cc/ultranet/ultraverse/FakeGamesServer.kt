@@ -156,6 +156,22 @@ class FakeGamesServer : AutoCloseable {
         fun emptyCatalog(): String =
             """{"success":true,"economics":{"entry_payments_enabled":false,"rewards_enabled":false},"games":[]}"""
 
+        /** The id the deployed catalog publishes UltraGrid under, and the one the app resolves to a screen. */
+        const val ULTRA_GRID_CATALOG_GAME_ID = "b32ac38661adf4ef7ed5c39213a03af1"
+
+        /**
+         * The one row the deployed catalog answers with: UltraGrid, UltraNet-hosted, free, unverified.
+         *
+         * Written out rather than built from [row], because the fields that differ are the ones that decide
+         * whether the phone may offer it: no endpoint, no probe status, and results not verified.
+         */
+        fun ultraGridRow(): String =
+            """{"game_id":"$ULTRA_GRID_CATALOG_GAME_ID","chain_id":1,"name":"UltraGrid",""" +
+                """"description":"A competitive game creating grid in the shortest way","category":"other",""" +
+                """"hosting_model":"ultranet_hosted","token_model":"none","endpoint":null,""" +
+                """"results_verified":false,"published_at":1797073166,"endpoint_status":null,""" +
+                """"endpoint_checked_at":null,"endpoint_source":"unknown"}"""
+
         /** One published row, in the shape `PublicGame` serialises to. */
         fun row(
             gameId: String = "0123456789abcdef0123456789abcdef",

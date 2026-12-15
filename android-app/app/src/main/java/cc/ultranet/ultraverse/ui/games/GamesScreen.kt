@@ -64,16 +64,30 @@ import cc.ultranet.ultraverse.ui.tool.ToolTopBar
  * The screens this build carries, keyed by the local id the app shell switches on.
  *
  * [published] is the map from a catalog game id to the screen that runs it, and it is the only thing that
- * makes the app claim it can run a published game. It is empty on purpose: no game is published today, and
- * filling it from a *name* would be the hardcoded game list this directory no longer has — a name is a
- * label, never an identity. When the owner publishes one of these games, its catalog id is recorded here
- * and the row becomes playable without touching anything else.
+ * makes the app claim it can run a published game. A catalog id is a listing, never an identity, so a game
+ * enters this map only under the listing the platform actually published it as: an id, never a name. A name
+ * is a label the owner can change, and building this list from one is the hardcoded game list this
+ * directory no longer has.
+ *
+ * UltraGrid is here because the platform published it on 2026-12-12 under [GRID_CATALOG_GAME_ID], the id
+ * `website/src/lib/builtin-games.ts` resolves to the same game — so the phone and the site open one game for
+ * one listing. Ultra Chess has no published listing, and an entry for it would offer a game the catalog does
+ * not sell.
  */
 internal object NativeGameScreens {
     const val CHESS = "ultra-chess"
     const val GRID = "ultragrid"
 
-    val published: Map<String, String> = emptyMap()
+    /**
+     * The catalog id UltraGrid is published under, copied from the website's built-in game table.
+     *
+     * A listing, not an identity: the game's registry identity is derived by the games service and never
+     * appears on this side.
+     */
+    const val GRID_CATALOG_GAME_ID = "b32ac38661adf4ef7ed5c39213a03af1"
+
+    /** Published catalog id to the local screen that runs it. */
+    val published: Map<String, String> = mapOf(GRID_CATALOG_GAME_ID to GRID)
 }
 
 /**

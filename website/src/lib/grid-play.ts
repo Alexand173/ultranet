@@ -63,11 +63,28 @@ export interface SolvedLevel {
   readonly outcome: string | null;
 }
 
+/**
+ * What a finished day was worth, as the service recorded it.
+ *
+ * `units` is the reservation's amount when `outcome` is `rewarded`, and zero when it is `recorded`: a day whose
+ * pool had no approved policy, or could not cover the reward, is still recorded and still anchored, and `reason`
+ * says why it paid nothing. Base units, printed with six decimals by `formatUnits`.
+ */
+export interface GridCompletion {
+  readonly units: number;
+  /** `rewarded` or `recorded`, or null when the service named neither. */
+  readonly outcome: string | null;
+  readonly reason: string | null;
+  readonly message: string | null;
+}
+
 export interface GridDay {
   readonly date: string;
   readonly levels: readonly GridLevel[];
   /** The levels this player has already won, oldest first. Empty for a service that does not publish them. */
   readonly solved: readonly SolvedLevel[];
+  /** The day's own reward, once all ten boards are recorded. Null until then, and null on an older service. */
+  readonly completion: GridCompletion | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -131,7 +148,26 @@ export function parseGridDay(payload: unknown): GridDay | null {
     }
     levels.push({ level, width, height, source, target, par, cells });
   }
-  return { date, levels, solved: readSolved(payload, levels) };
+  return { date, levels, solved: readSolved(payload, levels), completion: readCompletion(payload) };
+}
+
+/**
+ * The day's reward, or `null`.
+ *
+ * A service that predates this key sends nothing, and the panel then says the day was recorded rather than paid —
+ * which is true of such an installation, and is why admitting it is better than inventing a number.
+ */
+function readCompletion(payload: Record<string, unknown>): GridCompletion | null {
+  const raw = payload.completion;
+  if (!isRecord(raw)) return null;
+  const units = readInteger(raw.units);
+  if (units === null) return null;
+  return {
+    units,
+    outcome: typeof raw.outcome === "string" ? raw.outcome : null,
+    reason: typeof raw.reason === "string" ? raw.reason : null,
+    message: typeof raw.message === "string" ? raw.message : null,
+  };
 }
 
 /**
@@ -269,6 +305,12 @@ export interface GridDayProgress {
   readonly par: number;
   /** The first level without a win, or `null` when the day is complete. */
   readonly nextLevel: number | null;
+  /** What the finished day was worth, in base units — zero when it paid nothing, null while it is unfinished. */
+  readonly rewardUnits: number | null;
+  /** `rewarded`, `recorded`, or null while the day is unfinished. */
+  readonly rewardState: string | null;
+  /** Why a finished day paid nothing, when the service said why. */
+  readonly rewardReason: string | null;
 }
 
 export function dayProgress(
@@ -289,7 +331,21 @@ export function dayProgress(
     moves += verdict.moves ?? 0;
     par += level.par;
   }
-  return { solved, total: day.levels.length, complete: solved === day.levels.length && solved > 0, moves, par, nextLevel };
+  const complete = solved === day.levels.length && solved > 0;
+  // The reward is the service's, read from the day, never inferred from ten wins: a day can be finished and
+  // unpaid, and the panel has to be able to say which of the two it is.
+  const completion = complete ? day.completion : null;
+  return {
+    solved,
+    total: day.levels.length,
+    complete,
+    moves,
+    par,
+    nextLevel,
+    rewardUnits: completion ? completion.units : null,
+    rewardState: completion ? completion.outcome : null,
+    rewardReason: completion ? completion.reason : null,
+  };
 }
 
 /** The body `POST /api/games/grid/answers` expects. Field names are the service's, not this page's. */

@@ -13,6 +13,10 @@ use crate::UltraBlockchain;
 pub const GAME_GRID: &str = "grid";
 pub const GAME_CHESS: &str = "chess";
 
+/// The `item` a Grid day's own reward is recorded under. A level is `"0"`..`"9"`; this is the one receipt that
+/// says the ten are done. It is not a level, so it is kept out of the day's results root.
+pub const COMPLETION_ITEM: &str = "completion";
+
 /// Where a game's proof comes from, which is what `/api/games/status` publishes as `verified`.
 ///
 /// It is a property of the game, not of the deployment: no environment variable chooses it, because an
@@ -50,6 +54,10 @@ pub struct GamePolicy {
     pub rewarded_per_day: u64,
     /// A game that does not pay still records every win and still anchors its day.
     pub pays: bool,
+    /// The most a game's owner may promise for one Grid day. A platform ceiling, not an amount: the money a
+    /// completion reserves comes from the approved pool policy, and this is what that policy may not exceed.
+    /// Only Grid reads it today — its day pays once, for ten boards.
+    pub completion_ceiling_units: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,10 +104,14 @@ impl Policy {
                 // UltraGrid's recorded answers are decided by the engine in this binary. The grid module that
                 // exists serves the shadow gate, which only compares a second opinion against it.
                 verification: Verification::NativeEngine,
-                reward_units: 10,
-                rewarded_per_address_per_day: 3,
+                // A level does not pay. The day pays once, for all ten, from the game's own pool — which is why
+                // the amount here is zero and the completion's amount comes from the approved policy instead.
+                reward_units: 0,
+                // After the change one "rewarded" row a day for Grid is the completion, and there is one of them.
+                rewarded_per_address_per_day: 1,
                 rewarded_per_day: 2_000,
                 pays: true,
+                completion_ceiling_units: 30,
             },
             chess: GamePolicy {
                 game: GAME_CHESS,
@@ -113,6 +125,8 @@ impl Policy {
                 // because a second line was left out.
                 rewarded_per_day: 200,
                 pays: false,
+                // Nothing: chess pays per result, so it has no completion to bound.
+                completion_ceiling_units: 0,
             },
             rewarded_global_per_day: 20_000,
             rewarded_per_client_per_day: 30,
@@ -200,6 +214,9 @@ pub enum RecordedReason {
     GlobalLimit,
     /// The payout wallet could not cover this reward on top of everything already owed.
     PoolLow,
+    /// A Grid level, on its own. The boards are ten and the day pays once, at the end: a single level is
+    /// recorded so the day can be read back, and it is worth nothing by itself.
+    LevelsDoNotPay,
 }
 
 impl RecordedReason {
@@ -212,6 +229,7 @@ impl RecordedReason {
             RecordedReason::GameLimit => "game_daily_limit",
             RecordedReason::GlobalLimit => "global_daily_limit",
             RecordedReason::PoolLow => "pool_low",
+            RecordedReason::LevelsDoNotPay => "levels_do_not_pay",
         }
     }
 
@@ -224,6 +242,7 @@ impl RecordedReason {
             "game_daily_limit" => RecordedReason::GameLimit,
             "global_daily_limit" => RecordedReason::GlobalLimit,
             "pool_low" => RecordedReason::PoolLow,
+            "levels_do_not_pay" => RecordedReason::LevelsDoNotPay,
             _ => return None,
         })
     }
@@ -244,8 +263,72 @@ impl RecordedReason {
             RecordedReason::PoolLow => {
                 "The rewards pool is low, so rewards are paused until it is topped up. Your win is recorded."
             }
+            RecordedReason::LevelsDoNotPay => {
+                "A level does not pay on its own: the day pays once, when all ten boards are done. This win is recorded."
+            }
         }
     }
+}
+
+/// What a recorded win is, as the reward rule sees it.
+///
+/// Grid needs three shapes and the others need one. A level is the only result that is deliberately worth
+/// nothing: it is recorded so the day can be read back and anchored, and the money for a finished day is a
+/// single reservation from the game's pool ([`completion_gate`]). Everything else — a chess result, a match,
+/// an event — is a result the per-result rule ([`decide`]) applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinKind {
+    Level,
+    Completion,
+    Result,
+}
+
+/// Decide the reward for one recorded win, by what kind of win it is.
+///
+/// A level is answered before every other check, because it is not a question of limits or solvency: it never
+/// pays, whether the day is open, whether the wallet is on chain, and whether the pool is full. A completion
+/// does not come here at all — its amount is the approved policy's, and it is reserved from the pool rather
+/// than credited to a balance (see `pools::reserve_in`), so asking this function about one is a programming
+/// error and is rejected as such.
+pub fn decide_win(
+    policy: &Policy,
+    game: &GamePolicy,
+    counters: &Counters,
+    on_chain: bool,
+    solvency: &Solvency,
+    kind: WinKind,
+) -> Verdict {
+    match kind {
+        WinKind::Level => Verdict::Recorded(RecordedReason::LevelsDoNotPay),
+        WinKind::Result => decide(policy, game, counters, on_chain, solvency),
+        WinKind::Completion => {
+            debug_assert!(false, "a completion is reserved from the pool, not decided here");
+            Verdict::Recorded(RecordedReason::NotPaying)
+        }
+    }
+}
+
+/// The gates a completion must pass before the pool is asked for money.
+///
+/// Separate from [`decide`] because the amount is not a rule: it is the approved policy's `reward_units`, and
+/// whether it can be paid is `pools::reserve_in`'s question. What is left here is everything the platform
+/// decides about *who* may be paid at all — the game's switch, the address being real, the per-client flood
+/// limit and the global daily backstop. The per-player and per-game daily limits are the policy's, and the
+/// reservation enforces them where the money moves.
+pub fn completion_gate(policy: &Policy, game: &GamePolicy, counters: &Counters, on_chain: bool) -> Result<(), RecordedReason> {
+    if !game.pays {
+        return Err(RecordedReason::NotPaying);
+    }
+    if policy.require_chain_presence && !on_chain {
+        return Err(RecordedReason::NotOnChain);
+    }
+    if counters.client >= policy.rewarded_per_client_per_day {
+        return Err(RecordedReason::ClientLimit);
+    }
+    if counters.global >= policy.rewarded_global_per_day {
+        return Err(RecordedReason::GlobalLimit);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,8 +395,24 @@ mod tests {
         Policy::standard(TEST_CHESS_CHAIN_ID)
     }
 
-    fn grid(policy: &Policy) -> &GamePolicy {
-        &policy.grid
+    /// A game that pays per result — the shape the ordering and arithmetic rules below are about.
+    ///
+    /// Grid is no longer that shape: a level is worth nothing and the finished day pays once from the game's own
+    /// pool (`completion_gate`). Testing the per-result rule against Grid's zero would only ever prove that
+    /// zero is zero, so the fixture names the thing the rule is for.
+    const PAID: GamePolicy = GamePolicy {
+        game: GAME_GRID,
+        chain_id: 1,
+        verification: Verification::NativeEngine,
+        reward_units: 10,
+        rewarded_per_address_per_day: 3,
+        rewarded_per_day: 2_000,
+        pays: true,
+        completion_ceiling_units: 30,
+    };
+
+    fn grid(_policy: &Policy) -> &'static GamePolicy {
+        &PAID
     }
 
     #[test]
@@ -376,9 +475,19 @@ mod tests {
     #[test]
     fn the_standard_numbers_are_the_ones_the_architecture_ratifies() {
         let policy = policy();
-        assert_eq!(policy.grid.reward_units, 10, "R4b: Grid's test reward");
+        assert_eq!(
+            policy.grid.reward_units, 0,
+            "a level pays nothing: the day pays once, from the game's pool"
+        );
+        assert_eq!(
+            policy.grid.rewarded_per_address_per_day, 1,
+            "one finished day a day"
+        );
+        assert_eq!(
+            policy.grid.completion_ceiling_units, 30,
+            "the platform's ceiling on what one finished day may promise"
+        );
         assert_eq!(policy.chess.reward_units, 100, "R4: the standard reward");
-        assert_eq!(policy.grid.rewarded_per_address_per_day, 3);
         assert_eq!(policy.chess.rewarded_per_address_per_day, 3);
         assert_eq!(policy.grid.rewarded_per_day, 2_000);
         assert_eq!(
@@ -555,11 +664,65 @@ mod tests {
             RecordedReason::GameLimit,
             RecordedReason::GlobalLimit,
             RecordedReason::PoolLow,
+            RecordedReason::LevelsDoNotPay,
         ] {
             assert_eq!(RecordedReason::from_code(reason.code()), Some(reason));
             assert!(!reason.message().is_empty());
         }
         assert_eq!(RecordedReason::from_code("nonsense"), None);
+    }
+
+    #[test]
+    fn a_level_is_never_paid_whatever_the_day_looks_like() {
+        let policy = policy();
+        let broke = Solvency { pool_units: 0, outstanding_units: 0, reserve_units: 0 };
+        let at_limit = Counters { address_in_game: 9, ..Counters::default() };
+        for (counters, on_chain, solvency) in [
+            (Counters::default(), true, Solvency::unlimited()),
+            (Counters::default(), false, Solvency::unlimited()),
+            (Counters::default(), true, broke),
+            (at_limit, true, Solvency::unlimited()),
+        ] {
+            assert_eq!(
+                decide_win(&policy, grid(&policy), &counters, on_chain, &solvency, WinKind::Level),
+                Verdict::Recorded(RecordedReason::LevelsDoNotPay),
+                "a level pays nothing, whatever the limits or the pool say"
+            );
+        }
+    }
+
+    #[test]
+    fn a_completion_is_gated_by_the_platform_before_its_pool_is_asked() {
+        let policy = policy();
+        let open = Counters::default();
+        assert!(completion_gate(&policy, grid(&policy), &open, true).is_ok());
+        assert_eq!(
+            completion_gate(&policy, grid(&policy), &open, false),
+            Err(RecordedReason::NotOnChain)
+        );
+        let mut off = policy.clone();
+        off.grid.pays = false;
+        // The fixture helper is a paying game by design, so this one is asked about the policy's own record.
+        assert_eq!(
+            completion_gate(&off, &off.grid, &open, true),
+            Err(RecordedReason::NotPaying)
+        );
+        let busy = Counters {
+            client: policy.rewarded_per_client_per_day,
+            ..Counters::default()
+        };
+        assert_eq!(
+            completion_gate(&policy, grid(&policy), &busy, true),
+            Err(RecordedReason::ClientLimit)
+        );
+        let flood = Counters {
+            global: policy.rewarded_global_per_day,
+            ..Counters::default()
+        };
+        assert_eq!(
+            completion_gate(&policy, grid(&policy), &flood, true),
+            Err(RecordedReason::GlobalLimit)
+        );
     }
 
     #[test]
@@ -671,7 +834,9 @@ mod tests {
     #[test]
     fn the_worst_a_single_address_can_earn_in_a_day_is_small_and_known() {
         let policy = policy();
-        let grid_max = policy.grid.reward_units * policy.grid.rewarded_per_address_per_day as u64;
+        // One finished day, at the platform's ceiling, once — the same 30 units the three per-level rewards used
+        // to produce, so the change moves when Grid pays without moving how much it can.
+        let grid_max = policy.grid.completion_ceiling_units * policy.grid.rewarded_per_address_per_day as u64;
         assert_eq!(grid_max, 30);
         // As shipped an address can be credited 30 base units a day, because chess pays nothing until
         // it is turned on. Reporting a prize it would not pay would be the lie here.

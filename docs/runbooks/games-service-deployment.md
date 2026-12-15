@@ -81,6 +81,12 @@ GAMES_CORS_ORIGINS=https://ultranetwork.cc
 
 * `GAMES_GRID_PAYS` / `GAMES_CHESS_PAYS` stay **false**. Turning either on is a separate approval and needs
   its own verifier decision.
+* `GAMES_GRID_REWARD_UNITS` is the per-level figure and is **0**: a level pays nothing and the finished day pays
+  once. `GAMES_GRID_COMPLETION_REWARD_UNITS` (default 30) is a **ceiling** on what Grid's approved policy may
+  promise for one finished day; it is not the amount.
+* Grid pays from **its own pool**, so a deployment that turns `GAMES_GRID_PAYS=true` on without a funded pool and an
+  approved policy will record every finished day and pay nothing. Step 7a is that work, and it is not part of a
+  rewards switch.
 * `GAMES_CORS_ORIGINS` is only needed because the site and the API are different origins. It grants the
   three public GET routes and nothing else; a wildcard is refused at startup.
 * No secret goes in this file. The four credentials are systemd credentials (step 4).
@@ -166,6 +172,56 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # expect
 ```
 
 Validation failures stop here. Nothing is reloaded yet.
+
+## 7a. Grid's reward pool and policy `[PRODUCTION CHANGE: writes pool rows; not part of enabling rewards]`
+
+A finished Grid day pays from **Grid's own pool**, and only against an **approved policy**. Both are writes, both are
+audited, and neither is implied by `GAMES_GRID_PAYS`. Do this only when the owner has decided Grid pays at all.
+
+1. **Fund the pool.** The owner of AppChain #1 sends an ordinary L1 transfer to `GAMES_PAYOUT_ADDRESS`, then claims
+   it for Grid. The claim is signed by that owner over the transfer hash:
+
+   ```http
+   POST /api/games/pools/7a358592d71c98b2d4682f4fda79ebbe/funding
+   { "tx_hash": "<64 lowercase hex>", "nonce": "<32 hex>", "timestamp": <unix seconds>,
+     "public_key": "<hex>", "signature": "<hex over admin_digest('pool-fund', 1, game_id, tx_hash, '', '', nonce, ts)>" }
+   ```
+
+   One transfer funds one game once; the ledger and the pool totals are readable at
+   `GET /api/games/pools/{game_id}`.
+
+2. **Propose the policy, as the owner.** The signed summary is exactly
+   `<reward_units>|<eligible_outcomes>|<per_player_per_day>|<per_game_per_day>|<effective_from>`, and the digest is
+   `admin_digest('policy-propose', 1, game_id, summary, '', '', nonce, ts)`:
+
+   ```http
+   POST /api/games/pools/7a358592d71c98b2d4682f4fda79ebbe/policy
+   { "reward_units": 30, "eligible_outcomes": "win", "per_player_per_day": 1,
+     "per_game_per_day": 2000, "effective_from": 0,
+     "nonce": "<32 hex>", "timestamp": <unix seconds>, "public_key": "<hex>", "signature": "<hex>" }
+   ```
+
+   `reward_units` above `GAMES_GRID_COMPLETION_REWARD_UNITS` (default 30) is refused at this step, so the ceiling is
+   enforced before anything is stored.
+
+3. **Approve it, as the operator.** This is the only call in this section that needs the token:
+
+   ```http
+   POST /api/games/pools/7a358592d71c98b2d4682f4fda79ebbe/policy/1/decision
+   X-Games-Operator-Token: <GAMES_OPERATOR_TOKEN>
+   { "approve": true, "note": "Grid pays 30 units for a finished day" }
+   ```
+
+   Until this call the policy is `proposed` and promises nothing. Approval also re-checks the ceiling and that the
+   pool can pay at least one reward at that amount.
+
+What each failure looks like afterwards, so nobody debugs it as a bug:
+
+| State | A finished day returns |
+|---|---|
+| no approved policy | `outcome: "recorded"`, `reason: "not_paying"`, nothing reserved |
+| pool below `reward_units` | `outcome: "recorded"`, `reason: "pool_low"`, nothing reserved, and topping up later does not reopen the day |
+| policy approved and pool funded | `outcome: "rewarded"`, `units` equal to the **policy's** amount |
 
 ## 8. Controlled proxy activation `[PRODUCTION CHANGE: public surface changes]`
 

@@ -623,13 +623,17 @@ const GAME_ID_2: &str = "game-aaaaaaaa-0002";
 // --- UltraGrid -------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_solved_grid_level_is_verified_recorded_and_rewarded() {
+async fn a_solved_grid_level_is_verified_and_recorded_and_the_day_is_what_pays() {
     let h = harness(Options::default());
     let response = h.solve(A, 0).await;
     assert!(response.win && response.verified);
-    assert_eq!(response.outcome, Some("rewarded"));
-    assert_eq!(response.reward_units, 10);
-    assert_eq!(response.balance_units, 10);
+    // A level is recorded so the day can be read back and anchored, and it is worth nothing on its own: the
+    // money for Grid is one reservation for the finished day, from the game's own pool.
+    assert_eq!(response.outcome, Some("recorded"));
+    assert_eq!(response.reason, Some("levels_do_not_pay"));
+    assert_eq!(response.reward_units, 0);
+    assert_eq!(response.balance_units, 0);
+    assert!(response.completion.is_none(), "nine boards still to play");
     let grid = response.grid.unwrap();
     assert!(grid.connected && grid.moves <= grid.limit);
 
@@ -718,27 +722,31 @@ async fn an_invalid_address_or_level_is_refused() {
 }
 
 #[tokio::test]
-async fn the_same_answer_twice_is_replayed_not_paid_twice() {
+async fn the_same_answer_twice_is_replayed_and_adds_nothing() {
     let h = harness(Options::default());
     let first = h.solve(A, 0).await;
     let second = h.solve(A, 0).await;
     assert!(!first.duplicate && second.duplicate);
-    assert_eq!(second.outcome, Some("rewarded"));
-    assert_eq!(h.service.wallet(A).unwrap().credited_units, 10);
+    // Both answers describe the same level, and neither is a payment: a level is recorded once and the day pays
+    // once. What a duplicate must never do is record a second receipt or move money, and it does neither.
+    assert_eq!(second.outcome, Some("recorded"));
+    assert_eq!(h.service.store().wins_for_day("grid", DAY).unwrap().len(), 1);
+    assert_eq!(h.service.wallet(A).unwrap().credited_units, 0);
 }
 
 #[tokio::test]
-async fn the_fourth_level_of_a_day_is_recorded_and_says_why() {
+async fn every_level_of_a_day_is_recorded_and_none_of_them_pays() {
     let h = harness(Options::default());
-    for level in 0..3 {
-        assert_eq!(h.solve(A, level).await.outcome, Some("rewarded"));
+    for level in 0..4 {
+        let response = h.solve(A, level).await;
+        assert_eq!(response.outcome, Some("recorded"), "level {level}");
+        assert_eq!(response.reason, Some("levels_do_not_pay"), "level {level}");
+        assert_eq!(response.reward_units, 0, "level {level}");
+        assert!(response.message.unwrap().contains("recorded"));
+        assert!(response.completion.is_none(), "the day is not finished");
     }
-    let fourth = h.solve(A, 3).await;
-    assert_eq!(fourth.outcome, Some("recorded"));
-    assert_eq!(fourth.reward_units, 0);
-    assert_eq!(fourth.reason, Some("address_daily_limit"));
-    assert!(fourth.message.unwrap().contains("recorded"));
-    assert_eq!(fourth.balance_units, 30);
+    assert_eq!(h.service.wallet(A).unwrap().credited_units, 0);
+    assert_eq!(h.service.store().wins_for_day("grid", DAY).unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -816,19 +824,25 @@ async fn when_the_chain_is_down_a_win_is_not_recorded_and_can_be_retried() {
         .is_empty());
 
     h.chain.down.store(false, Ordering::SeqCst);
-    assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+    assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
 }
 
 #[tokio::test]
-async fn an_address_that_is_not_on_the_chain_is_recorded_without_money() {
+async fn an_address_that_is_not_on_the_chain_plays_the_day_but_the_day_is_not_paid() {
     let h = harness(Options::default());
     h.chain.everyone_active.store(false, Ordering::SeqCst);
-    let response = h.solve(A, 0).await;
-    assert_eq!(response.outcome, Some("recorded"));
-    assert_eq!(response.reason, Some("not_on_chain"));
+    // A level is recorded whether or not the wallet exists: it is what the day is made of. The chain-presence
+    // rule is asked where money would move, which is the completion.
+    let mut last = None;
+    for level in 0..10 {
+        last = Some(h.solve(A, level).await);
+    }
+    let response = last.unwrap();
+    let completion = response.completion.expect("ten boards make a day");
+    assert_eq!(completion.outcome, "recorded");
+    assert_eq!(completion.reason, Some("not_on_chain"));
+    assert_eq!(completion.units, 0);
     assert_eq!(response.balance_units, 0);
-    h.chain.active.lock().unwrap().insert(B.to_string());
-    assert_eq!(h.solve(B, 0).await.outcome, Some("rewarded"));
 }
 
 #[tokio::test]
@@ -1019,8 +1033,10 @@ async fn the_fourth_chess_win_is_recorded_and_the_games_limits_are_independent()
             Some("recorded")
         ]
     );
-    // Chess being spent does not touch Grid.
-    assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+    // Chess being spent does not touch Grid: its level is still recorded, and its day's money lives in Grid's
+    // own pool rather than in this counter.
+    let level = h.solve(A, 0).await;
+    assert_eq!((level.outcome, level.reason), (Some("recorded"), Some("levels_do_not_pay")));
 }
 
 #[tokio::test]
@@ -1078,10 +1094,10 @@ async fn earn_chess_hundred(h: &Harness, address: &str, game_id: &str) {
 #[tokio::test]
 async fn a_withdrawal_below_the_minimum_is_refused_with_the_numbers() {
     let h = harness(Options::default());
-    h.solve(A, 0).await; // 10 units
+    h.solve(A, 0).await; // a level pays nothing, so the balance stays at zero
     match h.service.withdraw(A).unwrap_err() {
         GamesError::BelowMinimum { available, minimum } => {
-            assert_eq!((available, minimum), (10, 100))
+            assert_eq!((available, minimum), (0, 100))
         }
         other => panic!("expected BelowMinimum, got {other}"),
     }
@@ -1343,8 +1359,17 @@ async fn withdrawals_are_refused_while_payments_are_paused_and_balances_are_unto
     let wallet = h.service.wallet(A).unwrap();
     assert!(wallet.payouts_paused && !wallet.can_withdraw);
     assert_eq!(wallet.available_units, 100);
-    // Results are still accepted and credited while payments are paused.
-    assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+    // Results are still accepted and credited while payments are paused — on the path that still credits a
+    // balance. A Grid level is recorded and credits nothing, which is a different (and also correct) answer.
+    assert_eq!(
+        h.service
+            .submit_chess_result(h.chess(A, GAME_ID_2), None)
+            .await
+            .unwrap()
+            .outcome,
+        Some("rewarded")
+    );
+    assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
 }
 
 #[tokio::test]
@@ -1673,6 +1698,7 @@ async fn a_finished_days_root_is_fixed_even_if_a_late_win_somehow_appears() {
                 client_digest: None,
                 match_id: None,
                 chain_id: None,
+                kind: crate::games::rules::WinKind::Level,
             },
             &Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID),
             true,
@@ -1720,7 +1746,9 @@ async fn the_public_status_shows_the_rules_and_nothing_secret() {
          adapter no registry row has approved yet. `mod status_registry` proves each one; this test is about \
          what the endpoint shows and never shows"
     );
-    assert_eq!((grid.reward_units, chess.reward_units), (10, 100));
+    // Zero per result for Grid is the truth, not a missing value: a level pays nothing and the finished day pays
+    // once from the game's pool. Chess is still paid per result, so its figure is its own.
+    assert_eq!((grid.reward_units, chess.reward_units), (0, 100));
     assert!(
         grid.pays,
         "the harness turns chess on; Grid pays in every configuration"
@@ -1756,40 +1784,37 @@ fn the_dates_helpers_agree_with_each_other() {
 
 #[tokio::test]
 async fn a_reward_is_never_promised_beyond_what_the_wallet_holds() {
-    // 1,030 in the wallet, 1,000 reserved for fees: room for exactly 30 units of promises, three grid wins.
+    // 1,100 in the wallet, 1,000 reserved for fees: room for exactly one 100-unit chess reward.
+    // Grid is not in this arithmetic any more — its day is paid from its own pool, not from the payout wallet's
+    // uncommitted balance — so the legacy path is exercised through the game that still uses it.
     let h = harness(Options {
-        pool_balance: 1_030,
+        pool_balance: 1_100,
         ..Options::default()
     });
-    let addresses = [
-        A,
-        B,
-        "1111111111111111111111111111111111111111111111111111111111111111",
-        "2222222222222222222222222222222222222222222222222222222222222222",
-    ];
-    let mut outcomes = vec![];
-    for address in addresses {
-        let response = h.solve(address, 0).await;
-        outcomes.push((response.outcome, response.reason));
-    }
+    let first = h
+        .service
+        .submit_chess_result(h.chess(A, GAME_ID_1), None)
+        .await
+        .unwrap();
+    assert_eq!((first.outcome, first.reason), (Some("rewarded"), None));
+    let second = h
+        .service
+        .submit_chess_result(h.chess(B, GAME_ID_2), None)
+        .await
+        .unwrap();
     assert_eq!(
-        outcomes,
-        vec![
-            (Some("rewarded"), None),
-            (Some("rewarded"), None),
-            (Some("rewarded"), None),
-            (Some("recorded"), Some("pool_low")),
-        ]
+        (second.outcome, second.reason),
+        (Some("recorded"), Some("pool_low"))
     );
     let (credited, _, _) = h.service.store().totals().unwrap();
     assert_eq!(
-        credited, 30,
+        credited, 100,
         "what is owed never exceeds what the wallet can cover above its reserve"
     );
-    // The fourth win still exists and still anchors.
+    // The second win still exists and still anchors.
     assert_eq!(
-        h.service.store().wins_for_day("grid", DAY).unwrap().len(),
-        4
+        h.service.store().wins_for_day("chess", DAY).unwrap().len(),
+        2
     );
     assert!(h.service.store().audit().unwrap().ok());
 }
@@ -1800,7 +1825,11 @@ async fn an_empty_pool_records_wins_without_promising_anything() {
         pool_balance: 0,
         ..Options::default()
     });
-    let response = h.solve(A, 0).await;
+    let response = h
+        .service
+        .submit_chess_result(h.chess(A, GAME_ID_1), None)
+        .await
+        .unwrap();
     assert_eq!(
         (response.outcome, response.reason),
         (Some("recorded"), Some("pool_low"))
@@ -1815,13 +1844,25 @@ async fn rewards_resume_once_the_pool_is_topped_up() {
         pool_balance: 1_005,
         ..Options::default()
     });
+    let first = h
+        .service
+        .submit_chess_result(h.chess(A, GAME_ID_1), None)
+        .await
+        .unwrap();
     assert_eq!(
-        h.solve(A, 0).await.reason,
+        first.reason,
         Some("pool_low"),
-        "5 units of room cannot promise 10"
+        "5 units of room cannot promise 100"
     );
     h.node.balance.store(100_000, Ordering::SeqCst);
-    assert_eq!(h.solve(A, 1).await.outcome, Some("rewarded"));
+    assert_eq!(
+        h.service
+            .submit_chess_result(h.chess(B, GAME_ID_2), None)
+            .await
+            .unwrap()
+            .outcome,
+        Some("rewarded")
+    );
 }
 
 #[tokio::test]
@@ -1848,7 +1889,11 @@ async fn what_is_already_owed_counts_against_the_pool_across_games() {
         (second.outcome, second.reason),
         (Some("recorded"), Some("pool_low"))
     );
-    assert_eq!(h.solve(B, 0).await.outcome, Some("rewarded"));
+    // A Grid level adds nothing to what this wallet owes: Grid's money is its own pool's, so the day it belongs
+    // to cannot be paid out of the room the two chess results are competing for.
+    let level = h.solve(B, 0).await;
+    assert_eq!((level.outcome, level.reason), (Some("recorded"), Some("levels_do_not_pay")));
+    assert_eq!(h.service.store().totals().unwrap().0, 100);
 }
 
 #[tokio::test]
@@ -1867,7 +1912,7 @@ async fn when_the_pool_cannot_be_read_a_win_is_not_recorded_and_can_be_sent_agai
         .unwrap()
         .is_empty());
     h.node.unavailable.store(false, Ordering::SeqCst);
-    assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+    assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
 }
 
 #[tokio::test]
@@ -1935,6 +1980,7 @@ async fn a_payout_somehow_addressed_to_the_wallet_is_released_without_pausing_an
         client_digest: None,
         match_id: None,
         chain_id: None,
+        kind: crate::games::rules::WinKind::Result,
     };
     // Chess paying, so the forged row really does carry a balance the payout can be made against.
     let paying = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying();
@@ -3275,16 +3321,19 @@ mod http {
         )
         .await;
         assert_eq!(status, 200, "{win}");
+        // A level is recorded and says why it paid nothing; the day's reward is a separate reservation, and this
+        // one is not finished. The receipt is still produced, which is what the client reads to mark the board.
         assert_eq!(
             (
                 win["outcome"].as_str(),
+                win["reason"].as_str(),
                 win["reward_units"].as_u64(),
                 win["verified"].as_bool()
             ),
-            (Some("rewarded"), Some(10), Some(true))
+            (Some("recorded"), Some("levels_do_not_pay"), Some(0), Some(true))
         );
 
-        // A chess win takes the balance over the withdrawal minimum: 10 + 100.
+        // A chess win takes the balance over the withdrawal minimum: 100.
         let chess = json!({"address": A, "game_id": GAME_ID_1, "mode": "anti", "result": "player_win", "plies": 31});
         let (status, win) = json_of(
             call_service(
@@ -3299,7 +3348,7 @@ mod http {
         .await;
         assert_eq!(status, 200, "{win}");
         assert_eq!(win["verified"], false);
-        assert_eq!(win["balance_units"], 110);
+        assert_eq!(win["balance_units"], 100);
 
         let (_, wallet) = json_of(
             call_service(
@@ -3316,9 +3365,11 @@ mod http {
                 wallet["available_units"].as_u64(),
                 wallet["can_withdraw"].as_bool()
             ),
-            (Some(110), Some(true))
+            (Some(100), Some(true))
         );
-        assert_eq!(wallet["available_ultra"], "0.000110");
+        assert_eq!(wallet["available_ultra"], "0.000100");
+        // Both wins are on today's list: the level is a recorded receipt even though it paid nothing, and the
+        // list is what a client reads to know the board is done.
         assert_eq!(wallet["today"].as_array().unwrap().len(), 2);
 
         let (status, payout) = json_of(
@@ -3335,7 +3386,7 @@ mod http {
         assert_eq!(status, 200, "{payout}");
         assert_eq!(
             (payout["amount_units"].as_u64(), payout["state"].as_str()),
-            (Some(110), Some("queued"))
+            (Some(100), Some("queued"))
         );
         let id = payout["id"].as_str().unwrap().to_string();
 
@@ -6436,7 +6487,7 @@ mod closed_day {
     async fn closed_grid_day(h: &Harness) {
         let midnight = date_start(DAY).unwrap();
         h.chain.add_anchor(1, 4, PREV, midnight - 100);
-        assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+        assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
         h.next_day();
         h.service.close_and_anchor("grid", DAY).await.unwrap();
     }
@@ -6491,7 +6542,7 @@ mod closed_day {
     #[tokio::test]
     async fn a_day_with_no_earlier_anchor_shows_the_zero_root_and_no_sequence() {
         let h = harness(Options::default());
-        assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+        assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
         h.next_day();
         h.service.close_and_anchor("grid", DAY).await.unwrap();
         let view = h.service.day_view("grid", DAY).unwrap();
@@ -6661,7 +6712,7 @@ mod closed_day_http {
         let h = harness(Options::default());
         let midnight = date_start(DAY).unwrap();
         h.chain.add_anchor(1, 4, [0x44; 32], midnight - 100);
-        assert_eq!(h.solve(A, 0).await.outcome, Some("rewarded"));
+        assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
         h.next_day();
         h.service.close_and_anchor("grid", DAY).await.unwrap();
 
@@ -9029,6 +9080,208 @@ mod reward_pools {
         ));
     }
 
+    // --- M4: the completed day is paid from Grid's own pool ---------------------------------------
+
+    /// Grid, funded by its owner and with an approved policy: everything a finished day needs in order to pay.
+    ///
+    /// The platform is Grid's owner, so this is exactly what a deployment does through the owner route and the
+    /// operator's decision — the same two calls, with a real signature and the real token.
+    async fn ready_grid(h: &Harness, funds: u64, reward: u64) -> crate::games::catalog::CatalogGame {
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let (keys, owner) = wallet();
+        h.chain.owners.lock().unwrap().insert(1, owner.clone());
+        let game = h.service.catalog_game(grid).unwrap();
+        fund(h, &keys, &owner, &game, funds, 0x6d).await.unwrap();
+        let row = propose(h, &keys, &game, terms(reward)).await.unwrap();
+        h.service.platform_decide_policy(grid, row.version, true, &ops(), "the day pays once").unwrap();
+        game
+    }
+
+    /// Solve the whole day, and answer with the last response — the one that carries the completion.
+    async fn finish_day(h: &Harness, address: &str) -> crate::games::service::WinResponse {
+        let mut last = None;
+        for level in 0..crate::ultragrid::LEVELS_PER_DAY as u8 {
+            last = Some(h.solve(address, level).await);
+        }
+        last.expect("ten levels were solved")
+    }
+
+    #[tokio::test]
+    async fn ten_levels_reserve_thirty_units_once_from_the_grid_pool() {
+        let h = harness(Options::default());
+        let game = ready_grid(&h, 500, 30).await;
+        let response = finish_day(&h, A).await;
+        let completion = response.completion.expect("ten boards make a day");
+        assert_eq!((completion.outcome, completion.units), ("rewarded", 30));
+        // Thirty base units is 0.000030 ULTRA: the daily maximum did not move when the rule did.
+        assert_eq!(crate::games::rules::format_units(completion.units), "0.000030");
+        // One reservation, out of Grid's own books, and nothing else moved.
+        let pool = h.service.pool(&game.game_id).unwrap();
+        assert_eq!((pool.funded, pool.reserved, pool.available), (500, 30, 470));
+        assert_eq!(
+            h.service.store().wins_for_day(GAME_GRID, DAY).unwrap().iter().filter(|w| w.item == "completion").count(),
+            1
+        );
+        // And no balance was credited: the pool owns this money, not the older path.
+        assert_eq!(h.service.wallet(A).unwrap().credited_units, 0);
+        assert_eq!(h.service.store().totals().unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn the_policy_amount_is_what_is_reserved_not_the_platform_ceiling() {
+        let h = harness(Options::default());
+        let game = ready_grid(&h, 500, 25).await; // ceiling is 30; the policy promises 25
+        let completion = finish_day(&h, A).await.completion.expect("a finished day");
+        assert_eq!((completion.outcome, completion.units), ("rewarded", 25));
+        assert_eq!(h.service.pool(&game.game_id).unwrap().reserved, 25);
+    }
+
+    #[tokio::test]
+    async fn a_policy_above_the_grid_ceiling_is_refused_at_proposal_and_at_decision() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let (keys, owner) = wallet();
+        h.chain.owners.lock().unwrap().insert(1, owner.clone());
+        let game = h.service.catalog_game(grid).unwrap();
+        fund(&h, &keys, &owner, &game, 500, 0x6e).await.unwrap();
+        // 31 is one unit past the platform's ceiling, so no policy is even registered.
+        let refusal = propose(&h, &keys, &game, terms(31)).await;
+        assert!(matches!(refusal, Err(GamesError::Invalid(_))), "{refusal:?}");
+        assert!(h.service.store().policy(grid, 1).unwrap().is_none(), "nothing was written");
+        // At the ceiling it is registered, and the decision accepts it.
+        let row = propose(&h, &keys, &game, terms(30)).await.unwrap();
+        assert!(h.service.platform_decide_policy(grid, row.version, true, &ops(), "at the ceiling").is_ok());
+    }
+
+    #[tokio::test]
+    async fn without_an_approved_policy_the_finished_day_is_recorded_and_pays_nothing() {
+        let h = harness(Options::default());
+        // Only the built-in rows: the pool exists, is empty, and no policy has been approved.
+        h.service.ensure_builtin_games().unwrap();
+        let response = finish_day(&h, A).await;
+        let completion = response.completion.expect("the day is still recorded");
+        assert_eq!(completion.outcome, "recorded");
+        assert_eq!(completion.units, 0);
+        assert_eq!(completion.reason, Some("not_paying"));
+        assert_eq!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).unwrap().reserved, 0);
+    }
+
+    #[tokio::test]
+    async fn a_short_pool_records_the_completion_and_never_pays_it_retroactively() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let (keys, owner) = wallet();
+        h.chain.owners.lock().unwrap().insert(1, owner.clone());
+        let game = h.service.catalog_game(grid).unwrap();
+        fund(&h, &keys, &owner, &game, 500, 0x6d).await.unwrap();
+        let row = propose(&h, &keys, &game, terms(30)).await.unwrap();
+        h.service.platform_decide_policy(grid, row.version, true, &ops(), "the day pays once").unwrap();
+        // The owner takes back all but ten units before the day is finished: the policy is approved, the pool is
+        // short, and the day that arrives has to be recorded without being paid.
+        let p = proof(&h, &keys, "pool-withdraw", 1, &game.game_id, "490");
+        h.service.pool_withdraw(&game.game_id, 490, p).await.unwrap();
+        assert_eq!(h.service.pool(grid).unwrap().available, 10);
+        let completion = finish_day(&h, A).await.completion.expect("a finished day");
+        assert_eq!(completion.outcome, "recorded");
+        assert_eq!(completion.reason, Some("pool_low"));
+        assert_eq!(h.service.pool(&game.game_id).unwrap().reserved, 0);
+        // Topping the pool up afterwards does not reopen the day: a decided day is decided.
+        let (keys, owner) = wallet();
+        h.chain.owners.lock().unwrap().insert(1, owner.clone());
+        fund(&h, &keys, &owner, &game, 500, 0x6f).await.unwrap();
+        let replay = h.solve(A, crate::ultragrid::LEVELS_PER_DAY as u8 - 1).await;
+        let completion = replay.completion.expect("the day still reads as finished");
+        assert_eq!((completion.outcome, completion.units), ("recorded", 0));
+        assert_eq!(h.service.pool(&game.game_id).unwrap().reserved, 0);
+    }
+
+    #[tokio::test]
+    async fn an_eleventh_answer_reserves_nothing_further() {
+        let h = harness(Options::default());
+        let game = ready_grid(&h, 500, 30).await;
+        finish_day(&h, A).await;
+        let replay = h.solve(A, 9).await;
+        assert!(replay.duplicate, "the tenth board again is the same receipt");
+        let completion = replay.completion.expect("still finished");
+        assert_eq!((completion.outcome, completion.units), ("rewarded", 30));
+        assert_eq!(
+            h.service.pool(&game.game_id).unwrap().reserved,
+            30,
+            "the same day is one reservation however often it is submitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grid_day_that_does_not_pay_records_every_level_and_the_completion() {
+        let h = harness(Options {
+            policy: {
+                let mut policy = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID);
+                policy.grid.pays = false;
+                policy
+            },
+            ..Options::default()
+        });
+        h.service.ensure_builtin_games().unwrap();
+        let completion = finish_day(&h, A).await.completion.expect("a finished day");
+        assert_eq!(completion.outcome, "recorded");
+        assert_eq!(completion.reason, Some("not_paying"));
+        let wins = h.service.store().wins_for_day(GAME_GRID, DAY).unwrap();
+        assert_eq!(wins.len(), 11, "ten levels and the completion receipt");
+        assert_eq!(wins.iter().filter(|win| win.item != "completion").count(), 10);
+        assert!(wins.iter().all(|win| win.reward_units == 0));
+    }
+
+    #[tokio::test]
+    async fn the_completion_receipt_is_not_part_of_the_days_results_root() {
+        // Two identical days, one with the completion receipt and one with it removed: the anchor must be the
+        // same, because the day's result is ten boards and the receipt is a payment, not a play.
+        let with_receipt = harness(Options::default());
+        finish_day(&with_receipt, A).await;
+        with_receipt.next_day();
+        with_receipt.service.close_and_anchor(GAME_GRID, DAY).await.unwrap();
+        let with = with_receipt.service.day_view(GAME_GRID, DAY).unwrap();
+
+        let without = harness(Options::default());
+        finish_day(&without, A).await;
+        without
+            .service
+            .store()
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM wins WHERE item = 'completion'", [])
+            .unwrap();
+        without.next_day();
+        without.service.close_and_anchor(GAME_GRID, DAY).await.unwrap();
+        let without = without.service.day_view(GAME_GRID, DAY).unwrap();
+
+        assert_eq!(with.results_root, without.results_root);
+        assert_eq!(with.day_root, without.day_root);
+    }
+
+    #[tokio::test]
+    async fn the_day_route_reports_the_completion_it_paid() {
+        let h = harness(Options::default());
+        ready_grid(&h, 500, 30).await;
+        finish_day(&h, A).await;
+        let app = pool_app!(h);
+        let response = call_service(
+            &app,
+            TestRequest::get()
+                .uri(&format!("/api/games/grid/day?date={DAY}&address={A}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = read_body_json(response).await;
+        assert_eq!(body["completed"], true);
+        assert_eq!(body["completion"]["outcome"], "rewarded");
+        assert_eq!(body["completion"]["units"], 30);
+        assert_eq!(body["solved"].as_array().unwrap().len(), 10);
+    }
+
     /// A deployment with no token configured answers as if neither route existed, so it cannot be probed for one
     /// — the same fail-closed answer the verifier approval gives.
     #[tokio::test]
@@ -10138,15 +10391,18 @@ mod reward_pools {
     }
 
     #[tokio::test]
-    async fn the_older_grid_path_cannot_promise_funds_the_pools_are_owed() {
-        // With nothing owed to a pool, this Grid win is rewarded...
+    async fn a_grid_level_no_longer_draws_on_what_the_pools_are_owed() {
+        // A Grid level is not paid from the older balance path at all, so what the pools are owed cannot change
+        // what a level does: it is recorded, always. The separation is the point — the day's money is the pool's.
         let free = harness(Options::default());
-        assert_eq!(free.solve(A, 0).await.outcome, Some("rewarded"));
-        // ...with the whole wallet owed to a game's pool, the same win is recorded but not promised.
+        let level = free.solve(A, 0).await;
+        assert_eq!((level.outcome, level.reason), (Some("recorded"), Some("levels_do_not_pay")));
         let h = harness(Options { pool_balance: 1_000, ..Options::default() });
         let _ = ready(&h, 7, 1_000, 100).await;
         assert_eq!(h.service.store().pool_unspent_total().unwrap(), 1_000);
-        assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"), "the pool's money is not the older path's to promise");
+        let level = h.solve(A, 0).await;
+        assert_eq!((level.outcome, level.reason), (Some("recorded"), Some("levels_do_not_pay")));
+        assert_eq!(h.service.wallet(A).unwrap().credited_units, 0, "and it credits no balance");
     }
 
     #[tokio::test]
@@ -14995,7 +15251,10 @@ async fn an_answer_published_for_one_address_is_refused_for_another() {
         .await
         .expect("B's own answer is a win on B's own board");
     assert!(b_own.win, "B can still play their own board");
-    assert_eq!(b_own.outcome, Some("rewarded"), "and is paid for it");
+    // Their own level is their own receipt. It is recorded rather than paid — a level is worth nothing, and the
+    // day's money is a single reservation for all ten — so "accepted" is a receipt, not a credit.
+    assert_eq!(b_own.outcome, Some("recorded"));
+    assert_eq!(b_own.reason, Some("levels_do_not_pay"));
 
     // 10. A resubmitting the same answer is a duplicate, not a second win. The response echoes the receipt
     // that already exists — that is the established contract — so the proof that nothing was paid again is
@@ -15027,9 +15286,11 @@ async fn an_answer_published_for_one_address_is_refused_for_another() {
         2,
         "exactly two receipts: A's own win and B's own win, one board each"
     );
+    // A level is worth nothing on its own now, so what "legitimate" means here is that both are real receipts
+    // on their own boards — not that either was credited. The day's money is one reservation for all ten.
     assert!(
-        wins.iter().all(|win| win.reward_units > 0),
-        "both legitimate wins were rewarded"
+        wins.iter().all(|win| win.reward_units == 0 && win.outcome == super::store::Outcome::Recorded),
+        "both legitimate wins are recorded against their own address"
     );
 }
 

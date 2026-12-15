@@ -7,7 +7,7 @@
 //! reports any disagreement, which is what an operator should run before trusting a restored backup.
 
 use super::evidence::VerificationRecord;
-use super::rules::{self, Counters, Policy, RecordedReason, Solvency, Verdict, GAME_CHESS};
+use super::rules::{self, Counters, Policy, RecordedReason, Solvency, Verdict, WinKind, GAME_CHESS};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     path::Path,
@@ -145,6 +145,9 @@ pub struct WinInput {
     /// particular AppChain, which is not what the event said.
     pub match_id: Option<String>,
     pub chain_id: Option<u32>,
+    /// What this win is, for the reward rule. A Grid level is worth nothing on its own; a Grid completion is
+    /// paid from the game's pool; everything else is a result the per-result rule decides.
+    pub kind: WinKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -646,31 +649,7 @@ impl GamesStore {
             ));
         }
 
-        let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
-            let value: i64 = tx.query_row(sql, args, |row| row.get(0))?;
-            to_u64(value)
-        };
-        let counters = Counters {
-            address_in_game: count(
-                "SELECT COUNT(*) FROM wins WHERE game = ?1 AND address = ?2 AND day = ?3 AND outcome = 'rewarded'",
-                &[&input.game, &input.address, &input.day],
-            )? as u32,
-            game: count(
-                "SELECT COUNT(*) FROM wins WHERE game = ?1 AND day = ?2 AND outcome = 'rewarded'",
-                &[&input.game, &input.day],
-            )?,
-            global: count(
-                "SELECT COUNT(*) FROM wins WHERE day = ?1 AND outcome = 'rewarded'",
-                &[&input.day],
-            )?,
-            client: match &input.client_digest {
-                Some(digest) => count(
-                    "SELECT COUNT(*) FROM wins WHERE day = ?1 AND client = ?2 AND outcome = 'rewarded'",
-                    &[&input.day, &digest.as_slice()],
-                )? as u32,
-                None => 0,
-            },
-        };
+        let counters = Self::counters_in_transaction(tx, input)?;
 
         let owed: i64 = tx.query_row(
             "SELECT COALESCE(SUM(credited - paid), 0) FROM balances",
@@ -682,12 +661,33 @@ impl GamesStore {
             outstanding_units: to_u64(owed)?,
             reserve_units: policy.payout_reserve_units,
         };
-        let verdict = rules::decide(policy, game, &counters, on_chain, &solvency);
+        // The kind is part of the rule, not a detail of the caller: a Grid level is answered before any limit or
+        // solvency question is asked, because it is worth nothing whatever the day looks like.
+        let verdict = rules::decide_win(policy, game, &counters, on_chain, &solvency, input.kind);
         let (outcome, reward, reason) = match verdict {
             Verdict::Rewarded { units } => (Outcome::Rewarded, units, None),
             Verdict::Recorded(reason) => (Outcome::Recorded, 0, Some(reason)),
         };
 
+        let recorded = Self::write_win_in_transaction(tx, input, verified, reward, outcome, reason, now)?;
+        Ok((recorded, reward))
+    }
+
+    /// The one INSERT into `wins`.
+    ///
+    /// Everything a receipt carries is already decided when it is called: whether the result was verified, what
+    /// it paid and why it did not. Two callers exist because the decision is made in two places — the per-result
+    /// rule for an ordinary win, and the pool's reservation for a Grid completion — and one INSERT is what stops
+    /// the two receipts from drifting apart.
+    fn write_win_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        input: &WinInput,
+        verified: bool,
+        reward: u64,
+        outcome: Outcome,
+        reason: Option<RecordedReason>,
+        now: u64,
+    ) -> Result<Recorded, StoreError> {
         // `wins_by_match` is `UNIQUE (game, chain_id, match_id) WHERE match_id IS NOT NULL`, so a second win
         // for a match is refused by the database rather than by a check the caller could skip. It is a
         // separate answer from a duplicate key: a duplicate is the same result again, this is a different one
@@ -720,28 +720,141 @@ impl GamesStore {
         }
         inserted?;
         let id = tx.last_insert_rowid();
-        Ok((
-            Recorded {
-                win: WinRecord {
-                    id,
-                    game: input.game.to_string(),
-                    address: input.address.clone(),
-                    day: input.day.clone(),
-                    item: input.item.clone(),
-                    moves: input.moves,
-                    detail: input.detail.clone(),
-                    verified,
-                    reward_units: reward,
-                    outcome,
-                    reason,
-                    created_at: now,
-                    match_id: input.match_id.clone(),
-                    chain_id: input.chain_id,
-                },
-                duplicate: false,
+        Ok(Recorded {
+            win: WinRecord {
+                id,
+                game: input.game.to_string(),
+                address: input.address.clone(),
+                day: input.day.clone(),
+                item: input.item.clone(),
+                moves: input.moves,
+                detail: input.detail.clone(),
+                verified,
+                reward_units: reward,
+                outcome,
+                reason,
+                created_at: now,
+                match_id: input.match_id.clone(),
+                chain_id: input.chain_id,
             },
-            reward,
-        ))
+            duplicate: false,
+        })
+    }
+
+    /// What has already been rewarded today, read inside the transaction that is about to write the next win.
+    fn counters_in_transaction(tx: &rusqlite::Transaction<'_>, input: &WinInput) -> Result<Counters, StoreError> {
+        let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
+            let value: i64 = tx.query_row(sql, args, |row| row.get(0))?;
+            to_u64(value)
+        };
+        Ok(Counters {
+            address_in_game: count(
+                "SELECT COUNT(*) FROM wins WHERE game = ?1 AND address = ?2 AND day = ?3 AND outcome = 'rewarded'",
+                &[&input.game, &input.address, &input.day],
+            )? as u32,
+            game: count(
+                "SELECT COUNT(*) FROM wins WHERE game = ?1 AND day = ?2 AND outcome = 'rewarded'",
+                &[&input.game, &input.day],
+            )?,
+            global: count(
+                "SELECT COUNT(*) FROM wins WHERE day = ?1 AND outcome = 'rewarded'",
+                &[&input.day],
+            )?,
+            client: match &input.client_digest {
+                Some(digest) => count(
+                    "SELECT COUNT(*) FROM wins WHERE day = ?1 AND client = ?2 AND outcome = 'rewarded'",
+                    &[&input.day, &digest.as_slice()],
+                )? as u32,
+                None => 0,
+            },
+        })
+    }
+
+    /// Record a finished Grid day and reserve its reward from the game's pool, atomically.
+    ///
+    /// Four things happen in one transaction, and they have to: the guard that all ten boards are really
+    /// recorded, the platform's gates on who may be paid, the reservation inside the pool ledger, and the
+    /// receipt that says what the day was worth. A crash can leave none of them, and never a credit the day
+    /// did not earn or a receipt for money nobody reserved.
+    ///
+    /// **Nothing is credited to `balances`.** The money belongs to the game's pool and the payout worker pays it
+    /// from there, so the legacy balance and the pool path cannot both pay the same day. A pool with no approved
+    /// policy, a short pool, or a frozen one records the completion and pays nothing — it never falls back.
+    ///
+    /// Returns the receipt and, when money was reserved, the credit. A replay returns the receipt it already
+    /// wrote and reserves nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_grid_completion(
+        &self,
+        game_id: &str,
+        input: &WinInput,
+        policy: &Policy,
+        on_chain: bool,
+        validated: &super::adapter::ValidatedResult,
+        result_id: &str,
+        credit_id: &str,
+        now: u64,
+    ) -> Result<(Recorded, Option<super::pools::Credit>), StoreError> {
+        debug_assert!(input.kind == WinKind::Completion, "only a completion is recorded this way");
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The day is decided once. A replay is the same receipt again, and reserving a second time is what the
+        // pool's own `UNIQUE (game_id, result_id)` would refuse anyway — this answers it as a duplicate instead.
+        let existing = tx
+            .query_row(
+                &format!("SELECT {WIN_COLUMNS} FROM wins WHERE game = ?1 AND address = ?2 AND day = ?3 AND item = ?4"),
+                params![input.game, input.address, input.day, input.item],
+                |row| Ok(win_from_row(row)),
+            )
+            .optional()?;
+        if let Some(found) = existing {
+            // The query already matched game, address, day and item, so this is this day's own receipt: the same
+            // question answered again. The money it reserved stands and nothing is reserved twice.
+            let win = found?;
+            drop(tx);
+            return Ok((Recorded { win, duplicate: true }, None));
+        }
+        // Ten boards, counted from the receipts this service holds and inside the transaction that is about to
+        // pay for them. A completion cannot be reserved for nine, whatever the caller believes.
+        let levels: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM wins WHERE game = ?1 AND address = ?2 AND day = ?3 AND item GLOB '[0-9]'",
+            params![input.game, input.address, input.day],
+            |row| row.get(0),
+        )?;
+        let expected = crate::ultragrid::LEVELS_PER_DAY as i64;
+        if levels != expected {
+            return Err(StoreError::Malformed(format!(
+                "a Grid completion needs all {expected} boards; this day has {levels}"
+            )));
+        }
+        let game = policy
+            .game(input.game)
+            .ok_or_else(|| StoreError::Malformed(format!("unknown game {}", input.game)))?;
+        let counters = Self::counters_in_transaction(&tx, input)?;
+        let mut credit = None;
+        let (outcome, reward, reason) = match rules::completion_gate(policy, game, &counters, on_chain) {
+            Err(blocked) => (Outcome::Recorded, 0, Some(blocked)),
+            Ok(()) => match super::pools::reserve_in(
+                &tx,
+                game_id,
+                result_id,
+                &input.address,
+                credit_id,
+                validated,
+                None,
+                now,
+            ) {
+                Ok((reserved, _created)) => {
+                    let units = reserved.amount_units;
+                    credit = Some(reserved);
+                    (Outcome::Rewarded, units, None)
+                }
+                Err(error) => (Outcome::Recorded, 0, Some(completion_reason(&error)?)),
+            },
+        };
+        let recorded = Self::write_win_in_transaction(&tx, input, true, reward, outcome, reason, now)?;
+        tx.commit()?;
+        Ok((recorded, credit))
     }
 
     /// Credit a reward that has already been decided, inside the caller's transaction.
@@ -2375,6 +2488,31 @@ fn upgrade_step_with(
     }
 }
 
+/// Why a pool refused a completion, said as the reason a player is shown.
+///
+/// A refusal that is about today's money — no policy, a short pool, a frozen one, a limit — is a fact worth
+/// recording, and the day still stands. A refusal that means the service is misconfigured, or that a different
+/// result already holds the credit, is an error and is not dressed up as "your day was recorded": a plausible
+/// sentence is exactly what would hide the fault.
+fn completion_reason(error: &super::pools::PoolError) -> Result<RecordedReason, StoreError> {
+    use super::pools::PoolError;
+    Ok(match error {
+        // A pool refuses a game it cannot find. For a built-in game that is a deployment whose rows were never
+        // written (`run_server` writes them); recording without paying is the safe answer, and failing the
+        // player's tenth answer would not fix it.
+        PoolError::NoActivePolicy | PoolError::NotEligible | PoolError::NotFound(_) => RecordedReason::NotPaying,
+        PoolError::InsufficientFunds { .. } | PoolError::Frozen => RecordedReason::PoolLow,
+        PoolError::LimitReached => RecordedReason::AddressLimit,
+        PoolError::AlreadyClaimed | PoolError::Conflict | PoolError::Released | PoolError::NotVerified
+        | PoolError::ChainMismatch { .. } => return Err(StoreError::Conflict),
+        other => {
+            return Err(StoreError::Malformed(format!(
+                "a Grid completion could not be reserved: {other}"
+            )))
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2391,8 +2529,15 @@ mod tests {
     /// Most tests here credit a balance with a chess win, which is worth 100 units, so they run with
     /// chess paying. Whether chess pays by default is a *rule*, proved in `rules.rs` and `config.rs`;
     /// these tests are about what the store does once money exists.
+    /// A policy in which a per-result game still pays. These tests are about what the store does once money
+    /// exists — balances, caps, duplicates — not about Grid's economics: a Grid *level* is worth nothing at all
+    /// now (see `a_level_is_recorded_and_never_paid`), and the day pays once from its pool (`record_grid_completion`).
+    /// So the label stays `grid` and the amount is put back, which is what a per-result game looks like.
     fn paying() -> Policy {
-        Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying()
+        let mut policy = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID).with_chess_paying();
+        policy.grid.reward_units = 10;
+        policy.grid.rewarded_per_address_per_day = 3;
+        policy
     }
 
     fn grid_win(address: &str, level: u32) -> WinInput {
@@ -2407,6 +2552,8 @@ mod tests {
             client_digest: None,
             match_id: None,
             chain_id: None,
+            // A result the per-result rule decides. A real level is `WinKind::Level`, tested separately.
+            kind: WinKind::Result,
         }
     }
 
@@ -2422,6 +2569,7 @@ mod tests {
             client_digest: None,
             match_id: None,
             chain_id: None,
+            kind: WinKind::Result,
         }
     }
 
@@ -2540,7 +2688,7 @@ mod tests {
     #[test]
     fn the_per_client_limit_counts_across_addresses() {
         let store = store();
-        let mut policy = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID);
+        let mut policy = paying();
         policy.rewarded_per_client_per_day = 2;
         let digest = Some([9u8; 32]);
         let win = |address: &str, level| WinInput {
@@ -2572,7 +2720,7 @@ mod tests {
     #[test]
     fn the_games_and_global_ceilings_stop_payment_not_recording() {
         let store = store();
-        let mut policy = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID);
+        let mut policy = paying();
         policy.grid.rewarded_per_day = 2;
         let addresses: Vec<String> = (0..4).map(|i| format!("{:064x}", i + 1)).collect();
         let outcomes: Vec<Option<RecordedReason>> = addresses
@@ -2595,7 +2743,7 @@ mod tests {
             ]
         );
 
-        let mut policy = Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID);
+        let mut policy = paying();
         policy.rewarded_global_per_day = 1;
         let store = self::store();
         let first = store
@@ -2890,7 +3038,7 @@ mod tests {
     fn the_database_refuses_to_over_reserve() {
         let store = store();
         store
-            .record_win_unlimited(&grid_win(A, 0), &Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID), true, NOW)
+            .record_win_unlimited(&grid_win(A, 0), &paying(), true, NOW)
             .unwrap();
         // The schema itself rejects paid + reserved > credited, independent of the service code.
         let result = store.lock().unwrap().execute(

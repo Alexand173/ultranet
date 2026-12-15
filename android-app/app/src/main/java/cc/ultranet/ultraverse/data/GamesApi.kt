@@ -41,6 +41,20 @@ internal data class GridOutcome(val moves: Int, val connected: Boolean, val par:
  */
 internal data class RecordedLevel(val level: Int, val moves: Int?)
 
+/**
+ * What a finished Grid day was worth, when the tenth answer carried it.
+ *
+ * A level is worth nothing on its own, so `WinReport.outcome` describes the level and this describes the day.
+ * `units` is the reservation's amount on `rewarded`, and zero on `recorded` with `reason` saying why.
+ */
+internal data class DayCompletion(
+    val units: Long,
+    /** `rewarded` or `recorded`. */
+    val outcome: String?,
+    val reason: String?,
+    val message: String?,
+)
+
 internal data class WinReport(
     val game: String,
     /** False when the answer did not solve the puzzle: nothing was recorded. */
@@ -55,6 +69,8 @@ internal data class WinReport(
     val duplicate: Boolean,
     val balanceUnits: Long,
     val grid: GridOutcome?,
+    /** The day's reward, present only on the answer that finished the day. */
+    val completion: DayCompletion? = null,
 )
 
 internal data class PayoutReport(
@@ -447,6 +463,15 @@ internal class UltraNetGamesApi(
         balanceUnits = json.getLong("balance_units"),
         grid = json.optJSONObject("grid")?.let {
             GridOutcome(it.getInt("moves"), it.getBoolean("connected"), it.getInt("par"), it.getInt("limit"))
+        },
+        // Read leniently: a build that predates this key simply has no completion to report.
+        completion = json.optJSONObject("completion")?.let {
+            DayCompletion(
+                units = it.optLong("units", 0),
+                outcome = it.optStringOrNull("outcome"),
+                reason = it.optStringOrNull("reason"),
+                message = it.optStringOrNull("message"),
+            )
         },
     )
 

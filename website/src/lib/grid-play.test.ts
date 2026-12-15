@@ -482,3 +482,57 @@ describe("a day the service has already recorded", () => {
     expect(verdictFromResponse({ win: true, grid: { moves: 2 } })?.recorded).toBe(false);
   });
 });
+
+describe("the day's reward", () => {
+  const both = { 0: verdict(true, 2, 2), 1: verdict(true, 5, 5) };
+
+  it("reads the completion the service recorded and reports it only once the day is finished", () => {
+    const day = parseGridDay({
+      ...board(),
+      completion: { units: 30, outcome: "rewarded", reason: null, message: null },
+    });
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(day.completion).toMatchObject({ units: 30, outcome: "rewarded" });
+    // Unfinished: no reward to report, whatever the payload carries.
+    expect(dayProgress(day, { 0: verdict(true, 2, 2) })).toMatchObject({
+      complete: false,
+      rewardUnits: null,
+      rewardState: null,
+    });
+    expect(dayProgress(day, both)).toMatchObject({
+      complete: true,
+      rewardUnits: 30,
+      rewardState: "rewarded",
+      rewardReason: null,
+    });
+  });
+
+  it("reports a finished day that was recorded and not paid, with the service's reason", () => {
+    const day = parseGridDay({
+      ...board(),
+      completion: {
+        units: 0,
+        outcome: "recorded",
+        reason: "pool_low",
+        message: "The rewards pool is low, so rewards are paused until it is topped up.",
+      },
+    });
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(dayProgress(day, both)).toMatchObject({
+      complete: true,
+      rewardUnits: 0,
+      rewardState: "recorded",
+      rewardReason: "pool_low",
+    });
+  });
+
+  it("reports nothing for a service that publishes no completion, rather than inventing a prize", () => {
+    const day = parseGridDay(board());
+    if (!day) throw new Error("the fixture must parse");
+
+    expect(day.completion).toBeNull();
+    expect(dayProgress(day, both)).toMatchObject({ complete: true, rewardUnits: null, rewardState: null });
+  });
+});

@@ -132,6 +132,21 @@ internal fun rewardNote(result: GamesResult<WinReport>): RewardNote = when (resu
                     "If this keeps happening, your day and the server's may differ.",
                 positive = false,
             )
+            // The tenth answer finishes the day, and the day is what pays. Saying "a level does not pay" there
+            // would be true of the level and wrong about what just happened, so the day's answer wins.
+            report.completion != null -> when (report.completion.outcome) {
+                "rewarded" -> RewardNote(
+                    "$TEST_REWARD: +${report.completion.units} units " +
+                        "(${formatUnits(report.completion.units)} \$ULTRA) reserved from the game's pool " +
+                        "for finishing today's ten boards.",
+                    positive = true,
+                )
+                else -> RewardNote(
+                    "All ten boards are recorded, and nothing was paid for the day: " +
+                        (report.completion.message ?: "the game's pool could not cover it."),
+                    positive = false,
+                )
+            }
             report.outcome == "rewarded" -> RewardNote(
                 buildString {
                     append("$TEST_REWARD: +${report.rewardUnits} units (${formatUnits(report.rewardUnits)} \$ULTRA) credited.")
