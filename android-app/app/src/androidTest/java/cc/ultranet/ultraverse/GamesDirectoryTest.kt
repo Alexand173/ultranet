@@ -1,5 +1,6 @@
 package cc.ultranet.ultraverse
 
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -68,6 +69,24 @@ class GamesDirectoryTest {
         // not publish it. The app is not the source of truth about what exists.
         compose.onNodeWithTag("games-entry-ultra-chess").assertDoesNotExist()
         compose.onNodeWithTag("games-entry-ultragrid").assertDoesNotExist()
+    }
+
+    @Test
+    fun thePublishedGamesOpenTheScreenThisBuildCarries() {
+        openDirectory()
+        compose.waitUntil(30_000) { !tagExists("games-catalog-loading") }
+
+        // UltraGrid is the row the deployed catalog answers with. It must be tappable — the screen the build
+        // carries for it is the published-id map, and an empty map left this row saying it was not available.
+        val row = compose.onNodeWithTag("games-catalog-row-${FakeGamesServer.ULTRA_GRID_CATALOG_GAME_ID}")
+        row.assertIsEnabled()
+        compose.onNodeWithText("Not available on Android yet", substring = true).assertDoesNotExist()
+        row.performClick()
+
+        // The grid screen replaces the directory: its own day region, or the line it shows while the chain's
+        // last anchor is read. Either proves the tap opened the game rather than nothing.
+        compose.waitUntil(30_000) { tagExists("grid-day") || textExists("Reading the chain's last anchor…") }
+        compose.onNodeWithTag("games-catalog-card").assertDoesNotExist()
     }
 
     @Test

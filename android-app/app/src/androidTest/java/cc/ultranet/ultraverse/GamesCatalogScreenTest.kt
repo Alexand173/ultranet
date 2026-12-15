@@ -234,6 +234,29 @@ class GamesCatalogScreenTest {
         compose.onNodeWithText("Not available on Android yet", substring = true).assertExists()
     }
 
+    @Test
+    fun thePublishedUltraGridListingIsOfferedAndOpensTheGridItShipsWith() {
+        // The defect this covers: the platform published UltraGrid, the build carries its screen, and the
+        // row was still refused as "Not available on Android yet" because no catalog id resolved to it. The
+        // row below is the service's own answer, so the app is read against production, not against a shape
+        // invented for the test.
+        server.handler = { 200 to FakeGamesServer.catalog(FakeGamesServer.ultraGridRow()) }
+        var opened: String? = null
+        compose.setContent {
+            UltraVerseTheme(darkTheme = true) {
+                GamesScreen(onBack = {}, onOpen = { opened = it }, walletAddress = null, gamesApi = api)
+            }
+        }
+
+        val row = "games-catalog-row-${FakeGamesServer.ULTRA_GRID_CATALOG_GAME_ID}"
+        compose.waitUntil(WAIT_MS) { tagExists(row) }
+        compose.onNodeWithTag(row).assertIsEnabled()
+        compose.onNodeWithText("Not available on Android yet").assertDoesNotExist()
+        compose.onNodeWithTag(row).performClick()
+
+        assertEquals("the published listing opens the screen this build carries", "ultragrid", opened)
+    }
+
     // --- no hardcoded game list --------------------------------------------------------------------
 
     @Test
