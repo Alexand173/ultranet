@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.data.GamesSessionTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.507Z" hostname="DESKTOP-8261KCF" time="0.001">
+  <properties/>
+  <testcase name="aTokenIsSentUntilTheSecondItExpires" classname="cc.ultranet.ultraverse.data.GamesSessionTest" time="0.0"/>
+  <testcase name="clearingKeepsNothingAndABlankTokenIsNotAdopted" classname="cc.ultranet.ultraverse.data.GamesSessionTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

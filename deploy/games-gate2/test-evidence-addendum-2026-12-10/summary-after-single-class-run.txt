@@ -1,0 +1,3 @@
+GamesSessionLockTest                   PASS 3         4s
+
+all 1 classes passed

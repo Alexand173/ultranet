@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.NodeEndpointTest" tests="12" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.477Z" hostname="DESKTOP-8261KCF" time="0.002">
+  <properties/>
+  <testcase name="the default node is accepted unchanged" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="surrounding whitespace and a trailing slash are normalised away" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="credentials in the address are refused" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="the label shows the host so two nodes cannot look alike" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.001"/>
+  <testcase name="a base address with a path is refused, because paths are appended by the client" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="an admin token may go to an https node" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.001"/>
+  <testcase name="cleartext to loopback is allowed, because that is a node on this device" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="cleartext to a remote host is refused" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="a port survives normalisation" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="a blank address is refused rather than silently defaulted" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="an admin token may go to loopback over cleartext, where no network is crossed" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <testcase name="an admin token is refused for a cleartext remote node" classname="cc.ultranet.ultraverse.NodeEndpointTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
