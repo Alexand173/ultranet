@@ -30,8 +30,10 @@ use thiserror::Error;
 /// adds the immutable link from a reward obligation to the evidence that justified it; 21 adds entry
 /// charges; 22 adds the match a result belongs to — `wins.match_id` and `wins.chain_id`, unique per match
 /// while set — and widens the event kinds a match may be settled by to include `result`. No step deletes a
-/// row: pruning is the service's job, on the service's clock.
-pub(crate) const SCHEMA_VERSION: i64 = 22;
+/// row: pruning is the service's job, on the service's clock. 23 adds `platform_games.verification_kind`, so
+/// a pool can record whether a game's payments rest on a WASM module or on the engine compiled into the
+/// service; the built-in games need that distinction because UltraGrid has no module at all.
+pub(crate) const SCHEMA_VERSION: i64 = 23;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1870,7 +1872,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 21] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 22] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -1892,6 +1894,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (20, upgrade_to_pool_evidence_link),
         (21, upgrade_to_entry_charges),
         (22, upgrade_to_result_evidence),
+        (23, upgrade_to_verification_kind),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -2042,6 +2045,12 @@ fn upgrade_to_catalog_config(connection: &Connection) -> Result<(), StoreError> 
 /// the truth: nothing has asked its endpoint yet.
 fn upgrade_to_catalog_hosting(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step_with(connection, 10, super::catalog::upgrade_catalog_hosting)
+}
+
+/// Schema 22 to 23: plainly 22 or plainly 23. Adds the column that says which kind of judge a game's payments
+/// rest on, defaulting to the kind every payable game had before it existed.
+fn upgrade_to_verification_kind(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 23, super::catalog::upgrade_verification_kind)
 }
 
 /// Schema 10 to 11, likewise: plainly 10 or plainly 11. Adds the verifier registry and its test vectors.

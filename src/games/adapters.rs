@@ -17,6 +17,8 @@
 //! remain separate steps that have not happened for this module. Pinning it is what lets a rebuild that
 //! changes the bytes be caught, instead of drifting in silence while nobody is looking.
 
+use sha3::{Digest, Sha3_256};
+
 /// UltraGrid's verifier: regenerates the day's puzzle from the chain, the date and the anchor root, then
 /// replays the answer on it. Source: `adapters/grid-verifier`, which includes `src/ultragrid/mod.rs`.
 pub const GRID_VERIFIER: &[u8] = include_bytes!("adapters/grid-verifier.wasm");
@@ -32,6 +34,34 @@ pub const CHESS_REFEREE: &[u8] = include_bytes!("adapters/chess-referee.wasm");
 
 /// The ABI version each module declares, passed to `--adapter-version`.
 pub const GRID_ADAPTER_VERSION: u32 = 1;
+
+/// The domain a native engine's identity is derived under. Versioned separately from the module schema,
+/// because what it names is an engine compiled into the service, not bytes an operator approved.
+pub const GRID_ENGINE_DOMAIN: &str = "UltraGrid/native-engine/v1";
+
+/// The SHA3-256 of a module's bytes: the identity the registry records and the pool pins in `adapter_ref`.
+pub fn module_hash(module: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(module);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// The identity a native (in-service) judge presents where an adapter would present its module hash.
+///
+/// It is `SHA3-256(domain ‖ u32le(len(version)) ‖ version)` over this build's version, so a pooled credit can
+/// say which engine judged it and a service upgrade that changes the engine changes the identity with it.
+pub fn native_engine_ref(domain: &str) -> [u8; 32] {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut hasher = Sha3_256::new();
+    hasher.update(domain.as_bytes());
+    hasher.update((version.len() as u32).to_le_bytes());
+    hasher.update(version.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
 
 #[cfg(test)]
 mod tests {

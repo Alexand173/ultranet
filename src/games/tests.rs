@@ -8561,10 +8561,21 @@ mod reward_pools {
     const ADAPTER: [u8; 32] = [0xAD; 32];
     const OTHER_ADAPTER: [u8; 32] = [0xEE; 32];
 
+    /// The token this deployment configured in the tests that exercise the operator surface. Long enough to be a
+    /// real secret, so no test leans on a short one.
+    const OPERATOR_TOKEN: &str = "pool-test-operator-token-0123456789abcdef";
+
     fn wallet() -> (QuantumKeyPair, String) {
         let keys = QuantumKeyPair::generate();
         let address = QuantumKeyPair::address_from_public_key(&keys.public_key);
         (keys, address)
+    }
+
+    /// The operator as an in-process caller sees one: a token presented to the same check a request meets. There
+    /// is no other way — the service no longer accepts a label, so a test cannot hand it an identity either.
+    fn ops() -> crate::games::operator::OperatorIdentity {
+        crate::games::operator::OperatorIdentity::authenticate(Some(OPERATOR_TOKEN), Some(OPERATOR_TOKEN))
+            .expect("the configured token authenticates")
     }
 
     fn proof(h: &Harness, keys: &QuantumKeyPair, action: &str, chain: u32, game_id: &str, name: &str) -> AdminProof {
@@ -8589,7 +8600,7 @@ mod reward_pools {
             let p = AdminProof { nonce, timestamp: ts, public_key: hex::encode(&keys.public_key), signature: hex::encode(keys.sign(&digest)) };
             h.service.catalog_register(chain, "Pool Game", "", p).await.unwrap()
         };
-        h.service.platform_approve_adapter(&registered.game_id, ADAPTER, 1, "ops").unwrap();
+        h.service.platform_approve_adapter(&registered.game_id, ADAPTER, 1, &ops()).unwrap();
         (keys, owner, h.service.catalog_game(&registered.game_id).unwrap())
     }
 
@@ -8619,7 +8630,7 @@ mod reward_pools {
         let (keys, owner, game) = game_on(h, chain).await;
         fund(h, &keys, &owner, &game, funds, chain as u8).await.unwrap();
         let row = propose(h, &keys, &game, terms(reward)).await.unwrap();
-        h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", "within the ceilings").unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), "within the ceilings").unwrap();
         (keys, owner, game)
     }
 
@@ -8629,6 +8640,420 @@ mod reward_pools {
 
     fn player(n: u8) -> String {
         hex::encode([n; 32])
+    }
+
+    // --- built-in admission ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_builtin_games_get_the_pool_rows_they_need_and_a_second_call_changes_nothing() {
+        let h = harness(Options::default());
+        // A pool refuses a game it cannot find: the built-in games are catalogued in code, not registered.
+        assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_err());
+        h.service.ensure_builtin_games().unwrap();
+        // Grid is judged natively and has no module; chess is judged by the referee module. Both still need a
+        // row, or nothing could ever be reserved for either.
+        assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_ok());
+        assert!(h.service.pool(crate::games::identity::CHESS_REGISTRY_ID).is_ok());
+        h.service.ensure_builtin_games().unwrap();
+        assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_ok());
+    }
+
+    // --- the pool routes ------------------------------------------------------------------------
+
+    use actix_web::{
+        http::StatusCode,
+        test::{call_service, init_service, read_body_json, TestRequest},
+        web, App,
+    };
+    use serde_json::Value;
+
+    macro_rules! pool_app {
+        ($harness:expr) => {
+            init_service(
+                App::new()
+                    .app_data(web::Data::from($harness.service.clone()))
+                    .configure(crate::games::api::configure_routes),
+            )
+            .await
+        };
+    }
+
+    /// The four fields a signer sends beside its subject, produced exactly as the wallet would.
+    fn signed(h: &Harness, keys: &QuantumKeyPair, action: &str, chain: u32, game_id: &str, name: &str) -> Value {
+        let p = proof(h, keys, action, chain, game_id, name);
+        serde_json::json!({ "nonce": p.nonce, "timestamp": p.timestamp, "public_key": p.public_key, "signature": p.signature })
+    }
+
+    fn body_with(subject: Value, signature: Value) -> Value {
+        let mut map = subject.as_object().unwrap().clone();
+        for (key, value) in signature.as_object().unwrap() {
+            map.insert(key.clone(), value.clone());
+        }
+        Value::Object(map)
+    }
+
+    /// The same router `run_server` builds, with the operator surface configured the way a deployment configures
+    /// it: a token, or nothing at all.
+    macro_rules! pool_app_with_operator {
+        ($harness:expr, $token:expr) => {
+            init_service(
+                App::new()
+                    .app_data(web::Data::from($harness.service.clone()))
+                    .app_data(web::Data::new(crate::games::api::OperatorToken(
+                        $token.map(std::sync::Arc::from),
+                    )))
+                    .configure(crate::games::api::configure_routes),
+            )
+            .await
+        };
+    }
+
+    /// A POST that presents `token` in the operator header, or presents no header at all.
+    macro_rules! post_as_operator {
+        ($app:expr, $uri:expr, $body:expr, $token:expr) => {{
+            let mut request = TestRequest::post().uri(&$uri).set_json($body);
+            if let Some(token) = $token {
+                request = request.insert_header((crate::games::api::OPERATOR_HEADER, token));
+            }
+            let response = call_service(&$app, request.to_request()).await;
+            let status = response.status();
+            let answer: serde_json::Value = read_body_json(response).await;
+            (status, answer)
+        }};
+    }
+
+    /// A future, so a caller keeps its ordinary `.await`.
+    macro_rules! post {
+        ($app:expr, $uri:expr, $body:expr) => {
+            async {
+                let response = call_service(&$app, TestRequest::post().uri(&$uri).set_json($body).to_request()).await;
+                let status = response.status();
+                let payload: serde_json::Value = read_body_json(response).await;
+                (status, payload)
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_transfer_funds_a_pool_over_http_and_only_once() {
+        let h = harness(Options::default());
+        let (keys, owner, game) = game_on(&h, 7).await;
+        let tx = hex::encode([0x11u8; 32]);
+        h.chain.transfers.lock().unwrap().insert(
+            tx.clone(),
+            crate::games::chain::TransferView { sender: owner.clone(), recipient: h.payout_address.clone(), amount: 5_000, pending: false },
+        );
+        let app = pool_app!(h);
+        let uri = format!("/api/games/pools/{}/funding", game.game_id);
+        let body = body_with(
+            serde_json::json!({ "tx_hash": tx }),
+            signed(&h, &keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+        );
+        let (status, funded) = post!(app, &uri, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{funded}");
+        assert_eq!(funded["funded"], 5_000);
+
+        // The same transfer cannot fund the same game twice, and the refusal says so rather than adding again.
+        let (again, _) = post!(app, &uri, body).await;
+        assert_eq!(again, StatusCode::CONFLICT);
+        let read = call_service(&app, TestRequest::get().uri(&format!("/api/games/pools/{}", game.game_id)).to_request()).await;
+        let view: Value = read_body_json(read).await;
+        assert_eq!(view["funded"], 5_000, "the second claim added nothing");
+    }
+
+    #[tokio::test]
+    async fn a_claim_signed_by_a_wallet_that_is_not_the_owner_is_refused_over_http() {
+        let h = harness(Options::default());
+        let (_owner_keys, owner, game) = game_on(&h, 7).await;
+        let (stranger_keys, _) = wallet();
+        let tx = hex::encode([0x22u8; 32]);
+        h.chain.transfers.lock().unwrap().insert(
+            tx.clone(),
+            crate::games::chain::TransferView { sender: owner, recipient: h.payout_address.clone(), amount: 900, pending: false },
+        );
+        let app = pool_app!(h);
+        let body = body_with(
+            serde_json::json!({ "tx_hash": tx }),
+            signed(&h, &stranger_keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+        );
+        let (status, _) = post!(app, &format!("/api/games/pools/{}/funding", game.game_id), body).await;
+        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_pool_read_for_a_game_nobody_registered_is_a_404() {
+        let h = harness(Options::default());
+        let app = pool_app!(h);
+        let response = call_service(&app, TestRequest::get().uri("/api/games/pools/deadbeefdeadbeefdeadbeefdeadbeef").to_request()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_cannot_reach_a_reward_the_pool_already_promised() {
+        let h = harness(Options::default());
+        let (keys, owner, game) = game_on(&h, 7).await;
+        let tx = hex::encode([0x33u8; 32]);
+        h.chain.transfers.lock().unwrap().insert(
+            tx.clone(),
+            crate::games::chain::TransferView { sender: owner.clone(), recipient: h.payout_address.clone(), amount: 500, pending: false },
+        );
+        let app = pool_app!(h);
+        h.service
+            .pool_fund(
+                &game.game_id,
+                &tx,
+                proof(&h, &keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+            )
+            .await
+            .unwrap();
+        let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), "ok").unwrap();
+        h.service
+            .reserve_reward(&game.game_id, "result-1", &player(1), &verdict(Outcome::Win, ADAPTER))
+            .unwrap();
+
+        // 500 funded, 100 promised: 400 is the most the owner may take back.
+        let over = body_with(
+            serde_json::json!({ "amount_units": 500 }),
+            signed(&h, &keys, "pool-withdraw", game.chain_id, &game.game_id, "500"),
+        );
+        let (refused, _) = post!(app, &format!("/api/games/pools/{}/withdraw", game.game_id), over).await;
+        assert_eq!(refused, StatusCode::FORBIDDEN);
+
+        let allowed = body_with(
+            serde_json::json!({ "amount_units": 400 }),
+            signed(&h, &keys, "pool-withdraw", game.chain_id, &game.game_id, "400"),
+        );
+        let (taken, view) = post!(app, &format!("/api/games/pools/{}/withdraw", game.game_id), allowed).await;
+        assert_eq!(taken, StatusCode::OK, "{view}");
+        assert_eq!(view["withdrawn"], 400);
+        assert_eq!(view["reserved"], 100, "the promised reward is untouched");
+    }
+
+    #[tokio::test]
+    async fn one_games_pool_is_untouched_by_anothers_funding_and_withdrawal_over_http() {
+        let h = harness(Options::default());
+        let (keys_a, owner_a, game_a) = game_on(&h, 7).await;
+        let (keys_b, owner_b, game_b) = game_on(&h, 8).await;
+        let app = pool_app!(h);
+        for (keys, owner, game, tag, amount) in [
+            (&keys_a, owner_a.clone(), game_a.clone(), 0x44u8, 1_000u64),
+            (&keys_b, owner_b, game_b.clone(), 0x55u8, 200u64),
+        ] {
+            let tx = hex::encode([tag; 32]);
+            h.chain.transfers.lock().unwrap().insert(
+                tx.clone(),
+                crate::games::chain::TransferView { sender: owner, recipient: h.payout_address.clone(), amount, pending: false },
+            );
+            let body = body_with(
+                serde_json::json!({ "tx_hash": tx }),
+                signed(&h, keys, "pool-fund", game.chain_id, &game.game_id, &tx),
+            );
+            let (status, _) = post!(app, &format!("/api/games/pools/{}/funding", game.game_id), body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let take = body_with(
+            serde_json::json!({ "amount_units": 1_000 }),
+            signed(&h, &keys_a, "pool-withdraw", game_a.chain_id, &game_a.game_id, "1000"),
+        );
+        let (status, _) = post!(app, &format!("/api/games/pools/{}/withdraw", game_a.game_id), take).await;
+        assert_eq!(status, StatusCode::OK);
+        let read = call_service(&app, TestRequest::get().uri(&format!("/api/games/pools/{}", game_b.game_id)).to_request()).await;
+        let b: Value = read_body_json(read).await;
+        assert_eq!(b["funded"], 200, "the other game's pool never moved");
+    }
+
+    #[tokio::test]
+    async fn a_policy_proposed_over_http_promises_nothing_until_the_platform_approves_it() {
+        let h = harness(Options::default());
+        let (keys, _owner, game) = game_on(&h, 7).await;
+        let app = pool_app!(h);
+        let uri = format!("/api/games/pools/{}/policy", game.game_id);
+        let terms_json = serde_json::json!({
+            "reward_units": 100, "eligible_outcomes": "win", "per_player_per_day": 3,
+            "per_game_per_day": 100, "effective_from": 0
+        });
+        // The summary is the bytes the owner signs, and it must be the terms the service reads back.
+        let summary = "100|win|3|100|0";
+        let valid = body_with(terms_json.clone(), signed(&h, &keys, "policy-propose", game.chain_id, &game.game_id, summary));
+        let (status, row) = post!(app, &uri, valid).await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        assert_eq!(row["status"], "proposed");
+        // Nothing is promised by a proposal: the pool has no active policy, so a win is worth nothing yet.
+        assert_eq!(h.service.promised_reward(&game.game_id).unwrap(), None);
+
+        // A stranger's signature proposes nothing, even with the same terms.
+        let (stranger_keys, _) = wallet();
+        let forged = body_with(terms_json, signed(&h, &stranger_keys, "policy-propose", game.chain_id, &game.game_id, summary));
+        let (refused, _) = post!(app, &uri, forged).await;
+        assert!(refused == StatusCode::FORBIDDEN || refused == StatusCode::UNAUTHORIZED, "{refused}");
+    }
+
+    // --- the operator gate -----------------------------------------------------------------------
+
+    /// Approving a policy is the one thing an owner cannot do. It takes the deployment's operator token, and
+    /// nothing moves without it — not with no header, not with a wrong token, and not because the caller said so.
+    #[tokio::test]
+    async fn a_policy_is_decided_only_by_a_request_that_presents_the_operator_token() {
+        let h = harness(Options::default());
+        let (keys, owner, game) = game_on(&h, 7).await;
+        fund(&h, &keys, &owner, &game, 500, 0x21).await.unwrap();
+        let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
+        let uri = format!("/api/games/pools/{}/policy/{}/decision", game.game_id, row.version);
+        let app = pool_app_with_operator!(h, Some(OPERATOR_TOKEN));
+        let decision = serde_json::json!({ "approve": true, "note": "within the ceilings" });
+        let status_of = |h: &Harness| h.service.store().policy(&game.game_id, row.version).unwrap().unwrap().status;
+
+        // No header at all: refused, and the proposal is still a proposal.
+        let (missing, answer) = post_as_operator!(app, &uri, decision.clone(), None::<&str>);
+        assert_eq!(missing, StatusCode::FORBIDDEN, "{answer}");
+        assert_eq!(status_of(&h), "proposed", "a missing token decided nothing");
+
+        // An empty header is not a token either, and neither is a token that is merely close.
+        for presented in ["", "not-the-token", OPERATOR_TOKEN.trim_end_matches('f')] {
+            let (wrong, answer) = post_as_operator!(app, &uri, decision.clone(), Some(presented));
+            assert_eq!(wrong, StatusCode::FORBIDDEN, "{presented:?}: {answer}");
+            assert!(!answer.to_string().contains(OPERATOR_TOKEN), "the refusal quotes no secret");
+            assert_eq!(status_of(&h), "proposed", "{presented:?} decided nothing");
+        }
+
+        // The token decides it, and the actor recorded is the derived identity rather than the secret.
+        let (approved, answer) = post_as_operator!(app, &uri, decision, Some(OPERATOR_TOKEN));
+        assert_eq!(approved, StatusCode::OK, "{answer}");
+        assert_eq!(answer["status"], "approved");
+        let decided = h.service.store().policy(&game.game_id, row.version).unwrap().unwrap();
+        assert_eq!(decided.status, "approved");
+        assert_eq!(decided.decided_by.as_deref(), Some(ops().as_str()));
+        assert!(!answer.to_string().contains(OPERATOR_TOKEN));
+        for entry in h.service.catalog_history(&game.game_id).unwrap() {
+            assert!(!entry.detail.contains(OPERATOR_TOKEN), "the audit detail carries no secret");
+        }
+    }
+
+    /// The other platform decision: naming the adapter is what turns a game from `record_only` into one that may
+    /// pay, so it takes the same token and moves nothing until it is presented.
+    #[tokio::test]
+    async fn an_adapter_is_named_only_by_a_request_that_presents_the_operator_token() {
+        let h = harness(Options::default());
+        let (keys, owner) = wallet();
+        h.chain.owners.lock().unwrap().insert(7, owner.clone());
+        let registered = h
+            .service
+            .catalog_register(7, "Gate Game", "", proof(&h, &keys, "register", 7, "", "Gate Game"))
+            .await
+            .unwrap();
+        assert_eq!(registered.validation_scheme, catalog::SCHEME_RECORD_ONLY, "a new game pays nothing");
+        let uri = format!("/api/games/catalog/{}/adapter", registered.game_id);
+        let app = pool_app_with_operator!(h, Some(OPERATOR_TOKEN));
+        let body = serde_json::json!({ "module_hash": hex::encode(ADAPTER), "adapter_version": 1 });
+        let scheme = |h: &Harness| {
+            h.service
+                .catalog_game(&registered.game_id)
+                .unwrap()
+                .validation_scheme
+        };
+
+        let (missing, answer) = post_as_operator!(app, &uri, body.clone(), None::<&str>);
+        assert_eq!(missing, StatusCode::FORBIDDEN, "{answer}");
+        assert_eq!(scheme(&h), catalog::SCHEME_RECORD_ONLY);
+        let (wrong, _) = post_as_operator!(app, &uri, body.clone(), Some("not-the-token"));
+        assert_eq!(wrong, StatusCode::FORBIDDEN);
+        assert_eq!(scheme(&h), catalog::SCHEME_RECORD_ONLY);
+
+        // A malformed hash is refused even with the token: the token authorises the caller, not the request.
+        let token = Some(OPERATOR_TOKEN);
+        let (bad_hash, _) = post_as_operator!(app, &uri, serde_json::json!({ "module_hash": "abc", "adapter_version": 1 }), token);
+        assert_eq!(bad_hash, StatusCode::BAD_REQUEST);
+        assert_eq!(scheme(&h), catalog::SCHEME_RECORD_ONLY);
+
+        let (named, answer) = post_as_operator!(app, &uri, body, token);
+        assert_eq!(named, StatusCode::OK, "{answer}");
+        assert_eq!(answer["validation_scheme"], catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(scheme(&h), catalog::SCHEME_VERIFIED_ADAPTER);
+
+        // An id that names no game is a 404, not a row.
+        let (unknown, answer) = post_as_operator!(
+            app,
+            &format!("/api/games/catalog/{}/adapter", "ab".repeat(16)),
+            serde_json::json!({ "module_hash": hex::encode(ADAPTER), "adapter_version": 1 }),
+            token
+        );
+        assert_eq!(unknown, StatusCode::NOT_FOUND, "{answer}");
+
+        // A built-in game is judged by its own native engine, so the route refuses it and writes nothing — the
+        // row it had is the row it keeps, down to `updated_at`.
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let before = h.service.catalog_game(grid).unwrap();
+        let (refused, answer) = post_as_operator!(
+            app,
+            &format!("/api/games/catalog/{grid}/adapter"),
+            serde_json::json!({ "module_hash": hex::encode(OTHER_ADAPTER), "adapter_version": 1 }),
+            token
+        );
+        assert_eq!(refused, StatusCode::BAD_REQUEST, "{answer}");
+        assert!(answer["message"].as_str().unwrap_or_default().contains("native engine"), "{answer}");
+        assert_eq!(h.service.catalog_game(grid).unwrap(), before, "a refusal changes no column");
+    }
+
+    /// The guard itself, at the service boundary: a native game is not re-pointed, an adapter game is, and a game
+    /// nobody registered is a 404. The native case is the one that protects `reserve_in`, which reads the row's
+    /// kind before it promises money.
+    #[tokio::test]
+    async fn only_an_adapter_game_can_be_named_as_its_verifier() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let before = h.service.catalog_game(grid).unwrap();
+        assert_eq!(before.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER, "the built-in row still pays only after verification");
+        assert_eq!(before.adapter_version, 1);
+
+        let refusal = h.service.platform_approve_adapter(grid, OTHER_ADAPTER, 2, &ops());
+        assert!(matches!(refusal, Err(GamesError::Invalid(_))), "{refusal:?}");
+        assert_eq!(
+            h.service.catalog_game(grid).unwrap(),
+            before,
+            "no column moved: not the scheme, not the identity, not the version, not the time"
+        );
+
+        // An ordinary adapter game is named, and stays an adapter game with the identity it was given.
+        let (_keys, _owner, game) = game_on(&h, 7).await;
+        let named = h.service.platform_approve_adapter(&game.game_id, OTHER_ADAPTER, 2, &ops()).unwrap();
+        assert_eq!(named.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
+        assert_eq!(named.adapter_ref.as_deref(), Some(hex::encode(OTHER_ADAPTER).as_str()));
+        assert_eq!(named.adapter_version, 2);
+
+        assert!(matches!(
+            h.service.platform_approve_adapter(&"ab".repeat(16), ADAPTER, 1, &ops()),
+            Err(GamesError::NotFound(_))
+        ));
+    }
+
+    /// A deployment with no token configured answers as if neither route existed, so it cannot be probed for one
+    /// — the same fail-closed answer the verifier approval gives.
+    #[tokio::test]
+    async fn a_deployment_without_a_token_has_no_decision_routes_at_all() {
+        let h = harness(Options::default());
+        let (keys, owner, game) = game_on(&h, 7).await;
+        fund(&h, &keys, &owner, &game, 500, 0x22).await.unwrap();
+        let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
+        let app = pool_app_with_operator!(h, None::<&str>);
+        let (status, answer) = post_as_operator!(
+            app,
+            &format!("/api/games/pools/{}/policy/{}/decision", game.game_id, row.version),
+            serde_json::json!({ "approve": true }),
+            Some(OPERATOR_TOKEN)
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+        assert_eq!(h.service.store().policy(&game.game_id, row.version).unwrap().unwrap().status, "proposed");
+        let (status, _) = post_as_operator!(
+            app,
+            &format!("/api/games/catalog/{}/adapter", game.game_id),
+            serde_json::json!({ "module_hash": hex::encode(ADAPTER), "adapter_version": 1 }),
+            Some(OPERATOR_TOKEN)
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = owner;
     }
 
     // --- funding -------------------------------------------------------------------------------
@@ -8776,10 +9201,10 @@ mod reward_pools {
             i32.const 38))"#;
         let module = AdapterModule::compile(&::wat::parse_str(wat).unwrap(), RuntimeLimits::default()).unwrap();
         let (keys, owner, game) = game_on(&h, 7).await;
-        h.service.platform_approve_adapter(&game.game_id, module.hash(), 1, "ops").unwrap();
+        h.service.platform_approve_adapter(&game.game_id, module.hash(), 1, &ops()).unwrap();
         fund(&h, &keys, &owner, &game, 1_000, 1).await.unwrap();
         let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
-        h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", "ok").unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), "ok").unwrap();
         let validated = module.validate_result(&[5u8; 32], &[1]).unwrap(); // payload[0] = 1: a win
         let credit = h.service.reserve_reward(&game.game_id, "match-1", &player(5), &validated).unwrap();
         assert_eq!((credit.amount_units, credit.state.as_str(), credit.module_hash.as_str()), (100, "reserved", hex::encode(module.hash()).as_str()));
@@ -8803,14 +9228,14 @@ mod reward_pools {
         assert!(matches!(h.service.reserve_reward(&game.game_id, "r1", &player(1), &win), Err(GamesError::Forbidden(_))));
         assert_eq!(h.service.promised_reward(&game.game_id).unwrap(), None);
         // The platform approves; the approver and time are recorded and the catalog points at the hash.
-        let approved = h.service.platform_decide_policy(&game.game_id, 1, true, "ops-alice", "within the ceilings").unwrap();
+        let approved = h.service.platform_decide_policy(&game.game_id, 1, true, &ops(), "within the ceilings").unwrap();
         assert_eq!((approved.status.as_str(), approved.decided_at.is_some()), ("approved", true));
         assert_ne!(approved.decided_by.as_deref(), Some(owner.as_str()), "the owner did not approve their own policy");
         assert_eq!(h.service.catalog_game(&game.game_id).unwrap().reward_policy_ref.as_deref(), Some(approved.policy_hash.as_str()));
         assert_eq!(h.service.promised_reward(&game.game_id).unwrap(), Some(100));
         // A decision is final.
-        assert!(matches!(h.service.platform_decide_policy(&game.game_id, 1, false, "ops", "changed my mind"), Err(GamesError::Invalid(_))));
-        assert!(matches!(h.service.platform_decide_policy(&game.game_id, 9, true, "ops", ""), Err(GamesError::NotFound(_))));
+        assert!(matches!(h.service.platform_decide_policy(&game.game_id, 1, false, &ops(), "changed my mind"), Err(GamesError::Invalid(_))));
+        assert!(matches!(h.service.platform_decide_policy(&game.game_id, 9, true, &ops(), ""), Err(GamesError::NotFound(_))));
     }
 
     #[tokio::test]
@@ -8849,14 +9274,14 @@ mod reward_pools {
         let (keys, owner, game) = game_on(&h, 7).await;
         fund(&h, &keys, &owner, &game, 50, 1).await.unwrap(); // 50 units, against a reward of 100
         let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
-        assert!(matches!(h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", ""), Err(GamesError::Forbidden(_))));
+        assert!(matches!(h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), ""), Err(GamesError::Forbidden(_))));
         assert_eq!(h.service.store().policy(&game.game_id, 1).unwrap().unwrap().status, "proposed", "still undecided");
         // The owner tops the pool up and it can be approved.
         fund(&h, &keys, &owner, &game, 60, 2).await.unwrap();
-        assert!(h.service.platform_decide_policy(&game.game_id, 1, true, "ops", "").is_ok());
+        assert!(h.service.platform_decide_policy(&game.game_id, 1, true, &ops(), "").is_ok());
         // A rejection is recorded and changes nothing else.
         let second = propose(&h, &keys, &game, terms(200)).await.unwrap();
-        let rejected = h.service.platform_decide_policy(&game.game_id, second.version, false, "ops", "too generous for the funding").unwrap();
+        let rejected = h.service.platform_decide_policy(&game.game_id, second.version, false, &ops(), "too generous for the funding").unwrap();
         assert_eq!(rejected.status, "rejected");
         assert_eq!(h.service.store().policy_active(&game.game_id, h.service.now()).unwrap().unwrap().version, 1);
     }
@@ -8868,7 +9293,7 @@ mod reward_pools {
         let win = verdict(Outcome::Win, ADAPTER);
         let early = h.service.reserve_reward(&game.game_id, "early", &player(1), &win).unwrap();
         let v2 = propose(&h, &keys, &game, terms(250)).await.unwrap();
-        let v2 = h.service.platform_decide_policy(&game.game_id, v2.version, true, "ops", "").unwrap();
+        let v2 = h.service.platform_decide_policy(&game.game_id, v2.version, true, &ops(), "").unwrap();
         let rows = h.service.store().policies(&game.game_id).unwrap();
         assert_eq!(rows.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(), ["superseded", "approved"]);
         // History is kept: version 1's terms and hash are exactly what they were.
@@ -8887,7 +9312,7 @@ mod reward_pools {
         let mut later = terms(100);
         later.effective_from = h.service.now() + 3_600;
         let row = propose(&h, &keys, &game, later).await.unwrap();
-        h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", "").unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), "").unwrap();
         let win = verdict(Outcome::Win, ADAPTER);
         assert!(matches!(h.service.reserve_reward(&game.game_id, "r1", &player(1), &win), Err(GamesError::Forbidden(_))), "approved, but not yet in force");
         h.advance(3_601);
@@ -8903,7 +9328,7 @@ mod reward_pools {
         fund(&h, &keys, &owner, &game, 100_000, 1).await.unwrap();
         let limits = PolicyTerms { reward_units: 10, eligible_outcomes: "win".into(), per_player_per_day: 2, per_game_per_day: 3, effective_from: 0 };
         let row = propose(&h, &keys, &game, limits).await.unwrap();
-        h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", "").unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), "").unwrap();
         let win = verdict(Outcome::Win, ADAPTER);
         h.service.reserve_reward(&game.game_id, "a", &player(1), &win).unwrap();
         h.service.reserve_reward(&game.game_id, "b", &player(1), &win).unwrap();
@@ -9569,7 +9994,7 @@ mod reward_pools {
         let (keys, owner, game) = game_on(&h, 7).await;
         fund(&h, &keys, &owner, &game, 100, 1).await.unwrap();
         let row = propose(&h, &keys, &game, terms(100)).await.unwrap();
-        h.service.platform_decide_policy(&game.game_id, row.version, true, "ops", "").unwrap();
+        h.service.platform_decide_policy(&game.game_id, row.version, true, &ops(), "").unwrap();
         let refused = h.service.reserve_reward_for_payout(&game.game_id, "m1", &player(1), &verdict(Outcome::Win, ADAPTER));
         assert!(matches!(refused, Err(GamesError::Forbidden(_))), "{refused:?}");
         assert_eq!(h.service.store().pool_payouts_for(&game.game_id).unwrap().len(), 0);

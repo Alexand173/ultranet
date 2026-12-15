@@ -128,7 +128,7 @@ pub const FOREIGN_CREDENTIALS: &[&str] = &[
     "records-anchor.pass",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GamesConfig {
     pub bind: SocketAddr,
     pub db_path: PathBuf,
@@ -158,6 +158,30 @@ pub struct GamesConfig {
     /// Browser origins allowed to read the public catalog directly. Empty is the same-origin deployment:
     /// the reverse proxy serves `/api/games/*` beside the site, and no browser reads it cross-origin.
     pub cors_origins: Vec<String>,
+}
+
+/// Printed field by field rather than derived, for one reason: the operator token is a secret, and a derived
+/// `Debug` would put it into any log line that formatted the configuration — the leak the token's own doc
+/// comment promises does not happen. Whether a token is configured is a fact worth logging; its value is not.
+impl std::fmt::Debug for GamesConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GamesConfig")
+            .field("bind", &self.bind)
+            .field("db_path", &self.db_path)
+            .field("node_api_base_url", &self.node_api_base_url)
+            .field("policy", &self.policy)
+            .field("service", &self.service)
+            .field("payout_signer_credential", &self.payout_signer_credential)
+            .field("abuse_key_credential", &self.abuse_key_credential)
+            .field("anchor", &self.anchor)
+            .field("hosting_enabled", &self.hosting_enabled)
+            .field("probe_key_credential", &self.probe_key_credential)
+            .field("operator_token", &self.operator_token.as_ref().map(|_| "<configured>"))
+            .field("grid_shadow", &self.grid_shadow)
+            .field("cors_origins", &self.cors_origins)
+            .finish()
+    }
 }
 
 pub const DEFAULT_NODE_API_BASE_URL: &str = "http://127.0.0.1:8081";
@@ -556,6 +580,16 @@ mod tests {
         // Not the Registry's #2 unless somebody writes 2: nothing here picks a number for the operator.
         assert_eq!(config(&[("GAMES_CHESS_CHAIN_ID", "3")]).unwrap().policy.chess.chain_id, 3);
         assert_eq!(config(&[("GAMES_CHESS_CHAIN_ID", "7")]).unwrap().policy.chess.chain_id, 7);
+    }
+
+    #[test]
+    fn the_configurations_debug_form_says_whether_a_token_exists_but_never_what_it_is() {
+        let token = "a-token-that-is-long-enough-to-be-a-secret";
+        let printed = format!("{:?}", config(&[("GAMES_OPERATOR_TOKEN", token)]).unwrap());
+        assert!(printed.contains("<configured>"), "{printed}");
+        assert!(!printed.contains(token), "a log line must not carry the secret");
+        // Absent is reported as absent, not as an empty string that could be mistaken for a configured one.
+        assert!(format!("{:?}", config(&[]).unwrap()).contains("operator_token: None"));
     }
 
     #[test]

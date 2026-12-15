@@ -23,6 +23,7 @@ pub mod hosting;
 pub mod config;
 pub mod identity;
 pub mod matches;
+pub mod operator;
 pub mod ownership;
 pub mod peer;
 pub mod peer_usage;

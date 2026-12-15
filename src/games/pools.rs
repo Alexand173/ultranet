@@ -49,6 +49,7 @@
 use super::adapter::{Outcome, ValidatedResult};
 use super::catalog::{self, AuditRecord, CatalogError, CatalogGame, SCHEME_RECORD_ONLY};
 use super::config::{MAX_REWARDED_PER_ADDRESS_PER_DAY, MAX_REWARDED_PER_GAME_PER_DAY, MAX_REWARD_UNITS};
+use super::operator::OperatorIdentity;
 use super::service::{AdminProof, GamesError, GamesService};
 use super::store::{to_i64, to_u64, GamesStore, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
@@ -332,11 +333,21 @@ fn fee_totals(tx: &Transaction<'_>, game_id: &str) -> Result<(u64, u64), PoolErr
     Ok((to_u64(row.0)?, to_u64(row.1)?))
 }
 
-pub(super) fn require_game(tx: &Transaction<'_>, game_id: &str) -> Result<(String, String, Option<String>), PoolError> {
+pub(super) fn require_game(
+    tx: &Transaction<'_>,
+    game_id: &str,
+) -> Result<(String, String, Option<String>, String), PoolError> {
     tx.query_row(
-        "SELECT status, validation_scheme, adapter_ref FROM platform_games WHERE game_id = ?1",
+        "SELECT status, validation_scheme, adapter_ref, verification_kind FROM platform_games WHERE game_id = ?1",
         params![game_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
     )
     .optional()?
     .ok_or_else(|| PoolError::NotFound("no such game".into()))
@@ -481,7 +492,7 @@ pub(super) fn reserve_in(
                 return Err(PoolError::NotFound("that evidence no longer exists".into()));
             }
         }
-        let (status, scheme, adapter_ref) = require_game(tx, game_id)?;
+        let (status, scheme, adapter_ref, verification_kind) = require_game(tx, game_id)?;
         // The AppChain is decided by two database rows, and both are read here — inside the write transaction
         // that is about to reserve money — so the answer cannot be stale and neither number is a caller's.
         // A result verified on one chain must never fund a game registered on another.
@@ -501,6 +512,12 @@ pub(super) fn reserve_in(
                     evidence: evidence.chain_id,
                 });
             }
+        }
+        // `adapter_ref` is the identity of the judge, whatever kind it is: a module's SHA3-256 for an adapter
+        // game, the engine's derived identity for a built-in one. The kind is checked first so a row nobody
+        // wrote is a refusal rather than being read as an adapter by default.
+        if verification_kind != catalog::VERIFICATION_ADAPTER && verification_kind != catalog::VERIFICATION_NATIVE {
+            return Err(PoolError::State("the game's verification_kind is not understood".into()));
         }
         let module_hex = hex::encode(validated.module_hash);
         if status != catalog::STATUS_ACTIVE || scheme != SCHEME_VERIFIED_ADAPTER || adapter_ref.as_deref() != Some(module_hex.as_str()) {
@@ -970,7 +987,17 @@ impl GamesStore {
     ) -> Result<CatalogGame, PoolError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_game(&tx, game_id)?;
+        let (_, _, _, verification_kind) = require_game(&tx, game_id)?;
+        // A game judged by its own native engine has that engine's identity in `adapter_ref`, and naming a module
+        // for it would leave the row claiming one kind of judge while holding the identity of another. That is
+        // not a mistake to correct silently: the row's kind is what `reserve_in` reads before it promises money.
+        // The refusal is raised inside the write transaction and before any statement is executed, so nothing is
+        // written and nothing has to be undone.
+        if verification_kind == catalog::VERIFICATION_NATIVE {
+            return Err(PoolError::State(
+                "that game is verified by its own native engine, so no adapter can be named for it".into(),
+            ));
+        }
         tx.execute(
             "UPDATE platform_games SET validation_scheme = ?2, adapter_ref = ?3, adapter_version = ?4, updated_at = ?5 WHERE game_id = ?1",
             params![game_id, SCHEME_VERIFIED_ADAPTER, hex::encode(module_hash), i64::from(adapter_version), to_i64(now)?],
@@ -984,24 +1011,27 @@ impl GamesStore {
     /// The whole approval in one call, for a caller that has no `GamesService` — the CLI runs against a database
     /// file and nothing else. It builds the same audit record the service builds, so the two paths cannot write
     /// different evidence for the same decision.
+    ///
+    /// `operator` is an authenticated [`OperatorIdentity`], not a label: what is recorded as the actor is
+    /// derived from the operator token, and the detail deliberately carries no operator field at all. The audit
+    /// trail is read by the game's owner, and a published hash of a secret is an oracle for guessing it.
     pub fn approve_adapter(
         &self,
         game_id: &str,
         module_hash: &[u8; 32],
         adapter_version: u32,
-        operator: &str,
+        operator: &OperatorIdentity,
         now: u64,
     ) -> Result<CatalogGame, PoolError> {
-        let actor = operator_actor(operator);
         let zeros = "0".repeat(64);
-        let detail = serde_json::json!({ "operator": operator, "module_hash": hex::encode(module_hash), "adapter_version": adapter_version }).to_string();
+        let detail = serde_json::json!({ "module_hash": hex::encode(module_hash), "adapter_version": adapter_version }).to_string();
         self.platform_approve_adapter(
             game_id,
             module_hash,
             adapter_version,
             now,
             &AuditRecord {
-                actor: &actor,
+                actor: operator.as_str(),
                 action: ACTION_ADAPTER_APPROVE,
                 chain_owner: &zeros,
                 detail: &detail,
@@ -1037,9 +1067,6 @@ impl From<PoolError> for GamesError {
     }
 }
 
-fn operator_actor(label: &str) -> String {
-    hex::encode(Sha3_256::digest(format!("UltraNet/platform-operator/{label}").as_bytes()))
-}
 
 fn operator_digest(action: &str, game_id: &str, detail: &str, now: u64) -> [u8; 32] {
     let mut nonce = [0u8; 16];
@@ -1113,9 +1140,11 @@ impl GamesService {
         )?)
     }
 
-    /// The platform's decision (an operator action, not exposed over HTTP). Approval re-checks the ceilings and
-    /// requires that the pool can pay at least one reward, so an approved policy never promises what cannot be paid.
-    pub fn platform_decide_policy(&self, game_id: &str, version: u32, approve: bool, operator: &str, note: &str) -> Result<PolicyRow, GamesError> {
+    /// The platform's decision on a proposal. An operator action, and the operator is whoever presented the
+    /// deployment's token — [`OperatorIdentity`] is the only thing this accepts, so no caller can name itself.
+    /// Approval re-checks the ceilings and requires that the pool can pay at least one reward, so an approved
+    /// policy never promises what cannot be paid.
+    pub fn platform_decide_policy(&self, game_id: &str, version: u32, approve: bool, operator: &OperatorIdentity, note: &str) -> Result<PolicyRow, GamesError> {
         self.known(game_id)?;
         let row = self.store().policy(game_id, version)?.ok_or_else(|| GamesError::NotFound("no such policy version".into()))?;
         if approve {
@@ -1133,25 +1162,29 @@ impl GamesService {
         }
         let action = if approve { ACTION_POLICY_APPROVE } else { ACTION_POLICY_REJECT };
         let now = self.now();
-        let actor = operator_actor(operator);
+        let actor = operator.as_str();
         let zeros = "0".repeat(64);
-        let detail = serde_json::json!({ "operator": operator, "version": version, "note": note, "policy_hash": row.policy_hash }).to_string();
+        // No operator field in the detail: the actor column already records the derived identity, and an audit
+        // entry is read back with the policy, which an owner may see. A hash of a secret stays off that surface.
+        let detail = serde_json::json!({ "version": version, "note": note, "policy_hash": row.policy_hash }).to_string();
         Ok(self.store().policy_decide(
             game_id,
             version,
             approve,
-            &actor,
+            actor,
             note,
             now,
-            &AuditRecord { actor: &actor, action, chain_owner: &zeros, detail: &detail, digest: operator_digest(action, game_id, &detail, now) },
+            &AuditRecord { actor, action, chain_owner: &zeros, detail: &detail, digest: operator_digest(action, game_id, &detail, now) },
         )?)
     }
 
-    /// The platform names the adapter whose verdicts may earn rewards for a game (an operator action).
+    /// The platform names the adapter whose verdicts may earn rewards for a game. An operator action, and the
+    /// operator is who presented the deployment's token: a label in a request body proves nothing, so the type
+    /// this takes is one only [`OperatorIdentity::authenticate`] can produce.
     ///
     /// The audit record is built by the store, so the service and the CLI cannot write different evidence for the
     /// same decision.
-    pub fn platform_approve_adapter(&self, game_id: &str, module_hash: [u8; 32], adapter_version: u32, operator: &str) -> Result<CatalogGame, GamesError> {
+    pub fn platform_approve_adapter(&self, game_id: &str, module_hash: [u8; 32], adapter_version: u32, operator: &OperatorIdentity) -> Result<CatalogGame, GamesError> {
         self.known(game_id)?;
         Ok(self.store().approve_adapter(game_id, &module_hash, adapter_version, operator, self.now())?)
     }

@@ -59,6 +59,15 @@ pub const SCHEME_RECORD_ONLY: &str = "record_only";
 /// A scheme whose results are judged by an approved deterministic module. Only these may use ULTRA.
 pub const SCHEME_VERIFIED_ADAPTER: &str = "verified_adapter";
 
+/// What kind of judge a game's payments rest on, recorded so the pool ledger can say which proof it kept.
+///
+/// `adapter` is a WASM module whose SHA3-256 is the game's `adapter_ref`. `native` is an engine compiled into
+/// the service — UltraGrid's verifier — whose identity is derived from its domain and the build version rather
+/// than from module bytes. Both are still pinned by `adapter_ref`: a reservation cannot be kept against a judge
+/// that was not the one admitted.
+pub const VERIFICATION_ADAPTER: &str = "adapter";
+pub const VERIFICATION_NATIVE: &str = "native";
+
 /// Two hosting models, and both are first class. `ultranet_hosted` runs on infrastructure we operate;
 /// `owner_hosted` runs wherever its owner chooses and is reached through the endpoint they registered.
 pub const HOSTING_ULTRANET: &str = "ultranet_hosted";
@@ -153,6 +162,20 @@ pub(super) fn upgrade_catalog_hosting(connection: &rusqlite::Connection) -> Resu
     add_missing_columns(connection, "platform_games", &columns)?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS platform_games_probe_order ON platform_games (hosting_model, endpoint_checked_at);",
+    )?;
+    Ok(())
+}
+
+/// Schema 22 to 23: which kind of judge a game's payments rest on.
+///
+/// The default is `adapter`, because every game that could be paid before this build was judged by a module.
+/// The built-in games are the case this column exists for: UltraGrid is judged by the engine compiled into the
+/// service, and recording its identity as a module hash would make the ledger describe a proof nobody made.
+pub(super) fn upgrade_verification_kind(connection: &rusqlite::Connection) -> Result<(), super::store::StoreError> {
+    add_missing_columns(
+        connection,
+        "platform_games",
+        &[("verification_kind", "TEXT NOT NULL DEFAULT 'adapter'")],
     )?;
     Ok(())
 }
@@ -600,7 +623,62 @@ pub(super) fn write_audit(tx: &rusqlite::Transaction<'_>, game_id: &str, now: u6
     }
 }
 
+/// The `created_by` of a built-in game's row. It is not a wallet: it is the hash of a domain string, chosen so
+/// the column's 64-hex check holds while nothing can read it as an operator's address. A row carrying it is the
+/// service's own and is refreshed on every open; a row an owner registered never carries it.
+pub fn builtin_creator() -> String {
+    hex::encode(Sha3_256::digest(b"UltraNet/builtin-game/v1"))
+}
+
 impl GamesStore {
+    /// Give a built-in game the row a reward pool needs.
+    ///
+    /// Built-in games are catalogued in code, not in `platform_games`, and a pool refuses a game it cannot find
+    /// (`require_game`). This writes the row from facts the caller already holds — the chain the policy names
+    /// and the identity of the judge — and refreshes it on every open, because both are deployment facts rather
+    /// than historical ones. A row an owner registered is never overwritten: the `WHERE created_by` clause
+    /// leaves it alone.
+    pub fn ensure_builtin_game(
+        &self,
+        game_id: &str,
+        chain_id: u32,
+        name: &str,
+        verification_kind: &str,
+        adapter_ref: &[u8; 32],
+        now: u64,
+    ) -> Result<(), CatalogError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme, status,
+                                         verification_kind, adapter_ref, adapter_version, created_by,
+                                         created_at, updated_at)
+             VALUES (?1, ?2, ?3, '', ?4, 'active', ?5, ?6, 1, ?7, ?8, ?8)
+             ON CONFLICT(game_id) DO UPDATE SET
+                 chain_id = excluded.chain_id,
+                 name = excluded.name,
+                 validation_scheme = excluded.validation_scheme,
+                 status = excluded.status,
+                 verification_kind = excluded.verification_kind,
+                 adapter_ref = excluded.adapter_ref,
+                 updated_at = excluded.updated_at
+             WHERE platform_games.created_by = ?7",
+            params![
+                game_id,
+                i64::from(chain_id),
+                name,
+                SCHEME_VERIFIED_ADAPTER,
+                verification_kind,
+                hex::encode(adapter_ref),
+                builtin_creator(),
+                to_i64(now)?
+            ],
+        )?;
+        tx.commit()?;
+        drop(guard);
+        Ok(())
+    }
+
     /// Register a game. The count, the insert and the audit row are one transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn catalog_register(

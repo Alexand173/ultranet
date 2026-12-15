@@ -21,6 +21,12 @@
 //! GET  /api/games/catalog/{id}/history    the audit trail of owner actions
 //! POST /api/games/catalog/{id}/deployment  {hosting_model, endpoint?, category, token_model, ...proof}
 //! POST /api/games/catalog/{id}/publish     {published, ...proof}
+//! GET  /api/games/pools/{game_id}         a game's reward pool: funded, reserved, paid, available
+//! POST /api/games/pools/{game_id}/funding  {tx_hash, ...proof}      claim one confirmed transfer
+//! POST /api/games/pools/{game_id}/policy   {terms, ...proof}        the owner's proposal, inert until decided
+//! POST /api/games/pools/{game_id}/withdraw {amount_units, ...proof} unreserved funds only
+//! POST /api/games/pools/{game_id}/policy/{version}/decision  {approve, note}   operator token
+//! POST /api/games/catalog/{id}/adapter     {module_hash, adapter_version}      operator token
 //! GET  /api/games/explore                 the public catalog: published and active, searchable
 //! GET  /api/games/explore/{game_id}       one published game, for its page
 //! POST /internal/v1/game/{id}/availability  {state}  signed by the game: "available" | "unavailable"
@@ -43,6 +49,7 @@ use super::service::{
     MatchRequest, SignedEventRequest,
 };
 use super::cors;
+use super::operator::OperatorIdentity;
 use super::verifier;
 use super::peer::{self, PeerError};
 use crate::ultragrid;
@@ -154,39 +161,20 @@ pub const OPERATOR_HEADER: &str = "X-Games-Operator-Token";
 #[derive(Clone)]
 pub struct OperatorToken(pub Option<std::sync::Arc<str>>);
 
-impl OperatorToken {
-    /// A stable identifier for the operator surface, recorded as `approved_by`.
-    ///
-    /// Not the token, and not a wallet address: it cannot collide with a submitter's address, so the store's
-    /// `approved_by <> submitted_by` rule keeps its meaning without the route ever being handed an identity
-    /// by the caller. It is derived from the secret, so it stays on the operator's side of the fence — the
-    /// public listing does not carry it, because a published hash of a secret is an oracle for guessing it.
-    fn identity(&self) -> Option<String> {
-        self.0.as_ref().map(|token| {
-            let mut bytes = b"UltraNet/operator-identity/v1".to_vec();
-            bytes.extend_from_slice(token.as_bytes());
-            hex::encode(verifier::sha3(&bytes))
-        })
-    }
-}
-
 /// Who is operating, or why the request is refused.
 ///
-/// An unconfigured service answers `404`, because a deployment that has not opted into review should not be
-/// distinguishable from one without the route. A configured service with a missing or wrong token answers
-/// `403`, and the two answers never reveal the token or its length.
-fn operator_identity(request: &HttpRequest) -> Result<String, GamesError> {
+/// The identity is derived from the configured secret and from nothing the caller sends, so no route can be
+/// handed an operator name it made up. An unconfigured service answers `404`, because a deployment that has
+/// not opted into operator actions should not be distinguishable from one without the route. A configured
+/// service with a missing or wrong token answers `403`, and the two answers never reveal the token or its
+/// length.
+fn operator_identity(request: &HttpRequest) -> Result<OperatorIdentity, GamesError> {
     let Some(data) = request.app_data::<web::Data<OperatorToken>>() else {
         return Err(GamesError::NotFound("no such route".into()));
     };
-    let Some(configured) = data.0.as_deref().filter(|token| !token.is_empty()) else {
-        return Err(GamesError::NotFound("no such route".into()));
-    };
+    let configured = data.0.as_deref();
     let presented = request.headers().get(OPERATOR_HEADER).and_then(|value| value.to_str().ok());
-    if !verifier::operator_token_matches(Some(configured), presented) {
-        return Err(GamesError::Forbidden("the operator token is not valid".into()));
-    }
-    data.identity().ok_or_else(|| GamesError::NotFound("no such route".into()))
+    OperatorIdentity::authenticate(configured, presented)
 }
 
 #[derive(Deserialize)]
@@ -357,7 +345,7 @@ async fn verifier_approve(
             "the module is larger than the {module_limit} bytes this host loads"
         )));
     }
-    respond(service.approve_verifier(&id.into_inner(), &module, &operator))
+    respond(service.approve_verifier(&id.into_inner(), &module, operator.as_str()))
 }
 
 async fn verifier_revoke(
@@ -490,6 +478,21 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/catalog/{game_id}/deployment", web::post().to(catalog_configure))
         .route("/api/games/catalog/{game_id}/publish", web::post().to(catalog_publish))
         .route("/api/games/catalog/{game_id}/history", web::get().to(catalog_history))
+        // A game's reward pool. The owner funds it, proposes what it pays, and takes back only what it has not
+        // promised; every write is owner-signed. The two decisions that are neither the owner's nor a player's
+        // — approving a policy and naming the adapter — are below, and both carry the operator token.
+        .route("/api/games/pools/{game_id}", web::get().to(pool_status))
+        .route("/api/games/pools/{game_id}/funding", web::post().to(pool_funding))
+        .route("/api/games/pools/{game_id}/policy", web::post().to(pool_policy))
+        .route("/api/games/pools/{game_id}/withdraw", web::post().to(pool_withdraw))
+        .route(
+            "/api/games/pools/{game_id}/policy/{version}/decision",
+            web::post().to(pool_policy_decision),
+        )
+        .route(
+            "/api/games/catalog/{game_id}/adapter",
+            web::post().to(catalog_approve_adapter),
+        )
         // The public surface, under its own prefix so it cannot be mistaken for a game id and so the
         // unpublished view above is never reachable from a player's request by a typo.
         .route("/api/games/verifiers", web::post().to(verifier_submit))
@@ -557,10 +560,26 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
             "/api/games/catalog/{game_id}/history",
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
-        // Approval and revocation, and `/internal/*`, are deliberately absent: they carry the operator token
-        // or a game host's HMAC key, and a preflight for them is refused by having no route. A route that is
-        // not in this table cannot be reached from another origin. Verifier *submission* is in the table above
-        // because it is a developer's owner-signed write, not an operator action.
+        // The pool surface is an owner's browser writing with a signed proof, so it answers a preflight like the
+        // catalog's own writes. Approval and anything operator-token-shaped stays absent on purpose.
+        .route("/api/games/pools/{game_id}", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route(
+            "/api/games/pools/{game_id}/funding",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/pools/{game_id}/policy",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/pools/{game_id}/withdraw",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        // Approval and revocation, the two platform decisions on a pool, and `/internal/*`, are deliberately
+        // absent: they carry the operator token or a game host's HMAC key, and a preflight for them is refused
+        // by having no route. A route that is not in this table cannot be reached from another origin. Verifier
+        // *submission* is in the table above because it is a developer's owner-signed write, not an operator
+        // action.
         // Internal, not public: reached on loopback only, and authenticated before a byte of the body is
         // parsed. The reverse proxy does not route `/internal/*` to this service.
         .route("/internal/v1/game/{game_id}/availability", web::post().to(internal_availability))
@@ -586,6 +605,12 @@ pub async fn run_server(
     operator_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    // A pool refuses a game it cannot find, and the built-in games are catalogued in code rather than
+    // registered. Writing their rows here is what lets a reward be reserved for them at all. Failing closed is
+    // deliberate: a service that cannot describe its own games must not accept funding for them.
+    service
+        .ensure_builtin_games()
+        .map_err(|error| std::io::Error::other(format!("the built-in game rows could not be written: {error}")))?;
     let data = web::Data::from(service);
     // Registered even when absent: `OperatorToken(None)` is the fail-closed state, and the handlers answer
     // 404 rather than treating a missing configuration as permission.
@@ -994,6 +1019,66 @@ struct PublishBody {
     signature: String,
 }
 
+/// An owner claiming one L1 transfer for one game's pool. The hash is the claim's subject, so it is part of the
+/// signed digest (`pool-fund`) and not a value the server may take from anywhere else.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolFundingBody {
+    tx_hash: String,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+/// The owner's proposal. Every economic term is explicit, for the same reason the deployment body is: a signer
+/// must know exactly which bytes it signed, and a defaulted field would make the server's reading differ from
+/// the wallet's.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolPolicyBody {
+    reward_units: u64,
+    eligible_outcomes: String,
+    per_player_per_day: u32,
+    per_game_per_day: u64,
+    effective_from: u64,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolWithdrawBody {
+    amount_units: u64,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
+/// The platform's decision on one proposed policy. Small on purpose: the terms were signed by the owner when
+/// they were proposed, so an operator decides on that row rather than re-stating them here. Nothing in this
+/// body names the operator — the token is the identity.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyDecisionBody {
+    approve: bool,
+    /// Why. Stored on the policy row and read back with it, so a rejection can be explained to the owner.
+    #[serde(default)]
+    note: String,
+}
+
+/// The platform naming the adapter whose verdicts may earn a game's rewards. The module bytes are not here:
+/// this row records *which* module, and the bytes that were executed live in the verifier registry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdapterApprovalBody {
+    module_hash: String,
+    adapter_version: u32,
+}
+
 #[derive(Deserialize)]
 struct CatalogQuery {
     chain_id: Option<u32>,
@@ -1005,6 +1090,122 @@ struct ExploreQuery {
     category: Option<String>,
     #[serde(default)]
     q: Option<String>,
+}
+
+/// A game's reward pool, as its owner and the platform both read it: funded, reserved, paid, withdrawn and what
+/// is left. Public, because the books a player's reward rests on should not be a secret; nothing here moves.
+async fn pool_status(service: web::Data<GamesService>, request: HttpRequest, path: web::Path<String>) -> HttpResponse {
+    let game_id = path.into_inner();
+    cors::apply(&request, respond(service.pool(&game_id)))
+}
+
+/// Claim one confirmed L1 transfer for one game's pool. Owner-signed; the ledger must agree, and the hash can
+/// fund exactly one game once.
+async fn pool_funding(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    body: web::Json<PoolFundingBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let game_id = path.into_inner();
+    let proof = proof(body.nonce, body.timestamp, body.public_key, body.signature);
+    cors::apply(&request, respond(service.pool_fund(&game_id, &body.tx_hash, proof).await))
+}
+
+/// Register the owner's proposed reward policy. It is inert until the platform approves it, which is an operator
+/// action and has no route here.
+async fn pool_policy(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    body: web::Json<PoolPolicyBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let game_id = path.into_inner();
+    let terms = crate::games::pools::PolicyTerms {
+        reward_units: body.reward_units,
+        eligible_outcomes: body.eligible_outcomes,
+        per_player_per_day: body.per_player_per_day,
+        per_game_per_day: body.per_game_per_day,
+        effective_from: body.effective_from,
+    };
+    let proof = proof(body.nonce, body.timestamp, body.public_key, body.signature);
+    cors::apply(&request, respond(service.policy_propose(&game_id, terms, proof).await))
+}
+
+/// The owner takes back unreserved funds. The service refuses an amount the pool has already promised, so a
+/// withdrawal can never strand a reward that was reserved before it.
+async fn pool_withdraw(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    body: web::Json<PoolWithdrawBody>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    let game_id = path.into_inner();
+    let proof = proof(body.nonce, body.timestamp, body.public_key, body.signature);
+    cors::apply(&request, respond(service.pool_withdraw(&game_id, body.amount_units, proof).await))
+}
+
+/// The platform's decision on one proposed policy: approve it, or reject it with a note.
+///
+/// Operator-only, and the operator is the token holder and nobody else: the body cannot name them. Approval
+/// re-checks the platform ceilings and that the pool can pay at least one reward at that level, so an approved
+/// policy never promises what the pool cannot honour. Until this call, the proposal is `proposed` and pays
+/// nothing — which is what the owner's own route can and cannot do.
+///
+/// Authorisation comes before the body, as it does for the verifier approval: a caller that has not proved it
+/// may decide anything does not get to make the server read a body.
+async fn pool_policy_decision(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, u32)>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let operator = match operator_identity(&request) {
+        Ok(operator) => operator,
+        Err(error) => return error_response(&error),
+    };
+    let body = match read_limited_json::<PolicyDecisionBody>(&request, payload, MAX_JSON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    let (game_id, version) = path.into_inner();
+    respond(service.platform_decide_policy(&game_id, version, body.approve, &operator, &body.note))
+}
+
+/// The platform names the one adapter whose verdicts may earn a game's rewards. Operator-only, for the same
+/// reason approval of a policy is: it is what turns a game from `record_only` into one that can pay.
+///
+/// The hash is checked for shape here and for meaning in the service, which refuses a game nobody registered.
+async fn catalog_approve_adapter(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<String>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let operator = match operator_identity(&request) {
+        Ok(operator) => operator,
+        Err(error) => return error_response(&error),
+    };
+    let body = match read_limited_json::<AdapterApprovalBody>(&request, payload, MAX_JSON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
+    let module_hash: [u8; 32] = match hex::decode(body.module_hash.trim()) {
+        Ok(bytes) if bytes.len() == 32 => {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&bytes);
+            hash
+        }
+        Ok(_) => {
+            return error_response(&GamesError::Invalid("module_hash must be 64 hexadecimal characters".into()))
+        }
+        Err(_) => return error_response(&GamesError::Invalid("module_hash must be hex".into())),
+    };
+    let game_id = path.into_inner();
+    respond(service.platform_approve_adapter(&game_id, module_hash, body.adapter_version, &operator))
 }
 
 /// What this deployment actually does with ULTRA for catalog games. Both are false: entry payments and
@@ -1591,6 +1792,8 @@ mod tests {
         for path in [
             "/api/games/verifiers/00000000000000000000000000000000/approve",
             "/api/games/verifiers/00000000000000000000000000000000/revoke",
+            "/api/games/pools/00000000000000000000000000000000/policy/1/decision",
+            "/api/games/catalog/00000000000000000000000000000000/adapter",
             "/internal/v1/game/00000000000000000000000000000000/availability",
         ] {
             let response = call_service(
