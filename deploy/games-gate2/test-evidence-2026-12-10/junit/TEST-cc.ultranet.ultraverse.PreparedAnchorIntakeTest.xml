@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" tests="12" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.481Z" hostname="DESKTOP-8261KCF" time="0.008">
+  <properties/>
+  <testcase name="a payload for a different product is refused" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.003"/>
+  <testcase name="a request for a chain another wallet owns is refused, even with an identical name" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.004"/>
+  <testcase name="an unregistered chain cannot be anchored" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="a payload without a numeric chain id is refused" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="a node with no activation height accepts nothing" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="the chain is resolved by id when two chains share a display name" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="the owner comparison is not defeated by letter case" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="a payload that is not JSON is refused" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="a root that is not 32 bytes is refused before any chain is consulted" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="the root displayed is the root signed, normalised once" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="the fee comes from the node's terms, not from the client's constants" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <testcase name="a locked wallet is offered no signature" classname="cc.ultranet.ultraverse.PreparedAnchorIntakeTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

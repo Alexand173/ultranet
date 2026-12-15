@@ -293,3 +293,76 @@ After withdrawal:
 GA4 remains paused until a GA4 tag is configured in `GTM-PWLB4BJW`. Flipping `ANALYTICS_PAUSED` in
 `website/scripts/consent-check.mjs` to `false` is what turns the two skipped assertions in that script into real
 `_ga` checks; doing it before the tag exists makes them fail for the wrong reason.
+
+### 8.6 Edge: `www` answers 301 to the apex (activated 2026-12-11, Caddy only)
+
+The first production change outside the website build in this record. It is an **edge** change: the deployed site is
+untouched, only the Caddy site block moved. The reason is CORS and wallet scope, not SEO — the Games service allows
+one origin, `https://ultranetwork.cc`, and a browser on `www` is refused at preflight before its POST is ever sent.
+
+| Field | Value |
+|---|---|
+| Host | `production-faucet` (`ubuntu-4gb-nbg1-2`, `167.233.161.115`), Caddy `2.6.2` (`/usr/bin/caddy`) |
+| Activated (host clock) | 2026-12-11T19:24:22Z — the host clock runs behind the workstation, so gates are read from host time |
+| Config file | `/etc/caddy/Caddyfile`, written `tmp + mv` so the swap is atomic |
+| SHA-256 before | `eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6` (5,698 B) |
+| SHA-256 after | `5f4dde1c400cbff66805cee1e49082ec835578a88f7bdbff4d871465368bc67c` (5,880 B) |
+| Validation | `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` → `Valid configuration`, before the reload |
+| Reload | `systemctl reload caddy` → exit `0`, service `active`. A reload does not restart the process: `ActiveEnterTimestamp` stayed `2026-12-11 06:03:49 UTC` |
+| Staged input | `/root/gate2-backup/Caddyfile.staged-www-redirect.20261211T190304Z` — identical to the file now active |
+| Repo copy of the same block | `deploy/caddy/site-www-to-apex.example` |
+
+Backups taken on the host, both byte-identical to the pre-change file:
+
+```
+/root/gate2-backup/Caddyfile.pre-www-redirect.20261211T190304Z     eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6
+/root/gate2-backup/Caddyfile.pre-activate-www-redirect.20261211T192422Z   eb4f4448c78275e4aecc02510d80412715cc2002098eced6f776c83fb2c725b6
+```
+
+The change replaces one block with two. The old block was `www.ultranetwork.cc, ultranetwork.cc { reverse_proxy
+127.0.0.1:3000 }`; the apex now has its own block with that same proxy, and `www` keeps `/move-wallet` and
+`/move-wallet/*` and answers every other path `301` to `https://ultranetwork.cc{uri}`. `{uri}` carries the path
+**and** the query string. `api.`, `faucet.` and `dashboard.` blocks were not edited; the diff touches lines 100–102
+only.
+
+Verified against the live edge after the reload:
+
+| Request | Result |
+|---|---|
+| `https://www.ultranetwork.cc/` | `301` → `https://ultranetwork.cc/` |
+| `https://www.ultranetwork.cc/games` | `301` → `https://ultranetwork.cc/games` |
+| `https://www.ultranetwork.cc/games/chess?tab=reviews&mode=2` | `301` → `https://ultranetwork.cc/games/chess?tab=reviews&mode=2` (query kept) |
+| `https://www.ultranetwork.cc/move-wallet` and `?from=www` | `200` — the carve-out, so a wallet created on `www` can still be taken off it |
+| `https://ultranetwork.cc/games`, `/move-wallet` | `200` |
+| `https://dashboard.ultranetwork.cc/`, `https://api.ultranetwork.cc/`, `https://faucet.ultranetwork.cc/api/faucet/status` | `200`, `200`, `200` |
+| `curl -L https://www.ultranetwork.cc/games` | 1 redirect, final `https://ultranetwork.cc/games`, `200` |
+| Running config (`http://127.0.0.1:2019/config/`) | contains the `www.ultranetwork.cc` host and `301` with `Location: https://ultranetwork.cc{http.request.uri}` |
+| Preflight, `Origin: https://ultranetwork.cc` | `204`, `access-control-allow-origin: https://ultranetwork.cc`, `allow-methods: GET, POST, OPTIONS` |
+| Challenge `POST` with the apex Origin | `200`, `"success":true` |
+
+Browser check, and what it does and does not cover: a Chromium navigation entered on `https://www.ultranetwork.cc/games`
+landed on `https://ultranetwork.cc/games`, origin `https://ultranetwork.cc`, and a preflighted cross-origin `fetch` to
+`/api/games/auth/challenge` from that page answered `200` with `success: true` and a 64-character digest, with no
+console errors. **No physical phone was used**; the redirect is decided at the edge, so the origin a mobile browser
+ends on is the same one, but that has not been observed on a device.
+
+Rollback, restoring the file that served before this change:
+
+```
+cp -a /root/gate2-backup/Caddyfile.pre-activate-www-redirect.20261211T192422Z /etc/caddy/Caddyfile
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+systemctl reload caddy
+```
+
+Then confirm `https://www.ultranetwork.cc/` answers `200` with no `Location` and the apex still answers `200`. Both
+backups above hold the same bytes, so either restores the same state.
+
+Two things this deliberately does not do:
+
+- **The website build is unchanged.** The site was already on `69434c5ce01bfbbccba297babb24444163dca880` (deploy run
+  [48849343435](https://github.com/Alexand173/ultranet/actions/runs/48849343435), build id `hf1olCz4krxJhPi_PP7Ud`)
+  before the reload, and still is. §1 records the 2026-12-09 release and is superseded for the website build by the
+  §8 records.
+- **The `/move-wallet` carve-out stays** until the migration has run its course; removing it is a separate decision,
+  and while it is absent from the edge the page must keep existing in the deployed build or `www/move-wallet` would
+  answer `404`.

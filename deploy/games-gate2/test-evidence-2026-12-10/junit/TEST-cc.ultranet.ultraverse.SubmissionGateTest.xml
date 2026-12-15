@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.SubmissionGateTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.490Z" hostname="DESKTOP-8261KCF" time="0.001">
+  <properties/>
+  <testcase name="a locked wallet is refused even when the signature is already on the device" classname="cc.ultranet.ultraverse.SubmissionGateTest" time="0.0"/>
+  <testcase name="a submission already in flight is neither repeated nor refused" classname="cc.ultranet.ultraverse.SubmissionGateTest" time="0.0"/>
+  <testcase name="nothing signed means nothing to do, not an error" classname="cc.ultranet.ultraverse.SubmissionGateTest" time="0.001"/>
+  <testcase name="an unlocked wallet may deliver its signed transfer" classname="cc.ultranet.ultraverse.SubmissionGateTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

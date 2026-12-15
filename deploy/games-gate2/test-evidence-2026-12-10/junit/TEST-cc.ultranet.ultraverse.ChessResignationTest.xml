@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.ChessResignationTest" tests="15" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.455Z" hostname="DESKTOP-8261KCF" time="0.017">
+  <properties/>
+  <testcase name="the_board_is_described_from_the_side_that_is_resigning" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.006"/>
+  <testcase name="a_replayed_resignation_is_refused_by_the_service_and_reported_as_such" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="a_castle_is_the_king_two_square_move_and_a_promotion_names_its_piece" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="a_match_that_is_only_declared_is_not_a_match_this_app_can_play" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.0"/>
+  <testcase name="a_game_that_did_not_start_standard_carries_its_starting_position" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.003"/>
+  <testcase name="an_answer_that_does_not_claim_verification_is_not_shown_as_a_result" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="the_match_declaration_matches_the_nodes_pinned_bytes" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="a_game_longer_than_the_referee_reads_is_refused_rather_than_truncated" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="the_payload_matches_the_documented_layout_byte_for_byte" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.0"/>
+  <testcase name="an_existing_match_is_a_retry_and_a_real_refusal_is_reported" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="a_locked_wallet_sends_nothing" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <testcase name="a_win_the_format_cannot_describe_is_reported_without_a_payload" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.0"/>
+  <testcase name="a_reported_win_carries_the_game_the_services_referee_replays" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.0"/>
+  <testcase name="the_app_board_and_the_payload_count_squares_differently" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.0"/>
+  <testcase name="a_verified_answer_is_the_only_thing_reported_as_a_result" classname="cc.ultranet.ultraverse.ChessResignationTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

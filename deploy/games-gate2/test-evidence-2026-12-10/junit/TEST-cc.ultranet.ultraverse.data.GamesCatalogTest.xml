@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.data.GamesCatalogTest" tests="25" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.500Z" hostname="DESKTOP-8261KCF" time="0.006">
+  <properties/>
+  <testcase name="a server known to be down says why and carries no action" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.002"/>
+  <testcase name="an answer with no game list at all is unreadable" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="an empty catalog is an empty marketplace, not a failure" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="the combined ULTRA model states each half instead of one flat off" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.001"/>
+  <testcase name="a number that arrives as a string is not a number" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a row without a usable id or name is dropped" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="newest first, and a draft without a date does not jump to the top" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.001"/>
+  <testcase name="an ultranet-hosted game is shown but says it does not run here" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a boolean that arrives as a string or a number is not true" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="an owner-hosted game whose address was refused is not offered" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a server nobody has checked is not permission to open it" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="an unrecognised status is not read as healthy and is not opened" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a game the catalog does not list is not listed here, whatever the app knows about it" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a text field of the wrong type becomes its default, never its string form" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a published game this build carries a screen for opens inside the app" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="an endpoint carrying credentials is refused" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a name or id that is not a string drops the row, it is not stringified" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="rows arrived and none could be read is not an empty marketplace" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="exactly the published games the service returned are listed, and nothing else" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a row that is not an object is dropped, not read as a game" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a declared ULTRA model is never shown as an enabled one" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a healthy owner-hosted server is the only owner-hosted address that opens" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="an endpoint that is not https, has no host, or is absurdly long is refused" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.001"/>
+  <testcase name="economics flags are only read from booleans" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <testcase name="a number that is negative, fractional or beyond exact range is refused" classname="cc.ultranet.ultraverse.data.GamesCatalogTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

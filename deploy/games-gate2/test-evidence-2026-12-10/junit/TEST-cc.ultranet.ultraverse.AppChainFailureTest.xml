@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.AppChainFailureTest" tests="6" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.441Z" hostname="DESKTOP-8261KCF" time="0.004">
+  <properties/>
+  <testcase name="a transport failure is unknown, not a rejection" classname="cc.ultranet.ultraverse.AppChainFailureTest" time="0.001"/>
+  <testcase name="a two hundred is acceptance" classname="cc.ultranet.ultraverse.AppChainFailureTest" time="0.0"/>
+  <testcase name="statuses whose outcome is not knowable are unknown" classname="cc.ultranet.ultraverse.AppChainFailureTest" time="0.002"/>
+  <testcase name="the nonce decides whether an unknown submission landed" classname="cc.ultranet.ultraverse.AppChainFailureTest" time="0.001"/>
+  <testcase name="a decision the wallet makes before the wire is a refusal" classname="cc.ultranet.ultraverse.AppChainFailureTest" time="0.0"/>
+  <testcase name="an explicit refusal from the node is a rejection" classname="cc.ultranet.ultraverse.AppChainFailureTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

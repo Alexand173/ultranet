@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="cc.ultranet.ultraverse.data.ChessResultBodyTest" tests="5" skipped="0" failures="0" errors="0" timestamp="2026-12-10T13:48:47.491Z" hostname="DESKTOP-8261KCF" time="0.007">
+  <properties/>
+  <testcase name="aGameTheFormatCannotDescribeIsReportedWithoutAPayload" classname="cc.ultranet.ultraverse.data.ChessResultBodyTest" time="0.002"/>
+  <testcase name="aStartPositionLengthensThePayloadAndTheSameGameEncodesTheSameBytes" classname="cc.ultranet.ultraverse.data.ChessResultBodyTest" time="0.001"/>
+  <testcase name="theBodyCarriesTheUnchangedFieldsAndThePayloadAsHex" classname="cc.ultranet.ultraverse.data.ChessResultBodyTest" time="0.002"/>
+  <testcase name="aBodyWithoutAPayloadIsTheOneTheServiceHasAlwaysAccepted" classname="cc.ultranet.ultraverse.data.ChessResultBodyTest" time="0.0"/>
+  <testcase name="theBodyHasNoSecondAddressItCouldLieAbout" classname="cc.ultranet.ultraverse.data.ChessResultBodyTest" time="0.002"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
