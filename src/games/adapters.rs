@@ -39,6 +39,15 @@ pub const GRID_ADAPTER_VERSION: u32 = 1;
 /// because what it names is an engine compiled into the service, not bytes an operator approved.
 pub const GRID_ENGINE_DOMAIN: &str = "UltraGrid/native-engine/v1";
 
+/// Which revision of Grid's judging rules this build carries, and the only thing above the domain that the
+/// engine's identity is derived from.
+///
+/// Bumped whenever `src/ultragrid` changes what it accepts or refuses — a new rule, a different tie-break, a
+/// changed par. The package version is deliberately *not* the input: it moves for release notes and dependency
+/// bumps, so keying the identity on it would either record a rules change that did not happen or, worse, miss
+/// one that did and leave two different judges holding the same identity in the pool ledger.
+pub const GRID_ENGINE_REVISION: u32 = 1;
+
 /// The SHA3-256 of a module's bytes: the identity the registry records and the pool pins in `adapter_ref`.
 pub fn module_hash(module: &[u8]) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
@@ -50,14 +59,13 @@ pub fn module_hash(module: &[u8]) -> [u8; 32] {
 
 /// The identity a native (in-service) judge presents where an adapter would present its module hash.
 ///
-/// It is `SHA3-256(domain ‖ u32le(len(version)) ‖ version)` over this build's version, so a pooled credit can
-/// say which engine judged it and a service upgrade that changes the engine changes the identity with it.
-pub fn native_engine_ref(domain: &str) -> [u8; 32] {
-    let version = env!("CARGO_PKG_VERSION");
+/// It is `SHA3-256(domain ‖ u32le(revision))`: the domain says which judge, the revision says which rules. A
+/// reservation keeps this value beside its evidence, so the ledger can say which engine judged a win, and a
+/// change to the rules that changes the identity is a change someone has to look at rather than a silent drift.
+pub fn native_engine_ref(domain: &str, revision: u32) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(domain.as_bytes());
-    hasher.update((version.len() as u32).to_le_bytes());
-    hasher.update(version.as_bytes());
+    hasher.update(revision.to_le_bytes());
     let mut out = [0u8; 32];
     out.copy_from_slice(&hasher.finalize());
     out
@@ -77,6 +85,33 @@ mod tests {
 
     fn sha3(bytes: &[u8]) -> [u8; 32] {
         Sha3_256::digest(bytes).into()
+    }
+
+    /// The engine's identity is its rules, not its release: a packaging bump must not move it, and a rules bump
+    /// must. If the package version were the input, a release that changed nothing about judging would still
+    /// claim a new judge in the pool ledger.
+    #[test]
+    fn the_native_engine_identity_tracks_the_revision_and_not_the_package_version() {
+        let identity = native_engine_ref(GRID_ENGINE_DOMAIN, GRID_ENGINE_REVISION);
+        assert_eq!(
+            identity,
+            native_engine_ref(GRID_ENGINE_DOMAIN, GRID_ENGINE_REVISION),
+            "the same build is the same judge"
+        );
+        assert_ne!(
+            identity,
+            native_engine_ref(GRID_ENGINE_DOMAIN, GRID_ENGINE_REVISION + 1),
+            "a change to the rules is a different judge"
+        );
+        assert_ne!(
+            identity,
+            native_engine_ref("UltraChess/native-engine/v1", GRID_ENGINE_REVISION),
+            "two engines on one revision are still two judges"
+        );
+        // The revision is in the preimage, so the domain alone is not an identity.
+        let mut domain_only = Sha3_256::new();
+        domain_only.update(GRID_ENGINE_DOMAIN.as_bytes());
+        assert_ne!(identity, <[u8; 32]>::from(domain_only.finalize()));
     }
 
     fn module() -> AdapterModule {

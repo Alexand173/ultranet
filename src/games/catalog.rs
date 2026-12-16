@@ -52,6 +52,9 @@ pub const ACTION_STATUS: &str = "status";
 pub const ACTION_CONFIGURE: &str = "configure";
 /// Make a game discoverable, or stop offering it. Signed under the v2 digest.
 pub const ACTION_PUBLISH: &str = "publish";
+/// The service's own judge moved. Written by the service, not signed by anyone, and only when a native engine's
+/// identity actually changes — so a reader can see when the identity of a judge moved and to what.
+pub const ACTION_NATIVE_ENGINE_REFRESH: &str = "native-engine-refreshed";
 pub const STATUS_ACTIVE: &str = "active";
 pub const STATUS_DISABLED: &str = "disabled";
 /// The only validation scheme a newly registered game may have until verified schemes exist.
@@ -634,10 +637,18 @@ impl GamesStore {
     /// Give a built-in game the row a reward pool needs.
     ///
     /// Built-in games are catalogued in code, not in `platform_games`, and a pool refuses a game it cannot find
-    /// (`require_game`). This writes the row from facts the caller already holds — the chain the policy names
-    /// and the identity of the judge — and refreshes it on every open, because both are deployment facts rather
-    /// than historical ones. A row an owner registered is never overwritten: the `WHERE created_by` clause
-    /// leaves it alone.
+    /// (`require_game`). This writes the row the pool needs: the chain the policy names, the label, and the
+    /// identity of the judge. A row an owner registered is never touched — the `WHERE created_by` clause leaves
+    /// it alone.
+    ///
+    /// Two kinds of fact are kept apart, because they age differently:
+    ///
+    /// * **Deployment facts** — the chain, the label, the scheme, the kind — are refreshed on every open. They
+    ///   describe where the game runs and how it is judged, and the policy is the source of truth for them.
+    /// * **The judge's identity** is written once, when the row is created. Afterwards only one thing may move
+    ///   it: for an adapter-judged game, the operator naming the module (`approve_adapter`); for a native
+    ///   engine, the branch below, which cannot be avoided and so is recorded. A restart must never be able to
+    ///   replace an approved module with whatever the binary happens to carry.
     pub fn ensure_builtin_game(
         &self,
         game_id: &str,
@@ -649,6 +660,16 @@ impl GamesStore {
     ) -> Result<(), CatalogError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let creator = builtin_creator();
+        let identity = hex::encode(adapter_ref);
+        // What our own row says now, read before the upsert decides anything.
+        let held: Option<Option<String>> = tx
+            .query_row(
+                "SELECT adapter_ref FROM platform_games WHERE game_id = ?1 AND created_by = ?2",
+                params![game_id, creator],
+                |row| row.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme, status,
                                          verification_kind, adapter_ref, adapter_version, created_by,
@@ -660,7 +681,6 @@ impl GamesStore {
                  validation_scheme = excluded.validation_scheme,
                  status = excluded.status,
                  verification_kind = excluded.verification_kind,
-                 adapter_ref = excluded.adapter_ref,
                  updated_at = excluded.updated_at
              WHERE platform_games.created_by = ?7",
             params![
@@ -669,11 +689,46 @@ impl GamesStore {
                 name,
                 SCHEME_VERIFIED_ADAPTER,
                 verification_kind,
-                hex::encode(adapter_ref),
-                builtin_creator(),
+                identity,
+                creator,
                 to_i64(now)?
             ],
         )?;
+        // A native engine has no module for anyone to approve, so its identity is the build's and a build that
+        // changes the rules changes the identity. That move is real, so it is written down: one audit row, with
+        // both hashes, when it happens and nothing at all when it does not. Requiring a restart to move it is the
+        // point — it happens here, at open, where an operator is watching the start of the service.
+        if verification_kind == VERIFICATION_NATIVE {
+            if let Some(Some(previous)) = held {
+                if previous != identity {
+                    let detail = format!(r#"{{"from":"{previous}","to":"{identity}"}}"#);
+                    let mut hasher = Sha3_256::new();
+                    hasher.update(b"UltraNet/native-engine-refresh/v1");
+                    hasher.update(game_id.as_bytes());
+                    hasher.update(previous.as_bytes());
+                    hasher.update(identity.as_bytes());
+                    hasher.update(to_i64(now)?.to_le_bytes());
+                    let digest: [u8; 32] = hasher.finalize().into();
+                    tx.execute(
+                        "UPDATE platform_games SET adapter_ref = ?2, updated_at = ?3 WHERE game_id = ?1 AND created_by = ?4",
+                        params![game_id, identity, to_i64(now)?, creator],
+                    )?;
+                    let zeros = "0".repeat(64);
+                    write_audit(
+                        &tx,
+                        game_id,
+                        now,
+                        &AuditRecord {
+                            actor: &creator,
+                            action: ACTION_NATIVE_ENGINE_REFRESH,
+                            chain_owner: &zeros,
+                            detail: &detail,
+                            digest,
+                        },
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         drop(guard);
         Ok(())
