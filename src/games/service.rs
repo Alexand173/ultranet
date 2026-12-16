@@ -1062,7 +1062,10 @@ impl GamesService {
             self.policy.grid.chain_id,
             "UltraGrid",
             crate::games::catalog::VERIFICATION_NATIVE,
-            &crate::games::adapters::native_engine_ref(crate::games::adapters::GRID_ENGINE_DOMAIN),
+            &crate::games::adapters::native_engine_ref(
+                crate::games::adapters::GRID_ENGINE_DOMAIN,
+                crate::games::adapters::GRID_ENGINE_REVISION,
+            ),
             now,
         )?;
         self.store.ensure_builtin_game(
@@ -2263,7 +2266,10 @@ impl GamesService {
             },
             // No module ran. The engine in this binary did, and its identity is what the pool compares.
             fuel_used: 0,
-            module_hash: super::adapters::native_engine_ref(super::adapters::GRID_ENGINE_DOMAIN),
+            module_hash: super::adapters::native_engine_ref(
+                super::adapters::GRID_ENGINE_DOMAIN,
+                super::adapters::GRID_ENGINE_REVISION,
+            ),
         };
         let result_id = format!("grid/{address}/{today}/completion");
         let mut fresh = [0u8; 16];

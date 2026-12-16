@@ -8709,6 +8709,84 @@ mod reward_pools {
         assert!(h.service.pool(crate::games::identity::GRID_REGISTRY_ID).is_ok());
     }
 
+    /// A native judge has no module, so the row carries the engine's identity — and the pool compares exactly
+    /// that value before it reserves anything. It is derived from the build's rules revision, not its release.
+    #[test]
+    fn a_builtin_native_game_pins_the_engines_identity_and_a_restart_moves_nothing() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let expected = hex::encode(crate::games::adapters::native_engine_ref(
+            crate::games::adapters::GRID_ENGINE_DOMAIN,
+            crate::games::adapters::GRID_ENGINE_REVISION,
+        ));
+        let row = h.service.catalog_game(grid).unwrap();
+        assert_eq!(row.adapter_ref.as_deref(), Some(expected.as_str()), "the identity `reserve_in` compares");
+
+        // Opening the service again is a restart: the identity stands and no audit row is written for standing still.
+        let history = h.service.catalog_history(grid).unwrap().len();
+        h.service.ensure_builtin_games().unwrap();
+        assert_eq!(h.service.catalog_game(grid).unwrap().adapter_ref.as_deref(), Some(expected.as_str()));
+        assert_eq!(h.service.catalog_history(grid).unwrap().len(), history, "a restart that changes nothing writes nothing");
+    }
+
+    /// A change to the engine's rules is a different judge, and the row has to say so rather than drift silently:
+    /// the identity moves once, and the audit trail carries both the old and the new value.
+    #[test]
+    fn a_changed_native_identity_moves_once_and_is_written_in_the_audit_trail() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = crate::games::identity::GRID_REGISTRY_ID;
+        let row = h.service.catalog_game(grid).unwrap();
+        let previous = row.adapter_ref.clone().expect("a native identity");
+        let next = [0x5au8; 32];
+
+        // What the next revision's build does at open: it presents a different identity for the same game.
+        h.service
+            .store()
+            .ensure_builtin_game(grid, row.chain_id, "UltraGrid", catalog::VERIFICATION_NATIVE, &next, h.service.now())
+            .unwrap();
+        assert_eq!(
+            h.service.catalog_game(grid).unwrap().adapter_ref.as_deref(),
+            Some(hex::encode(next).as_str()),
+            "the identity follows the rules"
+        );
+        let history = h.service.catalog_history(grid).unwrap();
+        let moved = history
+            .iter()
+            .find(|entry| entry.action == catalog::ACTION_NATIVE_ENGINE_REFRESH)
+            .expect("the move is recorded");
+        assert!(moved.detail.contains(&previous), "the row says what it was: {}", moved.detail);
+        assert!(moved.detail.contains(&hex::encode(next)), "and what it is: {}", moved.detail);
+
+        // Every later open of the same build finds the identity it wrote and records nothing.
+        let count = history.len();
+        h.service
+            .store()
+            .ensure_builtin_game(grid, row.chain_id, "UltraGrid", catalog::VERIFICATION_NATIVE, &next, h.service.now())
+            .unwrap();
+        assert_eq!(h.service.catalog_history(grid).unwrap().len(), count, "one row per real move");
+    }
+
+    /// The operator's decision is the only thing that may name an adapter for a built-in game, and a restart is
+    /// not allowed to quietly put the build's own referee back over it.
+    #[test]
+    fn an_approved_adapter_for_a_builtin_game_survives_a_restart() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let chess = crate::games::identity::CHESS_REGISTRY_ID;
+        let approved = h.service.platform_approve_adapter(chess, OTHER_ADAPTER, 2, &ops()).unwrap();
+        assert_eq!(approved.adapter_ref.as_deref(), Some(hex::encode(OTHER_ADAPTER).as_str()));
+        assert_eq!(approved.adapter_version, 2);
+
+        // A restart re-opens every built-in row. Before this rule it also rewrote `adapter_ref` from the binary,
+        // silently undoing an approval and making every reservation fail against a ref nobody chose.
+        h.service.ensure_builtin_games().unwrap();
+        let after = h.service.catalog_game(chess).unwrap();
+        assert_eq!(after.adapter_ref.as_deref(), Some(hex::encode(OTHER_ADAPTER).as_str()), "the approval stands");
+        assert_eq!(after.adapter_version, 2, "and its version with it");
+    }
+
     // --- the pool routes ------------------------------------------------------------------------
 
     use actix_web::{
