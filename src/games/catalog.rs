@@ -1112,4 +1112,39 @@ mod tests {
         assert_eq!(hosted.public_view().map(|v| v.results_verified), Some(false), "nothing claims verification it does not have");
         assert!(game(HOSTING_ULTRANET, None, TOKEN_NONE, SCHEME_RECORD_ONLY, STATUS_ACTIVE).public_view().is_none(), "unpublished has no public view");
     }
+
+    #[test]
+    fn reading_the_history_moves_nothing() {
+        // The operator's `catalog-history` calls exactly these two reads and nothing else. Neither may move a
+        // native engine's identity and neither may append an audit entry: that move belongs to `serve`, at start,
+        // where it is recorded. A read that could move it would make the check untrustworthy in the other
+        // direction too.
+        let store = GamesStore::open(std::path::Path::new(":memory:")).unwrap();
+        let id = super::super::identity::GRID_REGISTRY_ID;
+        let reference = super::super::adapters::native_engine_ref(
+            super::super::adapters::GRID_ENGINE_DOMAIN,
+            super::super::adapters::GRID_ENGINE_REVISION,
+        );
+        store
+            .ensure_builtin_game(id, 1, "UltraGrid", VERIFICATION_NATIVE, &reference, 1_794_800_000)
+            .unwrap();
+
+        let entries = store.catalog_history(id).unwrap().len();
+        let adapter_ref = store.catalog_game(id).unwrap().unwrap().adapter_ref;
+        assert_eq!(adapter_ref.as_deref(), Some(hex::encode(reference).as_str()));
+
+        let _ = store.catalog_history(id).unwrap();
+        let _ = store.catalog_game(id).unwrap();
+
+        assert_eq!(
+            store.catalog_history(id).unwrap().len(),
+            entries,
+            "a read must not append an audit entry"
+        );
+        assert_eq!(
+            store.catalog_game(id).unwrap().unwrap().adapter_ref,
+            adapter_ref,
+            "a read must not move the identity"
+        );
+    }
 }

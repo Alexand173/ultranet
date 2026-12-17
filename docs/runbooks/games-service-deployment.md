@@ -355,20 +355,35 @@ the start of the service, and it is written down.
 
 ### 13.3 What an operator checks after a start
 
-The catalog history route is the check. It answers the chain's owner and nobody else:
+The audit table is read on the host, with the binary that is already installed:
 
 ```sh
-GAME=7a358592d71c98b2d4682f4fda79ebbe
-# signed in as AppChain #1's owner; the site sends this same header
-curl -s -H "X-Wallet-Session: <owner session token>" \
-  "https://api.ultranetwork.cc/api/games/catalog/$GAME/history"
+sudo -u ultranet-games \
+  GAMES_DB_PATH=/var/lib/ultranet-games/games.db \
+  /opt/ultranet-games/ultranet-games catalog-history --game grid
 ```
 
-Without a session the route answers **401**. With a session that is not AppChain #1's owner it answers **404**
-`no such game`, deliberately indistinguishable from a game that is not there.
+It opens the database and reads: no session, no operator token, no network, and no write. `--action
+native-engine-refreshed --limit 5` narrows it to the entries this section is about; `--game chess` reads the
+other game, `--game <32-character id>` any catalog game. For Grid the command ends with the identity **this
+binary** would present and whether the stored row already says it — the two values an operator would otherwise
+compare by hand:
 
-The body is `{"history":[{seq, game_id, at, actor, action, chain_owner, detail}, …]}`, ascending by `seq` and
-append-only. For a `native-engine-refreshed` entry, `actor` is the built-in creator
+```text
+this binary: GRID_ENGINE_REVISION=1 ref=<64 hex>
+stored row:  ref=<64 hex> (MATCH | DIFFERS | none)
+```
+
+`DIFFERS` means the running service has not started this binary, or started a different one; reservations compare
+against the stored value either way. `none` means Grid's row has not been written at all.
+
+The same history is readable over HTTP as `GET /api/games/catalog/{id}/history`, and that route answers the
+**chain's owner** only (`X-Wallet-Session`): **401** without a session, **404** `no such game` for a session that
+is not the owner, deliberately indistinguishable from a game that is not there. The body is
+`{"history":[{seq, game_id, at, actor, action, chain_owner, detail}, …]}`, ascending by `seq` and append-only.
+Use it when you are signed in as the owner; use the command when you are on the host.
+
+For a `native-engine-refreshed` entry, `actor` is the built-in creator
 `hex(SHA3-256("UltraNet/builtin-game/v1"))` and `chain_owner` is sixty-four zeros: the platform's start wrote
 it, no chain owner signed it. Read the last such entry:
 
@@ -387,9 +402,9 @@ Investigate rather than accept when any of these is true:
 * `actor` is anything other than the built-in creator — that is a write path which is not the platform's own
   start.
 
-There is no operator-token or CLI path to this table today: the CLI's `audit` re-derives balances and does not
-read `platform_game_audit`. If no owner session is at hand, take the backup of §12 and read the table from the
-copy with python3's `sqlite3` module — the host has no `sqlite3` command.
+`ultranet-games audit` is a different question: it re-derives balances and does not read `platform_game_audit`.
+If neither the command nor a session is at hand, take the backup of §12 and read the table from the copy with
+python3's `sqlite3` module — the host has no `sqlite3` command.
 
 ### 13.4 What a mismatch looks like to a player
 
