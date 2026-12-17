@@ -292,6 +292,11 @@ Nothing in this deployment writes to the chain, the node database or the Records
 published games, roll back the proxy first and leave the database alone: a withdrawn catalog costs nothing,
 a lost `/var/lib/ultranet-games/games.db` costs every recorded win.
 
+One thing a binary rollback does change: if the binary being restored carries a different
+`GRID_ENGINE_REVISION` than the one running now, its start (§6) moves Grid's judge identity back to that
+build's and records the move. That is a change to who decides Grid's results, not just to which file is
+installed — read §13 before treating it as a plain revert.
+
 ## 12. Post-deployment monitoring
 
 | Signal | Where | What is wrong |
@@ -301,6 +306,7 @@ a lost `/var/lib/ultranet-games/games.db` costs every recorded win.
 | journal `SyslogIdentifier=ultranet-games` | `journalctl -u ultranet-games` | refused payouts and anchoring errors, at the default `info` level; per-probe outcomes are logged at `debug`, so add `RUST_LOG=ultranet_games=debug` (or `debug`) to the unit to see them |
 | 502 on `/api/games/*` | edge | the service is down while the proxy route is live |
 | 404 on `/api/games/*` | edge | the proxy route disappeared (a reload from an older Caddyfile) |
+| a `native-engine-refreshed` entry dated outside a deploy window | Grid's catalog history (§13.3) | Grid's judge identity moved without a release that changed `GRID_ENGINE_REVISION`, or a second build opened the database |
 
 Backups: `ultranet-games backup --to /var/backups/ultranet-games/games-$(date -u +%Y%m%d).db` runs its own
 audit on the copy. **Encrypt the copy** before it leaves the host, as the faucet runbooks do — the plain
@@ -315,8 +321,87 @@ sudo shred --remove /var/backups/ultranet-games/games-$(date -u +%Y%m%d).db
 
 Restore is: stop the service, put the `.db` back at `GAMES_DB_PATH`, run `ultranet-games audit`, start.
 
+## 13. Grid's judge identity: `GRID_ENGINE_REVISION`
+
+A finished Grid day is paid from Grid's own pool, and every reservation names the judge that decided it. Grid's
+judge is the engine compiled into the binary, so its identity is a constant in the code:
+`native_engine_ref("UltraGrid/native-engine/v1", GRID_ENGINE_REVISION)` in `src/games/adapters.rs`. The value is
+stored in `platform_games.adapter_ref` on Grid's built-in row `7a358592d71c98b2d4682f4fda79ebbe`, and
+`reserve_in` compares it with the running engine's identity inside the transaction that reserves money.
+
+Nothing in this section installs, restarts or pays anything. It describes a **code change** and the check that
+follows the start after it.
+
+### 13.1 When to raise it
+
+Only when `src/ultragrid` changes what the engine accepts or refuses: a new rule, a different tie-break, a
+changed par. Not for a packaging, dependency or release-notes change. The identity is deliberately not derived
+from the crate version — a version bump would move the identity for a change that did not happen, and a rules
+change shipped under a version that had already been used would leave two different judges holding one identity
+in the pool ledger.
+
+### 13.2 What a start does
+
+At every open the service compares the stored identity with the one this binary carries:
+
+| Stored vs carried | What happens |
+|---|---|
+| equal | nothing is written; any number of restarts, reinstalls and reboots leave the row and the history alone |
+| different | `adapter_ref` is updated and **one** audit entry `native-engine-refreshed` is appended, `detail` = `{"from":"<stored>","to":"<carried>"}` |
+
+There is no other supported way to move it: no flag, no request, and `catalog/{id}/adapter` refuses a native
+game outright. The move therefore requires a restart, which is the point — it happens where someone is watching
+the start of the service, and it is written down.
+
+### 13.3 What an operator checks after a start
+
+The catalog history route is the check. It answers the chain's owner and nobody else:
+
+```sh
+GAME=7a358592d71c98b2d4682f4fda79ebbe
+# signed in as AppChain #1's owner; the site sends this same header
+curl -s -H "X-Wallet-Session: <owner session token>" \
+  "https://api.ultranetwork.cc/api/games/catalog/$GAME/history"
+```
+
+Without a session the route answers **401**. With a session that is not AppChain #1's owner it answers **404**
+`no such game`, deliberately indistinguishable from a game that is not there.
+
+The body is `{"history":[{seq, game_id, at, actor, action, chain_owner, detail}, …]}`, ascending by `seq` and
+append-only. For a `native-engine-refreshed` entry, `actor` is the built-in creator
+`hex(SHA3-256("UltraNet/builtin-game/v1"))` and `chain_owner` is sixty-four zeros: the platform's start wrote
+it, no chain owner signed it. Read the last such entry:
+
+| Start | Expected |
+|---|---|
+| `GRID_ENGINE_REVISION` unchanged — any number of restarts | **no new** `native-engine-refreshed` entry |
+| revision raised | exactly **one** entry; `detail.to` is the identity the new binary carries, `detail.from` the one it replaced |
+| rollback to a binary carrying an older revision | exactly one entry, `from` the newer identity and `to` the older one — §6's start moved it back |
+| entries alternating between two identities with no deploy between them | more than one build has opened this database; investigate before trusting the day's numbers |
+
+Investigate rather than accept when any of these is true:
+
+* a `native-engine-refreshed` entry falls outside a deploy window;
+* one deploy produced more than one entry;
+* `to` is not the identity of the binary named in the release that was installed;
+* `actor` is anything other than the built-in creator — that is a write path which is not the platform's own
+  start.
+
+There is no operator-token or CLI path to this table today: the CLI's `audit` re-derives balances and does not
+read `platform_game_audit`. If no owner session is at hand, take the backup of §12 and read the table from the
+copy with python3's `sqlite3` module — the host has no `sqlite3` command.
+
+### 13.4 What a mismatch looks like to a player
+
+Fail-closed, and not dressed up as a recorded day. A tenth answer submitted against a binary whose identity does
+not match the stored row is refused by the pool as `not_verified` and surfaces as a conflict — an error on the
+submission, not `outcome: "recorded"` — because a mismatch means the deployment is wrong, not that the player's
+day was worth nothing. Nothing is reserved and nothing is credited.
+
 ## What this document does not authorize
 
 Deploying it, running any command in it against production, changing `games.env` on the host, and reloading
 Caddy are all separate approvals. So is turning on `GAMES_GRID_PAYS` or `GAMES_CHESS_PAYS`, which is a
-product decision about money and not part of a deployment.
+product decision about money and not part of a deployment. So is raising `GRID_ENGINE_REVISION`: it changes what
+decides UltraGrid's results, is reviewed like any other change to the rules, and §13 exists to check it rather
+than to authorize it.
