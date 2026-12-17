@@ -134,6 +134,15 @@ mod tests {
     }
 
     #[test]
+    fn a_selector_that_is_neither_a_name_nor_an_id_resolves_to_nothing() {
+        // `catalog-history --game` fails on a typo instead of searching for it as an id. Uppercase hex is a
+        // second name for the same bytes, so it is not accepted as one either.
+        assert_eq!(registry_game_id("nonsense"), None);
+        assert_eq!(registry_game_id(""), None);
+        assert_eq!(registry_game_id("0123456789ABCDEF0123456789ABCDEF"), None);
+    }
+
+    #[test]
     fn the_chess_registry_id_is_the_documented_derivation() {
         let mut hasher = Sha3_256::new();
         hasher.update(REGISTRY_GAME_ID_DOMAIN.as_bytes());

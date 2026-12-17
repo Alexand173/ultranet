@@ -7,6 +7,8 @@
 //! ultranet-games check-config     validate the environment and credentials; no network, no listener
 //! ultranet-games status           the state, the totals, the open payouts and the recent days
 //! ultranet-games audit            re-derive every balance; exits 1 on any disagreement
+//! ultranet-games catalog-history --game <grid|chess|32-hex id> [--action <a>] [--limit <n>]
+//!                                 the catalog's audit history; read-only, needs no session
 //! ultranet-games disable [--accepting] [--paying] --reason "..."     (no flag = both)
 //! ultranet-games enable  [--accepting] [--paying]                    (no flag = both)
 //! ultranet-games payouts          list unfinished payouts
@@ -35,11 +37,14 @@ use zeroize::Zeroizing;
 use UltraNet::{
     faucet::{node_client::NodeClient, signer::FaucetSigner},
     games::{
+        adapters,
         anchor::{Anchorer, RemoteAnchorer},
         api,
         chain::HttpChain,
         config::GamesConfig,
         hosting::Prober,
+        identity,
+        report,
         rules::format_units,
         service::{system_clock, GamesService},
         shadow::GAMES_GRID_SHADOW_CAPABLE,
@@ -57,6 +62,7 @@ async fn main() {
         "check-config" => check_config(),
         "status" => status(),
         "audit" => audit(),
+        "catalog-history" => catalog_history(&args[1..]),
         "disable" => set_switches(&args[1..], false),
         "enable" => set_switches(&args[1..], true),
         "payouts" => payouts(),
@@ -70,9 +76,9 @@ async fn main() {
         "checkpoint-list" => checkpoint_list(&args[1..]),
         "checkpoint-build" => checkpoint_build().await,
         "checkpoint-resolve" => checkpoint_resolve(&args[1..]),
-        _ => Err("use serve, check-config, status, audit, disable, enable, payouts, payout-resolve, \
-                  close-day, backup, verifier-list, verifier-approve, verifier-revoke, checkpoint-policy, \
-                  checkpoint-list, checkpoint-build or checkpoint-resolve"
+        _ => Err("use serve, check-config, status, audit, catalog-history, disable, enable, payouts, \
+                  payout-resolve, close-day, backup, verifier-list, verifier-approve, verifier-revoke, \
+                  checkpoint-policy, checkpoint-list, checkpoint-build or checkpoint-resolve"
             .into()),
     };
     if let Err(error) = result {
@@ -710,6 +716,76 @@ fn audit() -> Result<(), String> {
         println!("PROBLEM: {issue}");
     }
     std::process::exit(1);
+}
+
+/// The catalog's audit history for one game, as the operator reads it on the host.
+///
+/// `GET /api/games/catalog/{id}/history` answers only the chain's owner, and there is no operator token for it;
+/// this command is the host's own authority, the same way `verifier-approve --operator` is. It opens the
+/// database and reads. It does not write: the one thing that moves a native engine's identity is
+/// `ensure_builtin_game`, which only `serve` calls, at start, where the move is recorded.
+fn catalog_history(args: &[String]) -> Result<(), String> {
+    let selector =
+        flag(args, "--game").ok_or("catalog-history needs --game <grid|chess|32-character id>")?;
+    let game_id = identity::registry_game_id(&selector)
+        .ok_or_else(|| {
+            format!("{selector:?} is not a game: use grid, chess, or a 32-character lowercase hex id")
+        })?
+        .to_string();
+    let action = flag(args, "--action");
+    let limit = match flag(args, "--limit") {
+        None => None,
+        Some(value) => match value.parse::<usize>() {
+            Ok(0) | Err(_) => return Err("--limit must be a positive number of entries".into()),
+            Ok(parsed) => Some(parsed),
+        },
+    };
+
+    let store = open_store()?;
+    let mut entries = store.catalog_history(&game_id).map_err(|e| e.to_string())?;
+    if let Some(action) = action.as_deref() {
+        entries.retain(|entry| entry.action == action);
+    }
+    if let Some(limit) = limit {
+        if entries.len() > limit {
+            entries.drain(..entries.len() - limit);
+        }
+    }
+    let row = store.catalog_game(&game_id).map_err(|e| e.to_string())?;
+    if row.is_none() && entries.is_empty() {
+        return Err(format!(
+            "no catalog row and no history for {game_id}: nothing has been written for this game"
+        ));
+    }
+
+    println!(
+        "read-only: {} audit entr{} for {game_id}",
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    );
+    for entry in &entries {
+        println!("{}", report::audit_line(entry));
+        if let Some((from, to)) = report::refresh_detail(entry) {
+            println!("        judge identity: {from} -> {to}");
+        }
+    }
+
+    // Grid's judge is compiled into this binary, so the identity it would present is a fact about the file the
+    // operator just installed — the one value the history alone cannot show.
+    if game_id == identity::GRID_REGISTRY_ID {
+        let binary = hex::encode(adapters::native_engine_ref(
+            adapters::GRID_ENGINE_DOMAIN,
+            adapters::GRID_ENGINE_REVISION,
+        ));
+        for line in report::identity_block(
+            adapters::GRID_ENGINE_REVISION,
+            &binary,
+            row.as_ref().and_then(|game| game.adapter_ref.as_deref()),
+        ) {
+            println!("{line}");
+        }
+    }
+    Ok(())
 }
 
 fn set_switches(args: &[String], value: bool) -> Result<(), String> {

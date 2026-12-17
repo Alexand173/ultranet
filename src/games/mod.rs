@@ -35,6 +35,7 @@ pub mod records_config;
 pub mod records_v1;
 pub mod registry;
 pub mod registry_anchor;
+pub mod report;
 pub mod roots;
 pub mod rules;
 pub mod runner;
