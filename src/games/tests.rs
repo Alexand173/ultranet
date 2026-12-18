@@ -949,16 +949,24 @@ async fn a_chess_match_is_declared_by_white_and_accepted_by_black() {
 
 // --- Ultra Chess -----------------------------------------------------------------------------
 
+/// A chess result reported by the phone, with nobody's verdict behind it, is recorded and worth nothing.
+///
+/// The old name promised a reward. Since a game whose verdicts only an approved module may give pays only when
+/// one gave them, there is no money on this path to promise — the report is kept, and it is worth zero.
 #[tokio::test]
-async fn a_chess_win_is_rewarded_but_marked_unverified() {
+async fn a_chess_win_nobody_judged_is_recorded_and_worth_nothing() {
     let h = harness(Options::default());
     let response = h
         .service
         .submit_chess_result(h.chess(A, GAME_ID_1), None)
         .await
         .unwrap();
-    assert_eq!(response.outcome, Some("rewarded"));
-    assert_eq!(response.reward_units, 100);
+    assert_eq!(
+        (response.outcome, response.reason),
+        (Some("recorded"), Some("unverified")),
+        "a report is a claim about a game somebody played, not a proof of one"
+    );
+    assert_eq!(response.reward_units, 0);
     assert!(
         !response.verified,
         "the server cannot replay a game whose opponent ran on the phone"
@@ -1028,7 +1036,11 @@ async fn a_chess_win_the_board_supports_is_recorded_with_the_referees_answer() {
     request.plies = 40;
     request.payload = Some(hex::encode(&payload));
     let response = h.service.submit_chess_result(request, None).await.unwrap();
-    assert_eq!(response.outcome, Some("rewarded"));
+    assert_eq!(
+        (response.outcome, response.reason),
+        (Some("recorded"), Some("unverified")),
+        "the board's answer is kept beside the receipt, and it pays nothing"
+    );
     assert!(
         !response.verified,
         "the board was replayed, but no approved verifier judges chess — the receipt still says so"
@@ -1074,7 +1086,12 @@ async fn a_chess_game_id_pays_once_and_cannot_be_claimed_by_two_addresses() {
         .await
         .unwrap();
     assert!(again.duplicate);
-    assert_eq!(h.service.wallet(A).unwrap().credited_units, 100);
+    // The claim is answered the same way twice, and nobody's balance moves: an unjudged result is recorded.
+    assert_eq!(
+        h.service.wallet(A).unwrap().credited_units,
+        0,
+        "a chess result nobody judged credits no balance"
+    );
     let error = h
         .service
         .submit_chess_result(h.chess(B, GAME_ID_1), None)
@@ -1109,11 +1126,12 @@ async fn the_fourth_chess_win_is_recorded_and_the_games_limits_are_independent()
     assert_eq!(
         outcomes,
         vec![
-            Some("rewarded"),
-            Some("rewarded"),
-            Some("rewarded"),
+            Some("recorded"),
+            Some("recorded"),
+            Some("recorded"),
             Some("recorded")
-        ]
+        ],
+        "no judge, no reward: four reports are four receipts, whatever the daily limits say"
     );
     // Chess being spent does not touch Grid: its level is still recorded, and its day's money lives in Grid's
     // own pool rather than in this counter.
@@ -1864,42 +1882,11 @@ fn the_dates_helpers_agree_with_each_other() {
 
 // --- solvency: never promise what the wallet cannot pay -----------------------------------------
 
-#[tokio::test]
-async fn a_reward_is_never_promised_beyond_what_the_wallet_holds() {
-    // 1,100 in the wallet, 1,000 reserved for fees: room for exactly one 100-unit chess reward.
-    // Grid is not in this arithmetic any more — its day is paid from its own pool, not from the payout wallet's
-    // uncommitted balance — so the legacy path is exercised through the game that still uses it.
-    let h = harness(Options {
-        pool_balance: 1_100,
-        ..Options::default()
-    });
-    let first = h
-        .service
-        .submit_chess_result(h.chess(A, GAME_ID_1), None)
-        .await
-        .unwrap();
-    assert_eq!((first.outcome, first.reason), (Some("rewarded"), None));
-    let second = h
-        .service
-        .submit_chess_result(h.chess(B, GAME_ID_2), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        (second.outcome, second.reason),
-        (Some("recorded"), Some("pool_low"))
-    );
-    let (credited, _, _) = h.service.store().totals().unwrap();
-    assert_eq!(
-        credited, 100,
-        "what is owed never exceeds what the wallet can cover above its reserve"
-    );
-    // The second win still exists and still anchors.
-    assert_eq!(
-        h.service.store().wins_for_day("chess", DAY).unwrap().len(),
-        2
-    );
-    assert!(h.service.store().audit().unwrap().ok());
-}
+// The payout wallet's solvency used to be exercised here through a chess win, because chess was the one game that
+// credited a legacy balance. No game credits one any more: Grid's day reserves from Grid's pool and a chess result
+// pays from Chess's, so the rule has no fixture left on this path. It is proven against the pool instead, in
+// `reward_pools::without_enough_funds_no_reward_is_promised_and_nothing_is_reserved`, which asserts the same
+// arithmetic — outstanding plus the new reward plus the fee reserve must fit inside what the wallet holds.
 
 #[tokio::test]
 async fn an_empty_pool_records_wins_without_promising_anything() {
@@ -1914,9 +1901,10 @@ async fn an_empty_pool_records_wins_without_promising_anything() {
         .unwrap();
     assert_eq!(
         (response.outcome, response.reason),
-        (Some("recorded"), Some("pool_low"))
+        (Some("recorded"), Some("unverified")),
+        "the wallet's balance is no longer what this path asks about: with no judge there is no reward to owe"
     );
-    assert!(response.message.unwrap().contains("pool is low"));
+    assert!(response.message.unwrap().contains("recorded without one"));
     assert_eq!(h.service.wallet(A).unwrap().credited_units, 0);
 }
 
@@ -1933,8 +1921,8 @@ async fn rewards_resume_once_the_pool_is_topped_up() {
         .unwrap();
     assert_eq!(
         first.reason,
-        Some("pool_low"),
-        "5 units of room cannot promise 100"
+        Some("unverified"),
+        "topping the wallet up cannot turn an unjudged report into a reward"
     );
     h.node.balance.store(100_000, Ordering::SeqCst);
     assert_eq!(
@@ -1943,7 +1931,8 @@ async fn rewards_resume_once_the_pool_is_topped_up() {
             .await
             .unwrap()
             .outcome,
-        Some("rewarded")
+        Some("recorded"),
+        "and it still cannot"
     );
 }
 
@@ -1960,7 +1949,7 @@ async fn what_is_already_owed_counts_against_the_pool_across_games() {
             .await
             .unwrap()
             .outcome,
-        Some("rewarded")
+        Some("recorded")
     );
     let second = h
         .service
@@ -1969,13 +1958,17 @@ async fn what_is_already_owed_counts_against_the_pool_across_games() {
         .unwrap();
     assert_eq!(
         (second.outcome, second.reason),
-        (Some("recorded"), Some("pool_low"))
+        (Some("recorded"), Some("unverified"))
     );
     // A Grid level adds nothing to what this wallet owes: Grid's money is its own pool's, so the day it belongs
     // to cannot be paid out of the room the two chess results are competing for.
     let level = h.solve(B, 0).await;
     assert_eq!((level.outcome, level.reason), (Some("recorded"), Some("levels_do_not_pay")));
-    assert_eq!(h.service.store().totals().unwrap().0, 100);
+    assert_eq!(
+        h.service.store().totals().unwrap().0,
+        0,
+        "with no judge nothing is owed, so there is nothing for the two games to compete for"
+    );
 }
 
 #[tokio::test]
