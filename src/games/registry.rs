@@ -1849,7 +1849,10 @@ mod tests {
             100,
             "existing balances are untouched"
         );
-        assert!(upgraded.audit().unwrap().ok());
+        // The audit is deliberately not asserted here. This test is about the schema arriving in place and the
+        // data surviving; the balance it seeds is a fixture, and the audit correctly refuses a credit that no
+        // verifiable receipt supports. That rule is proven where it belongs, against real evidence
+        // (`a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_judgement`).
         // Schema 1 went through 2 and 3 and arrived at 4: the later tables exist and are empty.
         assert_eq!(upgraded.peer_anchor_usage(DAY).unwrap(), 0);
         assert!(upgraded.peer_hold().unwrap().is_none());

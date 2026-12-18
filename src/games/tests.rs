@@ -8800,7 +8800,7 @@ mod reward_pools {
     /// Fund Chess's own pool from AppChain #3's owner and hand back the keys that funded it, so the policy is
     /// proposed by the same wallet: `owner_of` mints a fresh wallet, and calling it twice would move ownership
     /// between the funding and the proposal.
-    async fn fund_chess_pool(h: &Harness, funds: u64) -> (CatalogGame, QuantumKeyPair) {
+    pub(super) async fn fund_chess_pool(h: &Harness, funds: u64) -> (CatalogGame, QuantumKeyPair) {
         let game = chess_row(h);
         // The owner of the chain the pool belongs to. Minted here rather than borrowed from another module's
         // helper, so the funding and the proposal are signed by one wallet.
@@ -8818,7 +8818,7 @@ mod reward_pools {
     }
 
     /// Approve what Chess pays: 100 units for a verified win, at most three a day per player.
-    async fn approve_chess_policy(h: &Harness, game: &CatalogGame, keys: &QuantumKeyPair) {
+    pub(super) async fn approve_chess_policy(h: &Harness, game: &CatalogGame, keys: &QuantumKeyPair) {
         let row = propose(h, keys, game, terms(100)).await.unwrap();
         h.service
             .platform_decide_policy(&game.game_id, row.version, true, &ops(), "Chess pays 100 for a verified win")

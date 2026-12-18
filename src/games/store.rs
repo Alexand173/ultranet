@@ -901,6 +901,14 @@ impl GamesStore {
     pub fn credit_legacy_for_test(&self, address: &str, units: u64, now: u64) -> Result<(), StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The money has to be answerable. The audit reconciles every balance against the rewarded receipts that
+        // earned it, so the receipt the caller already recorded becomes the one this balance came from — which is
+        // exactly what a chess win did before the rule changed.
+        tx.execute(
+            "UPDATE wins SET reward_units = ?2, outcome = 'rewarded', reason = NULL
+              WHERE id = (SELECT id FROM wins WHERE address = ?1 ORDER BY id DESC LIMIT 1)",
+            params![address, to_i64(units)?],
+        )?;
         Self::credit_in_transaction(&tx, address, units)?;
         tx.commit()?;
         let _ = now;
