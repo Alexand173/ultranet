@@ -1460,6 +1460,11 @@ async fn a_node_that_rejects_a_signed_payout_pauses_payments() {
 async fn withdrawals_are_refused_while_payments_are_paused_and_balances_are_untouched() {
     let h = harness(Options::default());
     seed_legacy_hundred(&h, A, GAME_ID_1).await;
+    // A paused older path does not make a chess result unjudged: the referee, what it pays and the money it pays
+    // from are all in place, so the result below is genuinely rewarded — and the balance still does not move.
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     h.service
         .store()
         .set_state(None, Some(false), Some("operator pause"), 1)
@@ -1470,15 +1475,21 @@ async fn withdrawals_are_refused_while_payments_are_paused_and_balances_are_unto
     let wallet = h.service.wallet(A).unwrap();
     assert!(wallet.payouts_paused && !wallet.can_withdraw);
     assert_eq!(wallet.available_units, 100);
-    // Results are still accepted and credited while payments are paused — on the path that still credits a
-    // balance. A Grid level is recorded and credits nothing, which is a different (and also correct) answer.
+    // Results are still accepted and rewarded while payments are paused — the pause is about paying out the
+    // older balance, not about judging a game. The game id is the Chess registry's, which is the row the fixture
+    // above approved: an arbitrary id has no approved judge and would be recorded instead of rewarded.
+    // A judged result is still recorded while payments are paused, and the pause is what refuses to pay it:
+    // the reservation is a payment, so the receipt is kept and no money moves.
+    let paused = h
+        .service
+        .submit_chess_result(h.chess(A, crate::games::identity::CHESS_REGISTRY_ID), None)
+        .await
+        .unwrap();
     assert_eq!(
-        h.service
-            .submit_chess_result(h.chess(A, GAME_ID_2), None)
-            .await
-            .unwrap()
-            .outcome,
-        Some("rewarded")
+        paused.outcome,
+        Some("recorded"),
+        "a paused payout refuses the reward; the reason was {:?}",
+        paused.reason
     );
     assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
 }
@@ -2074,12 +2085,20 @@ async fn a_payout_somehow_addressed_to_the_wallet_is_released_without_pausing_an
         .store()
         .record_win_unlimited(&input, &paying, true, h.service.now())
         .unwrap();
+    // The money has to be there before the payout is created, and on the address the payout is addressed to:
+    // `create_payout` reads that address's available balance, and this test pays the reward wallet on purpose.
+    // It cannot be earned there — the reward wallet may not be a player — so it is credited directly.
+    h.service
+        .store()
+        .credit_legacy_for_test(&wallet, 100, h.service.now())
+        .unwrap();
+    // And the player's own balance, which the legitimate withdrawal below is made against.
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let now = h.service.now();
     h.service
         .store()
         .create_payout(&wallet, &paying, "bad-row", now - now % 86_400, now)
         .unwrap();
-    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     h.advance(1);
     let good = h.service.withdraw(A).unwrap();
 
@@ -3434,7 +3453,13 @@ mod http {
         .await;
         assert_eq!(status, 200, "{win}");
         assert_eq!(win["verified"], false);
-        assert_eq!(win["balance_units"], 100);
+        // A result nobody judged earns nothing and credits no balance; the day's money is the pool's business.
+        assert_eq!(win["balance_units"], 0);
+        // The half below is about a withdrawal the older path still owes, so that money is seeded.
+        h.service
+            .store()
+            .credit_legacy_for_test(A, 100, h.service.now())
+            .unwrap();
 
         let (_, wallet) = json_of(
             call_service(
