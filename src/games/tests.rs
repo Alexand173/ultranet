@@ -587,7 +587,7 @@ impl Harness {
         }
     }
 
-    async fn solve(&self, address: &str, level: u8) -> super::service::WinResponse {
+    async fn solve(&self, address: &str, level: u8) -> crate::games::service::WinResponse {
         let request = self.grid_answer(address, level).await;
         self.service
             .submit_grid_answer(request, None)
@@ -863,6 +863,88 @@ async fn a_service_that_is_not_accepting_refuses_new_results() {
             .await,
         Err(GamesError::Disabled)
     ));
+}
+
+// --- Matches: the declaration and the acceptance ------------------------------------------------
+
+/// Two wallets that play one another. `create` is signed by white, `join` by black — the service refuses an
+/// acceptance by the wallet that declared the match (`register_match`, the `creator == signer` guard).
+fn two_keys() -> (QuantumKeyPair, QuantumKeyPair) {
+    (QuantumKeyPair::generate(), QuantumKeyPair::generate())
+}
+
+fn address_of(keys: &QuantumKeyPair) -> String {
+    QuantumKeyPair::address_from_public_key(&keys.public_key)
+}
+
+/// Register one Chess match through the production path and leave it `Active`.
+///
+/// Both calls sign the **same** `MatchFields`, because the digest is what a signature covers: a different nonce or
+/// timestamp would be a different declaration, and the acceptance would no longer name this match. The timestamp
+/// comes from the service's own clock, which is the clock `register_match` compares it against.
+async fn register_active_chess_match(
+    h: &Harness,
+    white: &QuantumKeyPair,
+    black: &QuantumKeyPair,
+) -> String {
+    let match_id = format!(
+        "m5-{}-{}",
+        hex::encode(&white.public_key[..4]),
+        hex::encode(&black.public_key[..4])
+    );
+    let (white_address, black_address) = (address_of(white), address_of(black));
+    let now = h.service.now();
+    let nonce = "0123456789abcdef";
+    let fields = super::matches::MatchFields {
+        game_id: crate::games::identity::CHESS_REGISTRY_ID,
+        chain_id: 3,
+        match_id: &match_id,
+        white: &white_address,
+        black: &black_address,
+        nonce,
+        timestamp: now,
+    };
+    let digest = super::matches::match_digest(&fields);
+    let declaration = |action: &str, keys: &QuantumKeyPair| crate::games::service::MatchRequest {
+        action: action.to_string(),
+        game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+        chain_id: 3,
+        match_id: match_id.clone(),
+        white: white_address.clone(),
+        black: black_address.clone(),
+        nonce: nonce.to_string(),
+        timestamp: now,
+        proof: crate::games::service::EventProofBody {
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        },
+    };
+    h.service
+        .register_match(declaration("create", white))
+        .await
+        .expect("white declares the match");
+    h.service
+        .register_match(declaration("join", black))
+        .await
+        .expect("black accepts the match");
+    match_id
+}
+
+#[tokio::test]
+async fn a_chess_match_is_declared_by_white_and_accepted_by_black() {
+    let h = harness(Options::default());
+    let (white, black) = two_keys();
+    let match_id = register_active_chess_match(&h, &white, &black).await;
+    let row = h
+        .service
+        .store()
+        .match_row(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+        .unwrap()
+        .expect("the match the service just activated is readable");
+    assert_eq!(row.state, super::matches::MatchState::Active, "join is what makes it active");
+    assert_eq!(row.white, address_of(&white));
+    assert_eq!(row.black, address_of(&black));
+    assert_eq!(row.chain_id, 3);
 }
 
 // --- Ultra Chess -----------------------------------------------------------------------------
@@ -1767,9 +1849,9 @@ async fn the_public_status_shows_the_rules_and_nothing_secret() {
 
 #[test]
 fn the_dates_helpers_agree_with_each_other() {
-    assert_eq!(super::service::date_of(date_start(DAY).unwrap()), DAY);
+    assert_eq!(crate::games::service::date_of(date_start(DAY).unwrap()), DAY);
     assert_eq!(
-        super::service::date_of(date_start(DAY).unwrap() - 1),
+        crate::games::service::date_of(date_start(DAY).unwrap() - 1),
         "2026-11-15"
     );
     assert_eq!(shift_date(DAY, 1).unwrap(), "2026-11-17");
@@ -8685,6 +8767,170 @@ mod reward_pools {
         (keys, owner, game)
     }
 
+    /// UltraChess's catalog row. A built-in game has no owner who registered it: `run_server` writes the row at
+    /// start through `ensure_builtin_game`, and the harness builds the service directly, so a test that needs the
+    /// row makes the same call here. The identity is the referee's hash, because Chess is judged by an adapter.
+    fn chess_row(h: &Harness) -> CatalogGame {
+        let store = h.service.store();
+        let id = crate::games::identity::CHESS_REGISTRY_ID;
+        if let Some(row) = store.catalog_game(id).unwrap() {
+            return row;
+        }
+        let reference = crate::games::adapters::module_hash(crate::games::adapters::CHESS_REFEREE);
+        store
+            .ensure_builtin_game(
+                id,
+                crate::games::rules::TEST_CHESS_CHAIN_ID,
+                "Ultra Chess",
+                crate::games::catalog::VERIFICATION_ADAPTER,
+                &reference,
+                h.service.now(),
+            )
+            .unwrap();
+        store
+            .catalog_game(id)
+            .unwrap()
+            .expect("the row the service just wrote is readable")
+    }
+
+    /// Fund Chess's own pool from AppChain #3's owner and hand back the keys that funded it, so the policy is
+    /// proposed by the same wallet: `owner_of` mints a fresh wallet, and calling it twice would move ownership
+    /// between the funding and the proposal.
+    async fn fund_chess_pool(h: &Harness, funds: u64) -> (CatalogGame, QuantumKeyPair) {
+        let game = chess_row(h);
+        // The owner of the chain the pool belongs to. Minted here rather than borrowed from another module's
+        // helper, so the funding and the proposal are signed by one wallet.
+        let keys = QuantumKeyPair::generate();
+        let owner = QuantumKeyPair::address_from_public_key(&keys.public_key);
+        h.chain
+            .owners
+            .lock()
+            .unwrap()
+            .insert(game.chain_id, owner.clone());
+        fund(h, &keys, &owner, &game, funds, game.chain_id as u8)
+            .await
+            .unwrap();
+        (game, keys)
+    }
+
+    /// Approve what Chess pays: 100 units for a verified win, at most three a day per player.
+    async fn approve_chess_policy(h: &Harness, game: &CatalogGame, keys: &QuantumKeyPair) {
+        let row = propose(h, keys, game, terms(100)).await.unwrap();
+        h.service
+            .platform_decide_policy(&game.game_id, row.version, true, &ops(), "Chess pays 100 for a verified win")
+            .unwrap();
+    }
+
+    /// The proof M5 owes: a result the referee judged, reserved from Chess's own pool, with nothing credited to the
+    /// legacy balance. Every step is a production call — the match, the payload, the referee and the reservation.
+    #[tokio::test]
+    async fn a_signed_chess_result_reserves_from_the_chess_pool() {
+        let policy = crate::games::rules::Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID)
+            .with_chess_paying();
+        let h = harness(Options {
+            policy,
+            ..Options::default()
+        });
+        let (game, owner_keys) = fund_chess_pool(&h, 1_000).await;
+        approve_chess_policy(&h, &game, &owner_keys).await;
+        // Chess pays only for a verdict an approved module gave: without this row the result is recorded and
+        // worth nothing, which is the rule M5a enforces rather than a gap in this test.
+        super::approve_chess_referee(&h, game.chain_id);
+
+        let (white, black) = super::two_keys();
+        let match_id = super::register_active_chess_match(&h, &white, &black).await;
+        let (white_address, black_address) = (super::address_of(&white), super::address_of(&black));
+
+        // The board: the `result/v1` bytes the referee replays, built exactly as the client builds them
+        // (`ChessResignation.encode`): a 15-byte header, no FEN because Classic starts from the standard position,
+        // then three bytes a move — from, to, promotion. Squares run `a1 = 0 … h8 = 63`.
+        let mut payload = Vec::with_capacity(36);
+        payload.push(1u8); // VERSION: result/v1
+        payload.push(2u8); // GAME: Ultra Chess
+        payload.extend_from_slice(&game.chain_id.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // day
+        payload.push(0); // side: White
+        payload.push(0); // flags: no FEN, no draw
+        payload.push(1); // claimed: CLAIM_WIN
+        payload.extend_from_slice(&7u16.to_le_bytes()); // seven moves
+        for (from, to) in [
+            (12u8, 28u8), // e2e4
+            (52, 36),     // e7e5
+            (5, 26),      // f1c4
+            (57, 42),     // b8c6
+            (3, 39),      // d1h5
+            (62, 45),     // g8f6
+            (39, 53),     // h5f7 — mate
+        ] {
+            payload.extend_from_slice(&[from, to, 0]);
+        }
+
+        let commitment = crate::games::event::state_commitment(
+            crate::games::identity::CHESS_REGISTRY_ID,
+            game.chain_id,
+            &match_id,
+            &payload,
+        );
+        let now = h.service.now();
+        let fields = crate::games::event::EventFields {
+            kind: crate::games::event::EventKind::parse("result").expect("a result event"),
+            game_id: crate::games::identity::CHESS_REGISTRY_ID,
+            chain_id: game.chain_id,
+            match_id: &match_id,
+            state_commitment: commitment,
+            white: &white_address,
+            black: &black_address,
+            side: 0,
+            nonce: "0123456789abcdef",
+            timestamp: now,
+        };
+        let digest = crate::games::event::event_digest(&fields);
+        let proof = |keys: &QuantumKeyPair| crate::games::service::EventProofBody {
+            public_key: hex::encode(&keys.public_key),
+            signature: hex::encode(keys.sign(&digest)),
+        };
+
+        let day = h.service.today();
+        let before = h.service.wallet(&white_address).unwrap();
+        let response = h
+            .service
+            .submit_signed_event(crate::games::service::SignedEventRequest {
+                game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                chain_id: game.chain_id,
+                match_id: match_id.clone(),
+                kind: "result".to_string(),
+                side: 0,
+                payload: hex::encode(&payload),
+                state_commitment: hex::encode(commitment),
+                white: white_address.clone(),
+                black: black_address.clone(),
+                nonce: "0123456789abcdef".to_string(),
+                timestamp: now,
+                proofs: vec![proof(&white)], // a result is reported by the side that played it
+            })
+            .await
+            .expect("both players signed a legal game");
+        assert!(response.authenticated, "the signatures and the match were proved");
+
+        // The win is recorded and the money came from the pool, not from a balance.
+        let wins = h.service.store().wins_for_day("chess", &day).unwrap();
+        let win = wins.iter().find(|row| row.item == match_id).expect("the result was recorded");
+        assert!(win.verified, "an approved referee judged it");
+        assert_eq!(win.reward_units, 100, "the amount is the approved policy's");
+        // The obligation is named by the receipt it pays: `wins.id`, written as the 32 hex characters the credits
+        // table requires. That is the same rule the store applies, so the test names it the same way.
+        let credit = h
+            .service
+            .store()
+            .pool_credit(&format!("{:032x}", win.id))
+            .unwrap()
+            .expect("the reward is a pool credit, not a balance");
+        assert_eq!(credit.game_id, crate::games::identity::CHESS_REGISTRY_ID);
+        assert_eq!(credit.amount_units, 100);
+        assert_eq!(h.service.wallet(&white_address).unwrap().credited_units, before.credited_units,
+            "a pool-paid result must never move the legacy balance");
+    }
+
     fn verdict(outcome: Outcome, module: [u8; 32]) -> ValidatedResult {
         ValidatedResult { output: AdapterOutput { outcome, score: 1, result_digest: [0; 32] }, fuel_used: 10, module_hash: module }
     }
@@ -10486,8 +10732,10 @@ mod reward_pools {
     #[tokio::test]
     async fn the_older_path_will_not_sign_a_payout_out_of_what_the_pools_are_owed() {
         let h = harness(Options::default()); // the wallet holds 100,000
-        // A chess win (100 units) earns a withdrawable balance on the older path.
-        h.service.submit_chess_result(h.chess(A, GAME_ID_1), None).await.unwrap();
+        // A balance that predates the pools. A chess result no longer produces one — an unjudged result is
+        // recorded and worth nothing, and a judged one reserves from Chess's pool — so the older path is given
+        // the only thing it can still be asked about: money it already owed.
+        h.service.store().credit_legacy_for_test(A, 100, h.service.now()).unwrap();
         h.service.withdraw(A).unwrap();
         // A pool is then funded with nearly the whole wallet: what is left for the older path is 50.
         let _ = ready(&h, 7, 99_950, 100).await;

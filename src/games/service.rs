@@ -2685,6 +2685,13 @@ impl GamesService {
                 // there is never a `verified` row without its evidence, and never a credit without a
                 // judgment. `wins.id` is assigned inside that transaction, which is why it is the only id a
                 // binding can name.
+                // The referee has already run, once. This is the output it produced, which is what lets the store
+                // reserve from Chess's own pool and re-check there that the module is the approved one.
+                let verdict = approved.as_ref().map(|verifier| super::adapter::ValidatedResult {
+                    output: board.output.clone(),
+                    fuel_used: board.fuel_used,
+                    module_hash: verifier.module_hash,
+                });
                 let (recorded, win) = match self.store.record_signed_result(
                     &input,
                     &win_input,
@@ -2692,6 +2699,7 @@ impl GamesService {
                     on_chain,
                     pool,
                     verification,
+                    verdict.as_ref(),
                     now,
                 ) {
                     Ok(pair) => pair,

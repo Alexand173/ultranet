@@ -550,8 +550,16 @@ impl GamesStore {
     ) -> Result<Recorded, StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (recorded, reward) =
-            Self::insert_win_in_transaction(&tx, input, policy, on_chain, pool_units, now, input.verified)?;
+        let (recorded, reward) = Self::insert_win_in_transaction(
+            &tx,
+            input,
+            policy,
+            on_chain,
+            pool_units,
+            now,
+            input.verified,
+            input.verified,
+        )?;
         Self::credit_in_transaction(&tx, &input.address, reward)?;
         tx.commit()?;
         Ok(recorded)
@@ -566,6 +574,12 @@ impl GamesStore {
     ///
     /// `verified` is the column the row is written with, and the reward is returned rather than credited:
     /// the caller credits it only once everything the receipt claims has been written.
+    ///
+    /// `judged` is what the *reward rule* is told about verification, and it is a separate argument because the
+    /// column can honestly lag one write behind inside one transaction: a signed result is inserted unverified and
+    /// made verified a few statements later, once the evidence it claims has been written beside it. The two are
+    /// always equal except there, and there they differ only within a transaction that commits both or neither.
+    #[allow(clippy::too_many_arguments)]
     fn insert_win_in_transaction(
         tx: &rusqlite::Transaction<'_>,
         input: &WinInput,
@@ -574,6 +588,7 @@ impl GamesStore {
         pool_units: u64,
         now: u64,
         verified: bool,
+        judged: bool,
     ) -> Result<(Recorded, u64), StoreError> {
         let game = policy
             .game(input.game)
@@ -663,7 +678,7 @@ impl GamesStore {
         };
         // The kind is part of the rule, not a detail of the caller: a Grid level is answered before any limit or
         // solvency question is asked, because it is worth nothing whatever the day looks like.
-        let verdict = rules::decide_win(policy, game, &counters, on_chain, &solvency, input.kind);
+        let verdict = rules::decide_win(policy, game, &counters, on_chain, &solvency, input.kind, judged);
         let (outcome, reward, reason) = match verdict {
             Verdict::Rewarded { units } => (Outcome::Rewarded, units, None),
             Verdict::Recorded(reason) => (Outcome::Recorded, 0, Some(reason)),
@@ -875,6 +890,20 @@ impl GamesStore {
              ON CONFLICT(address) DO UPDATE SET credited = credited + ?2",
             params![address, to_i64(reward)?],
         )?;
+        Ok(())
+    }
+
+    /// A legacy balance that predates the pools, for tests of the older payout path.
+    ///
+    /// Nothing a player does today produces one for a pool-paid game — that separation is the point of the
+    /// cut-over — so the older path's own tests need a fixture that does not go through a result at all.
+    #[cfg(test)]
+    pub fn credit_legacy_for_test(&self, address: &str, units: u64, now: u64) -> Result<(), StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::credit_in_transaction(&tx, address, units)?;
+        tx.commit()?;
+        let _ = now;
         Ok(())
     }
 
@@ -1824,6 +1853,7 @@ impl GamesStore {
         on_chain: bool,
         pool_units: u64,
         verification: Option<VerificationRecord>,
+        verdict: Option<&super::adapter::ValidatedResult>,
         now: u64,
     ) -> Result<(RecordedSignedEvent, Recorded), StoreError> {
         if win.match_id.as_deref() != Some(event.match_id.as_str())
@@ -1851,6 +1881,9 @@ impl GamesStore {
             pool_units,
             now,
             win.verified && verification.is_none(),
+            // Judged by the binding this same transaction is about to write: `win.verified` is required to be true
+            // when a verification is bound, so the rule may rely on it before the column says so.
+            win.verified,
         )?;
         if let Some(mut record) = verification {
             // The id is the row this transaction just inserted, not anything a caller could name: a
@@ -1861,8 +1894,70 @@ impl GamesStore {
             tx.execute("UPDATE wins SET verified = 1 WHERE id = ?1", params![recorded.win.id])?;
             recorded.win.verified = true;
         }
-        // The money moves last: everything the receipt claims is written, and the balance follows it.
-        Self::credit_in_transaction(&tx, &win.address, reward)?;
+        // The money moves last: everything the receipt claims is written, and only then may it be paid.
+        //
+        // A game whose results an approved module must judge pays from **its own pool**, never from the legacy
+        // balance — otherwise the two paths could pay the same result. The verdict that unlocked the binding is the
+        // same `RunRecord` the referee produced; it is not run again here. `reserve_in` re-checks the module hash
+        // against the pool's pinned identity, so a verdict from anything but the approved module reserves nothing.
+        let game = policy
+            .game(win.game)
+            .ok_or_else(|| StoreError::Malformed(format!("unknown game {}", win.game)))?;
+        let pool_pays = game.verification == rules::Verification::AdapterRegistry;
+        if pool_pays && recorded.win.outcome == Outcome::Rewarded {
+            // The obligation is named by the receipt it pays. `wins.id` is assigned in this transaction, so a
+            // caller cannot name somebody else's row; and because the table requires exactly 32 characters, the
+            // id is written as 32 hex digits rather than as a path through the game, the player and the item.
+            let credit_id = format!("{:032x}", to_u64(recorded.win.id)?);
+            let result_id = format!("{}/{}", win.game, win.item);
+            match super::pools::reserve_in(
+                &tx,
+                super::identity::CHESS_REGISTRY_ID,
+                &result_id,
+                &win.address,
+                &credit_id,
+                match verdict {
+                    Some(verdict) => verdict,
+                    // A reward without the verdict that justifies it is a bug, not a refusal: say so rather than
+                    // credit a balance that the pool was supposed to own.
+                    None => {
+                        return Err(StoreError::Malformed(
+                            "a pool-paid result arrived without the verdict that judged it".into(),
+                        ))
+                    }
+                },
+                None,
+                now,
+            ) {
+                Ok((credit, _created)) => {
+                    // The amount is the approved policy's, which is why the receipt is corrected here and not
+                    // promised before the reservation succeeded. Both writes are in this one transaction.
+                    tx.execute(
+                        "UPDATE wins SET reward_units = ?2 WHERE id = ?1",
+                        params![recorded.win.id, to_i64(credit.amount_units)?],
+                    )?;
+                    recorded.win.reward_units = credit.amount_units;
+                }
+                // A refusal is a fact about today's money, and the result stands: the win is recorded with the
+                // reason, nothing is paid, and nothing falls back to the legacy balance.
+                Err(error) => match completion_reason(&error) {
+                    Ok(reason) => {
+                        tx.execute(
+                            "UPDATE wins SET reward_units = 0, outcome = 'recorded', reason = ?2 WHERE id = ?1",
+                            params![recorded.win.id, reason.code()],
+                        )?;
+                        recorded.win.reward_units = 0;
+                        recorded.win.outcome = Outcome::Recorded;
+                        recorded.win.reason = Some(reason);
+                    }
+                    // An integrity failure — a verdict from a module nobody approved, a chain mismatch, a second
+                    // claim on the same result — is not dressed up as "your win was recorded".
+                    Err(integrity) => return Err(integrity),
+                },
+            }
+        } else {
+            Self::credit_in_transaction(&tx, &win.address, reward)?;
+        }
         tx.commit()?;
         Ok((recorded_event, recorded))
     }
@@ -2557,6 +2652,8 @@ mod tests {
         }
     }
 
+    /// A chess win an approved referee judged: the only shape in which a paying chess game pays at all
+    /// (`an_unverified_chess_win_is_recorded_and_pays_nothing` is the other side of that rule).
     fn chess_win(address: &str, game_id: &str) -> WinInput {
         WinInput {
             game: "chess",
@@ -2565,12 +2662,34 @@ mod tests {
             item: game_id.to_string(),
             moves: 40,
             detail: "{\"mode\":\"classic\",\"plies\":40}".to_string(),
-            verified: false,
+            verified: true,
             client_digest: None,
             match_id: None,
             chain_id: None,
             kind: WinKind::Result,
         }
+    }
+
+    #[test]
+    fn an_unverified_chess_win_is_recorded_and_pays_nothing() {
+        // The rule that makes a chess reward mean something: a result is worth money only once a verifier judged it,
+        // and the report endpoint has no verifier to point at.
+        let store = store();
+        let policy = paying();
+        let mut win = chess_win(A, "unjudged-1");
+        win.verified = false;
+        let recorded = store.record_win_unlimited(&win, &policy, true, NOW).unwrap();
+        assert_eq!(recorded.win.outcome, Outcome::Recorded);
+        assert_eq!(recorded.win.reason, Some(RecordedReason::Unverified));
+        assert_eq!(recorded.win.reward_units, 0);
+        assert_eq!(
+            store.wallet(A, DAY).unwrap().credited,
+            0,
+            "nothing may be credited for a result nobody judged"
+        );
+        // It is still recorded, and still counts: the win happened, the money did not.
+        assert_eq!(store.wins_for_day("chess", DAY).unwrap().len(), 1);
+        assert!(store.audit().unwrap().ok());
     }
 
     #[test]
