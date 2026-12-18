@@ -14534,6 +14534,10 @@ async fn a_result_is_recorded_for_the_side_the_board_decided_for_and_bound_to_it
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     declare_match(&h, EVENT_MATCH, &white, &black).await;
     let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+    // The judge is not enough: the money has to exist and what it pays has to be approved before a reservation
+    // can succeed. Funded first, then approved by the same wallet that funded it.
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     let request = signed_event(
         EventKind::Result,
         0,
@@ -14651,6 +14655,8 @@ async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     declare_match(&h, EVENT_MATCH, &white, &black).await;
     approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     let now = h.service.now();
     let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now);
     let first = h.service.submit_signed_event(request).await.expect("the first delivery");
@@ -14671,7 +14677,12 @@ async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
     let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
     assert_eq!(wins.len(), 1, "one result, one receipt");
     assert_eq!(wins[0].reward_units, 100, "and one reward, not three");
-    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100);
+    // One credit, not three: the obligation is the pool's, and the balance never sees this money.
+    assert_eq!(
+        h.service.store().wallet(&white.address(), DAY).unwrap().credited,
+        0,
+        "a judged chess result reserves from Chess's pool instead of crediting a balance"
+    );
     assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
     assert_eq!(Some(wins[0].id as u64), first.evidence_id);
 }
@@ -14803,10 +14814,14 @@ async fn a_result_rolls_back_when_the_reward_cannot_be_credited() {
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     declare_match(&h, EVENT_MATCH, &white, &black).await;
     approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     let request = |now| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
     };
-    refuse_writes(&h, "balances");
+    // The reward moved: a judged chess result reserves from Chess's pool, so the write that has to fail is the
+    // obligation, not a balance the old path no longer touches.
+    refuse_writes(&h, "game_pool_credits");
     assert!(
         h.service.submit_signed_event(request(h.service.now())).await.is_err(),
         "a result that cannot be paid is not recorded as if it had been"
@@ -14821,6 +14836,8 @@ async fn a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_ju
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     declare_match(&h, EVENT_MATCH, &white, &black).await;
     let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     let request = signed_event(
         EventKind::Result,
         0,
@@ -14878,6 +14895,8 @@ async fn a_result_can_be_resubmitted_after_a_failed_attempt() {
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     declare_match(&h, EVENT_MATCH, &white, &black).await;
     approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     let request = |now| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
     };
@@ -14894,7 +14913,8 @@ async fn a_result_can_be_resubmitted_after_a_failed_attempt() {
     let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
     assert_eq!(wins.len(), 1, "one result, not two");
     assert_eq!(response.evidence_id, Some(wins[0].id as u64));
-    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100, "one reward");
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 0,
+        "one reward, and it is the pool's: the balance stays untouched");
     assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
 }
 
@@ -14906,6 +14926,8 @@ async fn concurrent_results_for_one_match_produce_one_receipt() {
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
     declare_match(&h, EVENT_MATCH, &white, &black).await;
     approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
     let now = h.service.now();
     let request = |nonce: &str| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, nonce, now)
@@ -14936,7 +14958,8 @@ async fn concurrent_results_for_one_match_produce_one_receipt() {
 
     let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
     assert_eq!(wins.len(), 1, "one result, one receipt");
-    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 100, "one reward");
+    assert_eq!(h.service.store().wallet(&white.address(), DAY).unwrap().credited, 0,
+        "one reward, and it is the pool's: the balance stays untouched");
     assert_eq!(rows(&h, "SELECT COUNT(*) FROM evidence WHERE evidence_id = ?1", &[&wins[0].id]), 1);
 }
 
