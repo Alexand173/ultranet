@@ -1830,6 +1830,9 @@ mod tests {
                     NOW,
                 )
                 .unwrap();
+            // The receipt stays; the money is seeded on top of it. A chess win no longer credits a balance, and
+            // the audit refuses a credit that no recorded result can account for.
+            store.credit_legacy_for_test(PLAYER_A, 100, NOW).unwrap();
             // Put the file back the way a build from before the registry left it.
             let connection = store.lock().unwrap();
             connection

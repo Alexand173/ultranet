@@ -1184,10 +1184,21 @@ async fn chess_is_record_only_by_default_and_still_records_and_anchors() {
 
 // --- withdrawals and payouts -----------------------------------------------------------------
 
-async fn earn_chess_hundred(h: &Harness, address: &str, game_id: &str) {
+/// A balance of 100 units that the older payout path already owes, which is what these tests need.
+///
+/// It used to be earned by a chess win. It cannot be any more: a result nobody judged pays nothing, and a judged
+/// one reserves from Chess's pool instead of crediting a balance. Every test below is about money already owed —
+/// withdrawals, payouts, pause rules — so the money is seeded rather than won.
+async fn seed_legacy_hundred(h: &Harness, address: &str, game_id: &str) {
+    // The receipt, then the money. The audit refuses a credit that no recorded result can account for, so a
+    // balance seeded on its own is caught — correctly — and this stays two writes rather than one.
     h.service
         .submit_chess_result(h.chess(address, game_id), None)
         .await
+        .unwrap();
+    h.service
+        .store()
+        .credit_legacy_for_test(address, 100, h.service.now())
         .unwrap();
 }
 
@@ -1207,7 +1218,7 @@ async fn a_withdrawal_below_the_minimum_is_refused_with_the_numbers() {
 #[tokio::test]
 async fn a_full_withdrawal_signs_once_submits_and_settles_on_confirmation() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let wallet = h.service.wallet(A).unwrap();
     assert!(wallet.can_withdraw);
 
@@ -1275,7 +1286,7 @@ async fn a_full_withdrawal_signs_once_submits_and_settles_on_confirmation() {
 #[tokio::test]
 async fn asking_to_withdraw_twice_returns_the_same_payout() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let first = h.service.withdraw(A).unwrap();
     let second = h.service.withdraw(A).unwrap();
     assert_eq!(first.id, second.id);
@@ -1286,7 +1297,7 @@ async fn asking_to_withdraw_twice_returns_the_same_payout() {
 #[tokio::test]
 async fn an_unclear_submission_is_retried_with_identical_bytes() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let payout = h.service.withdraw(A).unwrap();
 
     h.node.set_mode(SubmitMode::Unavailable);
@@ -1324,7 +1335,7 @@ async fn an_unclear_submission_is_retried_with_identical_bytes() {
 #[tokio::test]
 async fn a_hash_the_node_disagrees_about_pauses_payments_and_keeps_the_payout_open() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let payout = h.service.withdraw(A).unwrap();
     h.node.wrong_hash.store(true, Ordering::SeqCst);
     h.drain_payouts(1).await;
@@ -1343,7 +1354,7 @@ async fn a_hash_the_node_disagrees_about_pauses_payments_and_keeps_the_payout_op
 #[tokio::test]
 async fn a_payout_wallet_that_has_shrunk_pauses_payments_and_keeps_the_balance_whole() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await; // credited while the pool was healthy
+    seed_legacy_hundred(&h, A, GAME_ID_1).await; // credited while the pool was healthy
     let payout = h.service.withdraw(A).unwrap();
     h.node.balance.store(500, Ordering::SeqCst); // then the wallet is drained by something else
     h.drain_payouts(1).await;
@@ -1378,7 +1389,7 @@ async fn a_payout_wallet_that_has_shrunk_pauses_payments_and_keeps_the_balance_w
 #[tokio::test]
 async fn a_payout_that_never_confirms_pauses_for_a_human_who_can_resolve_it_either_way() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let payout = h.service.withdraw(A).unwrap();
     h.drain_payouts(1).await;
     let hash = h
@@ -1422,7 +1433,7 @@ async fn a_payout_that_never_confirms_pauses_for_a_human_who_can_resolve_it_eith
 #[tokio::test]
 async fn a_node_that_rejects_a_signed_payout_pauses_payments() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     let payout = h.service.withdraw(A).unwrap();
     h.node.set_mode(SubmitMode::Reject);
     h.drain_payouts(1).await;
@@ -1448,7 +1459,7 @@ async fn a_node_that_rejects_a_signed_payout_pauses_payments() {
 #[tokio::test]
 async fn withdrawals_are_refused_while_payments_are_paused_and_balances_are_untouched() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     h.service
         .store()
         .set_state(None, Some(false), Some("operator pause"), 1)
@@ -1478,7 +1489,7 @@ async fn without_a_signer_payments_pause_instead_of_failing_quietly() {
         with_signer: false,
         ..Options::default()
     });
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     h.service.withdraw(A).unwrap();
     h.drain_payouts(1).await;
     assert!(!h.service.store().state().unwrap().paying);
@@ -1495,8 +1506,8 @@ async fn without_a_signer_payments_pause_instead_of_failing_quietly() {
 #[tokio::test]
 async fn payouts_are_processed_one_at_a_time_in_order() {
     let h = harness(Options::default());
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
-    earn_chess_hundred(&h, B, GAME_ID_2).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, B, GAME_ID_2).await;
     let first = h.service.withdraw(A).unwrap();
     h.advance(1);
     let second = h.service.withdraw(B).unwrap();
@@ -2068,7 +2079,7 @@ async fn a_payout_somehow_addressed_to_the_wallet_is_released_without_pausing_an
         .store()
         .create_payout(&wallet, &paying, "bad-row", now - now % 86_400, now)
         .unwrap();
-    earn_chess_hundred(&h, A, GAME_ID_1).await;
+    seed_legacy_hundred(&h, A, GAME_ID_1).await;
     h.advance(1);
     let good = h.service.withdraw(A).unwrap();
 
@@ -4983,7 +4994,7 @@ mod split {
 
         // A player earns 100 units and withdraws; the daily pass anchors yesterday through the Records
         // Service while that payout is in flight.
-        earn_chess_hundred(&h, A, GAME_ID_1).await;
+        seed_legacy_hundred(&h, A, GAME_ID_1).await;
         let queued = h.service.withdraw(A).unwrap();
         h.drain_payouts(1).await;
         h.service.run_daily().await.unwrap();
@@ -5001,7 +5012,7 @@ mod split {
 
         // A second player's payout is rejected by the node: payments pause, the 100 units stay owed and
         // reserved, and the anchoring does not notice or care.
-        earn_chess_hundred(&h, B, GAME_ID_2).await;
+        seed_legacy_hundred(&h, B, GAME_ID_2).await;
         let second = h.service.withdraw(B).unwrap();
         h.node.set_mode(SubmitMode::Reject);
         h.drain_payouts(1).await;
