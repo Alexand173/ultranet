@@ -8824,6 +8824,85 @@ mod reward_pools {
             .expect("the row the service just wrote is readable")
     }
 
+    /// A write the database refuses for a reason nobody predicted is a bug here, not a claim about the player.
+    ///
+    /// `credit_id` must be 32 characters, and that is a CHECK in the table. Before the split, this arrived as
+    /// `Conflict` and read as "that result is already paid" — which cost a day.
+    #[tokio::test]
+    async fn a_check_violation_is_not_reported_as_a_duplicate_claim() {
+        let h = harness(Options::default());
+        let (game, keys) = fund_chess_pool(&h, 1_000).await;
+        approve_chess_policy(&h, &game, &keys).await;
+        let module = crate::games::adapters::module_hash(crate::games::adapters::CHESS_REFEREE);
+        let mut guard = h.service.store().lock().unwrap();
+        let tx = guard.transaction().unwrap();
+        let error = crate::games::pools::reserve_in(
+            &tx,
+            &game.game_id,
+            "result-check",
+            &player(1),
+            "short",
+            &verdict(Outcome::Win, module),
+            None,
+            h.service.now(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::games::pools::PoolError::Constraint(_)),
+            "a CHECK violation is our bug, not 'already paid'; got {error:?}"
+        );
+    }
+
+    /// One evidence, one obligation. The split must not be bought by blurring what the partial unique index
+    /// means: a second obligation against the same evidence is still `AlreadyClaimed`.
+    #[tokio::test]
+    async fn a_second_obligation_against_one_evidence_is_still_already_claimed() {
+        let h = harness(Options::default());
+        let (game, keys) = fund_chess_pool(&h, 1_000).await;
+        approve_chess_policy(&h, &game, &keys).await;
+        super::seed_legacy_hundred(&h, A, GAME_ID_1).await;
+        let win = h.service.store().wins_for_day("chess", DAY).unwrap().remove(0);
+        let module = crate::games::adapters::module_hash(crate::games::adapters::CHESS_REFEREE);
+        let evidence = crate::games::evidence::RewardEvidence {
+            evidence_id: win.id as u64,
+            game: "chess".to_string(),
+            address: A.to_string(),
+            chain_id: game.chain_id,
+            module_hash: module,
+            verified_at: h.service.now(),
+        };
+        let mut guard = h.service.store().lock().unwrap();
+        let tx = guard.transaction().unwrap();
+        crate::games::pools::reserve_in(
+            &tx,
+            &game.game_id,
+            "result-evidence-1",
+            A,
+            "11111111111111111111111111111111",
+            &verdict(Outcome::Win, module),
+            Some(&evidence),
+            h.service.now(),
+        )
+        .expect("the first obligation against this evidence is allowed");
+        // A second player, so the policy's per-player limit cannot be what refuses this: the question here is
+        // the evidence index, and nothing else.
+        let error = crate::games::pools::reserve_in(
+            &tx,
+            &game.game_id,
+            "result-evidence-2",
+            &player(2),
+            "22222222222222222222222222222222",
+            &verdict(Outcome::Win, module),
+            Some(&evidence),
+            h.service.now(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::games::pools::PoolError::AlreadyClaimed),
+            "one evidence, one obligation; got {error:?}"
+        );
+    }
+
     /// Fund Chess's own pool from AppChain #3's owner and hand back the keys that funded it, so the policy is
     /// proposed by the same wallet: `owner_of` mints a fresh wallet, and calling it twice would move ownership
     /// between the funding and the proposal.

@@ -585,7 +585,11 @@ pub(super) fn reserve_in(
                 if error.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
                 let detail = message.unwrap_or_default();
-                return Err(if detail.contains("game_pool_credits_by_evidence") {
+                // SQLite names the column for the partial unique index created over it, and the index for some
+                // others; both spellings mean the one intended duplicate, and nothing else does.
+                let duplicate_evidence = detail.contains("game_pool_credits_by_evidence")
+                    || detail.contains("game_pool_credits.evidence_id");
+                return Err(if duplicate_evidence {
                     PoolError::AlreadyClaimed
                 } else {
                     PoolError::Constraint(detail)
