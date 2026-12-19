@@ -217,6 +217,9 @@ pub enum RecordedReason {
     /// A Grid level, on its own. The boards are ten and the day pays once, at the end: a single level is
     /// recorded so the day can be read back, and it is worth nothing by itself.
     LevelsDoNotPay,
+    /// A result for a game whose verdicts only an approved module may give, and no module judged this one.
+    /// A phone's report is recorded — it is a claim about a game somebody played — and it is worth nothing.
+    Unverified,
 }
 
 impl RecordedReason {
@@ -230,6 +233,7 @@ impl RecordedReason {
             RecordedReason::GlobalLimit => "global_daily_limit",
             RecordedReason::PoolLow => "pool_low",
             RecordedReason::LevelsDoNotPay => "levels_do_not_pay",
+            RecordedReason::Unverified => "unverified",
         }
     }
 
@@ -243,6 +247,7 @@ impl RecordedReason {
             "global_daily_limit" => RecordedReason::GlobalLimit,
             "pool_low" => RecordedReason::PoolLow,
             "levels_do_not_pay" => RecordedReason::LevelsDoNotPay,
+            "unverified" => RecordedReason::Unverified,
             _ => return None,
         })
     }
@@ -265,6 +270,9 @@ impl RecordedReason {
             }
             RecordedReason::LevelsDoNotPay => {
                 "A level does not pay on its own: the day pays once, when all ten boards are done. This win is recorded."
+            }
+            RecordedReason::Unverified => {
+                "This game pays only for results a verifier judged. This result was recorded without one."
             }
         }
     }
@@ -297,9 +305,16 @@ pub fn decide_win(
     on_chain: bool,
     solvency: &Solvency,
     kind: WinKind,
+    verified: bool,
 ) -> Verdict {
     match kind {
         WinKind::Level => Verdict::Recorded(RecordedReason::LevelsDoNotPay),
+        // A game whose verdicts only an approved module may give pays only when one gave it. The order matters:
+        // a game switched off says "not paying" rather than blaming the player's result, and only a paying game
+        // reaches the question of who judged it.
+        WinKind::Result if game.pays && game.verification == Verification::AdapterRegistry && !verified => {
+            Verdict::Recorded(RecordedReason::Unverified)
+        }
         WinKind::Result => decide(policy, game, counters, on_chain, solvency),
         WinKind::Completion => {
             debug_assert!(false, "a completion is reserved from the pool, not decided here");
@@ -665,6 +680,7 @@ mod tests {
             RecordedReason::GlobalLimit,
             RecordedReason::PoolLow,
             RecordedReason::LevelsDoNotPay,
+            RecordedReason::Unverified,
         ] {
             assert_eq!(RecordedReason::from_code(reason.code()), Some(reason));
             assert!(!reason.message().is_empty());
@@ -684,11 +700,65 @@ mod tests {
             (at_limit, true, Solvency::unlimited()),
         ] {
             assert_eq!(
-                decide_win(&policy, grid(&policy), &counters, on_chain, &solvency, WinKind::Level),
+                decide_win(&policy, grid(&policy), &counters, on_chain, &solvency, WinKind::Level, true),
                 Verdict::Recorded(RecordedReason::LevelsDoNotPay),
                 "a level pays nothing, whatever the limits or the pool say"
             );
         }
+    }
+
+    #[test]
+    fn a_result_no_verifier_judged_is_recorded_and_never_paid() {
+        // Chess is the game this is about: its results come from the phone, and an approved referee is what turns a
+        // claim into a proof. Until one judges it, a paying chess game pays nothing — and says so.
+        let paying = policy().with_chess_paying();
+        let judged = |verified| {
+            decide_win(
+                &paying,
+                &paying.chess,
+                &Counters::default(),
+                true,
+                &Solvency::unlimited(),
+                WinKind::Result,
+                verified,
+            )
+        };
+        assert_eq!(
+            judged(false),
+            Verdict::Recorded(RecordedReason::Unverified),
+            "a reported win nobody judged is a claim, not a reward"
+        );
+        assert_eq!(judged(true), Verdict::Rewarded { units: 100 });
+
+        // Switched off, the game says it is not paying rather than blaming the player's result for it.
+        let closed = policy();
+        assert_eq!(
+            decide_win(
+                &closed,
+                &closed.chess,
+                &Counters::default(),
+                true,
+                &Solvency::unlimited(),
+                WinKind::Result,
+                false,
+            ),
+            Verdict::Recorded(RecordedReason::NotPaying)
+        );
+
+        // Grid is judged by the engine in this binary, so nothing outside it can make a Grid win unverified.
+        assert_eq!(
+            decide_win(
+                &paying,
+                grid(&paying),
+                &Counters::default(),
+                true,
+                &Solvency::unlimited(),
+                WinKind::Result,
+                false,
+            ),
+            Verdict::Rewarded { units: 10 },
+            "a native engine's verdict needs nobody's approval"
+        );
     }
 
     #[test]
