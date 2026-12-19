@@ -7499,6 +7499,44 @@ mod platform_catalog {
         h.service.catalog_register(chain, name, "", proof).await
     }
 
+    /// Once Ultra Chess is linked, a second listing for it is refused — and a name is still a label elsewhere.
+    #[tokio::test]
+    async fn a_second_listing_for_linked_ultra_chess_is_refused_while_a_name_elsewhere_is_not() {
+        use crate::games::identity::{CHESS_LISTING_ID, CHESS_REGISTRY_ID};
+        let h = harness(Options::default());
+        let (keys, owner) = owner_of(&h, 3);
+        let builtin = catalog::builtin_creator();
+        {
+            let guard = h.service.store().lock().unwrap();
+            for (id, name, creator) in [
+                (CHESS_LISTING_ID, "UltraChess", owner.as_str()),
+                (CHESS_REGISTRY_ID, "Ultra Chess", builtin.as_str()),
+            ] {
+                guard
+                    .execute(
+                        "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme,
+                            status, created_by, created_at, updated_at)
+                         VALUES (?1, 3, ?2, '', 'record_only', 'active', ?3, 1, 1)",
+                        rusqlite::params![id, name, creator],
+                    )
+                    .unwrap();
+            }
+        }
+        h.service
+            .store()
+            .link_identity(CHESS_LISTING_ID, CHESS_REGISTRY_ID, 3, &owner, h.service.now(), None)
+            .unwrap();
+
+        // The linked runtime already has its listing, so a second one can only be a game nothing reads.
+        assert!(
+            register(&h, &keys, 3, "UltraChess").await.is_err(),
+            "Ultra Chess is already listed"
+        );
+        // The same name on another chain is another game's business, and labels are not unique.
+        h.chain.owners.lock().unwrap().insert(7, owner.clone());
+        assert!(register(&h, &keys, 7, "UltraChess").await.is_ok());
+    }
+
     async fn rename(h: &Harness, keys: &QuantumKeyPair, game: &CatalogGame, name: &str) -> Result<CatalogGame, GamesError> {
         let proof = signed(keys, "update", game.chain_id, &game.game_id, name, "", "", h.service.now());
         h.service.catalog_update(&game.game_id, name, "", proof).await
@@ -10043,6 +10081,68 @@ mod reward_pools {
     }
 
     // --- double spending -----------------------------------------------------------------------
+
+    /// The whole Chess money path: the pool and the policy belong to the owner's listing, the judge belongs to
+    /// the built-in runtime, and a result filed against the listing is still reserved from that one pool.
+    #[tokio::test]
+    async fn the_chess_listing_funds_a_reward_the_built_in_runtime_row_authorises() {
+        let h = harness(Options::default());
+        let (keys, owner) = wallet();
+        h.chain.owners.lock().unwrap().insert(3, owner.clone());
+        let listing = crate::games::identity::CHESS_LISTING_ID;
+        let runtime = crate::games::identity::CHESS_REGISTRY_ID;
+        let builtin = catalog::builtin_creator();
+        {
+            let guard = h.service.store().lock().unwrap();
+            for (id, name, creator) in [
+                (listing, "UltraChess", owner.as_str()),
+                (runtime, "Ultra Chess", builtin.as_str()),
+            ] {
+                guard
+                    .execute(
+                        "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme,
+                            status, created_by, created_at, updated_at)
+                         VALUES (?1, 3, ?2, '', 'record_only', 'active', ?3, 1, 1)",
+                        rusqlite::params![id, name, creator],
+                    )
+                    .unwrap();
+            }
+        }
+        h.service
+            .store()
+            .link_identity(listing, runtime, 3, &owner, h.service.now(), None)
+            .unwrap();
+
+        // The judge is approved for the **runtime** row; the pool and the policy are the **listing's**.
+        h.service.platform_approve_adapter(runtime, ADAPTER, 1, &ops()).unwrap();
+        let canonical = h.service.catalog_game(runtime).unwrap();
+        assert_eq!(canonical.validation_scheme, "verified_adapter");
+        let owned = h.service.catalog_game(listing).unwrap();
+        assert_eq!(owned.validation_scheme, "record_only", "the listing is not promoted by an adapter approval");
+        assert!(h.service.store().approved_verifier_for("chess").unwrap().is_none(), "an adapter approval is not a registry approval");
+
+        fund(&h, &keys, &owner, &owned, 1_000, 3).await.unwrap();
+        let row = propose(&h, &keys, &owned, terms(100)).await.unwrap();
+        h.service.platform_decide_policy(listing, row.version, true, &ops(), "ok").unwrap();
+
+        // `require_game` reads the runtime row, so a pool keyed by the listing is not "record_only".
+        let win = verdict(Outcome::Win, ADAPTER);
+        let credit = h.service.reserve_reward(listing, "chess-1", &player(1), &win).unwrap();
+        assert_eq!(credit.amount_units, 100);
+        assert_eq!(h.service.pool(listing).unwrap().reserved, 100, "the money is the listing's");
+
+        // The same result twice is one credit; a verdict from another module reserves nothing.
+        let replay = h.service.reserve_reward(listing, "chess-1", &player(1), &win).unwrap();
+        assert_eq!(replay.credit_id, credit.credit_id);
+        assert_eq!(h.service.pool(listing).unwrap().reserved, 100);
+        assert!(matches!(
+            h.service.reserve_reward(listing, "chess-2", &player(1), &verdict(Outcome::Win, OTHER_ADAPTER)),
+            Err(GamesError::Forbidden(_))
+        ));
+        assert_eq!(h.service.pool(listing).unwrap().reserved, 100, "a refusal changes no ledger row");
+        assert!(h.service.pool(runtime).is_err() || h.service.pool(runtime).unwrap().reserved == 0,
+            "nothing was booked against the runtime row");
+    }
 
     #[tokio::test]
     async fn a_result_is_credited_once_however_many_times_it_is_submitted() {
@@ -12632,6 +12732,107 @@ mod verifier_http {
         for body in [&body, &approve(&h, Some(OPERATOR), &id, module()).await.1] {
             assert!(!body.contains(OPERATOR), "the operator token leaked: {body}");
         }
+    }
+
+    /// The one identity link the service makes: owner-signed, checked, and idempotent.
+    #[actix_web::test]
+    async fn linking_the_chess_identity_is_owner_signed_checked_and_idempotent() {
+        use crate::games::identity::{identity_digest, CHESS_LISTING_ID, CHESS_REGISTRY_ID};
+        let h = harness(Options::default());
+        let keys = owner_of(&h, 3);
+        let owner = address(&keys);
+        let builtin = catalog::builtin_creator();
+        {
+            let guard = h.service.store().lock().unwrap();
+            for (id, name, creator) in [
+                (CHESS_LISTING_ID, "UltraChess", owner.as_str()),
+                (CHESS_REGISTRY_ID, "Ultra Chess", builtin.as_str()),
+            ] {
+                guard
+                    .execute(
+                        "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme,
+                            status, created_by, created_at, updated_at)
+                         VALUES (?1, 3, ?2, '', 'record_only', 'active', ?3, 1, 1)",
+                        rusqlite::params![id, name, creator],
+                    )
+                    .unwrap();
+            }
+        }
+        let now = h.service.now();
+        let fresh = || "0011223344556677aabbccdd".to_string();
+        let body = |keys: &QuantumKeyPair, listing: &str, runtime: &str, chain: u32, nonce: String, ts: u64| {
+            let digest = identity_digest(listing, runtime, chain, &nonce, ts);
+            serde_json::json!({
+                "listing_id": listing, "runtime_id": runtime, "chain_id": chain,
+                "nonce": nonce, "timestamp": ts,
+                "public_key": hex::encode(&keys.public_key),
+                "signature": hex::encode(keys.sign(&digest)),
+            })
+        };
+        let post = |value: serde_json::Value| {
+            TestRequest::post().uri("/api/games/identities").set_json(value)
+        };
+
+        // A signature over a different digest is refused, and nothing is linked.
+        let mut forged = body(&keys, CHESS_LISTING_ID, CHESS_REGISTRY_ID, 3, fresh(), now);
+        forged["signature"] = hex::encode(keys.sign(b"not the identity digest")).into();
+        let (status, _) = send(&h, None, post(forged)).await;
+        assert_eq!(status, 401);
+        assert!(h.service.store().identity_links().unwrap().is_empty());
+
+        // Signed by somebody who is not the listing's owner: refused, and still nothing linked.
+        let stranger = QuantumKeyPair::generate();
+        h.chain.owners.lock().unwrap().insert(3, address(&stranger));
+        let (status, _) = send(
+            &h,
+            None,
+            post(body(&stranger, CHESS_LISTING_ID, CHESS_REGISTRY_ID, 3, fresh(), now)),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(h.service.store().identity_links().unwrap().is_empty());
+        h.chain.owners.lock().unwrap().insert(3, owner.clone());
+
+        // Another listing, and another chain: refused before any proof is read.
+        let (status, _) = send(
+            &h,
+            None,
+            post(body(&keys, "1".repeat(32).as_str(), CHESS_REGISTRY_ID, 3, fresh(), now)),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = send(
+            &h,
+            None,
+            post(body(&keys, CHESS_LISTING_ID, CHESS_REGISTRY_ID, 1, fresh(), now)),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // The real link, then the same request again: one row, one audit entry.
+        let (status, reply) = send(
+            &h,
+            None,
+            post(body(&keys, CHESS_LISTING_ID, CHESS_REGISTRY_ID, 3, fresh(), now)),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply.contains("\"created\":true"), "{reply}");
+        let audit_before = h.service.catalog_history(CHESS_REGISTRY_ID).unwrap().len();
+        let (status, reply) = send(
+            &h,
+            None,
+            post(body(&keys, CHESS_LISTING_ID, CHESS_REGISTRY_ID, 3, fresh(), now)),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply.contains("\"created\":false"), "{reply}");
+        assert_eq!(h.service.store().identity_links().unwrap().len(), 1);
+        assert_eq!(
+            h.service.catalog_history(CHESS_REGISTRY_ID).unwrap().len(),
+            audit_before,
+            "a replay writes no second audit row"
+        );
     }
 
     #[actix_web::test]

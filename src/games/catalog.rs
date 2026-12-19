@@ -752,6 +752,40 @@ impl GamesStore {
         if to_u64(held)? >= u64::from(max_per_chain) {
             return Err(CatalogError::ChainFull);
         }
+        // A name is a label, not an identity: two games may legitimately share one, and a chain may hold many.
+        // What stops a second listing for *one game* is the identity link — `runtime_id` is unique there, so the
+        // second listing cannot be joined to a runtime that already has one. Refusing by name here would make
+        // the label an identity, which is the confusion `identity.rs` exists to prevent.
+        //
+        // The one exception is Ultra Chess, and it is not a rule about its name: once the link to its built-in
+        // runtime exists, that runtime already has its listing, so a second listing for it can only become a
+        // game nothing reads. Refused in this transaction, before the row is written, and only for a name the
+        // two chess rows already carry — an unrelated game called "UltraChess" on another chain is untouched.
+        let linked_chess: Option<String> = tx
+            .query_row(
+                "SELECT runtime_id FROM game_identities WHERE runtime_id = ?1",
+                params![super::identity::CHESS_REGISTRY_ID],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if linked_chess.is_some() {
+            let same_name: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM platform_games
+                  WHERE chain_id = ?1 AND lower(name) = lower(?2) AND game_id IN (?3, ?4)",
+                params![
+                    i64::from(chain_id),
+                    name.trim(),
+                    super::identity::CHESS_LISTING_ID,
+                    super::identity::CHESS_REGISTRY_ID
+                ],
+                |row| row.get(0),
+            )?;
+            if same_name != 0 {
+                return Err(CatalogError::Invalid(
+                    "Ultra Chess already has a listing linked to its runtime; it cannot be listed twice".into(),
+                ));
+            }
+        }
         tx.execute(
             "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme, status, created_by, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?7)",

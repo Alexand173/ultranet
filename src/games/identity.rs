@@ -67,6 +67,12 @@ pub const GRID_REGISTRY_ID: &str = "7a358592d71c98b2d4682f4fda79ebbe";
 /// re-pointing an approval.
 pub const CHESS_REGISTRY_ID: &str = "530bc94d06453de7d659cf0c5ca53487";
 
+/// The listing the owner registered for Ultra Chess, before the link to its runtime existed.
+///
+/// Named here so the one link the service will make is a pair of constants rather than a caller's strings: the
+/// runtime takes this listing and no other, and a request naming anything else is refused.
+pub const CHESS_LISTING_ID: &str = "3ad5f0381149fa50cf608fa87c4e5b48";
+
 /// The verifier-registry identity of `game`, or `None` when this game may not have one.
 ///
 /// Accepts an internal game id (`"grid"`) and returns the canonical registry id; accepts a canonical id and
@@ -94,6 +100,90 @@ pub fn is_registry_game_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The domain separator of the owner's signature over an identity link. Its own action, so a link cannot be
+/// made by re-signing a catalogue change and a catalogue change cannot be made by re-signing a link.
+pub const IDENTITY_DOMAIN: &str = "UltraNet/game-identity/v1";
+
+/// The one table where an owner's listing and the built-in runtime it belongs to are joined.
+///
+/// **One row, two ids, no rewriting.** The owner's listing keeps its id, its name, its `token_model` and its
+/// audit history; the built-in row keeps its derived identity and the module identity in `adapter_ref`.
+/// Nothing is moved or deleted, and the signed `game_id` inside an existing verifier submission stays exactly
+/// as it was signed — the link is what lets a lookup find it, not a rewrite of what was submitted.
+///
+/// A step, not a row: this migration creates the table and nothing else. The link itself is written by the
+/// chain owner's signature (`identity_digest`), so the first row has an author on record.
+pub(super) const IDENTITY_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS game_identities (
+    listing_id TEXT PRIMARY KEY CHECK (length(listing_id) = 32),
+    runtime_id TEXT NOT NULL UNIQUE CHECK (length(runtime_id) = 32),
+    chain_id   INTEGER NOT NULL CHECK (chain_id > 0),
+    created_at INTEGER NOT NULL,
+    created_by TEXT NOT NULL CHECK (length(created_by) = 64),
+    note       TEXT,
+    CHECK (listing_id <> runtime_id)
+);
+";
+
+/// Both names one game answers to.
+///
+/// `runtime` is the identity the verifier registry, the referee and every reservation compare against;
+/// `listing` is present only when the owner registered the game separately from the built-in row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityGroup {
+    pub runtime: String,
+    pub listing: Option<String>,
+}
+
+/// Resolve any name a game is asked about by into that one group.
+///
+/// This is the single place the two identities meet, so no caller special-cases a listing:
+///
+/// * `"chess"` → the canonical runtime id, plus the link's listing when one exists;
+/// * a link's **runtime** id → the same group;
+/// * a link's **listing** id → the group, with the runtime id the caller must actually use;
+/// * any other 32-hex id → itself, unchanged (an ordinary catalog game);
+/// * anything else → itself, because an id that is not understood must never be replaced by an invented one.
+pub fn group_of(id: &str, links: &[(String, String)]) -> IdentityGroup {
+    let canonical = match registry_game_id(id) {
+        Some(canonical) => canonical.to_string(),
+        None => return IdentityGroup { runtime: id.to_string(), listing: None },
+    };
+    for (listing, runtime) in links {
+        if listing == id || runtime == id || runtime == &canonical {
+            return IdentityGroup { runtime: runtime.clone(), listing: Some(listing.clone()) };
+        }
+    }
+    IdentityGroup { runtime: canonical, listing: None }
+}
+
+/// The digest an owner signs to link a listing to its runtime.
+///
+/// Order, exactly as the code writes it: domain, `lp(listing_id)`, `lp(runtime_id)`, `lp(nonce)`,
+/// `u32le(chain_id)`, `u64le(timestamp)`. The three length-prefixed strings are grouped together and the two
+/// integers follow, because that is how every other proof in this service is laid out — an independent signer
+/// reads this list, so it has to be the list the code writes.
+///
+/// Deterministic, so the same fields always produce the same 32 bytes and a signer can be checked line by line.
+pub fn identity_digest(
+    listing: &str,
+    runtime: &str,
+    chain_id: u32,
+    nonce: &str,
+    timestamp: u64,
+) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(IDENTITY_DOMAIN.as_bytes());
+    for part in [listing, runtime, nonce] {
+        hasher.update((part.len() as u32).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.update(chain_id.to_le_bytes());
+    hasher.update(timestamp.to_le_bytes());
+    hasher.finalize().into()
 }
 
 #[cfg(test)]
