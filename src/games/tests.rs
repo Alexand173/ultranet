@@ -12661,7 +12661,11 @@ mod verifier_http {
         assert_eq!(stored.module_hash, verifier::sha3(module()));
         let promoted = h.service.catalog_game(&game.game_id).unwrap();
         assert_eq!(promoted.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
-        assert_eq!(promoted.adapter_ref.as_deref(), Some(stored.verifier_id.as_str()));
+        assert_eq!(
+            promoted.adapter_ref.as_deref(),
+            Some(hex::encode(verifier::sha3(module())).as_str()),
+            "the catalog files the judge's identity, which is the string a reservation compares"
+        );
         assert_eq!(promoted.adapter_version, stored.version);
         assert_eq!(promoted.game_id, game.game_id);
     }
@@ -13077,7 +13081,7 @@ mod verifier_http {
 
         // v2 is the highest approved version, so the catalog points at it.
         let linked = h.service.catalog_game(&game.game_id).unwrap();
-        assert_eq!(linked.adapter_ref.as_deref(), Some(second.as_str()));
+        assert_eq!(linked.adapter_ref.as_deref(), Some(hex::encode(verifier::sha3(second_module())).as_str()));
         assert_eq!(linked.adapter_version, 2);
 
         // Revoking the older version must not unpublish the game: v2 still judges it.
@@ -13085,7 +13089,7 @@ mod verifier_http {
         assert_eq!(status, 200, "{body}");
         let after = h.service.catalog_game(&game.game_id).unwrap();
         assert_eq!(after.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
-        assert_eq!(after.adapter_ref.as_deref(), Some(second.as_str()));
+        assert_eq!(after.adapter_ref.as_deref(), Some(hex::encode(verifier::sha3(second_module())).as_str()));
         assert_eq!(after.adapter_version, 2);
 
         // Revoking the last one does unpublish it, and leaves the row as history.
@@ -13335,7 +13339,7 @@ mod publication_gate {
             catalog::SCHEME_VERIFIED_ADAPTER,
             "approval promotes the game to the verified scheme"
         );
-        assert_eq!(promoted.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(promoted.adapter_ref.as_deref(), Some(hex::encode(verifier::sha3(module())).as_str()));
         assert_eq!(promoted.adapter_version, approved.version);
 
         // While the approval stands, the gate lets it through. This is the control: the refusal below is
@@ -13351,7 +13355,7 @@ mod publication_gate {
             catalog::SCHEME_VERIFIED_ADAPTER,
             "the catalog is still stale by design: this is what the gate must not trust"
         );
-        assert_eq!(stale.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(stale.adapter_ref.as_deref(), Some(hex::encode(verifier::sha3(module())).as_str()));
 
         let refused = set_published(&h, &keys, &stale, true).await.unwrap_err();
 
@@ -13383,7 +13387,7 @@ mod publication_gate {
 
         let published = set_published(&h, &keys, &game, true).await.unwrap();
         assert_eq!(published.validation_scheme, catalog::SCHEME_VERIFIED_ADAPTER);
-        assert_eq!(published.adapter_ref.as_deref(), Some(approved.verifier_id.as_str()));
+        assert_eq!(published.adapter_ref.as_deref(), Some(hex::encode(verifier::sha3(module())).as_str()));
         assert_eq!(published.adapter_version, approved.version);
         assert_eq!(published.adapter_version, 1);
         assert_eq!(published.token_model, catalog::TOKEN_REWARD);
@@ -13414,7 +13418,7 @@ mod publication_gate {
 
         // The catalog follows the highest approval, v2.
         let linked = h.service.catalog_game(&game.game_id).unwrap();
-        assert_eq!(linked.adapter_ref.as_deref(), Some(second.verifier_id.as_str()));
+        assert_eq!(linked.adapter_ref.as_deref(), Some(hex::encode(verifier::sha3(later())).as_str()));
 
         // v2 is revoked out of band, so the registry's approved version is v1 while the catalog still names
         // v2. An approval exists — the wrong one — which is exactly what a "some verifier is approved"
@@ -13424,8 +13428,15 @@ mod publication_gate {
         let refused = set_published(&h, &keys, &linked, true).await.unwrap_err();
         assert!(matches!(refused, GamesError::VerifierNotApproved(_)), "{refused:?}");
         let message = refused.to_string();
-        assert!(message.contains(&second.verifier_id), "names the linked version: {message}");
-        assert!(message.contains(&first.verifier_id), "names the approved version: {message}");
+        assert!(
+            message.contains(&hex::encode(verifier::sha3(later()))),
+            "names the identity the catalog holds: {message}"
+        );
+        assert!(
+            message.contains(&hex::encode(verifier::sha3(module()))),
+            "names the one the registry approves: {message}"
+        );
+        assert!(message.contains(&first.verifier_id), "names the verifier that is approved: {message}");
         assert!(h.service.catalog_published(None, None).unwrap().is_empty());
     }
 

@@ -1365,15 +1365,21 @@ impl GamesService {
         let claims_verified = game.validation_scheme == catalog::SCHEME_VERIFIED_ADAPTER;
         match approved {
             Some(verifier) => {
-                let linked = game.adapter_ref.as_deref() == Some(verifier.verifier_id.as_str())
+                // `adapter_ref` holds the judge's identity — `hex(module_hash)` — not the registry row's id,
+                // because that is the exact string `pools::reserve_in` compares before it promises money. An
+                // approval and a reservation that read the same column differently would let a game publish
+                // while every reward it promises is refused as `NotVerified`.
+                let approved_identity = hex::encode(verifier.module_hash);
+                let linked = game.adapter_ref.as_deref() == Some(approved_identity.as_str())
                     && game.adapter_version == verifier.version;
                 if claims_verified && !linked {
                     return Err(GamesError::VerifierNotApproved(format!(
-                        "the catalog says this game's results are verified by {}, version {}, but the \
-                         verifier registry's approved version is {}, version {}; publication is refused \
-                         until the catalog and the registry agree",
-                        game.adapter_ref.as_deref().unwrap_or("no verifier"),
+                        "the catalog says this game's results are verified by the module {}, version {}, but \
+                         the verifier registry's approved module is {} (verifier {}), version {}; publication \
+                         is refused until the catalog and the registry agree",
+                        game.adapter_ref.as_deref().unwrap_or("none"),
                         game.adapter_version,
+                        approved_identity,
                         verifier.verifier_id,
                         verifier.version
                     )));
