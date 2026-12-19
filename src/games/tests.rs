@@ -1488,9 +1488,11 @@ async fn withdrawals_are_refused_while_payments_are_paused_and_balances_are_unto
     assert_eq!(
         paused.outcome,
         Some("recorded"),
-        "a paused payout refuses the reward; the reason was {:?}",
-        paused.reason
+        "no judgement, no reward — the pause is not what refuses it"
     );
+    // Measured, not assumed: the pause stops the older path paying out a balance. This result has no verdict
+    // behind it, so the reason is the judgement, not the pause.
+    assert_eq!(paused.reason, Some("unverified"));
     assert_eq!(h.solve(A, 0).await.outcome, Some("recorded"));
 }
 
