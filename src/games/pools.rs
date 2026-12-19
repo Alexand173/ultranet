@@ -170,6 +170,11 @@ pub enum PoolError {
     ChainMismatch { game: u32, evidence: u32 },
     #[error("a result with that id is already credited to someone else or for another amount")]
     Conflict,
+    /// A write the database refused for a reason nobody predicted: a `CHECK`, a foreign key, a primary-key
+    /// collision on something this code never intended. It is a bug here, not a claim about the player's result,
+    /// and it must never read as "already paid".
+    #[error("the database refused the write: {0}")]
+    Constraint(String),
     #[error("this result's reward was given back and can never be credited again")]
     Released,
     #[error("{0}")]
@@ -571,12 +576,20 @@ pub(super) fn reserve_in(
         );
         match inserted {
             Ok(_) => {}
-            // The partial unique index is what refuses a second obligation against one evidence; the constraint
-            // is translated, not re-checked by a query that could race it.
-            Err(rusqlite::Error::SqliteFailure(error, _))
+            // Two different facts arrive as one SQLite code, and telling them apart is the whole point. The
+            // partial unique index refusing a second obligation against one evidence is the database saying
+            // "already claimed". Anything else — a CHECK, a primary-key collision on an id this code never
+            // intended — is a bug here. Reporting the second as `Conflict` once made a 102-character
+            // `credit_id` look like a duplicate claim for a whole day.
+            Err(rusqlite::Error::SqliteFailure(error, message))
                 if error.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
-                return Err(PoolError::Conflict)
+                let detail = message.unwrap_or_default();
+                return Err(if detail.contains("game_pool_credits_by_evidence") {
+                    PoolError::AlreadyClaimed
+                } else {
+                    PoolError::Constraint(detail)
+                })
             }
             Err(other) => return Err(other.into()),
         }
@@ -1061,6 +1074,11 @@ impl From<PoolError> for GamesError {
             PoolError::AlreadyClaimed => GamesError::Conflict,
             PoolError::Frozen => GamesError::PayoutsPaused,
             PoolError::Conflict => GamesError::ResultConflict,
+            // Not a 409: nothing about the player's result is in dispute. A refused write is ours to fix, so it
+            // leaves as an internal failure rather than as an answer the client could act on.
+            PoolError::Constraint(message) => {
+                StoreError::Malformed(format!("the database refused a reward write: {message}")).into()
+            }
             PoolError::Released => GamesError::Forbidden("this result's reward was given back and will not be credited".into()),
             PoolError::State(message) => GamesError::Invalid(message),
         }
