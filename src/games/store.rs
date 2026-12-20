@@ -33,7 +33,7 @@ use thiserror::Error;
 /// row: pruning is the service's job, on the service's clock. 23 adds `platform_games.verification_kind`, so
 /// a pool can record whether a game's payments rest on a WASM module or on the engine compiled into the
 /// service; the built-in games need that distinction because UltraGrid has no module at all.
-pub(crate) const SCHEMA_VERSION: i64 = 23;
+pub(crate) const SCHEMA_VERSION: i64 = 24;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1142,6 +1142,125 @@ impl GamesStore {
             .transpose()
     }
 
+    /// Every listing→runtime link, as plain pairs, so the resolver stays a pure function with no database in it.
+    pub fn identity_links(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let connection = self.lock()?;
+        identity_links_in(&connection)
+    }
+
+    /// The group `id` belongs to. Fails closed: an id the map does not know comes back unchanged.
+    pub fn identity_group(&self, id: &str) -> Result<super::identity::IdentityGroup, StoreError> {
+        Ok(super::identity::group_of(id, &self.identity_links()?))
+    }
+
+    /// Link an owner's listing to the built-in runtime it belongs to, in one transaction.
+    ///
+    /// Everything is checked before anything is written, so a refusal leaves the table exactly as it was: both
+    /// ids must be registry-shaped and different, both catalog rows must exist on the chain the link names,
+    /// and neither id may already be part of another link. The constraints on the table repeat the important
+    /// half of that, so a writer that bypasses this function still cannot create two listings for one runtime.
+    pub fn link_identity(
+        &self,
+        listing_id: &str,
+        runtime_id: &str,
+        chain_id: u32,
+        actor: &str,
+        now: u64,
+        note: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        use super::identity::is_registry_game_id;
+        // The store enforces the pair too, not only the route above it. Ultra Chess is the one game with a
+        // listing and a built-in runtime that must answer as one game; another pair would need its own decision,
+        // its own audit story and its own tests, and none of that exists. Refusing here means a caller who
+        // bypasses the service cannot create one by accident.
+        if listing_id != super::identity::CHESS_LISTING_ID
+            || runtime_id != super::identity::CHESS_REGISTRY_ID
+            || chain_id != 3
+        {
+            return Err(StoreError::Malformed(
+                "the only identity link this service makes is Ultra Chess's listing -> its built-in runtime on \
+                 chain 3"
+                    .into(),
+            ));
+        }
+        if !is_registry_game_id(listing_id) || !is_registry_game_id(runtime_id) {
+            return Err(StoreError::Malformed(
+                "an identity link names two 32-character lowercase hex ids".into(),
+            ));
+        }
+        if listing_id == runtime_id {
+            return Err(StoreError::Malformed(
+                "a listing and its runtime are two different records".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let chain_of = |id: &str| -> Result<u32, StoreError> {
+            let found: Option<i64> = tx
+                .query_row(
+                    "SELECT chain_id FROM platform_games WHERE game_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match found {
+                Some(chain) => u32::try_from(chain).map_err(|_| StoreError::NumericRange),
+                None => Err(StoreError::Malformed(format!("the catalog holds no record for {id}"))),
+            }
+        };
+        if chain_of(listing_id)? != chain_id {
+            return Err(StoreError::Malformed(format!(
+                "the listing {listing_id} is not on chain {chain_id}"
+            )));
+        }
+        if chain_of(runtime_id)? != chain_id {
+            return Err(StoreError::Malformed(format!(
+                "the runtime {runtime_id} is not on chain {chain_id}"
+            )));
+        }
+        // An identical link is already the answer this request asks for: say so and write nothing, rather than
+        // failing a replayed request. A *different* link is refused — the runtime takes one listing, ever.
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT listing_id, runtime_id FROM game_identities
+                  WHERE listing_id = ?1 OR runtime_id = ?2",
+                params![listing_id, runtime_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((held_listing, held_runtime)) = existing {
+            if held_listing == listing_id && held_runtime == runtime_id {
+                return Ok(false);
+            }
+            return Err(StoreError::Malformed(
+                "one of these ids is already part of a different identity link".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO game_identities (listing_id, runtime_id, chain_id, created_at, created_by, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![listing_id, runtime_id, i64::from(chain_id), to_i64(now)?, actor, note],
+        )?;
+        // The link and its audit row are one transaction: a link with no author on record is exactly the kind of
+        // fact this table exists to avoid.
+        let detail = format!("{listing_id} -> {runtime_id} on chain {chain_id}");
+        super::catalog::write_audit(
+            &tx,
+            runtime_id,
+            now,
+            &super::catalog::AuditRecord {
+                actor,
+                action: LINK_IDENTITY_ACTION,
+                chain_owner: actor,
+                detail: &detail,
+                digest: super::verifier::sha3(detail.as_bytes()),
+            },
+        )
+        .map_err(|error| StoreError::Malformed(error.to_string()))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn open_payouts(&self) -> Result<Vec<PayoutRow>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(&format!(
@@ -2088,7 +2207,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 22] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 23] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -2111,6 +2230,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (21, upgrade_to_entry_charges),
         (22, upgrade_to_result_evidence),
         (23, upgrade_to_verification_kind),
+        (24, upgrade_to_game_identities),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -2274,6 +2394,31 @@ fn upgrade_to_verification_kind(connection: &Connection) -> Result<(), StoreErro
 /// A database from before this build has no approved verifier for any game, which is the honest state: no
 /// module has been reviewed for any of them, so none of them may authorise a reward-bearing result. The
 /// delegation table belongs to the node's own database and is deliberately absent from this sequence.
+/// The audit action a chess identity link is recorded under. One string, so the trail can be read by it.
+pub const LINK_IDENTITY_ACTION: &str = "identity-linked";
+
+/// The links, read through an open connection or transaction.
+///
+/// Separate from the store method so a caller already holding the lock (every verifier write holds it inside a
+/// transaction) can resolve an identity without taking the lock a second time.
+pub(super) fn identity_links_in(connection: &Connection) -> Result<Vec<(String, String)>, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT listing_id, runtime_id FROM game_identities ORDER BY listing_id")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut links = Vec::new();
+    for row in rows {
+        links.push(row?);
+    }
+    Ok(links)
+}
+
+/// Step 24: the one table that joins an owner's listing to a built-in runtime. A table and nothing else — the
+/// first link is written by the chain owner's signature, so it has an author on record rather than arriving as a
+/// side effect of a migration.
+fn upgrade_to_game_identities(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::identity::IDENTITY_SCHEMA, 24)
+}
+
 fn upgrade_to_verifier_registry(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, super::verifier::VERIFIER_SCHEMA, 11)
 }

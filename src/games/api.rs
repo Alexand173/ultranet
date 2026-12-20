@@ -275,6 +275,20 @@ impl VerifierSubmitBody {
     }
 }
 
+/// The one identity link this service will make. The ids are still in the body so the signature covers them —
+/// a proof over a request that did not name what it links would sign nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityLinkBody {
+    listing_id: String,
+    runtime_id: String,
+    chain_id: u32,
+    nonce: String,
+    timestamp: u64,
+    public_key: String,
+    signature: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifierApproveBody {
@@ -287,6 +301,35 @@ struct VerifierApproveBody {
 #[serde(deny_unknown_fields)]
 struct VerifierRevokeBody {
     reason: String,
+}
+
+/// Link Ultra Chess's catalog listing to its built-in runtime. Owner-signed, and the only link there is.
+async fn identity_link(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    payload: web::Payload,
+) -> HttpResponse {
+    let body = match read_limited_json::<IdentityLinkBody>(&request, payload, MAX_VERIFIER_SUBMIT_BODY_BYTES)
+        .await
+    {
+        Ok(body) => body,
+        Err(error) => return cors::apply(&request, error_response(&error)),
+    };
+    let created = service
+        .link_chess_identity(
+            &body.listing_id,
+            &body.runtime_id,
+            body.chain_id,
+            body.nonce,
+            body.timestamp,
+            body.public_key,
+            body.signature,
+        )
+        .await;
+    cors::apply(
+        &request,
+        respond(created.map(|created| serde_json::json!({ "success": true, "created": created }))),
+    )
 }
 
 async fn verifier_submit(
@@ -495,6 +538,7 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         )
         // The public surface, under its own prefix so it cannot be mistaken for a game id and so the
         // unpublished view above is never reachable from a player's request by a typo.
+        .route("/api/games/identities", web::post().to(identity_link))
         .route("/api/games/verifiers", web::post().to(verifier_submit))
         .route("/api/games/verifiers/{game_id}", web::get().to(verifier_listing))
         .route("/api/games/verifiers/{verifier_id}/public", web::get().to(verifier_public))
@@ -534,6 +578,7 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         // A verifier submission is written by an owner-signed page, not by an operator: the body carries the
         // owner's proof and the service stores it pending approval, which a browser cannot perform. It is a POST
         // with `content-type`, so the browser asks first, and without this route it never sends the body.
+        .route("/api/games/identities", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/verifiers", web::method(Method::OPTIONS).to(cors::preflight_session))
         // The Developer Portal's surface: it signs a wallet in and then lists, registers, configures and
         // publishes the games its AppChain owns. Those are owner-*authenticated* (a signed proof in the

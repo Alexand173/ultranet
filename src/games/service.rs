@@ -1365,15 +1365,21 @@ impl GamesService {
         let claims_verified = game.validation_scheme == catalog::SCHEME_VERIFIED_ADAPTER;
         match approved {
             Some(verifier) => {
-                let linked = game.adapter_ref.as_deref() == Some(verifier.verifier_id.as_str())
+                // `adapter_ref` holds the judge's identity — `hex(module_hash)` — not the registry row's id,
+                // because that is the exact string `pools::reserve_in` compares before it promises money. An
+                // approval and a reservation that read the same column differently would let a game publish
+                // while every reward it promises is refused as `NotVerified`.
+                let approved_identity = hex::encode(verifier.module_hash);
+                let linked = game.adapter_ref.as_deref() == Some(approved_identity.as_str())
                     && game.adapter_version == verifier.version;
                 if claims_verified && !linked {
                     return Err(GamesError::VerifierNotApproved(format!(
-                        "the catalog says this game's results are verified by {}, version {}, but the \
-                         verifier registry's approved version is {}, version {}; publication is refused \
-                         until the catalog and the registry agree",
-                        game.adapter_ref.as_deref().unwrap_or("no verifier"),
+                        "the catalog says this game's results are verified by the module {}, version {}, but \
+                         the verifier registry's approved module is {} (verifier {}), version {}; publication \
+                         is refused until the catalog and the registry agree",
+                        game.adapter_ref.as_deref().unwrap_or("none"),
                         game.adapter_version,
+                        approved_identity,
                         verifier.verifier_id,
                         verifier.version
                     )));
@@ -1619,6 +1625,77 @@ impl GamesService {
     /// then the ledger is asked who owns the chain *now*. `submitted_by` becomes the address that signature
     /// proved; it is never taken from the request body, so a caller cannot claim to be someone else while
     /// submitting for their own chain.
+    /// Link Ultra Chess's catalog listing to the built-in runtime it is actually played and judged on.
+    ///
+    /// The only link this service will make, and deliberately so: the listing, the runtime and the chain are
+    /// constants, and the caller supplies a proof and nothing that could point them elsewhere. The signer must be
+    /// the chain's owner (checked by `authorize_digest`) *and* the address that registered the listing, and the
+    /// runtime row must be the one this build wrote.
+    ///
+    /// `Ok(false)` means the identical link was already there: a replayed request is answered, not written twice.
+    pub async fn link_chess_identity(
+        &self,
+        listing_id: &str,
+        runtime_id: &str,
+        chain_id: u32,
+        nonce: String,
+        timestamp: u64,
+        public_key: String,
+        signature: String,
+    ) -> Result<bool, GamesError> {
+        if listing_id != crate::games::identity::CHESS_LISTING_ID
+            || runtime_id != crate::games::identity::CHESS_REGISTRY_ID
+            || chain_id != 3
+        {
+            return Err(GamesError::Invalid(
+                "only the Ultra Chess listing may be linked to its built-in runtime".into(),
+            ));
+        }
+        let digest =
+            crate::games::identity::identity_digest(listing_id, runtime_id, chain_id, &nonce, timestamp);
+        let proof = AdminProof {
+            nonce,
+            timestamp,
+            public_key,
+            signature,
+        };
+        let (actor, _owner) = self.authorize_digest(chain_id, &digest, &proof).await?;
+
+        let listing = self
+            .store
+            .catalog_game(listing_id)?
+            .ok_or_else(|| GamesError::NotFound("no such catalog listing".into()))?;
+        if listing.created_by != actor {
+            return Err(GamesError::Forbidden(
+                "only the address that registered this listing may link it".into(),
+            ));
+        }
+        let runtime = self
+            .store
+            .catalog_game(runtime_id)?
+            .ok_or_else(|| GamesError::NotFound("the built-in runtime row is missing".into()))?;
+        if runtime.created_by != catalog::builtin_creator() {
+            return Err(GamesError::Invalid(
+                "the runtime id must name the built-in Ultra Chess row this build wrote".into(),
+            ));
+        }
+        if runtime.chain_id != chain_id {
+            return Err(GamesError::Invalid(
+                "the built-in runtime row is not on the chain the link names".into(),
+            ));
+        }
+        self.store
+            .link_identity(
+                listing_id,
+                runtime_id,
+                chain_id,
+                &actor,
+                self.now(),
+                Some("Ultra Chess listing -> built-in runtime"),
+            )
+            .map_err(|error| GamesError::Invalid(error.to_string()))
+    }
+
     pub async fn submit_verifier(
         &self,
         mut submission: verifier::Submission,

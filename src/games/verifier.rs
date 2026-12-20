@@ -884,6 +884,15 @@ impl GamesStore {
         Ok(verifiers)
     }
 
+    /// The group a game's names belong to, with the store's own error translated once.
+    ///
+    /// Every lookup below goes through this, so "the listing the owner registered" and "the runtime the referee
+    /// names" are one answer everywhere instead of two special cases per caller.
+    fn game_group(&self, game: &str) -> Result<identity::IdentityGroup, VerifierError> {
+        self.identity_group(game)
+            .map_err(|error| VerifierError::Invalid(error.to_string()))
+    }
+
     /// Every version submitted for one game, oldest first.
     ///
     /// The argument may be the game's internal id (`"grid"`) or its canonical registry id: it is resolved
@@ -891,15 +900,18 @@ impl GamesStore {
     /// built-in game by the name it is played under sees the rows stored under the canonical id. A game with
     /// no registry identity has no versions, and an unrecognised id is never queried verbatim.
     pub fn verifier_versions(&self, game: &str) -> Result<Vec<Verifier>, VerifierError> {
-        let game_id = match identity::registry_game_id(game) {
-            Some(game_id) => game_id,
-            None => return Ok(Vec::new()),
-        };
+        if identity::registry_game_id(game).is_none() {
+            return Ok(Vec::new());
+        }
+        // A submission filed under the owner's listing and one filed under the built-in runtime are the same
+        // game, and this is the one place that says so.
+        let group = self.game_group(game)?;
         let guard = self.lock()?;
         let mut statement = guard.prepare(&format!(
-            "SELECT {COLUMNS} FROM verifier_registry WHERE game_id = ?1 ORDER BY version"
+            "SELECT {COLUMNS} FROM verifier_registry
+             WHERE game_id IN (?1, COALESCE(?2, ?1)) ORDER BY version"
         ))?;
-        let rows = statement.query_map(params![game_id], |row| Ok(decode(row)))?;
+        let rows = statement.query_map(params![group.runtime, group.listing], |row| Ok(decode(row)))?;
         let mut verifiers = Vec::new();
         for row in rows {
             verifiers.push(row??);
@@ -924,25 +936,36 @@ impl GamesStore {
     /// Chess answers none for a different reason today: it has an identity, and nothing has been approved for
     /// it, so it judges nothing and stays `record_only`.
     pub fn approved_verifier_for(&self, game: &str) -> Result<Option<Verifier>, VerifierError> {
-        let game_id = match identity::registry_game_id(game) {
-            Some(game_id) => game_id,
-            None => return Ok(None),
-        };
+        if identity::registry_game_id(game).is_none() {
+            return Ok(None);
+        }
+        // Resolved through the link table: a verifier the owner filed under their listing judges the built-in
+        // runtime too, because it is the same game. Without the explicit link nothing resolves, which is why an
+        // unlinked pair answers none rather than guessing.
+        let group = self.game_group(game)?;
         let guard = self.lock()?;
-        let row = guard
-            .query_row(
-                &format!(
-                    "SELECT {COLUMNS} FROM verifier_registry
-                     WHERE game_id = ?1 AND status = 'approved'
-                     ORDER BY version DESC LIMIT 1"
-                ),
-                params![game_id],
-                |row| Ok(decode(row)),
-            )
-            .optional()?;
-        match row {
-            Some(decoded) => Ok(Some(decoded?)),
-            None => Ok(None),
+        let mut statement = guard.prepare(&format!(
+            "SELECT {COLUMNS} FROM verifier_registry
+             WHERE game_id IN (?1, COALESCE(?2, ?1)) AND status = 'approved'
+             ORDER BY version DESC LIMIT 2"
+        ))?;
+        let mut found: Vec<Verifier> = Vec::new();
+        for row in statement.query_map(params![group.runtime, group.listing], |row| Ok(decode(row)))? {
+            let decoded = row.map_err(|error| VerifierError::Invalid(error.to_string()))?;
+            found.push(decoded?);
+        }
+        match found.as_slice() {
+            [] => Ok(None),
+            // Two versions may compete, and the newer one wins. Two rows claiming *one* version cannot be
+            // ordered at all: the group would answer with whichever the database happened to return first, so
+            // it refuses instead.
+            [first, second] if first.version == second.version => {
+                Err(VerifierError::Invalid(format!(
+                    "two approved verifiers claim version {} for this game ({} and {}); refusing to pick one",
+                    first.version, first.verifier_id, second.verifier_id
+                )))
+            }
+            [first, ..] => Ok(Some(first.clone())),
         }
     }
 
@@ -1012,7 +1035,12 @@ impl GamesStore {
                 wanted: VerifierStatus::Approved,
             });
         }
-        link_game(&tx, &existing.game_id, &existing.verifier_id, existing.version, stamp)?;
+        // Both rows this game answers to — the built-in runtime and, when the owner registered it separately,
+        // their listing — resolved inside this transaction so the write below cannot see a half-changed map.
+        let links = super::store::identity_links_in(&tx)
+            .map_err(|error| VerifierError::Invalid(error.to_string()))?;
+        let group = identity::group_of(&existing.game_id, &links);
+        link_game(&tx, &group, &existing.module_hash, existing.version, stamp)?;
         tx.commit()?;
         drop(guard);
         self.verifier(verifier_id)?.ok_or(VerifierError::NotFound)
@@ -1053,21 +1081,27 @@ impl GamesStore {
         // Re-evaluate the game rather than assuming the worst: revoking an older version must not unpublish a
         // game that a newer approved version still judges. The highest remaining approved version takes over;
         // only when none remains does the game go back to `record_only`.
-        let replacement: Option<(String, i64)> = tx
+        let links = super::store::identity_links_in(&tx)
+            .map_err(|error| VerifierError::Invalid(error.to_string()))?;
+        let group = identity::group_of(&existing.game_id, &links);
+        let replacement: Option<(i64, Vec<u8>)> = tx
             .query_row(
-                "SELECT verifier_id, version FROM verifier_registry
+                "SELECT version, module_hash FROM verifier_registry
                  WHERE game_id = ?1 AND status = 'approved' ORDER BY version DESC LIMIT 1",
                 params![existing.game_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         match replacement {
-            Some((id, version)) => {
+            Some((version, module_hash)) => {
                 let version = u32::try_from(version)
                     .map_err(|_| VerifierError::Invalid("a stored version is out of range".into()))?;
-                link_game(&tx, &existing.game_id, &id, version, stamp)?;
+                let module_hash: [u8; 32] = module_hash
+                    .try_into()
+                    .map_err(|_| VerifierError::Invalid("a stored module hash is not 32 bytes".into()))?;
+                link_game(&tx, &group, &module_hash, version, stamp)?;
             }
-            None => unlink_game(&tx, &existing.game_id, stamp)?,
+            None => unlink_game(&tx, &group, stamp)?,
         }
         tx.commit()?;
         drop(guard);
@@ -1075,39 +1109,75 @@ impl GamesStore {
     }
 }
 
-/// Point the catalog at one verifier. A no-op when the catalog holds no such game: a verifier can be
-/// approved before its game's record exists, and that is not an inconsistency, it is an ordering.
+/// Point the catalog at the module one approved verifier names. A no-op when the catalog holds no such game:
+/// a verifier can be approved before its game's record exists, and that is not an inconsistency, it is an
+/// ordering.
+///
+/// `adapter_ref` holds the **judge's identity** — `hex(module_hash)` — because that is the exact string
+/// `pools::reserve_in` compares against `hex(validated.module_hash)` before it promises money. The verifier's
+/// own id belongs to `verifier_registry`; writing it here instead would leave every reservation for this game
+/// answering `NotVerified`, however correct the approval was.
 fn link_game(
     tx: &rusqlite::Transaction<'_>,
-    game_id: &str,
-    verifier_id: &str,
+    group: &identity::IdentityGroup,
+    module_hash: &[u8; 32],
     version: u32,
     now: i64,
 ) -> Result<(), VerifierError> {
-    tx.execute(
-        "UPDATE platform_games SET validation_scheme = ?2, adapter_ref = ?3, adapter_version = ?4,
-            updated_at = ?5
-         WHERE game_id = ?1",
+    // One statement, both rows. An approval that wrote the runtime and then failed to write the listing (or
+    // the other way round) would leave the catalog claiming two different things about one game; here either
+    // both are written or — because the whole approval is one transaction — neither is.
+    let changed = tx.execute(
+        "UPDATE platform_games SET validation_scheme = ?3, adapter_ref = ?4, adapter_version = ?5,
+            updated_at = ?6
+         WHERE game_id IN (?1, COALESCE(?2, ?1))",
         params![
-            game_id,
+            group.runtime,
+            group.listing,
             super::catalog::SCHEME_VERIFIED_ADAPTER,
-            verifier_id,
+            hex::encode(module_hash),
             i64::from(version),
             now
         ],
     )?;
+    // `IN` touches whatever it finds, so a linked game's two rows have to be counted, not assumed: one of two
+    // would leave the catalog promoted in one place and record-only in the other while reporting success. The
+    // error rolls the whole approval back.
+    //
+    // An unlinked game keeps the documented no-op: a verifier may be approved before its catalog record exists,
+    // so zero rows there is an ordering, not an inconsistency.
+    if group.listing.is_some() && changed != 2 {
+        return Err(VerifierError::Invalid(format!(
+            "the catalog holds {changed} of the 2 rows this game is named by; the approval is rolled back"
+        )));
+    }
     Ok(())
 }
 
 /// Take the catalog back to a game nobody has judged. The registry row is untouched: what happened stays
 /// on record, which is what makes a revoked verifier auditable rather than erased.
-fn unlink_game(tx: &rusqlite::Transaction<'_>, game_id: &str, now: i64) -> Result<(), VerifierError> {
-    tx.execute(
-        "UPDATE platform_games SET validation_scheme = ?2, adapter_ref = NULL, adapter_version = 0,
-            updated_at = ?3
-         WHERE game_id = ?1",
-        params![game_id, super::catalog::SCHEME_RECORD_ONLY, now],
+fn unlink_game(
+    tx: &rusqlite::Transaction<'_>,
+    group: &identity::IdentityGroup,
+    now: i64,
+) -> Result<(), VerifierError> {
+    // Revocation puts every name of the game back, so no row keeps a claim the registry no longer backs.
+    let changed = tx.execute(
+        "UPDATE platform_games SET validation_scheme = ?3, adapter_ref = NULL, adapter_version = 0,
+            updated_at = ?4
+         WHERE game_id IN (?1, COALESCE(?2, ?1))",
+        params![
+            group.runtime,
+            group.listing,
+            super::catalog::SCHEME_RECORD_ONLY,
+            now
+        ],
     )?;
+    if group.listing.is_some() && changed != 2 {
+        return Err(VerifierError::Invalid(format!(
+            "the catalog holds {changed} of the 2 rows this game is named by; the revocation is rolled back"
+        )));
+    }
     Ok(())
 }
 
@@ -1906,8 +1976,8 @@ mod tests {
         store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
         assert_eq!(
             scheme(&store),
-            ("verified_adapter".to_string(), Some(submitted.verifier_id.clone())),
-            "approval promotes the game and names the exact verifier"
+            ("verified_adapter".to_string(), Some(hex::encode(sha3(module())))),
+            "approval promotes the game and files the module's identity, which is the value `reserve_in` compares"
         );
 
         store.verifier_revoke(&submitted.verifier_id, "the module mis-scores ties", 1_764_000_200).unwrap();
@@ -1918,6 +1988,212 @@ mod tests {
         );
     }
 
+    /// The column `pools::reserve_in` reads is the **judge's** identity, not the registry row's id.
+    ///
+    /// `reserve_in` refuses a reservation unless `adapter_ref == hex(validated.module_hash)`. Filing the
+    /// verifier's id here instead — which this code once did — leaves an approved, promoted game answering
+    /// `NotVerified` for every result it will ever judge, so the approval would look done and pay nothing.
+    #[test]
+    fn approval_files_the_modules_identity_that_a_reservation_presents() {
+        let store = store();
+        catalog_row(&store);
+        let submitted = store.verifier_submit(&submission(1, module()), 1_764_000_000).unwrap();
+        store.verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
+
+        let (scheme, adapter_ref) = scheme(&store);
+        assert_eq!(scheme, "verified_adapter");
+        assert_eq!(
+            adapter_ref.as_deref(),
+            Some(hex::encode(sha3(module())).as_str()),
+            "the stored identity is the one a reservation compares against"
+        );
+        assert_ne!(
+            adapter_ref.as_deref(),
+            Some(submitted.verifier_id.as_str()),
+            "the verifier's id is the registry's row, not the judge's identity"
+        );
+    }
+
+    /// A second catalog row, as the owner's own registration would create it.
+    fn catalog_row_named(store: &GamesStore, game_id: &str, chain_id: u32, name: &str) {
+        let guard = store.lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO platform_games (game_id, chain_id, name, description, validation_scheme,
+                    status, created_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '', 'record_only', 'active', ?4, 1, 1)",
+                params![game_id, i64::from(chain_id), name, OWNER],
+            )
+            .unwrap();
+    }
+
+    const LISTING: &str = "3ad5f0381149fa50cf608fa87c4e5b48";
+    const RUNTIME: &str = "530bc94d06453de7d659cf0c5ca53487";
+
+    /// A linked listing and runtime are one game for every lookup, and an approval writes both rows at once.
+    ///
+    /// The submission is filed under the **listing**, exactly as the portal filed the real one. Nothing rewrites
+    /// it: the link is what lets the runtime find it, and what makes revocation put both rows back.
+    #[test]
+    fn a_linked_listing_and_runtime_are_one_game_for_every_lookup() {
+        let store = store();
+        catalog_row_named(&store, LISTING, 3, "UltraChess");
+        catalog_row_named(&store, RUNTIME, 3, "Ultra Chess");
+
+        let mut filed = submission(1, module());
+        filed.game_id = LISTING.to_string();
+        let filed = store.verifier_submit(&filed, 1_764_000_000).unwrap();
+
+        // Before the link exists nothing resolves: no name is matched, nothing is guessed.
+        assert!(store.approved_verifier_for(RUNTIME).unwrap().is_none());
+        assert!(store.verifier_versions(RUNTIME).unwrap().is_empty());
+
+        store
+            .link_identity(LISTING, RUNTIME, 3, OWNER, 1_764_000_050, Some("the owner's listing"))
+            .unwrap();
+        assert_eq!(store.identity_group(RUNTIME).unwrap().runtime, RUNTIME);
+        assert_eq!(store.identity_group(LISTING).unwrap().runtime, RUNTIME);
+        assert_eq!(store.verifier_versions(RUNTIME).unwrap().len(), 1);
+        assert_eq!(store.verifier_versions(LISTING).unwrap().len(), 1);
+
+        store.verifier_approve(&filed.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
+        assert!(
+            store.approved_verifier_for(RUNTIME).unwrap().is_some(),
+            "the runtime finds the submission through the link"
+        );
+
+        // Both rows, one identity: the judge's hash, never the verifier's id.
+        let identity = hex::encode(sha3(module()));
+        for id in [RUNTIME, LISTING] {
+            let row = store.catalog_game(id).unwrap().expect("the row exists");
+            assert_eq!(row.validation_scheme, "verified_adapter", "{id}");
+            assert_eq!(row.adapter_ref.as_deref(), Some(identity.as_str()), "{id}");
+        }
+
+        // Revoking the last approved version returns both rows, and the submission stays on record.
+        store.verifier_revoke(&filed.verifier_id, "superseded", 1_764_000_200).unwrap();
+        for id in [RUNTIME, LISTING] {
+            let row = store.catalog_game(id).unwrap().expect("the row exists");
+            assert_eq!(row.validation_scheme, "record_only", "{id}");
+            assert_eq!(row.adapter_ref, None, "{id}");
+        }
+        assert_eq!(
+            store.verifier(&filed.verifier_id).unwrap().unwrap().status,
+            VerifierStatus::Revoked,
+            "the row is history, not erased"
+        );
+    }
+
+    /// One of two rows is a half-promoted game: the approval is refused and rolled back whole.
+    #[test]
+    fn an_approval_rolls_back_when_only_one_of_the_two_rows_is_there() {
+        let store = store();
+        catalog_row_named(&store, LISTING, 3, "UltraChess");
+        catalog_row_named(&store, RUNTIME, 3, "Ultra Chess");
+        let mut filed = submission(1, module());
+        filed.game_id = LISTING.to_string();
+        let filed = store.verifier_submit(&filed, 1_764_000_000).unwrap();
+        store.link_identity(LISTING, RUNTIME, 3, OWNER, 1_764_000_050, None).unwrap();
+
+        // The listing's row disappears after the link was made — a restore, or an out-of-band delete.
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .execute("DELETE FROM platform_games WHERE game_id = ?1", params![LISTING])
+                .unwrap();
+        }
+
+        assert!(
+            store.verifier_approve(&filed.verifier_id, module(), OPERATOR, 1_764_000_100).is_err(),
+            "a promotion that reached one of two rows must not report success"
+        );
+        let runtime = store.catalog_game(RUNTIME).unwrap().expect("the row exists");
+        assert_eq!(runtime.validation_scheme, "record_only", "the survivor is untouched");
+        assert_eq!(
+            store.verifier(&filed.verifier_id).unwrap().unwrap().status,
+            VerifierStatus::Submitted,
+            "and the approval was rolled back, not half applied"
+        );
+    }
+
+    /// Two approved rows claiming one version cannot be ordered, so the group refuses instead of picking.
+    #[test]
+    fn two_approved_verifiers_claiming_one_version_refuse_rather_than_pick() {
+        let store = store();
+        catalog_row_named(&store, LISTING, 3, "UltraChess");
+        catalog_row_named(&store, RUNTIME, 3, "Ultra Chess");
+        store.link_identity(LISTING, RUNTIME, 3, OWNER, 1_764_000_050, None).unwrap();
+
+        let mut filed = submission(1, module());
+        filed.game_id = LISTING.to_string();
+        let filed = store.verifier_submit(&filed, 1_764_000_000).unwrap();
+        store.verifier_approve(&filed.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
+
+        let mut second = submission(2, module());
+        second.game_id = RUNTIME.to_string();
+        let second = store.verifier_submit(&second, 1_764_000_001).unwrap();
+        store.verifier_approve(&second.verifier_id, module(), OPERATOR, 1_764_000_101).unwrap();
+        // Manufactured out of band: the service cannot itself approve two rows at one version.
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .execute(
+                    "UPDATE verifier_registry SET version = 1 WHERE verifier_id = ?1",
+                    params![second.verifier_id],
+                )
+                .unwrap();
+        }
+
+        assert!(
+            store.approved_verifier_for(RUNTIME).is_err(),
+            "two rows at one version is an answer nobody can order"
+        );
+    }
+
+    /// The store, not only the route above it, refuses every pair but Ultra Chess's.
+    #[test]
+    fn the_store_refuses_any_identity_link_but_the_chess_one() {
+        let store = store();
+        catalog_row_named(&store, LISTING, 3, "UltraChess");
+        catalog_row_named(&store, RUNTIME, 3, "Ultra Chess");
+        // A different pair, with both rows present and on the right chain, is still not a link this build makes.
+        catalog_row_named(&store, "5".repeat(32).as_str(), 3, "Another Game");
+        assert!(store.link_identity("5".repeat(32).as_str(), RUNTIME, 3, OWNER, 1, None).is_err());
+        assert!(store.link_identity(LISTING, "5".repeat(32).as_str(), 3, OWNER, 1, None).is_err());
+        assert!(store.link_identity(LISTING, RUNTIME, 1, OWNER, 1, None).is_err());
+        assert!(store.identity_links().unwrap().is_empty(), "a refusal writes nothing");
+
+        // And the chess pair itself is the one it accepts.
+        match store.link_identity(LISTING, RUNTIME, 3, OWNER, 1, None) {
+            Ok(true) => {}
+            other => panic!("the chess pair must be accepted and written: {other:?}"),
+        }
+    }
+
+    /// A link that cannot be true is refused before anything is written, and the table is left as it was.
+    #[test]
+    fn a_link_that_cannot_be_true_is_refused_and_writes_nothing() {
+        let store = store();
+        catalog_row_named(&store, LISTING, 3, "UltraChess");
+        catalog_row_named(&store, RUNTIME, 3, "Ultra Chess");
+        store.link_identity(LISTING, RUNTIME, 3, OWNER, 1_764_000_050, None).unwrap();
+        let expected = vec![(LISTING.to_string(), RUNTIME.to_string())];
+        assert_eq!(store.identity_links().unwrap(), expected);
+
+        // A second listing for the same runtime is refused; the identical link repeated is answered, not written.
+        assert!(store.link_identity("1".repeat(32).as_str(), RUNTIME, 3, OWNER, 1, None).is_err());
+        match store.link_identity(LISTING, RUNTIME, 3, OWNER, 1, None) {
+            Ok(false) => {}
+            other => panic!("a replayed link must answer Ok(false), not a second row: {other:?}"),
+        }
+        // The wrong chain, a row that does not exist, and an id that is not an identity at all.
+        assert!(store.link_identity(LISTING, RUNTIME, 1, OWNER, 1, None).is_err());
+        assert!(store.link_identity("2".repeat(32).as_str(), RUNTIME, 3, OWNER, 1, None).is_err());
+        assert!(store.link_identity("listing", RUNTIME, 3, OWNER, 1, None).is_err());
+
+        assert_eq!(store.identity_links().unwrap(), expected, "a refusal writes nothing");
+    }
+
     #[test]
     fn revoking_an_older_version_leaves_a_newer_approved_one_in_charge() {
         let store = store();
@@ -1926,11 +2202,15 @@ mod tests {
         let two = store.verifier_submit(&submission(2, module()), 1_764_000_001).unwrap();
         store.verifier_approve(&one.verifier_id, module(), OPERATOR, 1_764_000_100).unwrap();
         store.verifier_approve(&two.verifier_id, module(), OPERATOR, 1_764_000_110).unwrap();
-        assert_eq!(scheme(&store).1, Some(two.verifier_id.clone()), "the newer approved version is in charge");
+        assert_eq!(
+            scheme(&store).1,
+            Some(hex::encode(sha3(module()))),
+            "the newer approved version is in charge, and the column holds the module's identity"
+        );
 
         // Revoking the older one must not unpublish a game the newer one still judges.
         store.verifier_revoke(&one.verifier_id, "superseded", 1_764_000_200).unwrap();
-        assert_eq!(scheme(&store).1, Some(two.verifier_id.clone()));
+        assert_eq!(scheme(&store).1, Some(hex::encode(sha3(module()))));
         assert_eq!(scheme(&store).0, "verified_adapter");
 
         // And revoking the last one does return the game to record-only.

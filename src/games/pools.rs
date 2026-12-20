@@ -342,9 +342,14 @@ pub(super) fn require_game(
     tx: &Transaction<'_>,
     game_id: &str,
 ) -> Result<(String, String, Option<String>, String), PoolError> {
+    // The row is read through the identity link, so a pool keyed by the owner's listing is judged by the
+    // claim the built-in runtime carries. Without this a listing could never be funded: it is registered
+    // `record_only`, and a reservation would answer `NotVerified` however correct the approval was.
+    let links = super::store::identity_links_in(tx).map_err(|error| PoolError::State(error.to_string()))?;
+    let group = super::identity::group_of(game_id, &links);
     tx.query_row(
         "SELECT status, validation_scheme, adapter_ref, verification_kind FROM platform_games WHERE game_id = ?1",
-        params![game_id],
+        params![group.runtime],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
