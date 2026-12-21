@@ -2079,11 +2079,44 @@ impl GamesStore {
             // when a verification is bound, so the rule may rely on it before the column says so.
             win.verified,
         )?;
+        Self::bind_and_settle_in_transaction(
+            &tx,
+            &mut recorded,
+            win,
+            policy,
+            verification,
+            verdict,
+            reward,
+            now,
+        )?;
+        tx.commit()?;
+        Ok((recorded_event, recorded))
+    }
+
+    /// The half of a result that a binding changes, shared by every path that can produce one.
+    ///
+    /// In order, and for a reason: the binding is written against the row this transaction just inserted, the
+    /// receipt's claim is made true only once that binding exists, and the money moves only after both. A game whose
+    /// results an approved module must judge pays from **its own pool**, never from the legacy balance, and
+    /// `reserve_in` re-checks the module hash against the pool's pinned identity — so a verdict from anything but the
+    /// approved module reserves nothing. A refusal is a fact about today's money: the result stands, recorded, with
+    /// the reason and nothing paid.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_and_settle_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        recorded: &mut Recorded,
+        win: &WinInput,
+        policy: &Policy,
+        verification: Option<VerificationRecord>,
+        verdict: Option<&super::adapter::ValidatedResult>,
+        reward: u64,
+        now: u64,
+    ) -> Result<(), StoreError> {
         if let Some(mut record) = verification {
             // The id is the row this transaction just inserted, not anything a caller could name: a
             // verification cannot be bound to a result that does not exist, or to somebody else's.
             record.evidence_id = to_u64(recorded.win.id)?;
-            Self::record_verification_in(&tx, &record)
+            Self::record_verification_in(tx, &record)
                 .map_err(|error| StoreError::Verification(error.to_string()))?;
             tx.execute("UPDATE wins SET verified = 1 WHERE id = ?1", params![recorded.win.id])?;
             recorded.win.verified = true;
@@ -2105,7 +2138,7 @@ impl GamesStore {
             let credit_id = format!("{:032x}", to_u64(recorded.win.id)?);
             let result_id = format!("{}/{}", win.game, win.item);
             match super::pools::reserve_in(
-                &tx,
+                tx,
                 super::identity::CHESS_REGISTRY_ID,
                 &result_id,
                 &win.address,
@@ -2150,10 +2183,58 @@ impl GamesStore {
                 },
             }
         } else {
-            Self::credit_in_transaction(&tx, &win.address, reward)?;
+            Self::credit_in_transaction(tx, &win.address, reward)?;
         }
+        Ok(())
+    }
+
+    /// Record a reported result an approved verifier judged, with the binding that proves it.
+    ///
+    /// The report route has no signed event to write beside the receipt, so this is `record_signed_result` with the
+    /// event removed and nothing else changed: the receipt is inserted, the binding is written against it, the claim
+    /// is made true, and only then may the pool pay. `verification: None` is the unjudged path — recorded, and worth
+    /// nothing for a game whose results an approved module must judge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_reported_result(
+        &self,
+        win: &WinInput,
+        policy: &Policy,
+        on_chain: bool,
+        pool_units: u64,
+        verification: Option<VerificationRecord>,
+        verdict: Option<&super::adapter::ValidatedResult>,
+        now: u64,
+    ) -> Result<Recorded, StoreError> {
+        if verification.is_some() && !win.verified {
+            return Err(StoreError::Malformed(
+                "a verification cannot be bound to a receipt that does not claim one".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut recorded, reward) = Self::insert_win_in_transaction(
+            &tx,
+            win,
+            policy,
+            on_chain,
+            pool_units,
+            now,
+            win.verified && verification.is_none(),
+            // Judged by the binding this same transaction is about to write.
+            win.verified,
+        )?;
+        Self::bind_and_settle_in_transaction(
+            &tx,
+            &mut recorded,
+            win,
+            policy,
+            verification,
+            verdict,
+            reward,
+            now,
+        )?;
         tx.commit()?;
-        Ok((recorded_event, recorded))
+        Ok(recorded)
     }
 
     /// The event recorded for one match, if any. Used by tests and by the operator's report.

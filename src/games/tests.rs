@@ -16649,10 +16649,14 @@ mod status_registry {
                     "reward_units",
                     "rewarded_per_address_per_day",
                     "verified",
+                    "verifier_approved",
+                    "verifier_matches_runtime",
                 ]),
-                "a game entry keeps its fields"
+                "a game entry keeps its fields, and names the two facts behind `verified`"
             );
             assert!(game["verified"].is_boolean(), "verified is still a boolean");
+            assert!(game["verifier_approved"].is_boolean());
+            assert!(game["verifier_matches_runtime"].is_boolean());
         }
     }
 
@@ -16685,7 +16689,7 @@ mod chess_starts {
     use super::*;
 
     /// A `result/v1` payload that starts from `fen`, with `moves` played from it.
-    fn payload_from(fen: &str, moves: &[(u8, u8, u8)]) -> Vec<u8> {
+    pub(super) fn payload_from(fen: &str, moves: &[(u8, u8, u8)]) -> Vec<u8> {
         let mut out = vec![1u8, 2];
         out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
         out.extend_from_slice(&20_000u32.to_le_bytes());
@@ -16815,5 +16819,265 @@ mod chess_starts {
             Err(GamesError::AnswerRefused(message)) => assert!(message.contains("unfinished"), "{message}"),
             other => panic!("classic must behave exactly as before, got {other:?}"),
         }
+    }
+}
+
+// --- Ultra Chess: what makes a receipt `verified`, and what only looks like it -------------------
+//
+// The status' `verified` is a capability ("this service can prove a result for this game"), while a receipt's
+// `verified` is a judgement about one game. These tests pin the link between them: a receipt is verified only when
+// the game was replayed **and** the approved verifier names the referee that replayed it, and the status reports
+// those two facts separately so neither can be read as the other.
+
+mod chess_verified {
+    use super::chess_starts::payload_from;
+    use super::*;
+
+    const STANDARD: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1";
+
+    /// The scholar's mate in `result/v1` bytes: e4 e5, Bc4 Nc6, Qh5 Nf6, Qxf7#. Seven plies, a `Win` for White —
+    /// the side the report endpoint records, which is why the fools' mate (White mated) would be the wrong fixture.
+    fn mate_payload() -> Vec<u8> {
+        let moves = [
+            (0x0cu8, 0x1cu8, 0u8),
+            (0x34, 0x24, 0),
+            (0x05, 0x1a, 0),
+            (0x39, 0x2a, 0),
+            (0x03, 0x27, 0),
+            (0x3e, 0x2d, 0),
+            (0x27, 0x35, 0),
+        ];
+        payload_from(STANDARD, &moves)
+    }
+
+    /// Approve a verifier for chess on `chain` whose recorded module is `module_hash`.
+    fn approve(h: &Harness, chain: u32, tag: u8, module_hash: &[u8; 32]) -> String {
+        let verifier_id = hex::encode([tag; 16]);
+        let now = h.service.now() as i64;
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'result/v1', 'judgement/v1', 5000000, 16, 4096, 2000,
+                         'approved', ?5, ?6, ?7, ?8, ?9, ?9)",
+                rusqlite::params![
+                    verifier_id,
+                    crate::games::identity::CHESS_REGISTRY_ID,
+                    i64::from(chain),
+                    module_hash.as_slice(),
+                    "a".repeat(64),
+                    "b".repeat(64),
+                    now - 60,
+                    [0u8; 32].as_slice(),
+                    now,
+                ],
+            )
+            .expect("the fixture writes a registry row the store can read back");
+        verifier_id
+    }
+
+    /// Approve the referee this build ships, which is the only approval that authorises a receipt here.
+    fn approve_shipped_referee(h: &Harness, chain: u32, tag: u8) -> String {
+        let module_hash = crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE);
+        approve(h, chain, tag, &module_hash)
+    }
+
+    fn revoke(h: &Harness, verifier_id: &str) {
+        let guard = h.service.store().lock().unwrap();
+        let changed = guard
+            .execute(
+                "UPDATE verifier_registry SET status = 'revoked', revoked_at = 1, revoked_reason = 'withdrawn'
+                 WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id],
+            )
+            .expect("the fixture revokes the row");
+        assert_eq!(changed, 1);
+    }
+
+    /// `(capability, approved, names this build's referee)` for one game, as the status reports them.
+    fn standing(h: &Harness, game: &str) -> (bool, bool, bool) {
+        let status = h.service.status().expect("the status reads");
+        let view = status
+            .games
+            .iter()
+            .find(|view| view.game == game)
+            .unwrap_or_else(|| panic!("the status lists {game}"));
+        (view.verified, view.verifier_approved, view.verifier_matches_runtime)
+    }
+
+    /// Give chess the money a rewarded result is paid from.
+    async fn fund(h: &Harness) {
+        let (game, keys) = super::reward_pools::fund_chess_pool(h, 1_000).await;
+        super::reward_pools::approve_chess_policy(h, &game, &keys).await;
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_makes_a_replayed_win_verified_and_payable() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        super::approve_chess_referee(&h, CHESS_CHAIN);
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true), "the approval is visible before the report");
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("a judged win is recorded");
+
+        assert!(receipt.win, "the referee read the payload as a win for the reporter");
+        assert!(
+            receipt.verified,
+            "the game was replayed, and an approved verifier names the referee that replayed it; \
+             status={:?} detail={:?}",
+            standing(&h, GAME_CHESS),
+            h.service.store().wins_for_day("chess", DAY).unwrap().iter().map(|win| win.detail.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(receipt.outcome, Some("rewarded"), "a verified chess win is what the pool pays");
+        assert_eq!(receipt.reward_units, 100);
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(capability, "the capability follows the approval");
+        assert!(approved && matches, "and both named facts are true of one row");
+    }
+
+    #[tokio::test]
+    async fn the_same_win_without_an_approval_is_recorded_and_worth_nothing() {
+        let h = harness(Options::default());
+        fund(&h).await;
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("the win is still recorded");
+
+        assert!(receipt.win, "the board agreed, and that is still worth recording");
+        assert!(!receipt.verified, "nobody approved a verifier, so no judgement was made");
+        assert_eq!(receipt.outcome, Some("recorded"));
+        assert_eq!(receipt.reward_units, 0, "the pool pays for a judgement, not for a claim");
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(!capability && !approved && !matches, "an empty registry says all three are false");
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_names_another_module_does_not_verify_anything() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        // A real approval for a module this build does not run: the registry says yes, and no result here can be
+        // judged by it. This is the case the status must not paper over.
+        approve(&h, CHESS_CHAIN, 0x22, &[0xAB; 32]);
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("the win is recorded");
+
+        assert!(!receipt.verified, "the approval authorises a module that did not judge this game");
+        assert_eq!(receipt.outcome, Some("recorded"));
+        assert_eq!(receipt.reward_units, 0);
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(capability && approved, "a verifier is approved, and the status says so");
+        assert!(!matches, "but it does not name the referee this build runs");
+    }
+
+    #[tokio::test]
+    async fn an_approval_on_another_chain_authorises_nothing() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        approve_shipped_referee(&h, CHESS_CHAIN + 1, 0x23);
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("the win is recorded");
+        assert!(!receipt.verified);
+        assert_eq!(receipt.reward_units, 0);
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(!capability && !approved && !matches, "an approval on another chain is not this game's approval");
+    }
+
+    #[tokio::test]
+    async fn a_random_win_is_verified_from_the_start_the_service_issued_and_no_other() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        approve_shipped_referee(&h, CHESS_CHAIN, 0x24);
+        // The service issued the standard position for this wallet today; the game played from it is judged and
+        // verified like any other. What Random adds is that the start had to be the issued one.
+        h.service
+            .store()
+            .record_chess_start(A, &h.service.today(), STANDARD, h.service.now())
+            .expect("the fixture files today's start");
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.mode = "random".into();
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("a judged Random win is recorded");
+        assert!(receipt.verified, "the same referee judged it, so the same approval verifies it");
+
+        // And an approval does not buy a Random report the right to choose its own position.
+        let mut foreign = h.chess(A, GAME_ID_2);
+        foreign.mode = "random".into();
+        foreign.payload = Some(hex::encode(payload_from(
+            "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            &[],
+        )));
+        match h.service.submit_chess_result(foreign, None).await {
+            Err(GamesError::AnswerRefused(message)) => {
+                assert!(message.contains("not the position the service issued"), "{message}")
+            }
+            other => panic!("the start rule runs before the referee, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_an_approval_nor_a_mode_makes_an_undecided_game_verified() {
+        let h = harness(Options::default());
+        approve_shipped_referee(&h, CHESS_CHAIN, 0x25);
+
+        for mode in ["classic", "random", "anti"] {
+            let mut request = h.chess(A, GAME_ID_1);
+            request.mode = mode.into();
+            // An empty replay is undecided in every mode, so no mode alone can mint a verified receipt. Random is
+            // refused one step earlier — its report has to carry the start the service issued — which is the same
+            // point: the mode buys nothing.
+            request.payload = Some(hex::encode(chess_payload_for(0, &[])));
+            match h.service.submit_chess_result(request, None).await {
+                Err(GamesError::AnswerRefused(message)) => {
+                    assert_ne!(mode, "random", "a Random report is refused before the referee runs: {message}");
+                    assert!(message.contains("unfinished"), "{mode}: {message}");
+                }
+                Err(GamesError::Invalid(message)) if mode == "random" => {
+                    assert!(message.contains("must carry the start"), "{message}")
+                }
+                other => panic!("{mode} must not record an undecided game, got {other:?}"),
+            }
+        }
+        assert!(
+            h.service.store().wins_for_day("chess", DAY).unwrap().is_empty(),
+            "nothing undecided was written, in any mode"
+        );
+        // The approval still stands; it just has nothing to verify.
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true));
+    }
+
+    #[tokio::test]
+    async fn revoking_the_approval_takes_the_next_receipt_back_to_recorded() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        let verifier_id = approve_shipped_referee(&h, CHESS_CHAIN, 0x26);
+
+        let mut first = h.chess(A, GAME_ID_1);
+        first.payload = Some(hex::encode(mate_payload()));
+        let judged = h.service.submit_chess_result(first, None).await.expect("judged");
+        assert!(judged.verified && judged.outcome == Some("rewarded"));
+
+        revoke(&h, &verifier_id);
+        assert_eq!(standing(&h, GAME_CHESS), (false, false, false), "a revoked row authorises nothing");
+
+        let mut second = h.chess(A, GAME_ID_2);
+        second.payload = Some(hex::encode(mate_payload()));
+        let unjudged = h.service.submit_chess_result(second, None).await.expect("still recorded");
+        assert!(!unjudged.verified, "the same game after a revocation is a claim again, not a judgement");
+        assert_eq!(unjudged.reward_units, 0);
     }
 }

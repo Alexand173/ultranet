@@ -589,7 +589,9 @@ pub struct WinResponse {
     pub game: &'static str,
     /// Whether the submission was a win. A Grid answer that does not solve the puzzle is not recorded.
     pub win: bool,
-    /// Whether the server replayed and proved the win. Chess results are reported by the phone.
+    /// Whether this receipt rests on a judgement: Grid's engine in this binary always proves an answer, and a chess
+    /// result is verified only when the game was replayed **and** an approved verifier names the referee that
+    /// replayed it. A report nobody judged is recorded, and this stays false.
     pub verified: bool,
     /// `rewarded` or `recorded`; null when it was not a win.
     pub outcome: Option<&'static str>,
@@ -656,7 +658,16 @@ pub struct GamePolicyView {
     pub pays: bool,
     pub reward_units: u64,
     pub rewarded_per_address_per_day: u32,
+    /// Whether this service **can** prove a result for this game. A capability, never a claim about a receipt: the
+    /// native engine's proof is in this binary and needs no approval, while an adapter's depends on the registry.
     pub verified: bool,
+    /// Whether the registry holds an approved verifier for this game on this chain. For the native engine there is
+    /// nothing to approve, so this is `true` and means "the proof is compiled in".
+    pub verifier_approved: bool,
+    /// Whether that approval names the module this build actually runs. An approval for a different module is a
+    /// real registry record that authorises no result this service can produce, so a receipt stays unverified
+    /// under it — which is why the two facts are reported separately instead of folded into `verified`.
+    pub verifier_matches_runtime: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2749,25 +2760,16 @@ impl GamesService {
                     event::EventOutcome::BlackWins => request.black.clone(),
                     event::EventOutcome::Draw => reporter.clone(),
                 };
-                // An approved verifier is what turns a report into a verified result, and the approval names
-                // the exact module it authorises — the referee this service runs, on this game's chain.
-                let module_hash = super::verifier::sha3(super::adapters::CHESS_REFEREE);
-                let approved = self
-                    .store
-                    .approved_verifier_for(GAME_CHESS)
-                    .map_err(|error| GamesError::Internal(error.to_string()))?
-                    .filter(|verifier| {
-                        verifier.authorises(
-                            crate::games::identity::CHESS_REGISTRY_ID,
-                            &module_hash,
-                            verifier.version,
-                        ) && verifier.chain_id == request.chain_id
-                    });
+                // An approved verifier is what turns a report into a verified result, and it has to name the exact
+                // module this service runs — the same rule the status reports and the report endpoint applies. The
+                // row itself is kept: the evidence written beside the receipt names it.
+                let approved = self.approved_referee(&self.policy.chess)?;
+                let judged_by_approved = approved.is_some();
                 // Chess pays for a result only when an approved verifier judged it. "Pays" is the policy's
                 // own flag, so switching it off for this one call says exactly that without inventing a
                 // second reward formula: the rules still decide the amount and the caps.
                 let mut policy = self.policy.clone();
-                if approved.is_none() {
+                if !judged_by_approved {
                     policy.chess.pays = false;
                 }
                 let on_chain = self.on_chain(&policy.chess, &credited_to).await?;
@@ -2785,7 +2787,7 @@ impl GamesService {
                         "payload_sha3": hex::encode(super::verifier::sha3(&payload)),
                     })
                     .to_string(),
-                    verified: approved.is_some(),
+                    verified: judged_by_approved,
                     // This route carries no client identity, so the per-client flood limit cannot apply to
                     // it; the per-address and per-game caps still do.
                     client_digest: None,
@@ -2922,11 +2924,38 @@ impl GamesService {
         })
     }
 
+    /// The approved verifier that authorises a result for `policy`'s game, when it names the module this build runs.
+    ///
+    /// `None` covers every way a receipt must stay a claim: no registry identity, no approved row, a row on another
+    /// chain, or a row whose module hash is not this build's referee.
+    fn approved_referee(
+        &self,
+        policy: &rules::GamePolicy,
+    ) -> Result<Option<super::verifier::Verifier>, GamesError> {
+        let Some(registry_id) = crate::games::identity::registry_game_id(policy.game) else {
+            return Ok(None);
+        };
+        let module = match policy.game {
+            GAME_CHESS => super::adapters::CHESS_REFEREE,
+            _ => return Ok(None),
+        };
+        let module_hash = super::verifier::sha3(module);
+        let approved = self
+            .store
+            .approved_verifier_for(policy.game)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        Ok(approved.filter(|verifier| {
+            verifier.chain_id == policy.chain_id
+                && verifier.authorises(registry_id, &module_hash, verifier.version)
+        }))
+    }
+
     /// The referee's verdict for a `result/v1` payload, asked of the module the platform ships.
     ///
     /// Used where only the verdict matters: an event about an unfinished position is accepted only when the
     /// board is `cancelled` (undecided), and a reported win is recorded as board-verified only when the
     /// referee agrees it is one.
+    #[allow(dead_code)]
     fn board_verdict(
         &self,
         game_id: &str,
@@ -2992,14 +3021,17 @@ impl GamesService {
         if request.app.as_ref().is_some_and(|app| app.len() > 32) {
             return Err(GamesError::Invalid("app is too long".into()));
         }
-        // When the client can hand over the game, the board decides whether this was a win. The receipt is still
-        // not `verified` — no approved verifier judges chess, and nothing here pays — but a claim the referee
-        // contradicts is refused rather than recorded, and the verdict is written beside the receipt so an
-        // auditor can replay it from the stored bytes.
+        // When the client can hand over the game, the board decides whether this was a win. A claim the referee
+        // contradicts is refused rather than recorded, and the verdict is written beside the receipt so an auditor
+        // can replay it from the stored bytes. The receipt is `verified` only when the approval below names the
+        // referee that produced that verdict — decided here, in the same transaction as the receipt.
         // Pinned once: the Random start is filed under this day and the receipt is written under the same one, so a
         // request that crosses UTC midnight cannot be checked against one day and recorded in another.
         let today = self.today();
         let mut board_detail = None;
+        // The binding and the verdict a judged result is written with, filled only when an approval authorises it.
+        let mut verification: Option<super::evidence::VerificationRecord> = None;
+        let mut verdict: Option<super::adapter::ValidatedResult> = None;
         if let Some(hex_payload) = &request.payload {
             let payload = hex::decode(hex_payload)
                 .map_err(|_| GamesError::Invalid("the payload is not hex".into()))?;
@@ -3035,15 +3067,16 @@ impl GamesService {
                     ));
                 }
             }
-            let verdict = self.board_verdict(
+            let reporter = player_bytes(&address)?;
+            let board = self.board_record(
                 crate::games::identity::CHESS_REGISTRY_ID,
                 &payload,
-                &address,
+                &reporter,
             )?;
-            if verdict != super::adapter::Outcome::Win {
+            if board.output.outcome != super::adapter::Outcome::Win {
                 return Err(GamesError::AnswerRefused(format!(
                     "the referee reads the final position as {}, not a win for the player",
-                    match verdict {
+                    match board.output.outcome {
                         super::adapter::Outcome::Loss => "a loss",
                         super::adapter::Outcome::Tie => "a draw",
                         super::adapter::Outcome::Cancelled => "unfinished",
@@ -3060,10 +3093,46 @@ impl GamesService {
                 "payload_sha3": hex::encode(digest),
                 "payload": hex::encode(&payload),
             }));
+            // The approval that authorises this result, if any. Only a row that names the referee this build
+            // shipped can bind a verdict: the registry records what was approved, and the module hash is what makes
+            // the approval about *this* referee rather than about a module nobody here can run.
+            if let Some(verifier) = self.approved_referee(&self.policy.chess)? {
+                verification = Some(super::evidence::VerificationRecord {
+                    evidence_id: 0,
+                    game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                    chain_id: self.policy.chess.chain_id,
+                    verifier_id: verifier.verifier_id.clone(),
+                    verifier_version: verifier.version,
+                    module_hash: verifier.module_hash,
+                    abi_version: u32::from(super::adapter::ABI_VERSION),
+                    verified: true,
+                    sufficient: true,
+                    input: super::adapter::transcript_input(&reporter, &payload),
+                    output: board.raw_output.clone(),
+                    fuel_used: board.fuel_used,
+                    verified_at: self.now(),
+                });
+                verdict = Some(super::adapter::ValidatedResult {
+                    output: board.output.clone(),
+                    fuel_used: board.fuel_used,
+                    module_hash: verifier.module_hash,
+                });
+            }
         }
+        // A receipt says `verified` only when this service replayed the game **and** an approved verifier names the
+        // referee that did the replaying. Chess pays on that same condition and on nothing else: the reward is the
+        // price of a judgement, so a game nobody judged is recorded and worth zero.
+        // The policy is left exactly as configured: the reward rule already refuses to pay a result no verifier
+        // judged, and it says so (`unverified`) instead of pretending the operator switched payouts off.
+        let judged = verification.is_some();
         let on_chain = self.on_chain(&self.policy.chess, &address).await?;
         let pool = self.pool_units(&self.policy.chess).await?;
-        let mut detail = serde_json::json!({ "mode": mode, "plies": request.plies });
+        let mut detail = serde_json::json!({
+            "mode": mode,
+            "plies": request.plies,
+            // The same sentence an auditor reads on the receipt: which referee produced the verdict.
+            "judged_by": if judged { "approved verifier" } else { "none" },
+        });
         if let Some(board) = board_detail {
             detail["board"] = board;
         }
@@ -3074,9 +3143,10 @@ impl GamesService {
             item: request.game_id.clone(),
             moves: request.plies,
             detail: detail.to_string(),
-            // Unchanged, and deliberately: the board was replayed, but no approved verifier judges chess. The
-            // receipt says what is true — this is a claim, with the referee's answer written next to it.
-            verified: false,
+            // True only when the board was replayed **and** an approved verifier names the referee that replayed
+            // it. Without an approval this stays false, which is what makes the word mean a judgement rather than
+            // a claim; the referee's own answer is written next to it either way.
+            verified: judged,
             client_digest: abuse::client_digest(&self.abuse_key, client),
             // The report endpoint predates matches: it names the game, not the match it was played in. A
             // result that arrives as a signed event carries the match, and only that path sets these.
@@ -3084,13 +3154,20 @@ impl GamesService {
             chain_id: None,
             kind: rules::WinKind::Result,
         };
-        let recorded = self
-            .store
-            .record_win(&input, &self.policy, on_chain, pool, self.now())?;
+        let recorded = self.store.record_reported_result(
+            &input,
+            &self.policy,
+            on_chain,
+            pool,
+            verification,
+            verdict.as_ref(),
+            self.now(),
+        )?;
         Ok(WinResponse {
             game: GAME_CHESS,
             win: true,
-            verified: false,
+            // The row the store wrote, which is true only once the binding was written beside it.
+            verified: recorded.win.verified,
             outcome: Some(match recorded.win.outcome {
                 WinOutcome::Rewarded => "rewarded",
                 WinOutcome::Recorded => "recorded",
@@ -3225,6 +3302,7 @@ impl GamesService {
         let state = self.store.state()?;
         let mut games = Vec::with_capacity(2);
         for policy in [&self.policy.grid, &self.policy.chess] {
+            let (verifier_approved, verifier_matches_runtime) = self.verifier_standing(policy)?;
             games.push(GamePolicyView {
                 game: policy.game,
                 chain_id: policy.chain_id,
@@ -3232,6 +3310,8 @@ impl GamesService {
                 reward_units: policy.reward_units,
                 rewarded_per_address_per_day: policy.rewarded_per_address_per_day,
                 verified: self.can_prove(policy)?,
+                verifier_approved,
+                verifier_matches_runtime,
             });
         }
         Ok(StatusResponse {
@@ -3286,6 +3366,28 @@ impl GamesService {
             .approved_verifier_for(policy.game)
             .map_err(|error| GamesError::Internal(error.to_string()))?;
         Ok(approved.is_some_and(|verifier| verifier.chain_id == policy.chain_id))
+    }
+
+    /// The two facts the status reports and every result path acts on, answered in one place.
+    ///
+    /// `(approved, matches_runtime)`: whether a verifier is approved for this game on this chain, and whether that
+    /// approval names the module this build actually runs. A receipt may say `verified` only when the second is
+    /// true **and** the payload was replayed — an approval for another module authorises nothing here, and a report
+    /// with no payload was never judged at all.
+    fn verifier_standing(&self, policy: &rules::GamePolicy) -> Result<(bool, bool), GamesError> {
+        match policy.verification {
+            // The engine is in this binary and needs no permission, so there is nothing the registry could add and
+            // nothing it could take away.
+            rules::Verification::NativeEngine => Ok((true, true)),
+            rules::Verification::AdapterRegistry => {
+                // One filter, used by the status and by every result path: a row that authorises *this* build's
+                // referee on *this* game's chain. The status then reports the two halves separately, because
+                // "approved" and "approves what we can run" are different facts.
+                let matches = self.approved_referee(policy)?.is_some();
+                let approved = self.approved_verifier_available(policy)?;
+                Ok((approved, matches))
+            }
+        }
     }
 
     // --- the payout worker -----------------------------------------------------------------
