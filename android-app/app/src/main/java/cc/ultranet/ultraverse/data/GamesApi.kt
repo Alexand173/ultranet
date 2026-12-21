@@ -34,6 +34,19 @@ internal sealed interface GamesResult<out T> {
 internal data class GridOutcome(val moves: Int, val connected: Boolean, val par: Int, val limit: Int)
 
 /**
+ * The Random start the service issued to this wallet for one UTC day.
+ *
+ * [reused] is the service saying this wallet already had today's start and this is the same position, not a new
+ * deal. The app shows the position either way: what a game was played from cannot change.
+ */
+internal data class ChessStartReport(
+    val day: String,
+    val fen: String,
+    val reused: Boolean,
+    val issuedAt: Long,
+)
+
+/**
  * One level of a day the games service has a recorded win for, as the day route reports it.
  *
  * [moves] is what that win cost, or null when the service did not say — a level is still recorded then, but
@@ -105,6 +118,14 @@ internal data class WalletReport(
 internal data class AnswerTurn(val cell: Int, val turns: Int)
 
 /**
+ * The body of `POST /chess/start`, pure so a JVM test can read it without a server.
+ *
+ * The address is a body field because the service files the start against it; the session on the request is what
+ * proves the address is the caller's.
+ */
+internal fun chessStartBody(address: String): JSONObject = JSONObject().put("address", address)
+
+/**
  * The body of `POST /chess/results`, built as a pure function so a JVM test can read it without a server.
  *
  * `payload` is the hex of the `result/v1` bytes, which is what the service's approved referee reads; absent means the
@@ -170,6 +191,17 @@ internal class UltraNetGamesApi(
         val body = chessResultBody(address, gameId, mode, plies, payloadHex)
         return call("POST", "/chess/results", body, ::parseWin)
     }
+
+    /**
+     * This wallet's Random start for today.
+     *
+     * The service issues one position per wallet per UTC day, so asking again is not an error and does not deal
+     * again: the second answer is the same FEN with `reused` set. The app has to play from this position and report
+     * it back — a Random result whose FEN is not this one is refused, because a position the client chose is not a
+     * position the referee can bind the game to.
+     */
+    suspend fun requestChessStart(address: String): GamesResult<ChessStartReport> =
+        call("POST", "/chess/start", chessStartBody(address), ::parseChessStart)
 
     /**
      * The one-time challenge for this wallet and the 32 bytes it must sign. `purpose` is the service's own word for
@@ -450,6 +482,17 @@ internal class UltraNetGamesApi(
 
     private fun JSONObject.optStringOrNull(name: String): String? =
         if (has(name) && !isNull(name)) optString(name).takeIf { it.isNotEmpty() } else null
+
+    /**
+     * A start, read strictly: `fen`, `day` and `reused` are all required, because a board cannot be placed without a
+     * position, cannot be said to belong to today without a day, and must not claim a fresh deal it did not get.
+     */
+    internal fun parseChessStart(json: JSONObject): ChessStartReport = ChessStartReport(
+        day = json.getString("day"),
+        fen = json.getString("fen"),
+        reused = json.getBoolean("reused"),
+        issuedAt = json.optLong("issued_at", 0L),
+    )
 
     internal fun parseWin(json: JSONObject): WinReport = WinReport(
         game = json.getString("game"),

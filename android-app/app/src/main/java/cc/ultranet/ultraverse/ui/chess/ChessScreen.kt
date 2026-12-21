@@ -53,6 +53,21 @@ import kotlin.random.Random
 private const val AI_BUDGET_MILLIS = 700L
 
 /**
+ * What came of asking the service for this wallet's Random start.
+ *
+ * [Issued] is the only outcome a board may be placed from. The two failures carry the service's own sentence, or a
+ * sentence naming the step that failed, and are shown as they are: a player who is told "sign in" can act on it,
+ * and a player told "something went wrong" cannot.
+ */
+internal sealed interface ChessStartOutcome {
+    data class Issued(val fen: String, val day: String, val reused: Boolean) : ChessStartOutcome
+
+    data class Refused(val message: String) : ChessStartOutcome
+
+    data class Unavailable(val message: String) : ChessStartOutcome
+}
+
+/**
  * Ultra Chess — one board, three rulesets, the computer as the opponent.
  *
  * The whole game lives here: the chain never sees a move (see `docs/CHESS_APPCHAIN_PLAN.md`). The
@@ -74,9 +89,16 @@ internal fun ChessScreen(
      * action — the screen never signs anything itself, and it never decides that a resignation happened.
      */
     onResign: (suspend (ChessGameSnapshot) -> ChessResignOutcome)? = null,
+    /**
+     * Ask the service for this wallet's Random start, once per day.
+     *
+     * The screen never shuffles a start of its own: a position the client chose is a position the player chose. Null
+     * means this build has no games service to ask, and Random is then not started at all.
+     */
+    onRequestRandomStart: (suspend () -> ChessStartOutcome)? = null,
 ) {
     var mode by remember { mutableStateOf(ChessMode.Classic) }
-    var position by remember { mutableStateOf(startPosition ?: newPosition(ChessMode.Classic)) }
+    var position by remember { mutableStateOf(startPosition ?: ChessPosition.standard()) }
     // One id per game, so a win can be rewarded once however many times it is reported.
     var gameId by remember { mutableStateOf(newChessGameId()) }
     var history by remember { mutableStateOf(listOf<ChessPosition>()) }
@@ -97,6 +119,10 @@ internal fun ChessScreen(
     var thinking by remember { mutableStateOf(false) }
     var pendingPromotion by remember { mutableStateOf<Move?>(null) }
     var pendingMode by remember { mutableStateOf<ChessMode?>(null) }
+    var requestingStart by remember { mutableStateOf(false) }
+    // What the last attempt to start Random came to, shown under the mode chips. Null says nothing happened.
+    var startNote by remember { mutableStateOf<String?>(null) }
+    val startScope = rememberCoroutineScope()
 
     // A resignation the service has recorded is a finished game, whatever the board says — and the board
     // stays exactly where it was, because that position is what was resigned.
@@ -105,11 +131,12 @@ internal fun ChessScreen(
     val lastFrom = lastMove?.from
     val lastTo = lastMove?.to
 
-    fun startGame(next: ChessMode) {
+    /** Put a game on the board. The mode names the rules; the position is whatever it is played from. */
+    fun resetBoard(next: ChessMode, start: ChessPosition, note: String?) {
         mode = next
         gameId = newChessGameId()
-        position = newPosition(next)
-        startFen = position.toFen().takeIf { it != ChessPosition.STANDARD_FEN }
+        position = start
+        startFen = start.toFen().takeIf { it != ChessPosition.STANDARD_FEN }
         moves = emptyList()
         resignation = null
         resigned = false
@@ -119,6 +146,63 @@ internal fun ChessScreen(
         selected = null
         pendingPromotion = null
         thinking = false
+        startNote = note
+    }
+
+    /** A start that did not arrive leaves the board where it is, and says why under the chips. */
+    fun failStart(message: String) {
+        startNote = message
+        // An untouched board has nothing to abandon, so it goes back to the mode that needs no service.
+        if (moves.isEmpty()) mode = ChessMode.Classic
+    }
+
+    /**
+     * Start a game in [next].
+     *
+     * Classic is immediate. Random is not: the position is the service's, so the board is not touched until one is
+     * issued — a Random board showing a position nobody issued is the hole this closes.
+     */
+    fun startGame(next: ChessMode) {
+        if (next != ChessMode.Random) {
+            // Classic and Anti-Chess both start from the standard position; only Random is issued.
+            resetBoard(next, ChessPosition.standard(), null)
+            return
+        }
+        val ask = onRequestRandomStart
+        if (ask == null) {
+            failStart("Random needs the games service, which this build is not connected to.")
+            return
+        }
+        requestingStart = true
+        startNote = null
+        startScope.launch {
+            val outcome = runCatching { ask() }.getOrElse {
+                ChessStartOutcome.Unavailable(it.message ?: "The Random start could not be requested.")
+            }
+            requestingStart = false
+            when (outcome) {
+                is ChessStartOutcome.Issued -> {
+                    // The service is the authority on what it issued, but the app still has to read it: a FEN this
+                    // build cannot parse is a board it cannot draw, and saying so beats drawing something else.
+                    val issued = runCatching { ChessPosition.fromFen(outcome.fen) }.getOrNull()
+                    if (issued == null) {
+                        failStart("The service issued a position this app cannot read, so Random was not started.")
+                    } else {
+                        resetBoard(
+                            ChessMode.Random,
+                            issued,
+                            if (outcome.reused) {
+                                "Random start for ${outcome.day}: the position already issued to this wallet today."
+                            } else {
+                                "Random start for ${outcome.day}, issued by the service."
+                            },
+                        )
+                    }
+                }
+                is ChessStartOutcome.Refused -> failStart(outcome.message)
+                is ChessStartOutcome.Unavailable -> failStart(outcome.message)
+            }
+        }
     }
 
     fun play(move: Move) {
@@ -172,12 +256,29 @@ internal fun ChessScreen(
 
         ModeStrip(
             mode = mode,
+            enabled = !requestingStart,
             onSelect = { next ->
                 if (next == mode) return@ModeStrip
                 // Switching games mid-play throws the position away, so ask first.
                 if (history.isEmpty() && lastMove == null) startGame(next) else pendingMode = next
             },
         )
+        if (requestingStart || startNote != null) {
+            Text(
+                text = if (requestingStart) {
+                    "Asking the service for this wallet's Random start…"
+                } else {
+                    startNote.orEmpty()
+                },
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .testTag("chess-start-note"),
+            )
+        }
 
         Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Spacer(Modifier.height(10.dp))
@@ -347,8 +448,9 @@ internal fun ChessScreen(
     }
 }
 
-private fun newPosition(mode: ChessMode): ChessPosition =
-    if (mode == ChessMode.Random) ChessPosition.random(Random.Default) else ChessPosition.standard()
+// There is deliberately no `newPosition(mode)` here any more: a Random position is the service's, and the screen
+// asks for it in `startGame`. `ChessPosition.random` stays in the rules for tests and for anything that needs a
+// shuffled board locally, but no production path builds a Random game out of it.
 
 /**
  * A win by the player: what the app reports to the games service.
@@ -384,7 +486,7 @@ private fun subtitle(mode: ChessMode, position: ChessPosition, outcome: ChessOut
  * stay flat, so the control reads as a choice rather than three buttons.
  */
 @Composable
-private fun ModeStrip(mode: ChessMode, onSelect: (ChessMode) -> Unit) {
+private fun ModeStrip(mode: ChessMode, enabled: Boolean, onSelect: (ChessMode) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -405,7 +507,7 @@ private fun ModeStrip(mode: ChessMode, onSelect: (ChessMode) -> Unit) {
                         color = if (selectedMode) UltraVerseColors.cyan else UltraVerseColors.outline.copy(alpha = 0.6f),
                         shape = shape,
                     )
-                    .clickable(role = Role.Tab, onClick = { onSelect(entry) })
+                    .clickable(enabled = enabled, role = Role.Tab, onClick = { onSelect(entry) })
                     .testTag("chess-mode-${entry.name}"),
                 contentAlignment = Alignment.Center,
             ) {

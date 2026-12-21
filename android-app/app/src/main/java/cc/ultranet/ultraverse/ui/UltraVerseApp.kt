@@ -59,6 +59,7 @@ import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
 import cc.ultranet.ultraverse.ui.games.GamesSigner
 import cc.ultranet.ultraverse.ui.games.NativeGameScreens
+import cc.ultranet.ultraverse.ui.games.requestRandomChessStart
 import cc.ultranet.ultraverse.ui.games.resignChessGame
 import cc.ultranet.ultraverse.ui.games.submitChessReward
 import cc.ultranet.ultraverse.ui.games.GamesScreen
@@ -437,6 +438,18 @@ internal fun UltraVerseApp(
                 // The screen asks; this layer signs and submits; the service decides. Nothing here marks a
                 // game as resigned — only a verified answer from the service does that, inside the screen.
                 onResign = { snapshot -> resignChessGame(controller, gamesApi, snapshot) },
+                // Random's position is the service's: the screen asks for it, this layer supplies the wallet and
+                // the signature a session needs, and the screen draws only what came back.
+                onRequestRandomStart = {
+                    val wallet = controller.state.storedWallet
+                    requestRandomChessStart(
+                        api = gamesApi,
+                        address = wallet?.address,
+                        signer = wallet?.let { held ->
+                            GamesSigner(held.publicKeyHex) { digest -> controller.signDigest(digest) }
+                        },
+                    )
+                },
             )
 
             HomeSection.Grid -> GridScreen(

@@ -11,6 +11,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -178,5 +179,99 @@ class GamesApiTest {
         val body = JSONObject(server.posts("/withdraw").single().body)
         assertEquals(setOf("address"), body.keys().asSequence().toSet())
         assertEquals(address, body.getString("address"))
+    }
+
+    // --- the Random start the service issues -----------------------------------------------------
+
+    private val randomFen = "nrbbrkqn/pppppppp/8/8/8/8/PPPPPPPP/NRBBRKQN w - - 0 1"
+
+    private fun startAnswer(day: String, fen: String, reused: Boolean, issuedAt: Long): String =
+        """{"success":true,"day":"$day","fen":"$fen","reused":$reused,"issued_at":$issuedAt}"""
+
+    @Test
+    fun aRandomStartIsRequestedForThisWalletAndItsAnswerIsThePosition() = runBlocking {
+        server.handler = { 200 to startAnswer("2026-12-21", randomFen, reused = false, issuedAt = 1_797_876_000L) }
+        api.session.adopt("token-abc", System.currentTimeMillis() / 1000 + 600)
+
+        val start = (api.requestChessStart(address) as GamesResult.Ok).value
+        assertEquals("2026-12-21", start.day)
+        assertEquals(randomFen, start.fen)
+        assertFalse(start.reused)
+
+        val sent = server.posts("/chess/start").single()
+        assertEquals("/api/games/chess/start", sent.path)
+        assertEquals(setOf("address"), JSONObject(sent.body).keys().asSequence().toSet())
+        assertEquals(address, JSONObject(sent.body).getString("address"))
+        assertEquals(
+            "the start is filed against the wallet the session proves",
+            "token-abc",
+            sent.header("X-Wallet-Session"),
+        )
+    }
+
+    @Test
+    fun askingTwiceGetsTheSamePositionAndTheServiceSaysItWasAlreadyIssued() = runBlocking {
+        var calls = 0
+        server.handler = {
+            calls += 1
+            val reused = calls > 1
+            200 to startAnswer("2026-12-21", randomFen, reused, issuedAt = 1_797_876_000L)
+        }
+
+        val first = (api.requestChessStart(address) as GamesResult.Ok).value
+        val second = (api.requestChessStart(address) as GamesResult.Ok).value
+
+        assertEquals("the position a game was played from cannot change", first.fen, second.fen)
+        assertFalse("the first ask is the one that issued it", first.reused)
+        assertTrue("the second ask is handed the same position", second.reused)
+        assertEquals("the client asks twice rather than inventing a position", 2, server.posts("/chess/start").size)
+    }
+
+    @Test
+    fun aStartIssuedOnANewDayIsANewPosition() = runBlocking {
+        val tomorrowFen = "nrbbqrkn/pppppppp/8/8/8/8/PPPPPPPP/NRBBQRKN w - - 0 1"
+        var calls = 0
+        server.handler = {
+            calls += 1
+            if (calls == 1) {
+                200 to startAnswer("2026-12-21", randomFen, reused = false, issuedAt = 1_797_876_000L)
+            } else {
+                200 to startAnswer("2026-12-22", tomorrowFen, reused = false, issuedAt = 1_797_962_400L)
+            }
+        }
+
+        val first = (api.requestChessStart(address) as GamesResult.Ok).value
+        val next = (api.requestChessStart(address) as GamesResult.Ok).value
+
+        assertEquals("2026-12-21", first.day)
+        assertEquals("2026-12-22", next.day)
+        assertNotEquals("a new UTC day is a new position", first.fen, next.fen)
+        // Nothing is cached on the phone: each day's board is the answer the service gave for that day.
+    }
+
+    @Test
+    fun aStartTheServiceRefusesIsItsSentenceAndNotAHandMadeBoard() = runBlocking {
+        api.session.adopt("stale-token", System.currentTimeMillis() / 1000 + 600)
+        server.handler = { 401 to FakeGamesServer.refusal("auth_required", "sign in with your wallet first") }
+
+        val refused = api.requestChessStart(address) as GamesResult.Refused
+        assertEquals("auth_required", refused.code)
+        assertEquals("sign in with your wallet first", refused.message)
+        assertNull("a refused token is dropped rather than sent again", api.session.current())
+    }
+
+    @Test
+    fun aReportFromAnotherPositionKeepsTheServicesRefusal() = runBlocking {
+        // The service compares the payload's FEN with the one it issued. The app's job is to carry the refusal to the
+        // player, not to translate it into a win or into an outage.
+        server.handler = {
+            409 to FakeGamesServer.refusal(
+                "answer_refused",
+                "the payload's start is not the position the service issued for this wallet today",
+            )
+        }
+        val refused = api.submitChessResult(address, "g".repeat(20), "random", 40, "010203000000") as GamesResult.Refused
+        assertEquals("answer_refused", refused.code)
+        assertTrue(refused.message.contains("not the position the service issued"))
     }
 }
