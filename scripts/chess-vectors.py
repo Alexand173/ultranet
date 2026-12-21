@@ -310,6 +310,29 @@ def build():
             must_be=OUTCOME_CANCELLED,
             note="no terminal condition, so the result is not decided",
         ),
+        # 12. Kingside castling: the king crosses f1, the rook lands on f1.
+        scenario(
+            "castling/kingside",
+            ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "e1g1"],
+            must_be=OUTCOME_CANCELLED,
+            note="O-O: the king goes e1->g1 and the h1 rook to f1, over an empty f1 and an unattacked g1",
+        ),
+        # 13. Castling through an attacked square is not a move at all.
+        scenario(
+            "castling/through-check",
+            ["e1g1"],
+            fen="4k3/8/b7/8/8/8/8/4K2R w K - 0 1",
+            must_be=OUTCOME_INVALID,
+            note="f1 is attacked by the a6 bishop, so O-O is not a legal move and the replay refuses it",
+        ),
+        # 14. Promotion onto an occupied square captures and promotes.
+        scenario(
+            "promotion/capture",
+            ["b7a8q"],
+            fen="r3k3/1P6/8/8/8/8/8/4K3 w - - 0 1",
+            must_be=OUTCOME_CANCELLED,
+            note="the b7 pawn captures the a8 rook and promotes: promotion onto an occupied square",
+        ),
         # 11. A payload this referee must refuse before it plays anything.
         {
             "name": "malformed/trailing-byte",
