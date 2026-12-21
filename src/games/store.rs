@@ -8,7 +8,7 @@
 
 use super::evidence::VerificationRecord;
 use super::rules::{self, Counters, Policy, RecordedReason, Solvency, Verdict, WinKind, GAME_CHESS};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -32,8 +32,11 @@ use thiserror::Error;
 /// while set — and widens the event kinds a match may be settled by to include `result`. No step deletes a
 /// row: pruning is the service's job, on the service's clock. 23 adds `platform_games.verification_kind`, so
 /// a pool can record whether a game's payments rest on a WASM module or on the engine compiled into the
-/// service; the built-in games need that distinction because UltraGrid has no module at all.
-pub(crate) const SCHEMA_VERSION: i64 = 24;
+/// service; the built-in games need that distinction because UltraGrid has no module at all; 24 adds the
+/// identity link that binds Ultra Chess's catalog listing to the built-in runtime it is played on; 25 adds
+/// the Random start the service issued to a wallet for one UTC day — the position a Random game is played
+/// from, so that the client can no longer choose it.
+pub(crate) const SCHEMA_VERSION: i64 = 25;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -90,6 +93,17 @@ pub(super) fn to_i64(value: u64) -> Result<i64, StoreError> {
 
 pub(super) fn to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::NumericRange)
+}
+
+/// The four columns of an issued Random start, read as SQLite gives them.
+fn read_chess_start(row: &Row<'_>) -> rusqlite::Result<(String, String, String, i64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+/// The same row, with the integer narrowed to the type a caller uses. A negative timestamp is a damaged row.
+fn chess_start_row(stored: (String, String, String, i64)) -> Result<ChessStartRow, StoreError> {
+    let (day, address, fen, created_at) = stored;
+    Ok(ChessStartRow { day, address, fen, created_at: to_u64(created_at)? })
 }
 
 /// A 32-byte blob out of the database, or a named error when the row is damaged. A seed or a commitment
@@ -302,6 +316,17 @@ pub struct GridBoardRow {
     pub address: String,
     pub seed: [u8; 32],
     pub commitment: [u8; 32],
+}
+
+/// The Random start the service issued to one wallet on one UTC day.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChessStartRow {
+    pub day: String,
+    pub address: String,
+    /// The six-field FEN, as it was stored. Served and compared verbatim: a re-spelling of the same position is a
+    /// different string, and the report is compared as a string.
+    pub fen: String,
+    pub created_at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1547,6 +1572,48 @@ impl GamesStore {
         Ok(boards)
     }
 
+    /// The start issued to `address` for `day`, or `None` when none was.
+    ///
+    /// Read as its own query rather than as part of the board's: a start is a position the service promised a
+    /// player, and it is kept for as long as the database lives — nothing prunes it, because a game reported
+    /// against it later still has to be checkable against the string that was issued.
+    pub fn chess_start(&self, address: &str, day: &str) -> Result<Option<ChessStartRow>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT day, address, fen, created_at FROM chess_starts WHERE address = ?1 AND day = ?2",
+                params![address, day],
+                read_chess_start,
+            )
+            .optional()?;
+        row.map(chess_start_row).transpose()
+    }
+
+    /// File a start for `address` on `day`, or return the one already there.
+    ///
+    /// `INSERT OR IGNORE` under the primary key is what makes "one a day" true when two requests for the same
+    /// wallet arrive together: the loser's row is not added, and the row it reads back is the winner's. The flag
+    /// says whether this call was the one that wrote it, so a caller can say "new" or "already issued" truthfully.
+    pub fn record_chess_start(
+        &self,
+        address: &str,
+        day: &str,
+        fen: &str,
+        now: u64,
+    ) -> Result<(ChessStartRow, bool), StoreError> {
+        let connection = self.lock()?;
+        let inserted = connection.execute(
+            "INSERT OR IGNORE INTO chess_starts (address, day, fen, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![address, day, fen, to_i64(now)?],
+        )? == 1;
+        let stored = connection.query_row(
+            "SELECT day, address, fen, created_at FROM chess_starts WHERE address = ?1 AND day = ?2",
+            params![address, day],
+            read_chess_start,
+        )?;
+        Ok((chess_start_row(stored)?, inserted))
+    }
+
     /// Delete the boards past the retention window and say how many went.
     ///
     /// `now` is a parameter, not a reading: the service hands its own clock and a test hands a fixed one, so
@@ -2207,7 +2274,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 23] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 24] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -2231,6 +2298,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (22, upgrade_to_result_evidence),
         (23, upgrade_to_verification_kind),
         (24, upgrade_to_game_identities),
+        (25, upgrade_to_chess_start),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -2417,6 +2485,14 @@ pub(super) fn identity_links_in(connection: &Connection) -> Result<Vec<(String, 
 /// side effect of a migration.
 fn upgrade_to_game_identities(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, super::identity::IDENTITY_SCHEMA, 24)
+}
+
+/// Step 25: the Random start a wallet was issued for one UTC day.
+///
+/// A database from before this build has no issued starts, which is the honest state: no Random game can be
+/// reported until one is asked for, and that is a refusal at report time rather than a start nobody issued.
+fn upgrade_to_chess_start(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, super::chess_start::CHESS_START_SCHEMA, 25)
 }
 
 fn upgrade_to_verifier_registry(connection: &Connection) -> Result<(), StoreError> {

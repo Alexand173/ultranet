@@ -13,6 +13,7 @@ pub mod authority;
 pub mod catalog;
 pub mod checkpoint;
 pub mod chain;
+pub mod chess_start;
 pub mod cors;
 pub mod entry_payments;
 pub mod event;

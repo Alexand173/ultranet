@@ -16,6 +16,7 @@ use super::{
     catalog::{self, AuditEntry, AuditRecord, CatalogError, CatalogGame},
     anchor::Anchorer,
     chain::{ChainError, GamesChain},
+    chess_start,
     registry::RegistryError,
     roots::{self, ChessResult, GridResult},
     rules::{self, Policy, RecordedReason, GAME_CHESS, GAME_GRID},
@@ -413,6 +414,27 @@ pub struct GridAnswerRequest {
     pub date: String,
     pub level: u8,
     pub answer: Vec<TurnInput>,
+}
+
+/// A request for this wallet's Random start today. The address is a body field rather than a path segment so the
+/// route reads like the submission route beside it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChessStartRequest {
+    pub address: String,
+}
+
+/// What a player is handed when they ask for a Random start.
+#[derive(Debug, Serialize)]
+pub struct ChessStartView {
+    /// The UTC day the start belongs to. One start a day, keyed on it.
+    pub day: String,
+    /// The six-field FEN, exactly the string a report must carry back.
+    pub fen: String,
+    /// True when this wallet already had a start today and this is the one issued then.
+    pub reused: bool,
+    /// When the start was first issued, seconds since the epoch.
+    pub issued_at: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -982,6 +1004,40 @@ fn chess_payload_identity(payload: &[u8]) -> Result<(u32, u8), GamesError> {
         ));
     }
     Ok((chain, side))
+}
+
+/// The FEN a `result/v1` payload starts from, when it carries one.
+///
+/// The string is returned exactly as the payload spells it, because that is what a Random report is compared with:
+/// the service issued one spelling, and a different spelling of the same position is not the start it issued.
+fn chess_payload_start(payload: &[u8]) -> Result<Option<String>, GamesError> {
+    /// `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`.
+    const HEADER: usize = 15;
+    /// Bit 0 of the flags field: the payload carries its starting position.
+    const FLAG_FEN_START: u8 = 1;
+    const MAX_FEN_BYTES: usize = 92;
+    if payload.len() < HEADER {
+        return Err(GamesError::Invalid("the payload is shorter than its header".into()));
+    }
+    if payload[11] & FLAG_FEN_START == 0 {
+        return Ok(None);
+    }
+    let length = usize::from(payload[HEADER]);
+    if length == 0 || length > MAX_FEN_BYTES {
+        return Err(GamesError::Invalid(
+            "the payload's FEN length is outside 1 to 92 bytes".into(),
+        ));
+    }
+    let start = HEADER + 1;
+    let bytes = payload
+        .get(start..start + length)
+        .ok_or_else(|| GamesError::Invalid("the payload's FEN runs past its end".into()))?;
+    let fen = std::str::from_utf8(bytes)
+        .map_err(|_| GamesError::Invalid("the payload's FEN is not ASCII".into()))?;
+    // Not parsed here: a Random report is compared with the exact string the service issued, which was checked
+    // when it was issued, and a spelling that differs is refused by that comparison. The referee parses it again
+    // when it replays the moves.
+    Ok(Some(fen.to_string()))
 }
 
 /// What one checkpoint pass did, for the worker's log and for `checkpoint-build`.
@@ -2881,6 +2937,29 @@ impl GamesService {
         Ok(self.board_record(game_id, payload, &player)?.output.outcome)
     }
 
+    /// The Random start for a wallet on today's UTC day, issuing one the first time it is asked for.
+    ///
+    /// Asking twice is not an error and does not deal again: the second call gets the same position, byte for byte,
+    /// because the position is the one a game already played was played from. The store's primary key on
+    /// `(address, day)` is what holds under two simultaneous requests; the row read back after the insert is the
+    /// winner's, and `reused` says so.
+    pub fn issue_chess_start(&self, address: &str) -> Result<ChessStartView, GamesError> {
+        self.require_accepting()?;
+        let address = self.normalize_address(address)?;
+        let day = self.today();
+        if let Some(row) = self.store.chess_start(&address, &day)? {
+            return Ok(ChessStartView {
+                day: row.day,
+                fen: row.fen,
+                reused: true,
+                issued_at: row.created_at,
+            });
+        }
+        let fen = chess_start::generate_start();
+        let (row, inserted) = self.store.record_chess_start(&address, &day, &fen, self.now())?;
+        Ok(ChessStartView { day: row.day, fen: row.fen, reused: !inserted, issued_at: row.created_at })
+    }
+
     pub async fn submit_chess_result(
         &self,
         request: ChessResultRequest,
@@ -2917,6 +2996,9 @@ impl GamesService {
         // not `verified` — no approved verifier judges chess, and nothing here pays — but a claim the referee
         // contradicts is refused rather than recorded, and the verdict is written beside the receipt so an
         // auditor can replay it from the stored bytes.
+        // Pinned once: the Random start is filed under this day and the receipt is written under the same one, so a
+        // request that crosses UTC midnight cannot be checked against one day and recorded in another.
+        let today = self.today();
         let mut board_detail = None;
         if let Some(hex_payload) = &request.payload {
             let payload = hex::decode(hex_payload)
@@ -2932,6 +3014,26 @@ impl GamesService {
                 return Err(GamesError::Invalid(
                     "this endpoint records a win for the player in the payload, who must be White".into(),
                 ));
+            }
+            // A Random game is played from the position the service issued. The payload carries the day and the
+            // moves but no per-game identifier, so "the start this wallet was given today" is the only binding the
+            // format can express — and it is enough to stop a player offering a position of their own choosing.
+            if mode == "random" {
+                let start = chess_payload_start(&payload)?.ok_or_else(|| {
+                    GamesError::Invalid(
+                        "a Random result must carry the start position the service issued".into(),
+                    )
+                })?;
+                let issued = self.store.chess_start(&address, &today)?.ok_or_else(|| {
+                    GamesError::Invalid(
+                        "no Random start was issued to this wallet today; ask for one before playing".into(),
+                    )
+                })?;
+                if issued.fen != start {
+                    return Err(GamesError::AnswerRefused(
+                        "the payload's start is not the position the service issued for this wallet today".into(),
+                    ));
+                }
             }
             let verdict = self.board_verdict(
                 crate::games::identity::CHESS_REGISTRY_ID,
@@ -2959,7 +3061,6 @@ impl GamesService {
                 "payload": hex::encode(&payload),
             }));
         }
-        let today = self.today();
         let on_chain = self.on_chain(&self.policy.chess, &address).await?;
         let pool = self.pool_units(&self.policy.chess).await?;
         let mut detail = serde_json::json!({ "mode": mode, "plies": request.plies });

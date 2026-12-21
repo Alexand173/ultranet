@@ -16674,3 +16674,146 @@ mod status_registry {
         assert_eq!(before, after, "reading the status writes no evidence: availability is not an adjudication");
     }
 }
+
+// --- Ultra Chess: the Random start the service issues -------------------------------------------
+//
+// Random mode used to begin from a position the client supplied, which meant a player could offer a mate in one.
+// These tests pin the replacement: one position per wallet per UTC day, unchanged when asked for again, and
+// required — byte for byte — when a Random result is reported. Classic is asserted to be untouched.
+
+mod chess_starts {
+    use super::*;
+
+    /// A `result/v1` payload that starts from `fen`, with `moves` played from it.
+    fn payload_from(fen: &str, moves: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut out = vec![1u8, 2];
+        out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+        out.extend_from_slice(&20_000u32.to_le_bytes());
+        out.push(0); // the player is White
+        out.push(1); // FEN_START: the payload carries its position
+        out.push(0); // nothing claimed
+        out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+        out.push(u8::try_from(fen.len()).expect("a start is shorter than 255 bytes"));
+        out.extend_from_slice(fen.as_bytes());
+        for (from, to, promo) in moves {
+            out.extend_from_slice(&[*from, *to, *promo]);
+        }
+        out
+    }
+
+    #[test]
+    fn one_start_a_wallet_a_utc_day_and_it_does_not_change_when_asked_again() {
+        let h = harness(Options::default());
+        let first = h.service.issue_chess_start(A).unwrap();
+        let second = h.service.issue_chess_start(A).unwrap();
+
+        assert_eq!(first.day, h.service.today(), "the start belongs to today in UTC");
+        assert_eq!(first.fen, second.fen, "the position a game was played from cannot change");
+        assert!(!first.reused, "the first ask is the one that issued it");
+        assert!(second.reused, "the second ask is handed the position already issued");
+        assert_eq!(first.issued_at, second.issued_at, "and it keeps the time it was first issued");
+    }
+
+    #[test]
+    fn the_issued_start_is_a_position_the_referee_reads_back_unchanged() {
+        let h = harness(Options::default());
+        let start = h.service.issue_chess_start(A).unwrap();
+        let position = crate::chess::Position::from_fen(&start.fen)
+            .unwrap_or_else(|error| panic!("the service issued a start it cannot read: {error:?} in {}", start.fen));
+        assert_eq!(position.to_fen(), start.fen, "the served string is the canonical one");
+        assert!(start.fen.ends_with(" w - - 0 1"), "no castling rights: {}", start.fen);
+        assert!(start.fen.len() <= 92, "a served start fits the payload's own FEN limit: {}", start.fen);
+    }
+
+    #[test]
+    fn a_new_utc_day_issues_a_new_start() {
+        let h = harness(Options::default());
+        let first = h.service.issue_chess_start(A).unwrap();
+        h.advance(86_400);
+        let next = h.service.issue_chess_start(A).unwrap();
+
+        assert_ne!(first.day, next.day, "the day rolled over in UTC");
+        assert_ne!(first.fen, next.fen, "a new day is a new position, not yesterday's");
+        assert!(!next.reused, "the first ask of the new day issues it");
+    }
+
+    #[test]
+    fn two_wallets_get_their_own_start_and_neither_is_a_reuse() {
+        let h = harness(Options::default());
+        let mine = h.service.issue_chess_start(A).unwrap();
+        let other = h.service.issue_chess_start(B).unwrap();
+        assert!(!mine.reused && !other.reused);
+        assert_ne!(mine.fen, other.fen, "one wallet's start is not another's");
+        assert_eq!(mine.day, other.day);
+    }
+
+    #[tokio::test]
+    async fn a_random_result_must_carry_the_start_the_service_issued() {
+        let h = harness(Options::default());
+        let start = h.service.issue_chess_start(A).unwrap();
+
+        // The issued start with nothing played: the start check passes and the referee answers about the position.
+        let mut accepted = h.chess(A, GAME_ID_1);
+        accepted.mode = "random".into();
+        accepted.payload = Some(hex::encode(payload_from(&start.fen, &[])));
+        match h.service.submit_chess_result(accepted, None).await {
+            Err(GamesError::AnswerRefused(message)) => assert!(message.contains("unfinished"), "{message}"),
+            other => panic!("expected the referee's unfinished answer, got {other:?}"),
+        }
+
+        // A different position of the player's own choosing is refused before the board is replayed at all.
+        let mut replaced = h.chess(A, GAME_ID_1);
+        replaced.mode = "random".into();
+        replaced.payload = Some(hex::encode(payload_from(
+            "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            &[],
+        )));
+        match h.service.submit_chess_result(replaced, None).await {
+            Err(GamesError::AnswerRefused(message)) => {
+                assert!(message.contains("not the position the service issued"), "{message}")
+            }
+            other => panic!("expected a refused start, got {other:?}"),
+        }
+
+        // A Random report that carries no start at all is not a Random game the service can place.
+        let mut absent = h.chess(A, GAME_ID_1);
+        absent.mode = "random".into();
+        absent.payload = Some(hex::encode(chess_payload_for(0, &[])));
+        match h.service.submit_chess_result(absent, None).await {
+            Err(GamesError::Invalid(message)) => assert!(message.contains("must carry the start"), "{message}"),
+            other => panic!("expected a missing-start refusal, got {other:?}"),
+        }
+
+        // And a wallet that was never issued one has nothing to match.
+        let mut stranger = h.chess(B, GAME_ID_1);
+        stranger.mode = "random".into();
+        stranger.payload = Some(hex::encode(payload_from(&start.fen, &[])));
+        match h.service.submit_chess_result(stranger, None).await {
+            Err(GamesError::Invalid(message)) => {
+                assert!(message.contains("no Random start was issued"), "{message}")
+            }
+            other => panic!("expected a no-start refusal, got {other:?}"),
+        }
+
+        assert!(
+            h.service.store().wins_for_day("chess", DAY).unwrap().is_empty(),
+            "not one of the refused reports was recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_classic_result_is_not_asked_for_a_start() {
+        let h = harness(Options::default());
+        // Classic keeps its own path: a payload carrying a FEN is replayed by the referee, not compared with a
+        // stored position, and no start has to exist for the wallet.
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(payload_from(
+            "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            &[],
+        )));
+        match h.service.submit_chess_result(request, None).await {
+            Err(GamesError::AnswerRefused(message)) => assert!(message.contains("unfinished"), "{message}"),
+            other => panic!("classic must behave exactly as before, got {other:?}"),
+        }
+    }
+}

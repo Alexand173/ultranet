@@ -9,6 +9,7 @@
 //! POST /api/games/auth/logout             (X-Wallet-Session)  end the session
 //! GET  /api/games/days/{game}/{date}      a persisted day: state, roots and previous-anchor link (read-only)
 //! POST /api/games/grid/answers            {address, date, level, answer:[{cell,turns}]}
+//! POST /api/games/chess/start             {address}   this wallet's Random start for the UTC day
 //! POST /api/games/chess/results           {address, game_id, mode, result, plies, app?}
 //! GET  /api/games/wallet/{address}        the balance, today's counts and recent wins
 //! POST /api/games/withdraw                {address}   queue the whole balance for withdrawal
@@ -45,8 +46,8 @@
 
 use super::service::{
     AdminProof,
-    date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
-    MatchRequest, SignedEventRequest,
+    date_start, shift_date, ChessResultRequest, ChessStartRequest, GamesError, GamesService,
+    GridAnswerRequest, MatchRequest, SignedEventRequest,
 };
 use super::cors;
 use super::operator::OperatorIdentity;
@@ -568,6 +569,7 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/days/{game}/{date}", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/grid/answers", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/chess/results", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/chess/start", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/events", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/matches", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route(
@@ -633,6 +635,7 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/auth/logout", web::post().to(auth_logout))
         .route("/api/games/grid/answers", web::post().to(grid_answer))
         .route("/api/games/chess/results", web::post().to(chess_result))
+        .route("/api/games/chess/start", web::post().to(chess_start))
         // Generic: any game whose players want to record an authenticated resignation or agreed draw.
         .route("/api/games/events", web::post().to(signed_event))
         // And the match those events belong to: a signed declaration by its players, in two steps.
@@ -961,6 +964,22 @@ async fn match_read(
 ) -> HttpResponse {
     let (game_id, match_id) = path.into_inner();
     cors::apply(&request, respond(service.registered_match(&game_id, &match_id)))
+}
+
+/// This wallet's Random start for today, issued the first time it is asked for.
+///
+/// The session is checked against the address in the body before anything is generated: a start is a position a
+/// game will be judged from, and handing one to a caller who cannot prove the wallet would file it under an address
+/// somebody else plays as.
+async fn chess_start(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    body: web::Json<ChessStartRequest>,
+) -> HttpResponse {
+    if let Err(error) = service.require_player(session_token(&request).as_deref(), &body.address) {
+        return cors::apply(&request, error_response(&error));
+    }
+    cors::apply(&request, respond(service.issue_chess_start(&body.address)))
 }
 
 async fn chess_result(
