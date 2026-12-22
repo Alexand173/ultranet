@@ -1332,6 +1332,30 @@ mod tests {
         assert_eq!(classic, key(&pos), "repetition is a fact about the board, not about the ruleset");
     }
 
+    // --- the clock and the key under the anti ruleset (H6) ------------------------------------------
+
+    #[test]
+    fn a_promotion_resets_the_fifty_move_counter() {
+        let pos = position("4k3/P7/8/8/8/8/8/4K3 w - - 99 1");
+        assert_eq!(pos.halfmove, 99, "the FEN says ninety-nine quiet plies");
+        let after = apply(&pos, Move { from: 48, to: 56, promo: 1 });
+        assert_eq!(after.halfmove, 0, "a promotion is a pawn move, and a pawn move resets the clock");
+    }
+
+    #[test]
+    fn the_anti_key_carries_no_castling_rights() {
+        // One position arrives with all four rights and one with none. Under the anti ruleset the rights are
+        // dropped at construction, so the two must be the same position — otherwise a repetition that is real
+        // would be counted as two.
+        let with_rights = standard().under_ruleset(VARIANT_ANTI);
+        let without_rights =
+            position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1").under_ruleset(VARIANT_ANTI);
+        assert_eq!(key(&with_rights), key(&without_rights));
+        // In standard chess the same two positions are different, which is what makes the first assertion mean
+        // something.
+        assert_ne!(key(&standard()), key(&without_rights));
+    }
+
     // --- the king is not royal (H3) ----------------------------------------------------------------
 
     #[test]

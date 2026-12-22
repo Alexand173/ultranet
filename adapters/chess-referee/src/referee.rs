@@ -788,6 +788,46 @@ mod tests {
         assert_eq!(anti_outcome(&empty, 0, 3, true), OUTCOME_WIN);
     }
 
+    // --- repetition and the clock: proved, not added ------------------------------------------------
+    //
+    // The counter and the history already existed; what these tests hold down is that they mean what the anti
+    // ruleset needs them to mean.
+
+    /// Eight plies of knight shuffling return the start position for the third time. No capture is ever available
+    /// during the shuffle, so the compulsory-capture rule has nothing to object to and the draw is the only rule
+    /// that can answer.
+    #[test]
+    fn threefold_ends_an_anti_game() {
+        let shuffle = [
+            mv("b1", "c3"),
+            mv("b8", "c6"),
+            mv("c3", "b1"),
+            mv("c6", "b8"),
+            mv("b1", "c3"),
+            mv("b8", "c6"),
+            mv("c3", "b1"),
+            mv("c6", "b8"),
+        ];
+        let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &shuffle);
+        assert_eq!(judge(&frame(&PLAYER, &anti)).outcome, OUTCOME_TIE, "the start position has occurred three times");
+    }
+
+    #[test]
+    fn a_repetition_that_is_not_the_third_one_is_just_a_game() {
+        let half = [mv("b1", "c3"), mv("b8", "c6"), mv("c3", "b1"), mv("c6", "b8")];
+        let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &half);
+        assert_eq!(judge(&frame(&PLAYER, &anti)).outcome, OUTCOME_CANCELLED, "twice is not three times");
+    }
+
+    #[test]
+    fn the_fifty_move_boundary_is_exactly_one_hundred() {
+        let mut pos = board::standard();
+        pos.halfmove = 99;
+        assert_eq!(anti_outcome(&pos, 0, 0, true), OUTCOME_CANCELLED, "ninety-nine plies is not the rule");
+        pos.halfmove = 100;
+        assert_eq!(anti_outcome(&pos, 0, 0, true), OUTCOME_TIE, "one hundred is");
+    }
+
     /// A refusal carries no reason in the ABI, so the two anti refusals below are distinguished by what they are
     /// testing, not by their bytes: one is caught by the start rule in the parser, the other by the gate.
     #[test]
