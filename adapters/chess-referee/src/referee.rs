@@ -9,7 +9,7 @@
 //! whole point of having a referee at all, and it is why an illegal move refuses the request rather than
 //! being skipped: a move list that is not a game is not a game with a different result.
 
-use crate::board::{self, Move, Position};
+use crate::board::{self, Move, Position, VARIANT_ANTI, VARIANT_CLASSIC};
 use crate::ABI_BYTE;
 use sha3::{Digest, Sha3_256};
 
@@ -61,11 +61,8 @@ fn layout(version: u8) -> Option<Layout> {
     }
 }
 
-/// The variant byte of a v2 payload. A v1 payload has none, and standard chess is what it always meant.
-const VARIANT_CLASSIC: u8 = 0;
-#[allow(dead_code)]
-const VARIANT_RANDOM: u8 = 1;
-const VARIANT_ANTI: u8 = 2;
+// The variant numbering lives in `board`, next to the rules it selects, so there is one definition rather than
+// two that could drift.
 /// The most moves a request may carry. Larger than any game these rules can produce within the format's
 /// own size limit — see the spec's limit table.
 const MAX_MOVES: usize = 1_300;
@@ -296,7 +293,7 @@ fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
     }
 
     let mut cursor = fields.header;
-    let start = if flags & FLAG_FEN_START != 0 {
+    let mut start = if flags & FLAG_FEN_START != 0 {
         // Anti-Chess starts from the standard position (spec §3), so a start in an anti payload is a game the
         // service never bound. The service refuses it too; this is the same rule on this side of the wire.
         if variant == VARIANT_ANTI {
@@ -313,6 +310,9 @@ fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
     } else {
         board::standard()
     };
+    // The start is built by the two constructors above, which know nothing of variants — a FEN is always standard
+    // chess, and so is `board::standard()`. The ruleset is decided here, once, from the payload.
+    start.variant = variant;
     // Exactly the moves, and nothing after them: a trailing byte is a payload this referee did not read,
     // and guessing at it is how a format acquires two meanings.
     if payload.len() != cursor + count * 3 {
@@ -628,7 +628,13 @@ mod tests {
 
     #[test]
     fn a_v2_random_payload_reads_its_start_at_the_shifted_offset() {
-        let bare = payload_v2(VARIANT_RANDOM, Some("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), 0, 0, &[]);
+        let bare = payload_v2(
+            crate::board::VARIANT_RANDOM,
+            Some("4k3/8/8/8/8/8/8/4K3 w - - 0 1"),
+            0,
+            0,
+            &[],
+        );
         assert_eq!(
             judge(&frame(&PLAYER, &bare)).outcome,
             OUTCOME_TIE,

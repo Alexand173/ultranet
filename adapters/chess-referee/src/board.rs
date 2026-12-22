@@ -33,6 +33,19 @@ pub const ROOK: u8 = 4;
 pub const QUEEN: u8 = 5;
 pub const KING: u8 = 6;
 
+// ── the rulesets ────────────────────────────────────────────────────────────────────────────────
+//
+// The numbering is the payload's (`result/v2` byte 11) and the service's (`chess_mode_code`). A ruleset is a
+// property of the position, not a parameter of every function: it travels in `Position` so `apply` carries it
+// for free and `key` — which reads the board, the side, the rights and the en passant file — ignores it.
+
+/// Standard chess: the king is royal and four pieces may be promoted to.
+pub const VARIANT_CLASSIC: u8 = 0;
+/// The same rules from a service-issued start.
+pub const VARIANT_RANDOM: u8 = 1;
+/// Losing chess: the king is a `mann`, capturing is compulsory, and a pawn may become a king.
+pub const VARIANT_ANTI: u8 = 2;
+
 /// Castling-right bits, in the order the FEN field uses.
 pub const CASTLE_WHITE_KING: u8 = 1;
 pub const CASTLE_WHITE_QUEEN: u8 = 2;
@@ -90,6 +103,10 @@ pub struct Position {
     pub ep: u8,
     /// Plies since the last capture or pawn move — the fifty-move counter.
     pub halfmove: u16,
+    /// The ruleset this position is played under: one of [`VARIANT_CLASSIC`], [`VARIANT_RANDOM`] or
+    /// [`VARIANT_ANTI`]. Carried here so `apply` propagates it and no function signature grows a parameter that
+    /// every caller would have to thread by hand.
+    pub variant: u8,
 }
 
 #[inline]
@@ -134,24 +151,27 @@ fn on_board(file: i8, rank: i8) -> bool {
 /// king detectable. Passing one where the other is meant is the kind of bug that promotes to a pawn, so
 /// the translation happens here once, in both directions, and nowhere else.
 #[inline]
-pub fn promo_kind(code: u8) -> u8 {
+pub fn promo_kind(variant: u8, code: u8) -> u8 {
     match code {
         1 => QUEEN,
         2 => ROOK,
         3 => BISHOP,
         4 => KNIGHT,
+        // Only where the king is a mann: in Losing Chess a pawn may become one, and a side may then hold two.
+        5 if variant == VARIANT_ANTI => KING,
         _ => 0,
     }
 }
 
-/// The payload code for a promotion to `kind`, or `0` if `kind` cannot be promoted to.
+/// The payload code for a promotion to `kind`, or `0` if `kind` cannot be promoted to under `variant`.
 #[inline]
-pub fn promo_code(kind: u8) -> u8 {
+pub fn promo_code(variant: u8, kind: u8) -> u8 {
     match kind {
         QUEEN => 1,
         ROOK => 2,
         BISHOP => 3,
         KNIGHT => 4,
+        KING if variant == VARIANT_ANTI => 5,
         _ => 0,
     }
 }
@@ -441,7 +461,7 @@ fn generate_pawn(pos: &Position, list: &mut MoveList, from: u8, side: u8) {
     if on_board(file, one) {
         let to = square_of(file, one);
         if pos.squares[usize::from(to)] == EMPTY {
-            push_pawn_move(list, from, to, one == last_rank);
+            push_pawn_move(list, from, to, one == last_rank, pos.variant);
             if rank == start_rank {
                 let two = rank + forward * 2;
                 let through = square_of(file, two);
@@ -459,7 +479,7 @@ fn generate_pawn(pos: &Position, list: &mut MoveList, from: u8, side: u8) {
         let to = square_of(f, r);
         let target = pos.squares[usize::from(to)];
         if target != EMPTY && colour_of(target) != side {
-            push_pawn_move(list, from, to, r == last_rank);
+            push_pawn_move(list, from, to, r == last_rank, pos.variant);
         } else if target == EMPTY && to == pos.ep {
             // The captured pawn stands beside the destination, not on it, so `apply` removes it there.
             list.push(from, to, 0);
@@ -469,9 +489,11 @@ fn generate_pawn(pos: &Position, list: &mut MoveList, from: u8, side: u8) {
 
 /// A pawn reaching the last rank must promote, and the protocol wants the piece named: all four are
 /// generated so a request that names any of them can be matched, and one that names none cannot.
-fn push_pawn_move(list: &mut MoveList, from: u8, to: u8, promotion_rank: bool) {
+fn push_pawn_move(list: &mut MoveList, from: u8, to: u8, promotion_rank: bool, variant: u8) {
     if promotion_rank {
-        for code in [1u8, 2, 3, 4] {
+        // Four pieces in standard chess; Losing Chess adds a king, and the payload numbers it 5.
+        let highest = if variant == VARIANT_ANTI { 5 } else { 4 };
+        for code in 1u8..=highest {
             list.push(from, to, code);
         }
     } else {
@@ -529,7 +551,7 @@ pub fn apply(pos: &Position, mv: Move) -> Position {
 
     next.squares[usize::from(mv.from)] = EMPTY;
     next.squares[usize::from(mv.to)] =
-        if mv.promo != 0 { piece(mover, promo_kind(mv.promo)) } else { moving };
+        if mv.promo != 0 { piece(mover, promo_kind(pos.variant, mv.promo)) } else { moving };
 
     // En passant: a pawn that moves diagonally onto an empty square has taken the pawn beside it.
     let en_passant = kind == PAWN && target == EMPTY && file_of(mv.from) != file_of(mv.to);
@@ -599,7 +621,10 @@ pub fn mover_left_in_check(pos: &Position, mv: Move) -> bool {
 /// here but *proved* by `the_single_move_check_agrees_with_the_generator`: for several positions, every
 /// one of the 20,480 possible triples is asked of both, and a single disagreement fails the test.
 pub fn pseudo_legal(pos: &Position, mv: Move) -> bool {
-    if mv.from > 63 || mv.to > 63 || mv.promo > 4 || mv.from == mv.to {
+    // Five codes only where a king may be promoted to. The generator offers the same set, and the test that
+    // compares them across all 20,480 triples is what keeps the two in step.
+    let highest_code = if pos.variant == VARIANT_ANTI { 5 } else { 4 };
+    if mv.from > 63 || mv.to > 63 || mv.promo > highest_code || mv.from == mv.to {
         return false;
     }
     let moving = pos.squares[usize::from(mv.from)];
@@ -829,7 +854,17 @@ pub fn parse_fen(bytes: &[u8]) -> Option<Position> {
         return None;
     }
 
-    let mut pos = Position { squares: [EMPTY; 64], side: WHITE, castling: 0, ep: NO_SQUARE, halfmove: 0 };
+    // A FEN is always standard chess: Anti-Chess has no start to issue and the service refuses one (spec §3), so
+    // this is the only ruleset a parsed position can be. The caller that knows better — `result/v2` — sets
+    // `variant` once, after construction.
+    let mut pos = Position {
+        squares: [EMPTY; 64],
+        side: WHITE,
+        castling: 0,
+        ep: NO_SQUARE,
+        halfmove: 0,
+        variant: VARIANT_CLASSIC,
+    };
     let mut rank: i8 = 7;
     let mut file: i8 = 0;
     for &byte in fields[0] {
@@ -1109,13 +1144,107 @@ mod tests {
         assert_eq!(promotions, vec![1, 2, 3, 4], "the protocol's codes: 1 queen, 2 rook, 3 bishop, 4 knight");
         for promo in promotions {
             let after = apply(&pos, Move { from: 48, to: 56, promo });
-            assert_eq!(after.squares[56], piece(WHITE, promo_kind(promo)), "code {promo}");
+            assert_eq!(after.squares[56], piece(WHITE, promo_kind(VARIANT_CLASSIC, promo)), "code {promo}");
         }
-        assert_eq!(promo_kind(1), QUEEN);
-        assert_eq!(promo_kind(4), KNIGHT);
-        assert_eq!(promo_kind(0), 0, "no promotion");
-        assert_eq!(promo_kind(5), 0, "a king is not a promotion");
-        assert_eq!(promo_code(KING), 0, "and cannot be encoded as one");
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 1), QUEEN);
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 4), KNIGHT);
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 0), 0, "no promotion");
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 5), 0, "a king is not a promotion in standard chess");
+        assert_eq!(promo_code(VARIANT_CLASSIC, KING), 0, "and cannot be encoded as one");
+        // Losing Chess is where the fifth code exists, and it is the same piece by another name.
+        assert_eq!(promo_kind(VARIANT_ANTI, 5), KING, "in Anti-Chess a pawn may become a king");
+        assert_eq!(promo_code(VARIANT_ANTI, KING), 5);
+    }
+
+    // --- Losing Chess promotion (H2) ---------------------------------------------------------------
+
+    /// An Anti-Chess position one pawn move from the fifth promotion code.
+    fn anti_position(fen: &str) -> Position {
+        let mut pos = position(fen);
+        pos.variant = VARIANT_ANTI;
+        pos
+    }
+
+    #[test]
+    fn a_pawn_promotes_to_a_king_in_anti() {
+        let pos = anti_position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let promotion = Move { from: 48, to: 56, promo: 5 };
+        assert!(pseudo_legal(&pos, promotion), "code 5 is a move the pieces allow here");
+        let after = apply(&pos, promotion);
+        assert_eq!(after.squares[56], piece(WHITE, KING), "a king, not a queen");
+    }
+
+    #[test]
+    fn a_pawn_may_not_promote_to_a_king_in_classic() {
+        let pos = position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        assert!(!pseudo_legal(&pos, Move { from: 48, to: 56, promo: 5 }), "four pieces, not five");
+    }
+
+    #[test]
+    fn two_kings_of_one_side_coexist_after_a_promotion() {
+        let pos = anti_position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let after = apply(&pos, Move { from: 48, to: 56, promo: 5 });
+        let kings = (0..64u8).filter(|square| after.squares[usize::from(*square)] == piece(WHITE, KING)).count();
+        assert_eq!(kings, 2, "the original king on e1 and the promoted one on a8");
+        // Both are ordinary pieces to the generator: a king is a mann here, and nothing counts kings.
+        let mut list = MoveList::new();
+        generate(&after, &mut list);
+        assert!(!list.as_slice().is_empty());
+    }
+
+    #[test]
+    fn anti_generates_five_promotions_and_classic_four() {
+        let classic = position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let anti = anti_position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let codes = |pos: &Position| -> Vec<u8> {
+            legal_moves(pos)
+                .iter()
+                .filter(|(from, to, _)| *from == 48 && *to == 56)
+                .map(|(_, _, promo)| *promo)
+                .collect()
+        };
+        assert_eq!(codes(&classic), vec![1, 2, 3, 4]);
+        assert_eq!(codes(&anti), vec![1, 2, 3, 4, 5], "the generator and `pseudo_legal` offer the same five");
+        for code in [1u8, 2, 3, 4, 5] {
+            assert!(pseudo_legal(&anti, Move { from: 48, to: 56, promo: code }), "code {code}");
+        }
+        assert!(!pseudo_legal(&anti, Move { from: 48, to: 56, promo: 6 }), "and nothing above five");
+    }
+
+    #[test]
+    fn promotion_is_offered_on_both_far_ranks() {
+        // Black promotes on rank one; white on rank eight. Both cross the same rule from the other end.
+        let black = anti_position("4k3/8/8/8/8/8/p7/4K3 b - - 0 1");
+        let codes: Vec<u8> = legal_moves(&black)
+            .iter()
+            .filter(|(from, to, _)| *from == 8 && *to == 0)
+            .map(|(_, _, promo)| *promo)
+            .collect();
+        assert_eq!(codes, vec![1, 2, 3, 4, 5], "a black pawn on a2 promotes on a1");
+        let after = apply(&black, Move { from: 8, to: 0, promo: 5 });
+        assert_eq!(after.squares[0], piece(BLACK, KING));
+    }
+
+    #[test]
+    fn a_king_can_be_the_target_of_a_generated_move() {
+        // No check in this ruleset, so a rook may be looking straight at a king. Whether the game accepts the
+        // capture is H3's question; that the move is generated at all is this one's.
+        let mut pos = anti_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        pos.squares[usize::from(square_of(4, 7))] = EMPTY;
+        pos.squares[usize::from(square_of(7, 7))] = piece(BLACK, KING);
+        pos.squares[usize::from(square_of(7, 0))] = piece(WHITE, ROOK);
+        let mut list = MoveList::new();
+        generate(&pos, &mut list);
+        let capture = Move { from: square_of(7, 0), to: square_of(7, 7), promo: 0 };
+        assert!(list.as_slice().contains(&capture), "the rook's move onto the king is a legal move to offer");
+    }
+
+    #[test]
+    fn the_variant_does_not_change_the_position_key() {
+        let mut pos = position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        let classic = key(&pos);
+        pos.variant = VARIANT_ANTI;
+        assert_eq!(classic, key(&pos), "repetition is a fact about the board, not about the ruleset");
     }
 
     #[test]
