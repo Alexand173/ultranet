@@ -373,11 +373,31 @@ pub fn king_square(pos: &Position, colour: u8) -> Option<u8> {
 
 /// Whether the side to move is in check.
 pub fn in_check(pos: &Position) -> bool {
+    // Losing Chess has no check: the king is a mann, and being attacked is not a state the game has.
+    if pos.variant == VARIANT_ANTI {
+        return false;
+    }
     match king_square(pos, pos.side) {
         Some(king) => is_attacked(pos, king, 1 - pos.side),
         // A position without its own king cannot be checked; parsing refuses such a position, so this is
         // only reachable from a bug, and answering "no" keeps the caller's next step deterministic.
         None => false,
+    }
+}
+
+impl Position {
+    /// The ruleset's own invariants, applied once after a position is built.
+    ///
+    /// A position arriving from a FEN or from `standard` is standard chess: it carries whatever castling rights
+    /// its FEN spelled out. Losing Chess has no castling, so the rights are dropped rather than left in a position
+    /// that can never use them — a right nothing can exercise must not sit in the repetition key pretending the
+    /// game had a choice it does not have.
+    pub fn under_ruleset(mut self, variant: u8) -> Position {
+        self.variant = variant;
+        if variant == VARIANT_ANTI {
+            self.castling = 0;
+        }
+        self
     }
 }
 
@@ -408,7 +428,11 @@ pub fn generate(pos: &Position, list: &mut MoveList) {
             }
             KING => {
                 generate_steps(pos, list, from, side, &KING_STEPS);
-                generate_castling(pos, list, side);
+                // Castling does not exist in Losing Chess; the rights are cleared when the position is built, and
+                // this is the generation half of the same rule.
+                if pos.variant != VARIANT_ANTI {
+                    generate_castling(pos, list, side);
+                }
             }
             _ => {}
         }
@@ -604,6 +628,10 @@ fn castling_mask(pos: &Position, mv: Move, kind: u8) -> u8 {
 
 /// Whether applying `mv` would leave the mover's own king attacked.
 pub fn mover_left_in_check(pos: &Position, mv: Move) -> bool {
+    // Moving into an attack, or exposing the king, is an ordinary legal choice here — there is nothing to be in.
+    if pos.variant == VARIANT_ANTI {
+        return false;
+    }
     let mover = colour_of(pos.squares[usize::from(mv.from)]);
     let next = apply(pos, mv);
     match king_square(&next, mover) {
@@ -724,6 +752,10 @@ fn king_legal(pos: &Position, mv: Move) -> bool {
     if is_step(mv, &KING_STEPS) {
         return true;
     }
+    // The two-square move is castling, and castling does not exist in Losing Chess.
+    if pos.variant == VARIANT_ANTI {
+        return false;
+    }
     let side = pos.side;
     let (home, king_right, queen_right, rank) = if side == WHITE {
         (4u8, CASTLE_WHITE_KING, CASTLE_WHITE_QUEEN, 0i8)
@@ -758,6 +790,11 @@ fn king_legal(pos: &Position, mv: Move) -> bool {
 pub fn has_legal_move(pos: &Position) -> bool {
     let mut list = MoveList::new();
     generate(pos, &mut list);
+    // No check to filter on, so every generated move is one this ruleset allows. Saying so here is what keeps a
+    // position in which every move "exposes the king" from looking like stalemate.
+    if pos.variant == VARIANT_ANTI {
+        return !list.as_slice().is_empty();
+    }
     for mv in list.as_slice() {
         if !mover_left_in_check(pos, *mv) {
             return true;
@@ -1245,6 +1282,75 @@ mod tests {
         let classic = key(&pos);
         pos.variant = VARIANT_ANTI;
         assert_eq!(classic, key(&pos), "repetition is a fact about the board, not about the ruleset");
+    }
+
+    // --- the king is not royal (H3) ----------------------------------------------------------------
+
+    #[test]
+    fn a_king_may_be_captured_in_anti() {
+        let mut pos = anti_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        pos.squares[usize::from(square_of(4, 7))] = EMPTY; // the black king leaves e8
+        pos.squares[usize::from(square_of(7, 7))] = piece(BLACK, KING);
+        pos.squares[usize::from(square_of(7, 0))] = piece(WHITE, ROOK);
+        let capture = Move { from: square_of(7, 0), to: square_of(7, 7), promo: 0 };
+        assert!(pseudo_legal(&pos, capture), "the move is one the pieces allow");
+        assert!(!mover_left_in_check(&pos, capture), "and taking a king is not an error here");
+        let after = apply(&pos, capture);
+        let black_kings =
+            (0..64u8).filter(|square| after.squares[usize::from(*square)] == piece(BLACK, KING)).count();
+        assert_eq!(black_kings, 0, "the king is gone — which is the win in this ruleset");
+    }
+
+    /// The same position under both rulesets, which is what makes this a proof about check and not about luck.
+    #[test]
+    fn a_move_that_leaves_the_king_attacked_is_legal_in_anti() {
+        // A white rook on e2 shielded from a black rook on e8 by the white king on e1: moving the rook sideways
+        // exposes the king, which standard chess forbids.
+        let classic = position("4r2k/8/8/8/8/8/4R3/4K3 w - - 0 1");
+        let sideways = Move { from: square_of(4, 1), to: square_of(5, 1), promo: 0 };
+        assert!(pseudo_legal(&classic, sideways));
+        assert!(mover_left_in_check(&classic, sideways), "standard chess: this exposes the king");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        assert!(!mover_left_in_check(&anti, sideways), "Losing Chess: it is only a move");
+    }
+
+    #[test]
+    fn castling_is_never_generated_in_anti() {
+        let classic = position("4k3/8/8/8/8/8/8/4K2R w K - 0 1");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        let castles = |pos: &Position| -> bool {
+            let mut list = MoveList::new();
+            generate(pos, &mut list);
+            list.as_slice().iter().any(|mv| mv.from == 4 && (mv.to == 6 || mv.to == 2))
+        };
+        assert!(castles(&classic), "the classic position may castle king side");
+        assert!(!castles(&anti), "the same position under Losing Chess may not");
+    }
+
+    #[test]
+    fn a_king_two_square_move_is_refused_in_anti() {
+        let classic = position("4k3/8/8/8/8/8/8/4K2R w K - 0 1");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        let castle = Move { from: 4, to: 6, promo: 0 };
+        assert!(pseudo_legal(&classic, castle));
+        assert!(!pseudo_legal(&anti, castle), "the two-square move is castling, and castling is not a move here");
+    }
+
+    #[test]
+    fn the_anti_start_holds_no_castling_rights() {
+        assert_eq!(standard().castling, 15, "the standard position arrives with all four rights");
+        assert_eq!(standard().under_ruleset(VARIANT_ANTI).castling, 0, "and Anti-Chess drops every one of them");
+        assert_eq!(standard().under_ruleset(VARIANT_CLASSIC).castling, 15, "while standard chess keeps them");
+    }
+
+    #[test]
+    fn an_attacked_king_is_not_in_check_in_anti() {
+        let classic = position("4r2k/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert!(is_attacked(&classic, 4, BLACK), "the rook on e8 attacks e1");
+        assert!(in_check(&classic), "so the white king is in check in standard chess");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        assert!(!in_check(&anti), "Losing Chess has no check to be in");
+        assert!(has_legal_move(&anti), "and the king's moves are ordinary moves");
     }
 
     #[test]

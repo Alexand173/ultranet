@@ -293,7 +293,7 @@ fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
     }
 
     let mut cursor = fields.header;
-    let mut start = if flags & FLAG_FEN_START != 0 {
+    let start = if flags & FLAG_FEN_START != 0 {
         // Anti-Chess starts from the standard position (spec §3), so a start in an anti payload is a game the
         // service never bound. The service refuses it too; this is the same rule on this side of the wire.
         if variant == VARIANT_ANTI {
@@ -311,8 +311,8 @@ fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
         board::standard()
     };
     // The start is built by the two constructors above, which know nothing of variants — a FEN is always standard
-    // chess, and so is `board::standard()`. The ruleset is decided here, once, from the payload.
-    start.variant = variant;
+    // chess, and so is `board::standard()`. The ruleset, and its own invariants, are applied here once.
+    let start = start.under_ruleset(variant);
     // Exactly the moves, and nothing after them: a trailing byte is a payload this referee did not read,
     // and guessing at it is how a format acquires two meanings.
     if payload.len() != cursor + count * 3 {
