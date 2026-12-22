@@ -27,12 +27,45 @@ pub const OUTCOME_CANCELLED: u8 = 4;
 /// The refusal digest's domain. Unchanged from the module's first generation, so a refusal means the same
 /// thing across versions of this referee.
 pub const REFUSAL_DOMAIN: &[u8] = b"UltraChess/refused/v1";
-/// The verdict digest's domain. A verdict and a refusal can never be confused: different tags.
-pub const RESULT_DOMAIN: &[u8] = b"UltraChess/result/v1";
+/// The first verdict domain. A verdict and a refusal can never be confused: different tags.
+pub const RESULT_DOMAIN_V1: &[u8] = b"UltraChess/result/v1";
+/// The second verdict domain. A v1 verdict and a v2 verdict can never be confused either, which is why a new
+/// payload version earns a new tag rather than a new field inside an old one.
+pub const RESULT_DOMAIN_V2: &[u8] = b"UltraChess/result/v2";
 
-const PAYLOAD_VERSION: u8 = 1;
+/// `result/v1`: no variant byte; the rules it carries are the standard ones.
+const V1: u8 = 1;
+/// `result/v2`: the variant byte sits where v1 keeps `flags`.
+const V2: u8 = 2;
 const GAME_CHESS: u8 = 2;
-const HEADER_BYTES: usize = 15;
+
+/// Where a payload version keeps the fields this referee reads by offset.
+///
+/// v1 is 15/11/13; v2 inserts `variant` at 11 and shifts everything after it by one, so a v2 payload read with
+/// v1's offsets would take `variant` for the agreed-draw flag and the claimed result for the ply count — and
+/// would do it without complaint, which is the failure this struct exists to prevent.
+struct Layout {
+    header: usize,
+    flags: usize,
+    claimed: usize,
+    plies: usize,
+    /// The variant byte, for the versions that have one.
+    variant: Option<usize>,
+}
+
+fn layout(version: u8) -> Option<Layout> {
+    match version {
+        V1 => Some(Layout { header: 15, flags: 11, claimed: 12, plies: 13, variant: None }),
+        V2 => Some(Layout { header: 16, flags: 12, claimed: 13, plies: 14, variant: Some(11) }),
+        _ => None,
+    }
+}
+
+/// The variant byte of a v2 payload. A v1 payload has none, and standard chess is what it always meant.
+const VARIANT_CLASSIC: u8 = 0;
+#[allow(dead_code)]
+const VARIANT_RANDOM: u8 = 1;
+const VARIANT_ANTI: u8 = 2;
 /// The most moves a request may carry. Larger than any game these rules can produce within the format's
 /// own size limit — see the spec's limit table.
 const MAX_MOVES: usize = 1_300;
@@ -110,9 +143,9 @@ pub fn refuse(input: &[u8]) -> Verdict {
     Verdict { outcome: OUTCOME_INVALID, score: 0, digest: hasher.finalize().into() }
 }
 
-fn verdict(input: &[u8], outcome: u8, score: u32) -> Verdict {
+fn verdict(input: &[u8], outcome: u8, score: u32, version: u8) -> Verdict {
     let mut hasher = Sha3_256::new();
-    hasher.update(RESULT_DOMAIN);
+    hasher.update(if version == V2 { RESULT_DOMAIN_V2 } else { RESULT_DOMAIN_V1 });
     hasher.update(input);
     hasher.update([outcome]);
     hasher.update(score.to_le_bytes());
@@ -126,6 +159,11 @@ struct Game<'a> {
     count: usize,
     player_side: u8,
     flags: u8,
+    /// The payload version, which decides the digest domain.
+    version: u8,
+    /// The ruleset the payload claims. A v1 payload reads as [`VARIANT_CLASSIC`], because that is all the format
+    /// ever carried.
+    variant: u8,
 }
 
 fn adjudicate(input: &[u8]) -> Option<Verdict> {
@@ -139,6 +177,15 @@ fn adjudicate(input: &[u8]) -> Option<Verdict> {
         return None;
     }
     let game = parse_payload(payload)?;
+
+    // Anti-Chess rules are not in this module yet. Judging an anti game with the standard rules would produce a
+    // verdict that looks real and is wrong — a mate that never happened, a draw that was a win — so v2 anti is
+    // refused until its rules land. A refusal is honest; a wrong verdict is not. The ABI has no field for a
+    // reason: the refusal digest commits to the exact bytes, and the reason is this comment and the test that
+    // pins it. This gate is removed in the hunk that implements the anti read-off, and nowhere earlier.
+    if game.variant == VARIANT_ANTI {
+        return None;
+    }
 
     let mut pos = game.start;
     let mut history = History::new();
@@ -192,12 +239,14 @@ fn adjudicate(input: &[u8]) -> Option<Verdict> {
     } else {
         OUTCOME_CANCELLED
     };
-    Some(verdict(input, outcome, score))
+    Some(verdict(input, outcome, score, game.version))
 }
 
 /// Parse the payload, refusing anything the spec does not allow. Nothing is defaulted or repaired.
 fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
-    if payload.len() < HEADER_BYTES || payload[0] != PAYLOAD_VERSION || payload[1] != GAME_CHESS {
+    let version = *payload.first()?;
+    let fields = layout(version)?;
+    if payload.len() < fields.header || payload[1] != GAME_CHESS {
         return None;
     }
     if u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]) == 0 {
@@ -211,25 +260,48 @@ fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
     if player_side > 1 {
         return None;
     }
-    let flags = payload[11];
-    if flags & !(FLAG_FEN_START | FLAG_DRAW_AGREED) != 0 {
+    let variant = match fields.variant {
+        Some(offset) => {
+            let variant = payload[offset];
+            if variant > VARIANT_ANTI {
+                return None;
+            }
+            variant
+        }
+        // No variant byte: standard chess is the only ruleset this format ever carried.
+        None => VARIANT_CLASSIC,
+    };
+    let flags = payload[fields.flags];
+    // v2 names the start flag and nothing else: `DRAW_AGREED` was removed, and a bit nobody defined is refused
+    // rather than guessed at. v1 keeps the two bits it always had.
+    let allowed = if version == V2 { FLAG_FEN_START } else { FLAG_FEN_START | FLAG_DRAW_AGREED };
+    if flags & !allowed != 0 {
         return None;
     }
-    let claimed = payload[12];
+    let claimed = payload[fields.claimed];
     if !matches!(claimed, CLAIM_UNFINISHED | CLAIM_WIN | CLAIM_LOSS | CLAIM_DRAW) {
         return None;
     }
-    // An agreement can only record a draw; any other claim alongside the flag contradicts itself.
-    if flags & FLAG_DRAW_AGREED != 0 && claimed != CLAIM_DRAW {
+    // An agreement can only record a draw; any other claim alongside the flag contradicts itself. v1's rule,
+    // because v2 has no such flag.
+    if version == V1 && flags & FLAG_DRAW_AGREED != 0 && claimed != CLAIM_DRAW {
         return None;
     }
-    let count = usize::from(u16::from_le_bytes([payload[13], payload[14]]));
+    let count = usize::from(u16::from_le_bytes([
+        payload[fields.plies],
+        payload[fields.plies + 1],
+    ]));
     if count > MAX_MOVES {
         return None;
     }
 
-    let mut cursor = HEADER_BYTES;
+    let mut cursor = fields.header;
     let start = if flags & FLAG_FEN_START != 0 {
+        // Anti-Chess starts from the standard position (spec §3), so a start in an anti payload is a game the
+        // service never bound. The service refuses it too; this is the same rule on this side of the wire.
+        if variant == VARIANT_ANTI {
+            return None;
+        }
         let length = usize::from(*payload.get(cursor)?);
         cursor += 1;
         if length == 0 || length > board::MAX_FEN_BYTES {
@@ -246,7 +318,15 @@ fn parse_payload(payload: &[u8]) -> Option<Game<'_>> {
     if payload.len() != cursor + count * 3 {
         return None;
     }
-    Some(Game { start, moves: &payload[cursor..], count, player_side, flags })
+    Some(Game {
+        start,
+        moves: &payload[cursor..],
+        count,
+        player_side,
+        flags,
+        version,
+        variant,
+    })
 }
 
 #[cfg(test)]
@@ -271,7 +351,7 @@ mod tests {
     }
 
     fn payload_from(fen: Option<&str>, player_side: u8, claimed: u8, moves: &[(u8, u8, u8)]) -> Vec<u8> {
-        let mut out = vec![PAYLOAD_VERSION, GAME_CHESS];
+        let mut out = vec![V1, GAME_CHESS];
         out.extend_from_slice(&3u32.to_le_bytes()); // AppChain 3
         out.extend_from_slice(&20_000u32.to_le_bytes()); // a day
         out.push(player_side);
@@ -487,11 +567,116 @@ mod tests {
         hasher.update(REFUSAL_DOMAIN);
         hasher.update(b"anything");
         assert_eq!(refused.digest, <[u8; 32]>::from(hasher.finalize()));
-        assert_ne!(REFUSAL_DOMAIN, RESULT_DOMAIN);
+        assert_ne!(REFUSAL_DOMAIN, RESULT_DOMAIN_V1);
+        assert_ne!(REFUSAL_DOMAIN, RESULT_DOMAIN_V2);
+        assert_ne!(RESULT_DOMAIN_V1, RESULT_DOMAIN_V2);
         // The verdict's digest covers the outcome and the score as well as the request.
         let moves = [mv("e2", "e4")];
-        let one = verdict(&frame(&PLAYER, &payload(&moves)), OUTCOME_CANCELLED, 1);
-        let two = verdict(&frame(&PLAYER, &payload(&moves)), OUTCOME_CANCELLED, 2);
+        let one = verdict(&frame(&PLAYER, &payload(&moves)), OUTCOME_CANCELLED, 1, V1);
+        let two = verdict(&frame(&PLAYER, &payload(&moves)), OUTCOME_CANCELLED, 2, V1);
         assert_ne!(one.digest, two.digest);
+    }
+
+    // --- result/v2 ---------------------------------------------------------------------------------
+
+    /// A `result/v2` payload: `variant` where v1 keeps `flags`, and everything after it one byte later.
+    fn payload_v2(
+        variant: u8,
+        fen: Option<&str>,
+        player_side: u8,
+        claimed: u8,
+        moves: &[(u8, u8, u8)],
+    ) -> Vec<u8> {
+        let mut out = vec![V2, GAME_CHESS];
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&20_000u32.to_le_bytes());
+        out.push(player_side);
+        out.push(variant);
+        out.push(if fen.is_some() { FLAG_FEN_START } else { 0 });
+        out.push(claimed);
+        out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+        if let Some(fen) = fen {
+            out.push(fen.len() as u8);
+            out.extend_from_slice(fen.as_bytes());
+        }
+        for (from, to, promo) in moves {
+            out.extend_from_slice(&[*from, *to, *promo]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_v2_payload_is_read_at_its_own_offsets() {
+        let moves = [mv("e2", "e4"), mv("e7", "e5")];
+        let verdict = judge(&frame(&PLAYER, &payload_v2(VARIANT_CLASSIC, None, 0, CLAIM_UNFINISHED, &moves)));
+        assert_eq!(verdict.outcome, OUTCOME_CANCELLED, "two plies is not a finished game");
+        assert_eq!(verdict.score, 2, "the ply count is read at 14, not at v1's 13");
+    }
+
+    /// The same game under both versions: one outcome, two digests. That is the whole point of a version byte —
+    /// the rules did not change, the format did.
+    #[test]
+    fn the_same_game_under_v1_and_v2_has_one_outcome_and_two_digests() {
+        let moves = [mv("f2", "f3"), mv("e7", "e5"), mv("g2", "g4"), mv("d8", "h4")];
+        let v1 = judge(&frame(&PLAYER, &payload_from(None, 0, CLAIM_LOSS, &moves)));
+        let v2 = judge(&frame(&PLAYER, &payload_v2(VARIANT_CLASSIC, None, 0, CLAIM_LOSS, &moves)));
+        assert_eq!(v1.outcome, OUTCOME_LOSS);
+        assert_eq!(v1.outcome, v2.outcome, "the same mate is the same result");
+        assert_eq!(v1.score, v2.score);
+        assert_ne!(v1.digest, v2.digest, "and the two verdicts are in different domains");
+    }
+
+    #[test]
+    fn a_v2_random_payload_reads_its_start_at_the_shifted_offset() {
+        let bare = payload_v2(VARIANT_RANDOM, Some("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), 0, 0, &[]);
+        assert_eq!(
+            judge(&frame(&PLAYER, &bare)).outcome,
+            OUTCOME_TIE,
+            "two bare kings, from the position the payload names"
+        );
+    }
+
+    #[test]
+    fn an_unknown_version_or_variant_is_refused() {
+        let mut unknown_version = payload(&[]);
+        unknown_version[0] = 3;
+        assert_eq!(judge(&frame(&PLAYER, &unknown_version)).outcome, OUTCOME_INVALID);
+        let unknown_variant = payload_v2(3, None, 0, CLAIM_UNFINISHED, &[]);
+        assert_eq!(judge(&frame(&PLAYER, &unknown_variant)).outcome, OUTCOME_INVALID);
+    }
+
+    /// v2 has no agreed-draw flag, and a bit it does not define is refused rather than ignored.
+    #[test]
+    fn v2_refuses_every_flag_bit_except_the_start() {
+        let mut agreement = payload_v2(VARIANT_CLASSIC, None, 0, CLAIM_DRAW, &[]);
+        agreement[12] |= FLAG_DRAW_AGREED;
+        assert_eq!(judge(&frame(&PLAYER, &agreement)).outcome, OUTCOME_INVALID);
+        let mut high_bit = payload_v2(VARIANT_CLASSIC, None, 0, CLAIM_UNFINISHED, &[]);
+        high_bit[12] = 0x80;
+        assert_eq!(judge(&frame(&PLAYER, &high_bit)).outcome, OUTCOME_INVALID);
+    }
+
+    /// The gate H5 removes. It exists so that an anti payload is refused — honestly — instead of being judged by
+    /// the standard rules, which would produce a verdict that looks real and is wrong.
+    #[test]
+    fn an_anti_v2_payload_is_refused_until_its_rules_exist() {
+        let moves = [mv("e2", "e4")];
+        let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &moves);
+        let verdict = judge(&frame(&PLAYER, &anti));
+        assert_eq!(verdict.outcome, OUTCOME_INVALID, "not judged by the standard rules");
+        assert_eq!(verdict.score, 0, "a refusal replays nothing");
+    }
+
+    /// A refusal carries no reason in the ABI, so the two anti refusals below are distinguished by what they are
+    /// testing, not by their bytes: one is caught by the start rule in the parser, the other by the gate.
+    #[test]
+    fn an_anti_v2_payload_may_not_carry_a_start() {
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let with_start = payload_v2(VARIANT_ANTI, Some(fen), 0, 0, &[]);
+        assert_eq!(judge(&frame(&PLAYER, &with_start)).outcome, OUTCOME_INVALID);
+        // The same payload without the start is refused by the gate rather than the start rule; both are
+        // refusals, and no flag or claim can turn either into a verdict.
+        let without_start = payload_v2(VARIANT_ANTI, None, 0, CLAIM_WIN, &[]);
+        assert_eq!(judge(&frame(&PLAYER, &without_start)).outcome, OUTCOME_INVALID);
     }
 }

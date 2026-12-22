@@ -11992,7 +11992,7 @@ mod shipped_chess_referee {
         // not a prefix, so two modules cannot share a pin by accident.
         assert_eq!(
             hex::encode(module.hash()),
-            "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+            "c6c0bf5ad86019864f9a03676143d8afa350d5353e0d36b032c33da47ce3951a",
             "the shipped Chess referee's bytes changed: rebuild with scripts/build-adapters.sh and update this pin and the runbook's identity table"
         );
         assert_eq!(
