@@ -1073,6 +1073,150 @@ async fn a_chess_win_the_board_contradicts_is_refused_rather_than_recorded() {
     assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
 }
 
+/// A `result/v2` payload for `moves`: the same shape as v1 with `variant` inserted where v1 keeps `flags`.
+fn chess_v2_payload_for(variant: u8, moves: &[(u8, u8, u8)], fen: Option<&str>) -> Vec<u8> {
+    let mut out = vec![2u8, 2];
+    out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+    out.extend_from_slice(&20_000u32.to_le_bytes());
+    out.push(0); // the side the submitting address plays: White
+    out.push(variant);
+    out.push(if fen.is_some() { 1 } else { 0 }); // flags: bit 0 is FEN_START
+    out.push(0); // claimed: unfinished
+    out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+    if let Some(fen) = fen {
+        out.push(fen.len() as u8);
+        out.extend_from_slice(fen.as_bytes());
+    }
+    for (from, to, promo) in moves {
+        out.extend_from_slice(&[*from, *to, *promo]);
+    }
+    out
+}
+
+/// The service reads the version before anything else, so a payload that names another ruleset than the report
+/// does is refused rather than judged under one of them.
+#[tokio::test]
+async fn a_v2_payload_whose_variant_disagrees_with_the_mode_is_refused() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "classic".into();
+    request.payload = Some(hex::encode(chess_v2_payload_for(2, &[(12, 28, 0)], None)));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("different games"), "{reason}");
+        }
+        other => panic!("a payload naming another ruleset must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+/// `result/v1` has no variant byte, so an anti game reported with it would be judged by the standard rules. The
+/// service refuses it instead, which is what stops a wrong verdict being recorded as merely unverified.
+#[tokio::test]
+async fn an_anti_report_must_name_its_variant() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    request.payload = Some(hex::encode(chess_payload_for(0, &[])));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("result/v2"), "{reason}"),
+        other => panic!("a v1 anti report must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_chess_payload_version_is_refused() {
+    let h = harness(Options::default());
+    let mut payload = chess_payload_for(0, &[]);
+    payload[0] = 3;
+    let mut request = h.chess(A, GAME_ID_1);
+    request.payload = Some(hex::encode(&payload));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("result/v3"), "{reason}"),
+        other => panic!("a version this service does not read must be refused, got {other:?}"),
+    }
+}
+
+/// The half of the pair that matters now: a correct v2 anti payload must get **past** the header checks. The
+/// referee is still v1-only, so the request is refused — but by the board, not by the version. When H1 lands this
+/// assertion flips to a verdict, and the test name says which phase it belongs to.
+#[tokio::test]
+async fn an_anti_v2_payload_reaches_the_referee_instead_of_being_refused_for_its_version() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    request.payload = Some(hex::encode(chess_v2_payload_for(2, &[(12, 28, 0)], None)));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::AnswerRefused(reason)) => {
+            assert!(reason.contains("referee"), "the board must be the one refusing: {reason}");
+            assert!(
+                !reason.contains("this service reads result/v1"),
+                "the service must not refuse the version it now reads: {reason}"
+            );
+        }
+        other => panic!("expected the referee's refusal, got {other:?}"),
+    }
+}
+
+/// Anti-Chess has no issued start, so a start position in an anti payload is a game the service never bound the
+/// player to.
+#[tokio::test]
+async fn an_anti_v2_payload_may_not_carry_a_start_position() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    request.payload = Some(hex::encode(chess_v2_payload_for(2, &[], Some(fen))));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("carries no FEN"), "{reason}"),
+        other => panic!("an anti payload with a start must be refused, got {other:?}"),
+    }
+}
+
+/// A v2 Classic game starts from the standard position. A payload naming its own start is a mate in a position
+/// the service never bound the game to, so it is refused rather than judged.
+#[tokio::test]
+async fn a_v2_classic_payload_may_not_carry_a_start_position() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "classic".into();
+    let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    request.payload = Some(hex::encode(chess_v2_payload_for(0, &[(12, 28, 0)], Some(fen))));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("a Classic result starts from the standard position"), "{reason}");
+        }
+        other => panic!("a v2 classic payload with a start must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+/// A v1 Classic payload is not read for a start at all — H0 must leave that path exactly as it found it. The FEN
+/// field here is nonsense on purpose: if the service read it, the refusal would be its own, naming the length.
+#[tokio::test]
+async fn a_v1_classic_payload_does_not_have_its_start_read() {
+    let h = harness(Options::default());
+    let mut payload = vec![1u8, 2];
+    payload.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+    payload.extend_from_slice(&20_000u32.to_le_bytes());
+    payload.push(0); // side
+    payload.push(1); // flags: FEN_START, which v1 Classic ignores
+    payload.push(0); // claimed
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.push(0); // fen_len = 0: nonsense, and never read on this path
+    payload.extend_from_slice(&[12, 28, 0]);
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "classic".into();
+    request.payload = Some(hex::encode(&payload));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::AnswerRefused(reason)) => {
+            assert!(reason.contains("referee"), "the board must be the one answering: {reason}");
+        }
+        other => panic!("v1 Classic must not have its FEN read by the service, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_chess_game_id_pays_once_and_cannot_be_claimed_by_two_addresses() {
     let h = harness(Options::default());
@@ -14841,6 +14985,86 @@ async fn two_players_signing_the_same_message_record_a_draw() {
     let response = h.service.submit_signed_event(request).await.unwrap();
     assert_eq!(response.outcome, "draw");
     assert_eq!(response.signers.len(), 2);
+}
+
+/// A variant the service does not know is not a game it can judge, and it is refused before the mode is even
+/// compared — the byte is a claim about the rules, so an unreadable claim stops the request.
+#[tokio::test]
+async fn a_v2_payload_with_an_unknown_variant_is_refused() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    request.payload = Some(hex::encode(chess_v2_payload_for(3, &[(12, 28, 0)], None)));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("is not classic, random or anti"), "{reason}");
+        }
+        other => panic!("a variant this service does not know must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+/// The signed-event route names no mode, so it cannot check the variant a `result/v2` payload carries, and it
+/// refuses one rather than trusting it. Its other boundary is unchanged: a payload is mandatory here, and the
+/// empty case is refused by the input bound before the version byte is ever read.
+#[tokio::test]
+async fn a_signed_event_carries_result_v1_and_refuses_a_v2_payload() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+
+    let v2 = chess_v2_payload_for(2, &[(12, 28, 0)], None);
+    let request = signed_event(
+        EventKind::Resign,
+        1,
+        EVENT_MATCH,
+        &v2,
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(reason)) => assert!(
+            reason.contains("result/v2 must be reported where the mode is named"),
+            "{reason}"
+        ),
+        other => panic!("a v2 payload on this route must be refused, got {other:?}"),
+    }
+
+    let request = signed_event(
+        EventKind::Resign,
+        1,
+        EVENT_MATCH,
+        &[],
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("input bound"), "{reason}");
+        }
+        other => panic!("an empty payload must be refused before its version is read, got {other:?}"),
+    }
+
+    // And v1 still records the event, so the refusals above are a boundary and not the route failing shut.
+    let v1 = unfinished_board(1);
+    let request = signed_event(
+        EventKind::Resign,
+        1,
+        EVENT_MATCH,
+        &v1,
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert_eq!(response.outcome, "white_wins", "black resigned in a v1 position");
+    assert_eq!(response.signers, vec![black.address()]);
 }
 
 #[tokio::test]

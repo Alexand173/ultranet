@@ -968,11 +968,43 @@ fn result_of(side: u8, outcome: super::adapter::Outcome) -> crate::games::event:
     }
 }
 
-/// How many plies a `result/v1` payload says were played, for the receipt's `moves` column.
-fn chess_payload_plies(payload: &[u8]) -> Result<u32, GamesError> {
-    // `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`: the count is at 13.
+/// The game byte Ultra Chess carries in every payload version (UltraGrid is 1).
+const CHESS_GAME: u8 = 2;
+/// `result/v1`: no variant byte, and the rules the referee applies are implicit.
+const CHESS_V1: u8 = 1;
+/// `result/v2`: the variant byte sits where v1 keeps `flags`.
+const CHESS_V2: u8 = 2;
+
+/// Where a payload version keeps the fields this service reads by offset.
+///
+/// `header` is the length of the fixed part, `flags` the byte carrying `FEN_START`, and `plies` the two bytes of
+/// `move_count`. v1 is 15/11/13; v2 inserts `variant` at offset 11 and shifts everything after it by one, so a
+/// v2 payload read with v1's offsets would take `variant` for the agreed-draw flag and the claimed result for
+/// the ply count — silently, which is the failure this function exists to prevent.
+fn chess_layout(version: u8) -> Result<(usize, usize, usize), GamesError> {
+    match version {
+        CHESS_V1 => Ok((15, 11, 13)),
+        CHESS_V2 => Ok((16, 12, 14)),
+        other => Err(GamesError::Invalid(format!(
+            "the payload is result/v{other}, and this service reads result/v1 and result/v2"
+        ))),
+    }
+}
+
+/// What a chess payload's header says, before the referee sees the payload itself.
+struct ChessPayloadIdentity {
+    chain: u32,
+    side: u8,
+    version: u8,
+    /// `0` for `result/v1`, which has no variant byte; `0..=2` for `result/v2`.
+    variant: u8,
+}
+
+/// How many plies a result payload says were played, for the receipt's `moves` column.
+fn chess_payload_plies(payload: &[u8], version: u8) -> Result<u32, GamesError> {
+    let (_, _, offset) = chess_layout(version)?;
     let count = payload
-        .get(13..15)
+        .get(offset..offset + 2)
         .ok_or_else(|| GamesError::Invalid("the payload is shorter than its header".into()))?;
     Ok(u32::from(u16::from_le_bytes([count[0], count[1]])))
 }
@@ -990,23 +1022,30 @@ fn board_word(outcome: super::adapter::Outcome) -> String {
     .to_string()
 }
 
-fn chess_payload_identity(payload: &[u8]) -> Result<(u32, u8), GamesError> {
-    /// `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`.
-    const HEADER: usize = 15;
-    /// The game byte Ultra Chess carries in `result/v1` (UltraGrid is 1).
-    const CHESS_GAME: u8 = 2;
-    if payload.len() < HEADER {
+fn chess_payload_identity(payload: &[u8]) -> Result<ChessPayloadIdentity, GamesError> {
+    let version = *payload
+        .first()
+        .ok_or_else(|| GamesError::Invalid("the payload is empty".into()))?;
+    let (header, _, _) = chess_layout(version)?;
+    if payload.len() < header {
         return Err(GamesError::Invalid("the payload is shorter than its header".into()));
-    }
-    if payload[0] != 1 {
-        return Err(GamesError::Invalid(format!(
-            "the payload is result/v{}, and this service reads result/v1",
-            payload[0]
-        )));
     }
     if payload[1] != CHESS_GAME {
         return Err(GamesError::Invalid("the payload is not an Ultra Chess result".into()));
     }
+    // The variant byte is the ruleset the referee will judge with, so it is validated here as a claim about the
+    // rules, and then again against the report's `mode` at the call site. Two statements that must agree.
+    let variant = if version == CHESS_V2 {
+        let variant = payload[11];
+        if variant > 2 {
+            return Err(GamesError::Invalid(format!(
+                "the payload's variant {variant} is not classic, random or anti"
+            )));
+        }
+        variant
+    } else {
+        0
+    };
     let chain = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
     let side = payload[10];
     if side > 1 {
@@ -1014,32 +1053,49 @@ fn chess_payload_identity(payload: &[u8]) -> Result<(u32, u8), GamesError> {
             "the payload's player side is neither white nor black".into(),
         ));
     }
-    Ok((chain, side))
+    Ok(ChessPayloadIdentity { chain, side, version, variant })
 }
 
 /// The FEN a `result/v1` payload starts from, when it carries one.
 ///
 /// The string is returned exactly as the payload spells it, because that is what a Random report is compared with:
 /// the service issued one spelling, and a different spelling of the same position is not the start it issued.
-fn chess_payload_start(payload: &[u8]) -> Result<Option<String>, GamesError> {
-    /// `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`.
-    const HEADER: usize = 15;
+fn chess_payload_start(
+    payload: &[u8],
+    identity: &ChessPayloadIdentity,
+) -> Result<Option<String>, GamesError> {
     /// Bit 0 of the flags field: the payload carries its starting position.
     const FLAG_FEN_START: u8 = 1;
     const MAX_FEN_BYTES: usize = 92;
-    if payload.len() < HEADER {
+    let (header, flags, _) = chess_layout(identity.version)?;
+    if payload.len() < header {
         return Err(GamesError::Invalid("the payload is shorter than its header".into()));
     }
-    if payload[11] & FLAG_FEN_START == 0 {
+    if payload[flags] & FLAG_FEN_START == 0 {
         return Ok(None);
     }
-    let length = usize::from(payload[HEADER]);
+    // Anti-Chess has no start to issue, so a start position in an anti payload is a game the service never bound
+    // the player to. The spec says so at §3, and this is where it is enforced.
+    if identity.variant == 2 {
+        return Err(GamesError::Invalid(
+            "an Anti-Chess result starts from the standard position and carries no FEN".into(),
+        ));
+    }
+    // A v2 Classic game starts from the standard position too (§3). Without this, a payload could name its own
+    // start and a mate in a position the service never bound the game to would be reported as a Classic win.
+    // v1 has no variant byte and keeps its own behaviour, which reads no start outside Random.
+    if identity.version == CHESS_V2 && identity.variant == 0 {
+        return Err(GamesError::Invalid(
+            "a Classic result starts from the standard position and carries no FEN".into(),
+        ));
+    }
+    let length = usize::from(payload[header]);
     if length == 0 || length > MAX_FEN_BYTES {
         return Err(GamesError::Invalid(
             "the payload's FEN length is outside 1 to 92 bytes".into(),
         ));
     }
-    let start = HEADER + 1;
+    let start = header + 1;
     let bytes = payload
         .get(start..start + length)
         .ok_or_else(|| GamesError::Invalid("the payload's FEN runs past its end".into()))?;
@@ -2665,18 +2721,27 @@ impl GamesService {
         // The payload's own header must agree with the event. Without this a signature over one game's position
         // could be carried by a request naming another, and a resignation could be attached to a position in
         // which the other side is to move.
-        let (payload_chain, payload_side) = chess_payload_identity(&payload)?;
-        if payload_chain != request.chain_id {
+        let identity = chess_payload_identity(&payload)?;
+        // This route carries no chess mode, so a v2 payload's variant cannot be checked against one. Accepting it
+        // would let a signed event commit to a ruleset the game was never played under, so v2 stays refused here
+        // until this path knows the mode; `submit_chess_result` is the route that names it.
+        if identity.version != CHESS_V1 {
+            return Err(GamesError::Invalid(
+                "a signed chess event carries result/v1; result/v2 must be reported where the mode is named"
+                    .into(),
+            ));
+        }
+        if identity.chain != request.chain_id {
             return Err(GamesError::Invalid("the payload names a different chain".into()));
         }
         // A resignation and a result both name a side, and the payload says which side it is written for.
         // They have to be the same side: otherwise the signature is over one player's report while the board
         // it commits to is the other player's.
-        if kind.carries_side() && payload_side != request.side {
+        if kind.carries_side() && identity.side != request.side {
             let side_name = |side: u8| if side == 0 { "white" } else { "black" };
             return Err(GamesError::Invalid(format!(
                 "the payload is written for {} and the event names {}",
-                side_name(payload_side),
+                side_name(identity.side),
                 side_name(request.side),
             )));
         }
@@ -2779,7 +2844,7 @@ impl GamesService {
                     address: credited_to,
                     day: self.today(),
                     item: request.match_id.clone(),
-                    moves: chess_payload_plies(&payload)?,
+                    moves: chess_payload_plies(&payload, identity.version)?,
                     detail: serde_json::json!({
                         "kind": "result",
                         "board": outcome.as_str(),
@@ -3038,20 +3103,47 @@ impl GamesService {
             if payload.len() > super::adapter::RuntimeLimits::default().max_payload_bytes {
                 return Err(GamesError::Invalid("the payload is larger than the referee accepts".into()));
             }
-            let (payload_chain, payload_side) = chess_payload_identity(&payload)?;
-            if payload_chain != self.policy.chess.chain_id {
+            let identity = chess_payload_identity(&payload)?;
+            if identity.chain != self.policy.chess.chain_id {
                 return Err(GamesError::Invalid("the payload names a different chain".into()));
             }
-            if payload_side != 0 {
+            if identity.side != 0 {
                 return Err(GamesError::Invalid(
                     "this endpoint records a win for the player in the payload, who must be White".into(),
                 ));
             }
+            // Anti-Chess cannot be judged by result/v1: that format has no variant byte, so the referee would
+            // apply the standard rules and refuse a win that really happened. Refusing here keeps a wrong verdict
+            // from being recorded as an unverified one instead.
+            if identity.version == CHESS_V1 && mode == "anti" {
+                return Err(GamesError::Invalid(
+                    "an Anti-Chess result must be result/v2, which names the variant".into(),
+                ));
+            }
+            if identity.version == CHESS_V2 {
+                let named = super::roots::chess_mode_code(mode).ok_or_else(|| {
+                    GamesError::Invalid("the report names no chess mode".into())
+                })?;
+                if identity.variant != named {
+                    return Err(GamesError::Invalid(format!(
+                        "the payload's variant {} and the report's mode {mode} are different games",
+                        identity.variant
+                    )));
+                }
+            }
             // A Random game is played from the position the service issued. The payload carries the day and the
             // moves but no per-game identifier, so "the start this wallet was given today" is the only binding the
             // format can express — and it is enough to stop a player offering a position of their own choosing.
+            // Read only where it can matter: Random needs the start, and a v2 payload is read for every mode
+            // because its variant decides which starts are allowed. A v1 payload outside Random is left exactly as
+            // it was — the field is not read, so a v1 Classic game is judged from the standard position as before.
+            let start = if mode == "random" || identity.version == CHESS_V2 {
+                chess_payload_start(&payload, &identity)?
+            } else {
+                None
+            };
             if mode == "random" {
-                let start = chess_payload_start(&payload)?.ok_or_else(|| {
+                let start = start.ok_or_else(|| {
                     GamesError::Invalid(
                         "a Random result must carry the start position the service issued".into(),
                     )
