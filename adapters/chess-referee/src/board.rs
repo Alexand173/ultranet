@@ -803,6 +803,39 @@ pub fn has_legal_move(pos: &Position) -> bool {
     false
 }
 
+/// Whether `mv` takes a piece: onto an occupied enemy square, or en passant onto the empty target.
+///
+/// A king is a piece like any other here, so taking one is a capture too — nothing in this function knows what a
+/// king is worth.
+pub fn is_capture(pos: &Position, mv: Move) -> bool {
+    let mover = pos.squares[usize::from(mv.from)];
+    if mover == EMPTY {
+        return false;
+    }
+    let target = pos.squares[usize::from(mv.to)];
+    if target != EMPTY {
+        return colour_of(target) != colour_of(mover);
+    }
+    // En passant: a pawn moving diagonally onto the empty target square takes the pawn beside it. Nothing else in
+    // these rules captures onto an empty square.
+    kind_of(mover) == PAWN && mv.to == pos.ep && file_of(mv.from) != file_of(mv.to)
+}
+
+/// Whether the side to move has a capture at all — the question the compulsory-capture rule is made of.
+///
+/// The pseudo-legal list is the right list here: this is only asked under a ruleset in which every generated move
+/// is a legal one.
+pub fn has_capture(pos: &Position) -> bool {
+    let mut list = MoveList::new();
+    generate(pos, &mut list);
+    list.as_slice().iter().any(|mv| is_capture(pos, *mv))
+}
+
+/// The rule as one question: a capture was available and this move did not take one.
+pub fn capture_was_missed(pos: &Position, mv: Move) -> bool {
+    !is_capture(pos, mv) && has_capture(pos)
+}
+
 /// Whether the position is dead: no sequence of legal moves can produce mate, so the game is drawn
 /// whatever the players do.
 ///
@@ -1341,6 +1374,65 @@ mod tests {
         assert_eq!(standard().castling, 15, "the standard position arrives with all four rights");
         assert_eq!(standard().under_ruleset(VARIANT_ANTI).castling, 0, "and Anti-Chess drops every one of them");
         assert_eq!(standard().under_ruleset(VARIANT_CLASSIC).castling, 15, "while standard chess keeps them");
+    }
+
+    // --- capturing is compulsory (H4) ---------------------------------------------------------------
+
+    #[test]
+    fn a_normal_capture_is_a_capture() {
+        // The white king on e1 and a black pawn on e2: taking it is a capture.
+        let pos = position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1");
+        assert!(is_capture(&pos, Move { from: square_of(4, 0), to: square_of(4, 1), promo: 0 }));
+    }
+
+    #[test]
+    fn en_passant_is_a_capture() {
+        // Black has just pushed d7-d5; the white pawn on e5 may take it by moving onto the empty d6.
+        let pos = position("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+        let capture = Move { from: square_of(4, 4), to: square_of(3, 5), promo: 0 };
+        assert_eq!(pos.squares[usize::from(capture.to)], EMPTY, "the destination is empty");
+        assert!(is_capture(&pos, capture), "and the move still takes a pawn");
+    }
+
+    #[test]
+    fn a_double_push_is_not_a_capture() {
+        // An en passant target exists, and a pawn double-pushes somewhere else. It must not read as a capture.
+        let pos = position("4k3/8/8/3p4/8/8/4P3/4K3 w - d6 0 1");
+        let push = Move { from: square_of(4, 1), to: square_of(4, 3), promo: 0 };
+        assert!(!is_capture(&pos, push));
+    }
+
+    #[test]
+    fn a_quiet_move_is_not_a_capture() {
+        let pos = position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert!(!is_capture(&pos, Move { from: square_of(4, 0), to: square_of(3, 0), promo: 0 }));
+    }
+
+    #[test]
+    fn capturing_a_king_is_a_capture() {
+        let mut pos = anti_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        pos.squares[usize::from(square_of(4, 7))] = EMPTY;
+        pos.squares[usize::from(square_of(7, 7))] = piece(BLACK, KING);
+        pos.squares[usize::from(square_of(7, 0))] = piece(WHITE, ROOK);
+        assert!(
+            is_capture(&pos, Move { from: square_of(7, 0), to: square_of(7, 7), promo: 0 }),
+            "a king is a piece like any other"
+        );
+    }
+
+    #[test]
+    fn has_capture_sees_an_available_capture() {
+        assert!(has_capture(&position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1")), "the pawn on e2 can be taken");
+        assert!(!has_capture(&position("4k3/8/8/8/8/8/8/4K3 w - - 0 1")), "two bare kings capture nothing");
+    }
+
+    #[test]
+    fn a_missed_capture_is_refused_by_the_rule() {
+        let pos = position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1");
+        let capturing = Move { from: square_of(4, 0), to: square_of(4, 1), promo: 0 };
+        let stepping = Move { from: square_of(4, 0), to: square_of(3, 0), promo: 0 };
+        assert!(!capture_was_missed(&pos, capturing), "taking the pawn satisfies the rule");
+        assert!(capture_was_missed(&pos, stepping), "stepping aside while a capture exists does not");
     }
 
     #[test]

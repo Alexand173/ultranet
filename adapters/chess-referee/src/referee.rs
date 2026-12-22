@@ -197,6 +197,11 @@ fn adjudicate(input: &[u8]) -> Option<Verdict> {
         if !board::pseudo_legal(&pos, requested) {
             return None;
         }
+        // A capture, where one exists, must be played. This is a rule of the game rather than a legality test: the
+        // move is legal chess, and the request is refused because the game it describes is not this one.
+        if game.variant == VARIANT_ANTI && board::capture_was_missed(&pos, requested) {
+            return None;
+        }
         if board::mover_left_in_check(&pos, requested) {
             return None;
         }
