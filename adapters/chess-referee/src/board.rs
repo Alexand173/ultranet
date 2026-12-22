@@ -836,6 +836,36 @@ pub fn capture_was_missed(pos: &Position, mv: Move) -> bool {
     !is_capture(pos, mv) && has_capture(pos)
 }
 
+/// Whether nothing can ever happen again: exactly two bishops, one a side, on opposite square colours.
+///
+/// The proof is §5.4 of the v2 spec. A bishop never leaves its square colour, so the two can never reach each
+/// other; and because the opponent is always on the other complex, it can never block, so the side to move always
+/// has a move — which rules out the stalemate that *wins* in this ruleset.
+///
+/// Two or more bishops a side would **not** be sound: a side can block itself into a stalemate. That is why this
+/// counts pieces instead of matching a shape, and why the count is exactly two.
+pub fn dead_anti(pos: &Position) -> bool {
+    let mut pieces = 0u32;
+    // Per side: bit 0 means a light-square bishop exists, bit 1 a dark-square one.
+    let mut complexes = [0u8; 2];
+    for square in 0..64u8 {
+        let p = pos.squares[usize::from(square)];
+        if p == EMPTY {
+            continue;
+        }
+        if kind_of(p) != BISHOP {
+            return false;
+        }
+        pieces += 1;
+        let light = (file_of(square) + rank_of(square)) % 2 != 0;
+        complexes[usize::from(colour_of(p))] |= if light { 1 } else { 2 };
+    }
+    pieces == 2
+        && complexes[usize::from(WHITE)].count_ones() == 1
+        && complexes[usize::from(BLACK)].count_ones() == 1
+        && complexes[usize::from(WHITE)] != complexes[usize::from(BLACK)]
+}
+
 /// How many pieces `colour` has on the board.
 ///
 /// Anti-Chess's win condition is a count and nothing else, so this counts every piece — a second king included,
@@ -1340,6 +1370,53 @@ mod tests {
         assert_eq!(pos.halfmove, 99, "the FEN says ninety-nine quiet plies");
         let after = apply(&pos, Move { from: 48, to: 56, promo: 1 });
         assert_eq!(after.halfmove, 0, "a promotion is a pawn move, and a pawn move resets the clock");
+    }
+
+    // --- the dead position, exactly as far as it is proved (H7) -------------------------------------
+
+    /// The whole board emptied and two bishops placed on the squares a test names.
+    fn only_bishops(white_square: u8, black_square: u8) -> Position {
+        let mut pos = standard();
+        for square in 0..64usize {
+            pos.squares[square] = EMPTY;
+        }
+        pos.squares[usize::from(white_square)] = piece(WHITE, BISHOP);
+        pos.squares[usize::from(black_square)] = piece(BLACK, BISHOP);
+        pos.under_ruleset(VARIANT_ANTI)
+    }
+
+    #[test]
+    fn two_opposite_bishops_are_dead() {
+        // h1 is light (7), a1 is dark (0): opposite complexes, so neither can ever reach the other.
+        assert!(dead_anti(&only_bishops(square_of(7, 0), square_of(0, 0))));
+    }
+
+    #[test]
+    fn two_bishops_of_one_colour_are_not_dead() {
+        // h1 and g2 are both light: one can take the other, and the game goes on.
+        assert!(!dead_anti(&only_bishops(square_of(7, 0), square_of(6, 1))));
+    }
+
+    #[test]
+    fn bare_kings_are_not_dead() {
+        // In this ruleset king against king is decisive, not dead — the side forced to capture loses.
+        assert!(!dead_anti(&position("4k3/8/8/8/8/8/8/4K3 w - - 0 1").under_ruleset(VARIANT_ANTI)));
+    }
+
+    #[test]
+    fn one_bishop_and_a_king_are_not_dead() {
+        let mut pos = only_bishops(square_of(7, 0), square_of(0, 0));
+        pos.squares[usize::from(square_of(4, 0))] = piece(WHITE, KING);
+        assert!(!dead_anti(&pos), "a king moves on both complexes, so a capture is reachable");
+    }
+
+    #[test]
+    fn a_position_with_three_bishops_is_not_dead() {
+        // The boundary the proof set. A side with two bishops can block itself into a stalemate, which wins, so
+        // this predicate must refuse to call it dead — and this test is what would fail if it were widened.
+        let mut pos = only_bishops(square_of(7, 0), square_of(0, 0));
+        pos.squares[usize::from(square_of(5, 0))] = piece(WHITE, BISHOP);
+        assert!(!dead_anti(&pos));
     }
 
     #[test]

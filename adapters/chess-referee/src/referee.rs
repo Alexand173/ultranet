@@ -262,6 +262,10 @@ fn anti_outcome(pos: &Position, player_side: u8, repetitions: u32, any_move: boo
     if repetitions >= 3 || pos.halfmove >= FIFTY_MOVE_PLIES {
         return OUTCOME_TIE;
     }
+    // Last, and only what is proved: two opposite-coloured bishops and nothing else.
+    if board::dead_anti(pos) {
+        return OUTCOME_TIE;
+    }
     OUTCOME_CANCELLED
 }
 
@@ -817,6 +821,20 @@ mod tests {
         let half = [mv("b1", "c3"), mv("b8", "c6"), mv("c3", "b1"), mv("c6", "b8")];
         let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &half);
         assert_eq!(judge(&frame(&PLAYER, &anti)).outcome, OUTCOME_CANCELLED, "twice is not three times");
+    }
+
+    /// The dead position, wired into the read-off: two opposite-coloured bishops and nothing else is a draw.
+    #[test]
+    fn a_dead_position_is_a_draw() {
+        let mut pos = board::standard();
+        for square in 0..64usize {
+            pos.squares[square] = 0;
+        }
+        pos.squares[7] = board::piece(board::WHITE, board::BISHOP); // h1, light
+        pos.squares[0] = board::piece(board::BLACK, board::BISHOP); // a1, dark
+        assert_eq!(anti_outcome(&pos, 0, 0, true), OUTCOME_TIE);
+        // And it is reachable only as the last rule: with pieces still fighting, the game goes on.
+        assert_eq!(anti_outcome(&board::standard(), 0, 0, true), OUTCOME_CANCELLED);
     }
 
     #[test]
