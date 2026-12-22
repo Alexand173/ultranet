@@ -175,15 +175,6 @@ fn adjudicate(input: &[u8]) -> Option<Verdict> {
     }
     let game = parse_payload(payload)?;
 
-    // Anti-Chess rules are not in this module yet. Judging an anti game with the standard rules would produce a
-    // verdict that looks real and is wrong — a mate that never happened, a draw that was a win — so v2 anti is
-    // refused until its rules land. A refusal is honest; a wrong verdict is not. The ABI has no field for a
-    // reason: the refusal digest commits to the exact bytes, and the reason is this comment and the test that
-    // pins it. This gate is removed in the hunk that implements the anti read-off, and nowhere earlier.
-    if game.variant == VARIANT_ANTI {
-        return None;
-    }
-
     let mut pos = game.start;
     let mut history = History::new();
     history.set(0, board::key(&pos));
@@ -217,8 +208,11 @@ fn adjudicate(input: &[u8]) -> Option<Verdict> {
     let repetitions = history.count(board::key(&pos), game.count);
 
     // The order is the specified one. Each rule below is a draw; the first that matches decides, and mate
-    // is answered before any of them so a flag or a clock cannot overrule a mate.
-    let outcome = if checkmate {
+    // is answered before any of them so a flag or a clock cannot overrule a mate. Anti-Chess has its own
+    // read-off because its win conditions are the opposite of these.
+    let outcome = if game.variant == VARIANT_ANTI {
+        anti_outcome(&pos, game.player_side, repetitions, any_move)
+    } else if checkmate {
         if game.player_side == pos.side {
             OUTCOME_LOSS
         } else {
@@ -242,6 +236,33 @@ fn adjudicate(input: &[u8]) -> Option<Verdict> {
         OUTCOME_CANCELLED
     };
     Some(verdict(input, outcome, score, game.version))
+}
+
+/// The Anti-Chess read-off: a player wins by losing every piece, or by having no legal move at all.
+///
+/// The order is the rule. It is what keeps a piece-less position from being called a draw by a repetition count:
+/// nothing about the clock can outrank somebody having lost everything.
+///
+/// `player_side` is 0 or 1 because `parse_payload` refuses anything else, so `1 - player_side` cannot underflow.
+///
+/// What is **not** here: the fivefold rule, the seventy-five-move rule and the standard insufficiency rules.
+/// Losing Chess does not play them. Repetition and the fifty-move clock are read, never re-derived — the history
+/// is its own question, and a provably dead position is another, added by the hunk that implements it.
+fn anti_outcome(pos: &Position, player_side: u8, repetitions: u32, any_move: bool) -> u8 {
+    if board::piece_count(pos, player_side) == 0 {
+        return OUTCOME_WIN;
+    }
+    if board::piece_count(pos, 1 - player_side) == 0 {
+        return OUTCOME_LOSS;
+    }
+    if !any_move {
+        // Stalemate wins for the side that cannot move: the player or the opponent.
+        return if pos.side == player_side { OUTCOME_WIN } else { OUTCOME_LOSS };
+    }
+    if repetitions >= 3 || pos.halfmove >= FIFTY_MOVE_PLIES {
+        return OUTCOME_TIE;
+    }
+    OUTCOME_CANCELLED
 }
 
 /// Parse the payload, refusing anything the spec does not allow. Nothing is defaulted or repaired.
@@ -667,15 +688,104 @@ mod tests {
         assert_eq!(judge(&frame(&PLAYER, &high_bit)).outcome, OUTCOME_INVALID);
     }
 
-    /// The gate H5 removes. It exists so that an anti payload is refused — honestly — instead of being judged by
-    /// the standard rules, which would produce a verdict that looks real and is wrong.
+    /// The gate is gone: an anti payload is now replayed and judged. This replaces the test that pinned the
+    /// refusal, so no test in the crate still claims an anti request is refused for being anti.
     #[test]
-    fn an_anti_v2_payload_is_refused_until_its_rules_exist() {
+    fn an_anti_v2_payload_is_judged_instead_of_refused() {
         let moves = [mv("e2", "e4")];
         let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &moves);
         let verdict = judge(&frame(&PLAYER, &anti));
-        assert_eq!(verdict.outcome, OUTCOME_INVALID, "not judged by the standard rules");
-        assert_eq!(verdict.score, 0, "a refusal replays nothing");
+        assert_eq!(verdict.outcome, OUTCOME_CANCELLED, "one legal ply is an unfinished game, not a refusal");
+        assert_eq!(verdict.score, 1, "and it was replayed");
+    }
+
+    /// F3 is refused because a capture exists: the end-to-end proof that the compulsory-capture rule is wired into
+    /// the replay, not only into `board`.
+    #[test]
+    fn an_anti_v2_payload_that_ignores_a_capture_is_refused() {
+        let moves = [mv("e2", "e4"), mv("d7", "d5"), mv("g1", "f3")];
+        let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &moves);
+        assert_eq!(
+            judge(&frame(&PLAYER, &anti)).outcome,
+            OUTCOME_INVALID,
+            "after 1.e4 d5 the pawn on e4 must take on d5"
+        );
+    }
+
+    /// And the same position with the capture taken is simply a game.
+    #[test]
+    fn an_anti_v2_payload_that_takes_the_capture_is_judged() {
+        let moves = [mv("e2", "e4"), mv("d7", "d5"), mv("e4", "d5")];
+        let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &moves);
+        let verdict = judge(&frame(&PLAYER, &anti));
+        assert_eq!(verdict.outcome, OUTCOME_CANCELLED);
+        assert_eq!(verdict.score, 3);
+    }
+
+    // --- the Anti-Chess read-off, on positions the test builds --------------------------------------
+
+    /// A position with everything of `colour` removed — the state a Losing Chess win is made of.
+    fn without_side(mut pos: Position, colour: u8) -> Position {
+        for square in 0..64usize {
+            let p = pos.squares[square];
+            if p != 0 && board::colour_of(p) == colour {
+                pos.squares[square] = 0;
+            }
+        }
+        pos
+    }
+
+    #[test]
+    fn an_anti_player_who_lost_every_piece_has_won() {
+        let empty = without_side(board::standard(), 0);
+        assert_eq!(anti_outcome(&empty, 0, 0, true), OUTCOME_WIN, "White lost everything, so White has won");
+        assert_eq!(anti_outcome(&empty, 1, 0, true), OUTCOME_LOSS, "the same position from the other seat");
+    }
+
+    #[test]
+    fn an_anti_player_whose_opponent_lost_everything_has_lost() {
+        let empty = without_side(board::standard(), 1);
+        assert_eq!(anti_outcome(&empty, 0, 0, true), OUTCOME_LOSS);
+    }
+
+    #[test]
+    fn a_stalemated_anti_player_has_won_and_a_stalemated_opponent_has_lost() {
+        let mut pos = board::standard();
+        pos.side = 0; // White to move and unable to
+        assert_eq!(anti_outcome(&pos, 0, 0, false), OUTCOME_WIN);
+        pos.side = 1; // Black to move and unable to
+        assert_eq!(anti_outcome(&pos, 0, 0, false), OUTCOME_LOSS);
+    }
+
+    #[test]
+    fn anti_draws_on_threefold_and_on_fifty_plies() {
+        let mut pos = board::standard();
+        assert_eq!(anti_outcome(&pos, 0, 3, true), OUTCOME_TIE);
+        pos.halfmove = 100;
+        assert_eq!(anti_outcome(&pos, 0, 0, true), OUTCOME_TIE);
+    }
+
+    /// The anti ladder is not v1's ladder, and the interesting part is *why it cannot be told apart* by a result.
+    ///
+    /// v1 has fivefold and seventy-five-move rules; anti does not. Neither could change a single outcome, because
+    /// threefold and fifty plies fire first and are also draws — so what is worth pinning is that the earlier rule
+    /// answers, and that no later count relabels it.
+    #[test]
+    fn the_earlier_draw_rule_answers_and_no_later_one_can_change_it() {
+        let pos = board::standard();
+        assert_eq!(anti_outcome(&pos, 0, 3, true), OUTCOME_TIE, "threefold draws");
+        assert_eq!(anti_outcome(&pos, 0, 4, true), OUTCOME_TIE, "and a fifth repetition could only relabel it");
+        let mut clocked = pos;
+        clocked.halfmove = 150;
+        assert_eq!(anti_outcome(&clocked, 0, 0, true), OUTCOME_TIE, "seventy-five plies is the fifty-move rule");
+    }
+
+    /// The order of the rules, made visible: an empty board outranks any clock.
+    #[test]
+    fn a_piece_less_player_wins_even_when_the_clock_would_draw() {
+        let mut empty = without_side(board::standard(), 0);
+        empty.halfmove = 120;
+        assert_eq!(anti_outcome(&empty, 0, 3, true), OUTCOME_WIN);
     }
 
     /// A refusal carries no reason in the ABI, so the two anti refusals below are distinguished by what they are
@@ -685,9 +795,8 @@ mod tests {
         let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
         let with_start = payload_v2(VARIANT_ANTI, Some(fen), 0, 0, &[]);
         assert_eq!(judge(&frame(&PLAYER, &with_start)).outcome, OUTCOME_INVALID);
-        // The same payload without the start is refused by the gate rather than the start rule; both are
-        // refusals, and no flag or claim can turn either into a verdict.
+        // The same payload without a start is judged, not refused: the start is the only thing this rule is about.
         let without_start = payload_v2(VARIANT_ANTI, None, 0, CLAIM_WIN, &[]);
-        assert_eq!(judge(&frame(&PLAYER, &without_start)).outcome, OUTCOME_INVALID);
+        assert_eq!(judge(&frame(&PLAYER, &without_start)).outcome, OUTCOME_CANCELLED);
     }
 }

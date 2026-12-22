@@ -836,6 +836,21 @@ pub fn capture_was_missed(pos: &Position, mv: Move) -> bool {
     !is_capture(pos, mv) && has_capture(pos)
 }
 
+/// How many pieces `colour` has on the board.
+///
+/// Anti-Chess's win condition is a count and nothing else, so this counts every piece — a second king included,
+/// and a promoted one too. It knows no piece by its worth.
+pub fn piece_count(pos: &Position, colour: u8) -> u32 {
+    let mut total = 0u32;
+    for square in 0..64usize {
+        let p = pos.squares[square];
+        if p != EMPTY && colour_of(p) == colour {
+            total += 1;
+        }
+    }
+    total
+}
+
 /// Whether the position is dead: no sequence of legal moves can produce mate, so the game is drawn
 /// whatever the players do.
 ///
@@ -1424,6 +1439,15 @@ mod tests {
     fn has_capture_sees_an_available_capture() {
         assert!(has_capture(&position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1")), "the pawn on e2 can be taken");
         assert!(!has_capture(&position("4k3/8/8/8/8/8/8/4K3 w - - 0 1")), "two bare kings capture nothing");
+    }
+
+    #[test]
+    fn has_legal_move_is_true_where_capturing_is_compulsory() {
+        // A capture exists, so a non-capturing move would be refused — and the side still has a move, because the
+        // capture itself is one. That is why "no legal move" cannot be produced by the compulsory-capture rule.
+        let pos = anti_position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1");
+        assert!(has_capture(&pos));
+        assert!(has_legal_move(&pos));
     }
 
     #[test]
