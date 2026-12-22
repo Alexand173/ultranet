@@ -3,10 +3,14 @@ import { describe, expect, it } from "vitest";
 import chessVectors from "@/lib/chess-vectors.generated.json";
 import {
   adjudicate,
+  antiOutcome,
   applyMove,
+  BISHOP,
   BLACK,
   bytesToHex,
+  captureWasMissed,
   CASTLE_WHITE_KING,
+  deadAnti,
   EMPTY,
   gameOutcome,
   hasLegalMove,
@@ -17,12 +21,14 @@ import {
   kindForPromotion,
   legalMoves,
   legalMovesFrom,
+  KING,
   newGame,
   NO_SQUARE,
   OUTCOME_CANCELLED,
   OUTCOME_INVALID,
   OUTCOME_NAMES,
   PAWN,
+  pieceCount,
   parseFen,
   parseSquare,
   piece,
@@ -38,6 +44,8 @@ import {
   START_FEN,
   standardPosition,
   toFen,
+  VARIANT_ANTI,
+  VARIANT_CLASSIC,
   WHITE,
   type Move,
   type Position,
@@ -45,7 +53,7 @@ import {
 } from "@/lib/chess-rules";
 
 /**
- * The rules are only worth having if they agree with the module that judges the result. The 19 vectors below are
+ * The rules are only worth having if they agree with the module that judges the result. The 24 vectors below are
  * the contract: each is an ABI frame and the exact 38 bytes the shipped referee answers it with, pinned by
  * `scripts/chess-vectors.py` from `python-chess` and replayed through the module. A disagreement here is a game the
  * browser would show finished and the service would refuse.
@@ -117,9 +125,9 @@ function perft(position: Position, depth: number): number {
 }
 
 describe("the referee's generated vectors", () => {
-  it("carries all 19, so a fixture that moved fails here rather than passing quietly", () => {
-    expect(vectors).toHaveLength(19);
-    expect(new Set(vectors.map((vector) => vector.name)).size).toBe(19);
+  it("carries all 24, so a fixture that moved fails here rather than passing quietly", () => {
+    expect(vectors).toHaveLength(24);
+    expect(new Set(vectors.map((vector) => vector.name)).size).toBe(24);
     for (const vector of vectors) {
       expect(bytesFromHex(vector.expected)).toHaveLength(38);
     }
@@ -146,6 +154,58 @@ describe("the referee's generated vectors", () => {
       expect(Array.from(frame)).toEqual(before);
     });
   }
+
+  it("keeps the nineteen v1 vectors byte for byte", () => {
+    const v1 = vectors.filter((vector) => bytesFromHex(vector.input)[37] === 1);
+    expect(v1).toHaveLength(19);
+    for (const vector of v1) {
+      const verdict = judgeFrame(bytesFromHex(vector.input));
+      expect(bytesToHex(verdict.bytes)).toBe(vector.expected);
+      // The bytes are the proof; the reason must be present exactly when it is a refusal, which is v1's own
+      // distinction and not something v2 introduced.
+      if (verdict.outcome === OUTCOME_INVALID) expect(verdict.reason).toBeDefined();
+      else expect(verdict.reason).toBeUndefined();
+    }
+  });
+
+  /**
+   * The three anti vectors that must be *judged*. This is the half of the proof that a port refusing every v2 frame
+   * cannot pass: each compares the 38 bytes against the bytes the independent reference wrote, so a refusal — which
+   * would be 38 different bytes — fails here rather than passing.
+   */
+  it("judges the three decided anti vectors instead of refusing them", () => {
+    for (const name of ["anti/legal-move", "anti/capture-taken", "anti/threefold"]) {
+      const vector = vectors.find((candidate) => candidate.name === name);
+      if (vector === undefined) throw new Error(`\`${name}\` is missing`);
+      const verdict = judgeFrame(bytesFromHex(vector.input));
+      expect(verdict.outcome).not.toBe(OUTCOME_INVALID);
+      expect(verdict.reason).toBeUndefined();
+      expect(bytesToHex(verdict.bytes)).toBe(vector.expected);
+    }
+  });
+
+  /**
+   * The other half, and the one that separates "read the payload" from "refused it": both refused anti vectors are
+   * refusals, so their bytes match a refusal either way. Only the reason can tell a port that played the move list
+   * from a port that never read it.
+   */
+  it("refuses an ignored capture by naming the compulsory capture", () => {
+    const vector = vectors.find((candidate) => candidate.name === "anti/mandatory-capture-refused");
+    if (vector === undefined) throw new Error("the anti capture vector is missing");
+    const verdict = judgeFrame(bytesFromHex(vector.input));
+    expect(verdict.outcome).toBe(OUTCOME_INVALID);
+    expect(bytesToHex(verdict.bytes)).toBe(vector.expected);
+    expect(verdict.reason).toBe("a capture that exists was not taken");
+  });
+
+  it("refuses a king's two-square move by naming the move", () => {
+    const vector = vectors.find((candidate) => candidate.name === "anti/castling-refused");
+    if (vector === undefined) throw new Error("the anti castling vector is missing");
+    const verdict = judgeFrame(bytesFromHex(vector.input));
+    expect(verdict.outcome).toBe(OUTCOME_INVALID);
+    expect(bytesToHex(verdict.bytes)).toBe(vector.expected);
+    expect(verdict.reason).toBe("a move the pieces do not allow");
+  });
 
   it("commits to a verdict with the result domain and a refusal with the refusal domain", () => {
     // Rebuilt here from the documented recipes rather than read back from the module, so the two could disagree.
@@ -537,5 +597,139 @@ describe("playing a game", () => {
     expect(game.start).toBe(random);
     expect(toFen(game.position)).toBe(toFen(random));
     expect(gameOutcome(game)).toEqual({ kind: "ongoing" });
+  });
+});
+
+/**
+ * Anti-Chess's own rules, asked where a vector cannot go.
+ *
+ * Five vectors do reach this ruleset and they are the contract. But a vector may only begin at the standard position
+ * — `result/v2` refuses a start in an anti payload — so every case that needs a hand-built board has to be asked
+ * here, and asked directly.
+ */
+describe("Anti-Chess rules", () => {
+  function antiFen(fen: string): Position {
+    const position = parseFen(fen, VARIANT_ANTI);
+    if (position === null) throw new Error(`\`${fen}\` should parse under Anti-Chess`);
+    return position;
+  }
+
+  /** The standard start under Anti-Chess: same pieces, no castling rights. */
+  function antiStart(): Position {
+    return antiFen(START_FEN);
+  }
+
+  /** A board put together by hand, which is the only way to reach a position no legal game has produced yet. */
+  function board(
+    place: ReadonlyArray<readonly [string, number]>,
+    side: typeof WHITE | typeof BLACK,
+  ): Position {
+    const squares = new Uint8Array(64);
+    for (const [name, pieceByte] of place) squares[square(name)] = pieceByte;
+    return { ...antiStart(), squares, sideToMove: side, enPassant: NO_SQUARE, halfmoveClock: 0 };
+  }
+
+  it("drops the castling rights the FEN spelled out, because the game has no castling", () => {
+    expect(antiStart().castlingRights).toBe(0);
+    expect(standardPosition().castlingRights).not.toBe(0);
+  });
+
+  it("carries no castling rights in the repetition key", () => {
+    // A right nothing can exercise must not make two identical positions look different.
+    expect(positionKey({ ...antiStart(), castlingRights: 15 })).toBe(positionKey(antiStart()));
+  });
+
+  it("offers five promotions, the fifth a king", () => {
+    const position = antiFen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    const codes = legalMovesFrom(position, square("a7")).map((candidate) => candidate.promotion);
+    expect(codes).toHaveLength(5);
+    expect(codes).toContain(5);
+  });
+
+  it("puts the named king on the last rank", () => {
+    const position = antiFen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    const promoted = applyMove(position, { from: square("a7"), to: square("a8"), promotion: 5 });
+    expect(promoted.squares[square("a8")]).toBe(piece(WHITE, KING));
+  });
+
+  it("does not offer the fifth code in Classic", () => {
+    const position = requireFen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    expect(isPseudoLegal(position, { from: square("a7"), to: square("a8"), promotion: 5 })).toBe(false);
+    expect(position.variant).toBe(VARIANT_CLASSIC);
+  });
+
+  it("lets a pinned piece move, because there is no check to be in", () => {
+    const fen = "4r2k/8/8/8/8/8/4N3/4K3 w - - 0 1";
+    expect(legalMovesFrom(requireFen(fen), square("e2"))).toHaveLength(0);
+    // All six knight moves, because none of them can leave a king "in check" in a game that has no check.
+    expect(legalMovesFrom(antiFen(fen), square("e2"))).toHaveLength(6);
+    expect(isInCheck(antiFen(fen))).toBe(false);
+  });
+
+  it("wants a capture that exists, and is satisfied when that capture is taken", () => {
+    // After 1. e4 d5 the pawn on e4 can take, so a knight move is not a move in this game.
+    const position = antiFen("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2");
+    expect(captureWasMissed(position, { from: square("g1"), to: square("f3"), promotion: 0 })).toBe(true);
+    expect(captureWasMissed(position, { from: square("e4"), to: square("d5"), promotion: 0 })).toBe(false);
+  });
+
+  it("has won by losing every piece", () => {
+    const position = board([["e8", piece(BLACK, KING)]], WHITE);
+    expect(pieceCount(position, WHITE)).toBe(0);
+    expect(antiOutcome(position)).toEqual({
+      kind: "anti-win",
+      winner: WHITE,
+      reason: "the-loser-has-no-pieces",
+    });
+  });
+
+  it("does not inherit Classic's stalemate, because an attacked square is not forbidden", () => {
+    // The cornered-king vector is a draw in Classic and nothing at all here: the black king may step onto a square
+    // the queen covers, so it still has moves. Anti-Chess's own stalemate needs a smothered side, not an attacked
+    // one — which is why `anti/mandatory-capture-refused` and not a stalemate vector carries this rule's weight.
+    const fen = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1";
+    expect(hasLegalMove(requireFen(fen))).toBe(false);
+    expect(adjudicate(requireFen(fen))).toEqual({ kind: "draw", reason: "stalemate" });
+    expect(hasLegalMove(antiFen(fen))).toBe(true);
+    expect(adjudicate(antiFen(fen))).toEqual({ kind: "ongoing" });
+  });
+
+  it("puts losing every piece ahead of the clock", () => {
+    // Everything about the clock says draw; one side having nothing says the game is over, and it says it first.
+    const squares = new Uint8Array(64);
+    squares[square("e8")] = piece(BLACK, KING);
+    const position: Position = { ...antiStart(), squares, halfmoveClock: 100 };
+    expect(antiOutcome(position, { keys: [positionKey(position), positionKey(position)] })).toEqual({
+      kind: "anti-win",
+      winner: WHITE,
+      reason: "the-loser-has-no-pieces",
+    });
+  });
+
+  it("calls two opposite-coloured bishops, and nothing else, dead", () => {
+    expect(deadAnti(board([["c1", piece(WHITE, BISHOP)], ["b3", piece(BLACK, BISHOP)]], WHITE))).toBe(true);
+    expect(antiOutcome(board([["c1", piece(WHITE, BISHOP)], ["b3", piece(BLACK, BISHOP)]], WHITE))).toEqual({
+      kind: "draw",
+      reason: "dead-position",
+    });
+  });
+
+  it("refuses to widen the dead test", () => {
+    // One colour of bishop: those two can never meet either, but the predicate does not claim it.
+    expect(deadAnti(board([["c1", piece(WHITE, BISHOP)], ["a3", piece(BLACK, BISHOP)]], WHITE))).toBe(false);
+    // A king on the board is material, so the position is not the case the proof covers.
+    expect(
+      deadAnti(
+        board(
+          [
+            ["c1", piece(WHITE, BISHOP)],
+            ["b3", piece(BLACK, BISHOP)],
+            ["e1", piece(WHITE, KING)],
+            ["e8", piece(BLACK, KING)],
+          ],
+          WHITE,
+        ),
+      ),
+    ).toBe(false);
   });
 });

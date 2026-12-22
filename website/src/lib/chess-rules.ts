@@ -7,19 +7,19 @@ import { sha3_256 } from "@noble/hashes/sha3.js";
  * `referee.rs` for the payload and the verdict — so the web client can show a legal move list, refuse a move the
  * pieces do not allow, and know when a game is over. The port exists for one reason: the phone and the web must
  * agree with the module that judges the result, or a game that looked finished in the browser is refused when it
- * is reported. `chess-rules.test.ts` proves the agreement against the 19 pinned vectors rather than asserting it.
+ * is reported. `chess-rules.test.ts` proves the agreement against the 24 pinned vectors rather than asserting it.
  *
  * ## Modes
  *
- * Two modes are in scope, and they are the same rules:
+ * Three modes, two rulesets:
  *
- * * **Classic** — the standard start.
- * * **Random** — the same rules from a shuffled back rank. The starting position is supplied as a FEN by the
- *   service and only *validated* here; this module never generates one. Nothing else differs: the starting
- *   position's castling field is `-`, so no castling is generated, exactly as the referee treats it.
- *
- * Anti-Chess is deliberately absent. It needs a variant byte the referee's payload does not carry, so a browser
- * that played it would produce a game no verifier can read.
+ * * **Classic** — the standard start, `result/v1`, or `result/v2` with variant 0.
+ * * **Random** — the same rules from a shuffled back rank, `result/v2` with variant 1. The starting position is
+ *   supplied as a FEN by the service and only *validated* here; this module never generates one.
+ * * **Anti-Chess** — `result/v2` with variant 2, and its own rules. A king is an ordinary piece and may be taken;
+ *   a capture must be taken whenever one exists; castling does not exist; a pawn may become a king; and the side
+ *   that loses every piece, or that cannot move at all, **wins**. A payload names the ruleset in a byte, so what a
+ *   browser plays here is a game the referee can read.
  *
  * ## What is faithful and what is not
  *
@@ -72,10 +72,47 @@ export const PROMOTION_QUEEN = 1;
 export const PROMOTION_ROOK = 2;
 export const PROMOTION_BISHOP = 3;
 export const PROMOTION_KNIGHT = 4;
-/** The four pieces a pawn may become, in the order the payload numbers them. */
+/** The four pieces a pawn may become in Classic and Random, in the order the payload numbers them. */
 export const PROMOTION_CODES = [PROMOTION_QUEEN, PROMOTION_ROOK, PROMOTION_BISHOP, PROMOTION_KNIGHT] as const;
-/** A payload promotion code: `0` for an ordinary move, `1..4` when a pawn reaches the last rank. */
-export type Promotion = 0 | 1 | 2 | 3 | 4;
+/** Code `5`, which only Anti-Chess uses: a pawn may become a second king. */
+export const PROMOTION_KING = 5;
+/** The five pieces a pawn may become in Anti-Chess. A king is a piece there, so promoting to one is a move. */
+export const ANTI_PROMOTION_CODES = [
+  PROMOTION_QUEEN,
+  PROMOTION_ROOK,
+  PROMOTION_BISHOP,
+  PROMOTION_KNIGHT,
+  PROMOTION_KING,
+] as const;
+/** A payload promotion code: `0` for an ordinary move, `1..4` at the last rank, `5` for a king in Anti-Chess. */
+export type Promotion = 0 | 1 | 2 | 3 | 4 | 5;
+
+/**
+ * The rulesets a payload can name, in the payload's own numbering.
+ *
+ * The variant is a byte in `result/v2` and absent from `result/v1`, where the only ruleset that ever existed is
+ * Classic. It is carried on the position rather than passed to each rule, because every question the rules ask —
+ * whether castling exists, what a pawn may become, whether the king can be attacked — is a question about the
+ * ruleset, and a rule that has to be told its ruleset at every call site is a rule that will one day be told the
+ * wrong one.
+ */
+export const VARIANT_CLASSIC = 0;
+/** The standard rules from a shuffled back rank. Only the starting position differs. */
+export const VARIANT_RANDOM = 1;
+/** Anti-Chess: a king is a piece, a capture must be taken, and losing everything wins. */
+export const VARIANT_ANTI = 2;
+/** A ruleset, as the variant byte carries it. */
+export type Variant = typeof VARIANT_CLASSIC | typeof VARIANT_RANDOM | typeof VARIANT_ANTI;
+
+/** The highest promotion code a ruleset uses: five in Anti-Chess, four in the other two. */
+export function promotionCeiling(variant: Variant): Promotion {
+  return variant === VARIANT_ANTI ? PROMOTION_KING : PROMOTION_KNIGHT;
+}
+
+/** Whether a ruleset is Anti-Chess, which is the only one with its own read-off. */
+function isAnti(variant: Variant): boolean {
+  return variant === VARIANT_ANTI;
+}
 
 /** The standard start, as the FEN parser reads it. */
 export const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -109,6 +146,12 @@ export interface Position {
   readonly halfmoveClock: number;
   /** The FEN's move number. Bookkeeping only: it changes nothing about what may be played. */
   readonly fullmoveNumber: number;
+  /**
+   * The ruleset this position is played under. It decides what a pawn may become, whether castling exists, whether
+   * the king can be attacked and what the game is worth — so it travels with the position rather than with the
+   * request that built it. A move keeps the ruleset it was played under.
+   */
+  readonly variant: Variant;
 }
 
 /** The opponent of `colour`. */
@@ -175,8 +218,11 @@ function inBounds(file: number, rank: number): boolean {
  * that is the published format, while the board numbers kinds 1–6 because that is what makes a king detectable.
  * Passing one where the other is meant is the kind of bug that promotes to a pawn, so the translation happens
  * here, once, and nowhere else.
+ *
+ * The fifth code is Anti-Chess's alone. In the other two rulesets it translates to nothing, so a payload carrying
+ * it cannot quietly promote to a king.
  */
-export function kindForPromotion(code: Promotion): number {
+export function kindForPromotion(code: Promotion, variant: Variant = VARIANT_CLASSIC): number {
   switch (code) {
     case PROMOTION_QUEEN:
       return QUEEN;
@@ -186,6 +232,8 @@ export function kindForPromotion(code: Promotion): number {
       return BISHOP;
     case PROMOTION_KNIGHT:
       return KNIGHT;
+    case PROMOTION_KING:
+      return isAnti(variant) ? KING : EMPTY;
     default:
       return EMPTY;
   }
@@ -286,7 +334,9 @@ export function positionKey(position: Position): PositionKey {
     first ^= SIDE_KEY_FIRST;
     second ^= SIDE_KEY_SECOND;
   }
-  const rights = position.castlingRights & ALL_CASTLING_RIGHTS;
+  // Anti-Chess has no castling, so its positions carry no rights. A key that kept them would stop repeating the
+  // moment a king moved, and the threefold rule would never fire in the one ruleset where it is the main draw.
+  const rights = isAnti(position.variant) ? 0 : position.castlingRights & ALL_CASTLING_RIGHTS;
   first ^= CASTLING_KEYS_FIRST[rights];
   second ^= CASTLING_KEYS_SECOND[rights];
   const file = enPassantFile(position);
@@ -431,7 +481,8 @@ export function pseudoLegalMoves(position: Position): Move[] {
         break;
       case KING:
         generateSteps(position, from, side, KING_STEPS, moves);
-        generateCastling(position, side, moves);
+        // Castling does not exist in Anti-Chess. It is never generated there, so it can never be played.
+        if (!isAnti(position.variant)) generateCastling(position, side, moves);
         break;
       default:
         break;
@@ -497,7 +548,7 @@ function generatePawn(position: Position, from: number, side: Colour, moves: Mov
   if (inBounds(file, one)) {
     const to = squareOf(file, one);
     if (position.squares[to] === EMPTY) {
-      pushPawnMove(moves, from, to, one === lastRank);
+      pushPawnMove(moves, from, to, one === lastRank, position.variant);
       if (rank === startRank) {
         const through = squareOf(file, rank + forward * 2);
         if (position.squares[through] === EMPTY) moves.push({ from, to: through, promotion: PROMOTION_NONE });
@@ -511,7 +562,7 @@ function generatePawn(position: Position, from: number, side: Colour, moves: Mov
     const to = squareOf(f, r);
     const target = position.squares[to];
     if (target !== EMPTY && colourOf(target) !== side) {
-      pushPawnMove(moves, from, to, r === lastRank);
+      pushPawnMove(moves, from, to, r === lastRank, position.variant);
     } else if (target === EMPTY && to === position.enPassant) {
       // The captured pawn stands beside the destination, not on it, so `applyMove` removes it there.
       moves.push({ from, to, promotion: PROMOTION_NONE });
@@ -519,13 +570,19 @@ function generatePawn(position: Position, from: number, side: Colour, moves: Mov
   }
 }
 
-/** A pawn reaching the last rank must promote, and must name the piece: one move per code, never one without. */
-function pushPawnMove(moves: Move[], from: number, to: number, promotionRank: boolean): void {
+/**
+ * A pawn reaching the last rank must promote, and must name the piece: one move per code, never one without.
+ *
+ * Anti-Chess offers five codes rather than four, because a pawn there may become a king. The board and the wire
+ * use the same fifth code, so a promotion the player chose is the promotion the payload carries.
+ */
+function pushPawnMove(moves: Move[], from: number, to: number, promotionRank: boolean, variant: Variant): void {
   if (!promotionRank) {
     moves.push({ from, to, promotion: PROMOTION_NONE });
     return;
   }
-  for (const code of PROMOTION_CODES) moves.push({ from, to, promotion: code });
+  const codes = isAnti(variant) ? ANTI_PROMOTION_CODES : PROMOTION_CODES;
+  for (const code of codes) moves.push({ from, to, promotion: code });
 }
 
 /**
@@ -579,7 +636,8 @@ export function applyMove(position: Position, move: Move): Position {
   const target = position.squares[move.to];
 
   squares[move.from] = EMPTY;
-  squares[move.to] = move.promotion === PROMOTION_NONE ? moving : piece(mover, kindForPromotion(move.promotion));
+  squares[move.to] =
+    move.promotion === PROMOTION_NONE ? moving : piece(mover, kindForPromotion(move.promotion, position.variant));
 
   // En passant: a pawn that moves diagonally onto an empty square has taken the pawn beside it.
   const enPassant = kind === PAWN && target === EMPTY && fileOf(move.from) !== fileOf(move.to);
@@ -610,6 +668,7 @@ export function applyMove(position: Position, move: Move): Position {
     // read back. A game cannot reach the cap inside the payload's own 1,300-ply ceiling; the cap is there so the
     // round trip stays true if a caller ever feeds a longer one in.
     fullmoveNumber: mover === BLACK ? Math.min(position.fullmoveNumber + 1, 10_000) : position.fullmoveNumber,
+    variant: position.variant,
   };
 }
 
@@ -638,8 +697,16 @@ function castlingMask(position: Position, move: Move, kind: number): number {
   return mask;
 }
 
-/** Whether applying `move` would leave the mover's own king attacked. */
+/**
+ * Whether applying `move` would leave the mover's own king attacked.
+ *
+ * Anti-Chess answers `false`, always: there is no check there, the king is a piece like any other, and a move that
+ * exposes it is simply a move. The ruleset is consulted **here**, not at the calling sites — the referee asks this
+ * question unconditionally on every ply and gets its answer from inside the same box, so a caller that decided for
+ * itself which rulesets have a check would be a second, divergent copy of the rule.
+ */
 export function leavesMoverInCheck(position: Position, move: Move): boolean {
+  if (isAnti(position.variant)) return false;
   const mover = colourOf(position.squares[move.from]);
   const next = applyMove(position, move);
   const king = kingSquare(next, mover);
@@ -662,7 +729,7 @@ export function isPseudoLegal(position: Position, move: Move): boolean {
     move.to < 0 ||
     move.to > 63 ||
     move.promotion < 0 ||
-    move.promotion > 4 ||
+    move.promotion > promotionCeiling(position.variant) ||
     move.from === move.to
   ) {
     return false;
@@ -756,6 +823,9 @@ function pawnIsLegal(position: Position, move: Move): boolean {
 function kingIsLegal(position: Position, move: Move): boolean {
   if (move.promotion !== PROMOTION_NONE) return false;
   if (isStep(move, KING_STEPS)) return true;
+  // A king's two-square move is castling, and castling does not exist in Anti-Chess — not as a right that was
+  // lost, but as a move the game does not have.
+  if (isAnti(position.variant)) return false;
   const side = position.sideToMove;
   const home = side === WHITE ? 4 : 60;
   const kingRight = side === WHITE ? CASTLE_WHITE_KING : CASTLE_BLACK_KING;
@@ -800,6 +870,37 @@ export function legalMovesFrom(position: Position, square: number): Move[] {
 /** Whether the side to move has any legal move at all — the question checkmate and stalemate are made of. */
 export function hasLegalMove(position: Position): boolean {
   return legalMoves(position).length > 0;
+}
+
+// ── compulsory capture ────────────────────────────────────────────────────────────────────────────────────
+
+/** Whether `move` takes a piece — including en passant, which takes one that is not on the destination square. */
+function isCapture(position: Position, move: Move): boolean {
+  const mover = position.squares[move.from];
+  const target = position.squares[move.to];
+  if (target !== EMPTY && colourOf(target) !== colourOf(mover)) return true;
+  return kindOf(mover) === PAWN && move.to === position.enPassant && fileOf(move.from) !== fileOf(move.to);
+}
+
+/**
+ * Whether the side to move has a capture at all — the question the compulsory-capture rule is made of.
+ *
+ * The pseudo-legal list is the right list to ask: this question exists only under Anti-Chess, where every generated
+ * move is also a legal one.
+ */
+function hasCapture(position: Position): boolean {
+  return pseudoLegalMoves(position).some((candidate) => isCapture(position, candidate));
+}
+
+/**
+ * The rule as one question: a capture was available, and this move did not take one.
+ *
+ * This is a rule of the game rather than a legality test. The move is legal chess; the request is refused because
+ * the game it describes is not the one being played. That is why the referee refuses it instead of playing
+ * something else, and why the refusal can name the rule — see `RefusalReason`.
+ */
+export function captureWasMissed(position: Position, move: Move): boolean {
+  return !isCapture(position, move) && hasCapture(position);
 }
 
 /**
@@ -853,6 +954,39 @@ function bitCount(value: number): number {
   return bits;
 }
 
+/**
+ * Whether the position is provably dead in Anti-Chess: exactly two bishops, one a side, on opposite square colours,
+ * and nothing else on the board.
+ *
+ * The proof is §5.4 of the v2 spec. A bishop never leaves its square colour, so neither can ever reach the other;
+ * and the opponent is always on the other complex, so it can never block — which means the side to move always has
+ * a move, and the stalemate that *wins* here cannot happen. The set is closed: every legal move is a non-capturing
+ * bishop move, so the same two bishops on the same two complexes stand there afterwards.
+ *
+ * This counts pieces instead of matching a shape for a reason. With two or more bishops a side, a side can block
+ * itself into a stalemate, and the claim that it cannot would need an exhaustive search. That is the loose version
+ * §5.4 rejects — so the predicate is exactly two, and everything else stays with repetition and the clock.
+ */
+export function deadAnti(position: Position): boolean {
+  let pieces = 0;
+  // Per side: bit 0 means a light-square bishop exists, bit 1 a dark-square one.
+  const complexes = [0, 0];
+  for (let square = 0; square < 64; square += 1) {
+    const pieceByte = position.squares[square];
+    if (pieceByte === EMPTY) continue;
+    if (kindOf(pieceByte) !== BISHOP) return false;
+    pieces += 1;
+    const light = (fileOf(square) + rankOf(square)) % 2 !== 0;
+    complexes[colourOf(pieceByte)] |= light ? 1 : 2;
+  }
+  return (
+    pieces === 2 &&
+    bitCount(complexes[WHITE]) === 1 &&
+    bitCount(complexes[BLACK]) === 1 &&
+    complexes[WHITE] !== complexes[BLACK]
+  );
+}
+
 // ── FEN ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The standard start, parsed through the same parser every supplied position goes through. */
@@ -870,8 +1004,12 @@ export function standardPosition(): Position {
  * express, must not be guessed at, because a guessed position would silently change what a move list means. This
  * is what makes a server-issued Random start safe to accept — either it is a position the referee would also read,
  * or the game does not start.
+ *
+ * `variant` is the ruleset the position is for, not a property of its FEN: the same start is the standard start
+ * under all three. Anti-Chess drops the castling rights a FEN spells out, because a right nothing can exercise must
+ * not sit in the repetition key pretending the game had a choice it does not have.
  */
-export function parseFen(fen: string): Position | null {
+export function parseFen(fen: string, variant: Variant = VARIANT_CLASSIC): Position | null {
   if (fen.length === 0 || fen.length > MAX_FEN_BYTES) return null;
   const fields = splitFields(fen);
   if (fields === null) return null;
@@ -956,10 +1094,11 @@ export function parseFen(fen: string): Position | null {
   const position: Position = {
     squares,
     sideToMove,
-    castlingRights,
+    castlingRights: isAnti(variant) ? 0 : castlingRights,
     enPassant,
     halfmoveClock,
     fullmoveNumber,
+    variant,
   };
 
   // The position must be reachable: one king each, no impossible material, and the side that just moved must not
@@ -1105,13 +1244,18 @@ export type DrawReason =
   | "seventy-five-move"
   | "threefold-repetition"
   | "fifty-move"
-  | "agreement";
+  | "agreement"
+  | "dead-position";
+
+/** Why Anti-Chess ended in a win: the losing side ran out of pieces, or ran out of moves. */
+export type AntiWinReason = "the-loser-has-no-pieces" | "the-loser-has-no-move";
 
 /** What a position makes the game. Read off the board, never off anyone's claim. */
 export type GameOutcome =
   | { readonly kind: "ongoing" }
   | { readonly kind: "mate"; readonly winner: Colour }
-  | { readonly kind: "draw"; readonly reason: DrawReason };
+  | { readonly kind: "draw"; readonly reason: DrawReason }
+  | { readonly kind: "anti-win"; readonly winner: Colour; readonly reason: AntiWinReason };
 
 /** Options for {@link adjudicate}: the repetition history and whether the players agreed a draw. */
 export interface AdjudicationOptions {
@@ -1127,11 +1271,16 @@ export interface AdjudicationOptions {
 /**
  * The result of a position, in the referee's fixed order. The first rule that matches decides.
  *
- * 1. checkmate, 2. stalemate, 3. insufficient material, 4. fivefold, 5. seventy-five moves, 6. threefold,
- * 7. fifty moves, 8. agreement, 9. still playing. Mate is answered before every draw so a flag or a clock cannot
- * overrule it, and a dead position is a draw whatever anyone agreed.
+ * Classic and Random: 1. checkmate, 2. stalemate, 3. insufficient material, 4. fivefold, 5. seventy-five moves,
+ * 6. threefold, 7. fifty moves, 8. agreement, 9. still playing. Mate is answered before every draw so a flag or a
+ * clock cannot overrule it, and a dead position is a draw whatever anyone agreed.
+ *
+ * Anti-Chess is not that order run on a different board — its win conditions are the opposite — so it has its own
+ * read-off, {@link antiOutcome}, and is asked first. A ruleset sharing the classic order would call a player who
+ * has just lost every piece "still playing".
  */
 export function adjudicate(position: Position, options: AdjudicationOptions = {}): GameOutcome {
+  if (isAnti(position.variant)) return antiOutcome(position, options);
   const inCheck = isInCheck(position);
   const anyMove = hasLegalMove(position);
   if (inCheck && !anyMove) return { kind: "mate", winner: opponent(position.sideToMove) };
@@ -1146,6 +1295,63 @@ export function adjudicate(position: Position, options: AdjudicationOptions = {}
   if (position.halfmoveClock >= FIFTY_MOVE_PLIES) return { kind: "draw", reason: "fifty-move" };
   if (options.drawAgreed === true) return { kind: "draw", reason: "agreement" };
   return { kind: "ongoing" };
+}
+
+/**
+ * The Anti-Chess read-off, in the referee's order and with the referee's reasons.
+ *
+ * 1. white has no pieces left — white has won, by losing everything;
+ * 2. black has none — black has won, for the same reason;
+ * 3. the side to move has no legal move — that side has won, because not being able to move wins here;
+ * 4. threefold repetition **or** a hundred plies without a capture or a pawn move — a draw;
+ * 5. a provably dead position — a draw;
+ * 6. otherwise the game is still being played.
+ *
+ * The order is the rule, not a preference: it is what stops a piece-less position from being called a draw by a
+ * repetition count, and what puts a dead position last, after the clock rather than before it. The two clock
+ * conditions are **one** branch, as the spec writes them.
+ *
+ * What is absent is as much of the rule as what is present: no checkmate, no check at all, no fivefold rule, no
+ * seventy-five-move rule, and no classic insufficiency test. The last would be the loose dead-position predicate
+ * that §5.4 of the v2 spec rejects by name.
+ *
+ * The referee's `anti_outcome` takes the player's side and returns the code directly; here the seat is applied once
+ * in {@link outcomeCode}, the same way it already is for mate. Same order, same facts, one place where "my side"
+ * matters.
+ */
+export function antiOutcome(position: Position, options: AdjudicationOptions = {}): GameOutcome {
+  if (pieceCount(position, WHITE) === 0) {
+    return { kind: "anti-win", winner: WHITE, reason: "the-loser-has-no-pieces" };
+  }
+  if (pieceCount(position, BLACK) === 0) {
+    return { kind: "anti-win", winner: BLACK, reason: "the-loser-has-no-pieces" };
+  }
+  if (!hasLegalMove(position)) {
+    return { kind: "anti-win", winner: position.sideToMove, reason: "the-loser-has-no-move" };
+  }
+  const repetitions = repetitionCount(position, options.keys);
+  if (repetitions >= 3 || position.halfmoveClock >= FIFTY_MOVE_PLIES) {
+    return {
+      kind: "draw",
+      reason: repetitions >= 3 ? "threefold-repetition" : "fifty-move",
+    };
+  }
+  if (deadAnti(position)) return { kind: "draw", reason: "dead-position" };
+  return { kind: "ongoing" };
+}
+
+/**
+ * How many pieces `colour` has on the board, every piece counted alike — a second king included, and a promoted one.
+ *
+ * Anti-Chess's win condition is this count and nothing else. It knows no piece by its worth.
+ */
+export function pieceCount(position: Position, colour: Colour): number {
+  let total = 0;
+  for (let square = 0; square < 64; square += 1) {
+    const pieceByte = position.squares[square];
+    if (pieceByte !== EMPTY && colourOf(pieceByte) === colour) total += 1;
+  }
+  return total;
 }
 
 function repetitionCount(position: Position, keys: readonly PositionKey[] | undefined): number {
@@ -1210,11 +1416,11 @@ export const ABI_BYTE = 1;
 export const FRAME_HEADER_BYTES = 1 + 32 + 4;
 /** The ABI's fixed verdict length. */
 export const VERDICT_BYTES = 38;
-/** The payload's fixed header, up to and including the move count. */
-const PAYLOAD_HEADER_BYTES = 15;
-/** Payload version and game id this referee reads. */
-const PAYLOAD_VERSION = 1;
+/** The game id this referee reads. */
 const GAME_CHESS = 2;
+/** The two payload versions. They differ in where the header ends and where the move list starts. */
+const PAYLOAD_VERSION_V1 = 1;
+const PAYLOAD_VERSION_V2 = 2;
 /** The most moves a request may carry. */
 const MAX_PAYLOAD_MOVES = 1_300;
 /** Keeps the calendar arithmetic finite, as the service's payload parser does. */
@@ -1223,10 +1429,58 @@ const FLAG_FEN_START = 1;
 const FLAG_DRAW_AGREED = 2;
 const CLAIM_DRAW = 3;
 
+/**
+ * Where a payload's fields live, by version.
+ *
+ * `header` is everything up to the move list, so a FEN sits at `header + 1` when there is one. v2 adds the variant
+ * byte after the player, which shifts every field after it by one and lengthens the header by one. Reading a v2
+ * payload at v1's offsets is not a small mistake: it reads the variant as flags.
+ */
+interface PayloadLayout {
+  readonly header: number;
+  readonly flags: number;
+  readonly claimed: number;
+  readonly plies: number;
+  /** `null` where the format has no variant byte: v1 only ever carried standard chess. */
+  readonly variant: number | null;
+}
+
+const LAYOUT_V1: PayloadLayout = { header: 15, flags: 11, claimed: 12, plies: 13, variant: null };
+const LAYOUT_V2: PayloadLayout = { header: 16, flags: 12, claimed: 13, plies: 14, variant: 11 };
+
+/** The layout for a version, or `null` for one this referee does not read. */
+function layout(version: number): PayloadLayout | null {
+  if (version === PAYLOAD_VERSION_V1) return LAYOUT_V1;
+  if (version === PAYLOAD_VERSION_V2) return LAYOUT_V2;
+  return null;
+}
+
+/**
+ * Why a refusal happened.
+ *
+ * The 38 bytes do not carry this, and must not: to the chain a refusal is one outcome. It exists because "refused"
+ * alone cannot separate a port that read the payload from one that did not — and a test that cannot tell those two
+ * apart proves nothing. Two of the anti vectors exist precisely to be refused, one for the compulsory capture and
+ * one for a king's two-square move, so those two answers have to be nameable.
+ */
+export type RefusalReason =
+  | "the frame is not readable"
+  | "an unknown payload version"
+  | "a variant outside 0..2"
+  | "a flag bit v2 does not define"
+  | "a start position in an Anti-Chess payload"
+  | "an unsupported or illegal start position"
+  | "a move the pieces do not allow"
+  | "a capture that exists was not taken";
+
 /** The refusal digest's domain. Unchanged from the module's first generation, so a refusal means one thing. */
 export const REFUSAL_DOMAIN = "UltraChess/refused/v1";
-/** The verdict digest's domain. A verdict and a refusal can never be confused: different tags. */
-export const RESULT_DOMAIN = "UltraChess/result/v1";
+/** The verdict digest's domain for `result/v1`. A verdict and a refusal can never be confused: different tags. */
+export const RESULT_DOMAIN_V1 = "UltraChess/result/v1";
+/** The verdict digest's domain for `result/v2`, which commits to the variant byte the payload carries. */
+export const RESULT_DOMAIN_V2 = "UltraChess/result/v2";
+/** `result/v1`'s domain, under the name it has always had. */
+export const RESULT_DOMAIN = RESULT_DOMAIN_V1;
 
 /** The ABI's five outcomes. */
 export type OutcomeCode = 0 | 1 | 2 | 3 | 4;
@@ -1258,6 +1512,11 @@ export interface Verdict {
   readonly digest: Uint8Array;
   /** The ABI's 38 bytes: `abi || outcome || u32le(score) || digest`, in that order. */
   readonly bytes: Uint8Array;
+  /**
+   * Why this was refused, when it was. Absent for a verdict, and never part of the 38 bytes: to the chain a refusal
+   * is one outcome, and this is the human-and-test side of the same answer. A refusal here always names a reason.
+   */
+  readonly reason?: RefusalReason;
 }
 
 /**
@@ -1269,8 +1528,9 @@ export interface Verdict {
  * read". Nothing is applied speculatively and no partial result is reported.
  */
 export function judgeFrame(frame: Uint8Array): Verdict {
-  const parsed = readFrame(frame);
-  if (parsed === null) return refusal(frame);
+  const read = readFrame(frame);
+  if (!read.ok) return refusal(frame, read.reason);
+  const parsed = read.frame;
   let position = parsed.start;
   const keys: PositionKey[] = [positionKey(position)];
   for (let ply = 0; ply < parsed.count; ply += 1) {
@@ -1280,24 +1540,37 @@ export function judgeFrame(frame: Uint8Array): Verdict {
       to: frame[base + 1],
       promotion: frame[base + 2] as Promotion,
     };
-    if (!isPseudoLegal(position, move)) return refusal(frame);
-    if (leavesMoverInCheck(position, move)) return refusal(frame);
+    if (!isPseudoLegal(position, move)) return refusal(frame, "a move the pieces do not allow");
+    // The compulsory capture is asked before the move is applied, and **before** the check question — the
+    // referee's order (`referee.rs:193` then `:196`). That order is why the anti vector that misses a capture is
+    // refused for the capture, and not for something further down.
+    if (isAnti(parsed.variant) && captureWasMissed(position, move)) {
+      return refusal(frame, "a capture that exists was not taken");
+    }
+    if (leavesMoverInCheck(position, move)) return refusal(frame, "a move the pieces do not allow");
     position = applyMove(position, move);
     keys.push(positionKey(position));
   }
   const outcome = outcomeCode(adjudicate(position, { keys, drawAgreed: parsed.drawAgreed }), parsed.playerSide);
-  return buildVerdict(frame, outcome, parsed.count);
+  return buildVerdict(frame, outcome, parsed.count, parsed.version);
 }
 
-/** The refusal: the ABI's `invalid` outcome, worth nothing, committing to the exact bytes refused. */
-function refusal(frame: Uint8Array): Verdict {
+/**
+ * The refusal: the ABI's `invalid` outcome, worth nothing, committing to the exact bytes refused.
+ *
+ * One domain, both versions: `UltraChess/refused/v1` is what the module has always written, and a refusal is the
+ * same statement in v2 as in v1 — "I did not read this".
+ */
+function refusal(frame: Uint8Array, reason: RefusalReason): Verdict {
   const digest = sha3_256(concatBytes([encodeUtf8(REFUSAL_DOMAIN), frame]));
-  return assembleVerdict(OUTCOME_INVALID, 0, digest);
+  return { ...assembleVerdict(OUTCOME_INVALID, 0, digest), reason };
 }
 
-function buildVerdict(frame: Uint8Array, outcome: OutcomeCode, score: number): Verdict {
+/** The verdict, under the domain its version names. The version is not in the bytes, so the domain carries it. */
+function buildVerdict(frame: Uint8Array, outcome: OutcomeCode, score: number, version: number): Verdict {
+  const domain = version === PAYLOAD_VERSION_V2 ? RESULT_DOMAIN_V2 : RESULT_DOMAIN_V1;
   const digest = sha3_256(
-    concatBytes([encodeUtf8(RESULT_DOMAIN), frame, Uint8Array.of(outcome), uint32le(score)]),
+    concatBytes([encodeUtf8(domain), frame, Uint8Array.of(outcome), uint32le(score)]),
   );
   return assembleVerdict(outcome, score, digest);
 }
@@ -1320,6 +1593,8 @@ function outcomeCode(outcome: GameOutcome, playerSide: Colour): OutcomeCode {
       return OUTCOME_TIE;
     case "mate":
       return outcome.winner === playerSide ? OUTCOME_WIN : OUTCOME_LOSS;
+    case "anti-win":
+      return outcome.winner === playerSide ? OUTCOME_WIN : OUTCOME_LOSS;
   }
 }
 
@@ -1329,55 +1604,109 @@ interface ParsedFrame {
   readonly count: number;
   readonly playerSide: Colour;
   readonly drawAgreed: boolean;
+  /** The payload version, which decides the digest domain. */
+  readonly version: number;
+  /** The ruleset the payload names — `variant 0` for every v1 payload, which is all that format carried. */
+  readonly variant: Variant;
+}
+
+/** Either a readable frame's fields, or the reason this one is not readable. */
+type FrameRead =
+  | { readonly ok: true; readonly frame: ParsedFrame }
+  | { readonly ok: false; readonly reason: RefusalReason };
+
+function failed(reason: RefusalReason): FrameRead {
+  return { ok: false, reason };
+}
+
+/** The standard start under a ruleset: the same pieces, with the rights that ruleset gives them. */
+function standardStart(variant: Variant): Position {
+  if (!isAnti(variant)) return standardPosition();
+  const position = parseFen(START_FEN, variant);
+  if (position === null) throw new Error("the standard position no longer parses under Anti-Chess");
+  return position;
 }
 
 /** The frame and payload's checks, in the order the referee makes them. Nothing is defaulted or repaired. */
-function readFrame(frame: Uint8Array): ParsedFrame | null {
-  if (frame.length < FRAME_HEADER_BYTES || frame[0] !== ABI_BYTE) return null;
+function readFrame(frame: Uint8Array): FrameRead {
+  if (frame.length < FRAME_HEADER_BYTES || frame[0] !== ABI_BYTE) return failed("the frame is not readable");
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
   const declared = view.getUint32(33, true);
-  if (declared !== frame.length - FRAME_HEADER_BYTES) return null;
+  if (declared !== frame.length - FRAME_HEADER_BYTES) return failed("the frame is not readable");
 
   const payloadOffset = FRAME_HEADER_BYTES;
   const payloadLength = frame.length - payloadOffset;
-  if (payloadLength < PAYLOAD_HEADER_BYTES) return null;
+  // Only the version and the game id are needed to choose a layout. A v1 payload may be exactly its own header —
+  // no start, no moves — so the shorter of the two headers is the floor here, not the longer one.
+  if (payloadLength < 2) return failed("the frame is not readable");
+
+  // The version is read first because every offset below depends on it — including the one the variant is at, and
+  // the one the flags are at. A v2 payload read as v1 sees the variant where the flags should be.
+  const version = frame[payloadOffset];
+  const fields = layout(version);
+  if (fields === null) return failed("an unknown payload version");
+  if (payloadLength < fields.header) return failed("the frame is not readable");
   const payload = new DataView(frame.buffer, frame.byteOffset + payloadOffset, payloadLength);
 
-  if (frame[payloadOffset] !== PAYLOAD_VERSION || frame[payloadOffset + 1] !== GAME_CHESS) return null;
-  if (payload.getUint32(2, true) === 0) return null;
-  if (payload.getUint32(6, true) > MAX_DAY) return null;
+  if (frame[payloadOffset + 1] !== GAME_CHESS) return failed("the frame is not readable");
+  if (payload.getUint32(2, true) === 0) return failed("the frame is not readable");
+  if (payload.getUint32(6, true) > MAX_DAY) return failed("the frame is not readable");
   const playerSide = frame[payloadOffset + 10];
-  if (playerSide !== WHITE && playerSide !== BLACK) return null;
-  const flags = frame[payloadOffset + 11];
-  if ((flags & ~(FLAG_FEN_START | FLAG_DRAW_AGREED)) !== 0) return null;
-  const claimed = frame[payloadOffset + 12];
-  if (claimed > CLAIM_DRAW) return null;
-  // An agreement can only record a draw; any other claim alongside the flag contradicts itself.
-  if ((flags & FLAG_DRAW_AGREED) !== 0 && claimed !== CLAIM_DRAW) return null;
-  const count = payload.getUint16(13, true);
-  if (count > MAX_PAYLOAD_MOVES) return null;
+  if (playerSide !== WHITE && playerSide !== BLACK) return failed("the frame is not readable");
 
-  let cursor = payloadOffset + PAYLOAD_HEADER_BYTES;
+  let variant: Variant = VARIANT_CLASSIC;
+  if (fields.variant !== null) {
+    const named = frame[payloadOffset + fields.variant];
+    if (named > VARIANT_ANTI) return failed("a variant outside 0..2");
+    variant = named as Variant;
+  }
+
+  const flags = frame[payloadOffset + fields.flags];
+  // v2 names the start flag and nothing else: `DRAW_AGREED` was removed, and a bit nobody defined is refused
+  // rather than guessed at. v1 keeps the two bits it always had.
+  if (version === PAYLOAD_VERSION_V2) {
+    if ((flags & ~FLAG_FEN_START) !== 0) return failed("a flag bit v2 does not define");
+  } else if ((flags & ~(FLAG_FEN_START | FLAG_DRAW_AGREED)) !== 0) {
+    return failed("the frame is not readable");
+  }
+  const claimed = frame[payloadOffset + fields.claimed];
+  if (claimed > CLAIM_DRAW) return failed("the frame is not readable");
+  const drawAgreed = (flags & FLAG_DRAW_AGREED) !== 0;
+  // An agreement can only record a draw; any other claim alongside the flag contradicts itself. v1's rule, because
+  // v2 has no such flag at all.
+  if (version === PAYLOAD_VERSION_V1 && drawAgreed && claimed !== CLAIM_DRAW) {
+    return failed("the frame is not readable");
+  }
+  const count = payload.getUint16(fields.plies, true);
+  if (count > MAX_PAYLOAD_MOVES) return failed("the frame is not readable");
+
+  let cursor = payloadOffset + fields.header;
   let start: Position;
   if ((flags & FLAG_FEN_START) !== 0) {
-    if (cursor >= frame.length) return null;
+    // Anti-Chess starts from the standard position (spec §3), so a start in an anti payload is a game the service
+    // never bound. The service refuses it too; this is the same rule on this side of the wire.
+    if (isAnti(variant)) return failed("a start position in an Anti-Chess payload");
+    if (cursor >= frame.length) return failed("the frame is not readable");
     const length = frame[cursor];
     cursor += 1;
-    if (length === 0 || length > MAX_FEN_BYTES) return null;
-    if (cursor + length > frame.length) return null;
+    if (length === 0 || length > MAX_FEN_BYTES) return failed("the frame is not readable");
+    if (cursor + length > frame.length) return failed("the frame is not readable");
     const fen = decodeAscii(frame, cursor, length);
-    const parsed = parseFen(fen);
-    if (parsed === null) return null;
+    const parsed = parseFen(fen, variant);
+    if (parsed === null) return failed("an unsupported or illegal start position");
     start = parsed;
     cursor += length;
   } else {
-    start = standardPosition();
+    start = standardStart(variant);
   }
   // Exactly the moves, and nothing after them: a trailing byte is a payload this referee did not read, and guessing
   // at it is how a format acquires two meanings.
-  if (frame.length !== cursor + count * 3) return null;
+  if (frame.length !== cursor + count * 3) return failed("the frame is not readable");
 
-  return { start, movesOffset: cursor, count, playerSide, drawAgreed: (flags & FLAG_DRAW_AGREED) !== 0 };
+  return {
+    ok: true,
+    frame: { start, movesOffset: cursor, count, playerSide, drawAgreed, version, variant },
+  };
 }
 
 // ── byte helpers ──────────────────────────────────────────────────────────────────────────────────────────
