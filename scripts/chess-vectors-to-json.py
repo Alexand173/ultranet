@@ -25,7 +25,9 @@ OUT = pathlib.Path("website/src/lib/chess-vectors.generated.json")
 # The vector count this script was written against. A different number is not an error in this script: it
 # means the fixtures moved, and the TypeScript engine must be told about it rather than discovering it as a
 # missing case. Update this constant deliberately, in the same change that adds the vector.
-EXPECTED_VECTORS = 19
+#
+# 24: the 19 canonical v1 vectors, plus the five `result/v2` Anti-Chess vectors.
+EXPECTED_VECTORS = 24
 EXPECTED_OUTPUT_BYTES = 38
 OUTCOME_NAMES = {0: "invalid", 1: "win", 2: "loss", 3: "tie", 4: "cancelled"}
 
@@ -110,8 +112,14 @@ def main() -> None:
     if len(set(names)) != len(names):
         fail("two vectors share a name")
 
+    # Read the reference from the generated file rather than repeating it here. The v2 Anti-Chess vectors are not
+    # adjudicated by python-chess — it cannot judge Losing Chess — so a hard-coded claim would be false for them.
+    reference_match = re.search(r'pub const REFERENCE: &str = "([^"]*)"', text)
+    if reference_match is None:
+        fail("the REFERENCE constant is not in the shape this script parses")
+
     payload = {
-        "reference": "python-chess 1.11.2",
+        "reference": reference_match.group(1),
         "source": str(SRC).replace("\\", "/"),
         "vectors": vectors,
     }

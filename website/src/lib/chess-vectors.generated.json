@@ -1,5 +1,5 @@
 {
-  "reference": "python-chess 1.11.2",
+  "reference": "python-chess 1.11.2; spec v2 \u00a75",
   "source": "src/games/chess_vectors.rs",
   "vectors": [
     {
@@ -153,6 +153,46 @@
       "note": "a pawn reaches the last rank without naming a piece",
       "outcome": 0,
       "outcomeName": "invalid"
+    },
+    {
+      "expected": "01040100000018c12805be943bf96b15f321afa9af2a0ad4c107dc3278088c32ae1365443287",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e00000002000001000c1c00",
+      "name": "anti/legal-move",
+      "note": "1. e4, no capture available, so the game simply goes on",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010403000000f2ca03aa4d9ee7ad368290e0d703950c7e131a9db2bc13078b0ce56a99858b87",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c003323001c2300",
+      "name": "anti/capture-taken",
+      "note": "1. e4 d5 2. exd5 \u2014 a capture, taken because it must be",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010000000000462547432bda00ec92b8d9b6afcea05d44a8079aa9aa1756883703747420b42e",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c00332300061500",
+      "name": "anti/mandatory-capture-refused",
+      "note": "after 1. e4 d5 the pawn on e4 can take, so a knight move is not a move in this game \u2014 refused: g1f3 ignores a capture that exists",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "0100000000003a076e10086549bef2aa2f32be6e39e3bb61c9001f828e10162dfa2547d3a090",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e0000000200000100040600",
+      "name": "anti/castling-refused",
+      "note": "the king's two-square move is castling, and castling does not exist here \u2014 refused: e1g1 is not a move the pieces allow",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "01030800000018c9d8502b70574ec2b79c34a3b7ccb6961a0e139fc56736b9603c64385d09ff",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b28000000020203000000204e0000000200000800011200392a001201002a3900011200392a001201002a3900",
+      "name": "anti/threefold",
+      "note": "knights out and back twice: the start position occurs for the third time",
+      "outcome": 3,
+      "outcomeName": "tie"
     }
   ]
 }

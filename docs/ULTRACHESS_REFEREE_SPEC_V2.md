@@ -327,46 +327,118 @@ answer for standard chess and a silently wrong one here, in the same call.
 `judge` has no notion of a variant today; the mode has to be carried from the payload into move generation,
 legality, the mandatory-capture check and the final read-off. That is the substance of the change.
 
-## 9. Cost
+## 9. Cost, measured
 
-The shape is v1's: linear in `move_count`, with one full legal-move enumeration at the end, plus one extra
-pass per ply for the mandatory-capture check. The measured figures must be recorded here from the v2 vectors
-before approval; the host's 5,000,000 budget is what decides how long a reportable game may be. A hundred
-plies of anti replay have to fit comfortably, because the fifty-move rule is what ends a dead game.
+Cost is linear in `move_count`, with a full legal-move enumeration at the end and — in Anti-Chess only — one more
+enumeration on every non-capturing ply, for the compulsory-capture check. The host's budget is 5,000,000 fuel. The
+figures below are from `games::adapters`, which replays every vector through the shipped module twice and compares
+the fuel of both runs.
 
-## 10. Vectors Anti-Chess needs before it can be approved
-
-Each vector names the rule it exists to hold down. A vector that passes for the wrong reason is worth
-nothing, so each carries its expected verdict and its reason.
-
-Each vector is assigned to exactly one change, so a vector that fails names the change that broke it.
-
-| # | Vector | Change | Expected |
+| Request | Fuel | Plies | Fuel per ply |
 |---|---|---|---|
-| 1 | `anti/legal-move` | H1 | a legal Anti move from the standard position is judged, not refused |
-| 2 | `anti/capture` | H4 | a legal capture is accepted |
-| 3 | `anti/mandatory-capture-refused` | H4 | a legal move that ignores an available capture is refused |
-| 4 | `anti/en-passant-is-a-capture` | H4 | en passant satisfies the mandatory capture |
-| 5 | `anti/king-promotion` | H2 | code 5 promotes to a king |
-| 6 | `anti/two-kings` | H2 | a side holding two kings is judged, not refused |
-| 7 | `anti/king-captured` | H3 | a king is taken like any other piece and the game continues |
-| 8 | `anti/castling-refused` | H3 | the king's two-square move is refused |
-| 9 | `anti/stalemate-is-win` | H5 | the side to move has no legal move and wins |
-| 10 | `anti/player-without-pieces` | H5 | the side that lost every piece wins |
-| 11 | `anti/threefold` | H6 | draw, same position and same side to move |
-| 12 | `anti/fifty-move` | H6 | draw at 100 plies without a capture or pawn move |
-| 13 | `anti/promotion-resets-clock` | H6 | a promotion resets the fifty-move counter |
-| 14 | `anti/bare-kings-are-not-dead` | H7 | king against king is decisive, not a draw |
-| 15 | `anti/dead-opposite-bishops` | H7 | draw, by §5.4 |
-| 16 | `v2/classic-and-random-unchanged` | H1 | v1 and v2 give the same outcome for the same game; only the digest domain differs |
+| `anti/castling-refused` | 88,170 | 1 | 88,170 |
+| `anti/legal-move` | 181,281 | 1 | 181,281 |
+| `anti/mandatory-capture-refused` | 216,564 | 3 | 72,188 |
+| `anti/capture-taken` | 238,680 | 3 | 79,560 |
+| `anti/threefold` | 505,164 | 8 | 63,145 |
+| v1 `long-game/one-hundred-and-twenty-plies` | 2,217,897 | 120 | 18,482 |
 
-Two of these are the ones that catch a plausible-looking mistake rather than a missing feature: 14 refuses to
-call a decisive position dead, and 3 refuses to accept a legal move that breaks the compulsory capture.
+Anti-Chess costs roughly three to four times what v1 costs per ply, and the **most expensive anti ply measured here
+is 181,281 fuel** — in a one-ply game, where the fixed cost of a request dominates.
 
-The service has its own two, and they are the reason a version byte is not enough on its own: a v2 payload
-sent to a service that only reads v1 must be **refused with a reason**, never judged under the wrong rules,
-and the same payload must be judged once the service reads v2. Those two tests are written as a pair, and
-neither may pass in the other's phase.
+**An estimate, not a bound.** At about 63,000 fuel per ply the budget covers **roughly 79 plies** of a captureless
+anti game. That number comes from the measured average and is not a guarantee for any particular game: the cost of
+a ply depends on how many moves the position generates, so a position full of pieces costs more than a shuffled
+endgame.
+
+The consequence is worth stating plainly, because it changes what a rule means rather than how fast the module is.
+The fifty-move rule needs **100** consecutive plies without a capture or a pawn move; the budget reaches about 79.
+A captureless anti game therefore ends in `OutOfFuel` before it ends in a draw — and **`OutOfFuel` is a refusal,
+not a draw**. The rule stays in the read-off because it is the correct rule; a game reaches it only when the
+positions along the way are cheap enough. This is the same kind of sentence v1 writes about its seventy-five-move
+rule: implemented, and unreachable in practice.
+
+Raising the budget, or making the compulsory-capture check cheaper, would move that line. Neither is part of this
+version, and the second would not help the case that matters: when **no** capture exists, every move still has to
+be examined before the answer is known.
+
+## 10. What is covered, by vectors and by unit tests
+
+A vector is a fixture: an ABI frame replayed through the shipped module and compared byte for byte. A unit test
+reaches into a rule directly. The difference matters more here than it does for v1, because **an anti vector can
+only begin at the standard position** — `result/v2` forbids a start in an anti payload (§3) — so a scenario that
+needs a hand-built position cannot become a vector at all, however important it is.
+
+Three labels, and no fourth. A scenario is **reachable** when a vector exists; the move list inside that vector is
+the witness. It is **unit-only** when a named test holds it down. It is **unproven** when neither exists yet — and
+*unproven* is the word, not *unreachable*: a witness would settle it, and nobody has searched yet.
+
+### 10.1 Reachable — canonical vectors in `src/games/chess_vectors.rs`
+
+| Vector | Hunk | What it holds down |
+|---|---|---|
+| `anti/legal-move` | H5 | an anti request is judged, not refused by a gate |
+| `anti/capture-taken` | H4 | a capture is a move, and taking it is what the rule asks |
+| `anti/mandatory-capture-refused` | H4 | a legal move that ignores an available capture is refused |
+| `anti/castling-refused` | H3 | the king's two-square move is not a move here |
+| `anti/threefold` | H6 | repetition ends the game, through the real replay |
+
+The full set is 24 vectors: these five plus the 19 canonical v1 vectors, which are unchanged byte for byte.
+
+### 10.2 Unit-only — each naming the test that covers it
+
+| Scenario | Test |
+|---|---|
+| a pawn promotes to a king, and only in Anti | `a_pawn_promotes_to_a_king_in_anti`, `a_pawn_may_not_promote_to_a_king_in_classic` |
+| two kings of one side | `two_kings_of_one_side_coexist_after_a_promotion` |
+| five promotion codes, four elsewhere | `anti_generates_five_promotions_and_classic_four` |
+| a king may be captured | `a_king_may_be_captured_in_anti`, `capturing_a_king_is_a_capture` |
+| exposing the king is legal; there is no check | `a_move_that_leaves_the_king_attacked_is_legal_in_anti`, `an_attacked_king_is_not_in_check_in_anti` |
+| castling is never generated and never accepted | `castling_is_never_generated_in_anti`, `a_king_two_square_move_is_refused_in_anti`, `the_anti_start_holds_no_castling_rights` |
+| a side that lost everything has won | `an_anti_player_who_lost_every_piece_has_won`, `an_anti_player_whose_opponent_lost_everything_has_lost` |
+| stalemate wins for the stalemated side | `a_stalemated_anti_player_has_won_and_a_stalemated_opponent_has_lost` |
+| the fifty-move boundary is exactly 100 plies | `the_fifty_move_boundary_is_exactly_one_hundred` |
+| no later draw rule can relabel an earlier one | `the_earlier_draw_rule_answers_and_no_later_one_can_change_it` |
+| an empty board outranks the clock | `a_piece_less_player_wins_even_when_the_clock_would_draw` |
+| a dead position is a draw | `two_opposite_bishops_are_dead`, `a_dead_position_is_a_draw` |
+| the dead predicate refuses to widen | `two_bishops_of_one_colour_are_not_dead`, `bare_kings_are_not_dead`, `one_bishop_and_a_king_are_not_dead`, `a_position_with_three_bishops_is_not_dead` |
+| a promotion resets the clock | `a_promotion_resets_the_fifty_move_counter` |
+| the repetition key ignores the ruleset | `the_variant_does_not_change_the_position_key`, `the_anti_key_carries_no_castling_rights` |
+| v2 offsets, domains and refusals | `a_v2_payload_is_read_at_its_own_offsets`, `the_same_game_under_v1_and_v2_has_one_outcome_and_two_digests`, `a_v2_random_payload_reads_its_start_at_the_shifted_offset`, `an_unknown_version_or_variant_is_refused`, `v2_refuses_every_flag_bit_except_the_start`, `an_anti_v2_payload_may_not_carry_a_start` |
+| the v2 verdict digest is pinned | `a_v2_verdict_is_pinned_to_its_bytes` |
+
+Every row names at least one test. A scenario that cannot name one does not belong in this table — it belongs in
+10.3, which is the point of having a third label.
+
+### 10.3 Unproven reachability — no witness yet
+
+These are the scenarios people expect to see as anti vectors, and none of them has a known legal sequence from the
+standard position. They are **not** called unreachable.
+
+- king against king, reached by play;
+- a side holding two kings, reached by play;
+- opposite-coloured bishops as the last position of a game;
+- an anti game that ends by one side losing its last piece;
+- a captureless stretch of 100 plies (§9 says the budget may end the game first).
+
+Finding them is a search, not an opinion. The generator's adjudicator can already play a game, so a witness search
+is the natural next step, and every witness found moves a line from this table into 10.1.
+
+### 10.4 A green test that proves nothing
+
+`website/src/lib/chess-rules.test.ts` reads the JSON these vectors generate, and the port behind it
+(`chess-rules.ts`) is **v1-only**. Three of the five anti vectors fail there, which is honest. The other two —
+`anti/mandatory-capture-refused` and `anti/castling-refused` — **pass for the wrong reason**: their expected bytes
+are a refusal, and the port refuses a v2 frame it cannot parse under the same `UltraChess/refused/v1` domain. The
+bytes match; the port never read the move list.
+
+So a green `chess-rules.test.ts` is **not** evidence that the TypeScript port supports `result/v2`. It becomes
+evidence only when the port parses v2, judges the variant, and those two vectors fail for a reason the port can
+name — which is Phase 3 work, not this specification.
+
+The service has its own pair of tests, and they are the reason a version byte is not enough on its own: a v2 payload
+sent to a service that reads only v1 must be **refused with a reason**, never judged under the wrong rules, and the
+same payload must be judged once the service reads v2. Neither may pass in the other's phase.
 
 The module hash changes, so the existing approval (`2222…` v2) is not stretched to cover this: v2 needs its
 own vectors executed, its own hash and its own approval.

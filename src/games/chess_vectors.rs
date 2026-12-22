@@ -26,7 +26,7 @@ pub struct Vector {
 }
 
 /// The reference the expectations came from.
-pub const REFERENCE: &str = "python-chess 1.11.2";
+pub const REFERENCE: &str = "python-chess 1.11.2; spec v2 §5";
 
 pub const VECTORS: &[Vector] = &[
     Vector {
@@ -199,5 +199,50 @@ pub const VECTORS: &[Vector] = &[
         expected_output: "01000000000084bc4eb506f397d3892096acfb7bbe1a68af50148c1b7e4c2f6ceee6d292a266",
         input_hash: "090a70deb4bed9611cb1799dd7373774514c1fba8c4788c05322481dc1f79b82",
         expected_output_hash: "c0624552ac4a44acfffb636fbe6f25798247800b8e9a9dc66c2a42b37cc23da4",
+    },
+    Vector {
+        name: "anti/legal-move",
+        note: "1. e4, no capture available, so the game simply goes on",
+        outcome: 4,
+        input: "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e00000002000001000c1c00",
+        expected_output: "01040100000018c12805be943bf96b15f321afa9af2a0ad4c107dc3278088c32ae1365443287",
+        input_hash: "881a59222379d8f1f660aee10c8b8ecee2d366554a371eaf56cc7942a566b454",
+        expected_output_hash: "ee0f2cbec678b80a3f189128ef46355fd14a6113ef6591452569003f0c053b4b",
+    },
+    Vector {
+        name: "anti/capture-taken",
+        note: "1. e4 d5 2. exd5 — a capture, taken because it must be",
+        outcome: 4,
+        input: "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c003323001c2300",
+        expected_output: "010403000000f2ca03aa4d9ee7ad368290e0d703950c7e131a9db2bc13078b0ce56a99858b87",
+        input_hash: "93c4f007c5626cea37cff2db3117d431f56c83b5510e91f2f0973d104e5c7ccd",
+        expected_output_hash: "ec60684c1b11aae2bdb17f2a490e5d125bbe7eecb0448980e86be726c3dfb463",
+    },
+    Vector {
+        name: "anti/mandatory-capture-refused",
+        note: "after 1. e4 d5 the pawn on e4 can take, so a knight move is not a move in this game — refused: g1f3 ignores a capture that exists",
+        outcome: 0,
+        input: "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c00332300061500",
+        expected_output: "010000000000462547432bda00ec92b8d9b6afcea05d44a8079aa9aa1756883703747420b42e",
+        input_hash: "0b29cf4190567ea436d4d9cfdb91ed51b6f1939de382d52b6db65af3778dd327",
+        expected_output_hash: "27f9af26f31455406362757b1f39018a4cf2f271b083c68eeb5dd159f5a3a00f",
+    },
+    Vector {
+        name: "anti/castling-refused",
+        note: "the king's two-square move is castling, and castling does not exist here — refused: e1g1 is not a move the pieces allow",
+        outcome: 0,
+        input: "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e0000000200000100040600",
+        expected_output: "0100000000003a076e10086549bef2aa2f32be6e39e3bb61c9001f828e10162dfa2547d3a090",
+        input_hash: "3e10383fe14b1e9a0fe97ffca62a313a154165f63b6de42f37c933e68259a37f",
+        expected_output_hash: "457cbf78c88688100f9542329170fa1b80b85e526deac0870f3270454badacb3",
+    },
+    Vector {
+        name: "anti/threefold",
+        note: "knights out and back twice: the start position occurs for the third time",
+        outcome: 3,
+        input: "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b28000000020203000000204e0000000200000800011200392a001201002a3900011200392a001201002a3900",
+        expected_output: "01030800000018c9d8502b70574ec2b79c34a3b7ccb6961a0e139fc56736b9603c64385d09ff",
+        input_hash: "1fbe5b9da4689214b08d7f85bcc035c3c867d1c1cbb6cff6b64b43ae88dac30d",
+        expected_output_hash: "98154e73f2acf6fbb37267efba30f57029f7bcfbe40304cddcdb4b676d3bf48a",
     },
 ];

@@ -28,15 +28,24 @@ Usage
     python3 scripts/chess-vectors.py --check    # fail if the file in the tree is stale
 """
 
+from __future__ import annotations
+
 import hashlib
 import pathlib
 import random
 import struct
 import sys
 
-import chess
+# The reference engine is imported defensively, because the Anti-Chess adjudicator below is written from the spec
+# and does not need it. A run that touches a vector python-chess has to judge refuses to start without it, rather
+# than dying on an attribute error halfway through.
+try:
+    import chess
 
-REFERENCE_VERSION = chess.__version__
+    REFERENCE_VERSION = chess.__version__
+except ModuleNotFoundError:  # pragma: no cover - the message in `main` is what a user sees
+    chess = None
+    REFERENCE_VERSION = None
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "src" / "games" / "chess_vectors.rs"
 
@@ -130,6 +139,287 @@ def adjudicate(board: chess.Board, player_side: int, flags: int) -> int:
     if flags & FLAG_DRAW_AGREED:
         return OUTCOME_TIE
     return OUTCOME_CANCELLED
+
+
+# --- Anti-Chess, adjudicated from the spec ------------------------------------------------------
+#
+# python-chess cannot judge Losing Chess: it wants both kings, it applies check, and it has no rule saying a
+# capture is compulsory. So the anti vectors are adjudicated by the code below — a second implementation written
+# from `docs/ULTRACHESS_REFEREE_SPEC_V2.md` §5, not from the Rust referee. Where the two disagree, one of them is
+# wrong and the vector says which bytes to look at.
+#
+# What this does *not* buy: if both implementations misread the spec the same way, no vector catches it. That is
+# why the dead-position predicate also carries a machine proof (4,096 cases in `chess-dead-position-proof.py`).
+
+ANTI_REFERENCE = "spec v2 §5"
+WHITE, BLACK = 0, 1
+PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING = "P", "N", "B", "R", "Q", "K"
+KNIGHT_STEPS = ((1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2))
+BISHOP_DIRS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+ROOK_DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+KING_STEPS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
+ANTI_PROMOTIONS = {"q": 1, "r": 2, "b": 3, "n": 4, "k": 5}
+PROMOTION_KINDS = {1: QUEEN, 2: ROOK, 3: BISHOP, 4: KNIGHT, 5: KING}
+START_BOARD = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+VARIANT_ANTI = 2
+
+
+def _file(square):
+    return square & 7
+
+
+def _rank(square):
+    return square >> 3
+
+
+def _square(file, rank):
+    return rank * 8 + file
+
+
+def _on(file, rank):
+    return 0 <= file < 8 and 0 <= rank < 8
+
+
+def _light(square):
+    return (_file(square) + _rank(square)) % 2 != 0
+
+
+def anti_position(board_field=START_BOARD, fen_halfmove=0):
+    """A position: 64 entries of `(colour, kind)` or `None`, the side to move, the en passant target, the clock."""
+    squares = [None] * 64
+    rank, file = 7, 0
+    for char in board_field:
+        if char == "/":
+            rank -= 1
+            file = 0
+        elif char.isdigit():
+            file += int(char)
+        else:
+            squares[_square(file, rank)] = (WHITE if char.isupper() else BLACK, char.upper())
+            file += 1
+    return {"squares": squares, "side": WHITE, "ep": None, "halfmove": fen_halfmove}
+
+
+def _push_promotions(moves, start, end):
+    for code in (1, 2, 3, 4, 5):  # the fifth is Anti-Chess only: a pawn may become a king
+        moves.append((start, end, code))
+
+
+def _step_moves(pos, moves, start, steps, side):
+    file, rank = _file(start), _rank(start)
+    for step_file, step_rank in steps:
+        f, r = file + step_file, rank + step_rank
+        if not _on(f, r):
+            continue
+        target = _square(f, r)
+        occupant = pos["squares"][target]
+        if occupant is None or occupant[0] != side:
+            moves.append((start, target, 0))
+
+
+def _ray_moves(pos, moves, start, directions, side):
+    file, rank = _file(start), _rank(start)
+    for step_file, step_rank in directions:
+        f, r = file + step_file, rank + step_rank
+        while _on(f, r):
+            target = _square(f, r)
+            occupant = pos["squares"][target]
+            if occupant is None:
+                moves.append((start, target, 0))
+            else:
+                if occupant[0] != side:
+                    moves.append((start, target, 0))
+                break
+            f += step_file
+            r += step_rank
+
+
+def anti_generate(pos):
+    """Every move the pieces allow. There is no check here, so there is no second legality filter."""
+    moves = []
+    squares = pos["squares"]
+    side = pos["side"]
+    for start in range(64):
+        piece = squares[start]
+        if piece is None or piece[0] != side:
+            continue
+        kind = piece[1]
+        file, rank = _file(start), _rank(start)
+        if kind == PAWN:
+            forward = 1 if side == WHITE else -1
+            last = 7 if side == WHITE else 0
+            home = 1 if side == WHITE else 6
+            if _on(file, rank + forward) and squares[_square(file, rank + forward)] is None:
+                one = _square(file, rank + forward)
+                if rank + forward == last:
+                    _push_promotions(moves, start, one)
+                else:
+                    moves.append((start, one, 0))
+                    if rank == home:
+                        two = _square(file, rank + 2 * forward)
+                        if squares[two] is None:
+                            moves.append((start, two, 0))
+            for sideways in (-1, 1):
+                if not _on(file + sideways, rank + forward):
+                    continue
+                target = _square(file + sideways, rank + forward)
+                occupant = squares[target]
+                if occupant is not None and occupant[0] != side:
+                    if rank + forward == last:
+                        _push_promotions(moves, start, target)
+                    else:
+                        moves.append((start, target, 0))
+                elif occupant is None and pos["ep"] == target:
+                    moves.append((start, target, 0))  # en passant
+        elif kind == KNIGHT:
+            _step_moves(pos, moves, start, KNIGHT_STEPS, side)
+        elif kind == BISHOP:
+            _ray_moves(pos, moves, start, BISHOP_DIRS, side)
+        elif kind == ROOK:
+            _ray_moves(pos, moves, start, ROOK_DIRS, side)
+        elif kind == QUEEN:
+            _ray_moves(pos, moves, start, BISHOP_DIRS, side)
+            _ray_moves(pos, moves, start, ROOK_DIRS, side)
+        elif kind == KING:
+            _step_moves(pos, moves, start, KING_STEPS, side)  # no castling: it does not exist here
+    return moves
+
+
+def anti_is_capture(pos, move):
+    start, end, _ = move
+    occupant = pos["squares"][end]
+    if occupant is not None:
+        return occupant[0] != pos["squares"][start][0]
+    return pos["squares"][start][1] == PAWN and pos["ep"] == end and _file(start) != _file(end)
+
+
+def anti_apply(pos, move):
+    start, end, promo = move
+    squares = list(pos["squares"])
+    piece = squares[start]
+    squares[start] = None
+    captured = squares[end] is not None or anti_is_capture(pos, move)
+    if squares[end] is None and piece[1] == PAWN and _file(start) != _file(end):
+        squares[_square(_file(end), _rank(start))] = None  # en passant
+    squares[end] = (piece[0], PROMOTION_KINDS[promo]) if promo else piece
+    ep = None
+    if piece[1] == PAWN and abs(_rank(end) - _rank(start)) == 2:
+        ep = _square(_file(start), (_rank(start) + _rank(end)) // 2)
+    halfmove = 0 if (piece[1] == PAWN or captured) else pos["halfmove"] + 1
+    return {"squares": squares, "side": 1 - pos["side"], "ep": ep, "halfmove": halfmove}
+
+
+def anti_key(pos):
+    """Placement and side to move, plus the en passant square only while a pawn could actually use it."""
+    placement = tuple(pos["squares"])
+    ep = None
+    if pos["ep"] is not None:
+        for start, end, _ in anti_generate(pos):
+            if end == pos["ep"] and anti_is_capture(pos, (start, end, 0)):
+                ep = pos["ep"]
+                break
+    return (placement, pos["side"], ep)
+
+
+def anti_dead(pos):
+    """§5.4, exactly: exactly two bishops, one a side, on opposite square colours."""
+    pieces = [(square, piece) for square, piece in enumerate(pos["squares"]) if piece is not None]
+    if len(pieces) != 2:
+        return False
+    complexes = {}
+    for square, (colour, kind) in pieces:
+        if kind != BISHOP:
+            return False
+        complexes.setdefault(colour, set()).add(_light(square))
+    if set(complexes) != {WHITE, BLACK}:
+        return False
+    return len(complexes[WHITE]) == 1 and len(complexes[BLACK]) == 1 and complexes[WHITE] != complexes[BLACK]
+
+
+def anti_adjudicate(pos, player_side, repetitions):
+    """§5.3, in order: a win is losing everything or being stalemated; the draws are repetition, the clock, death."""
+    counts = [0, 0]
+    for piece in pos["squares"]:
+        if piece is not None:
+            counts[piece[0]] += 1
+    if counts[player_side] == 0:
+        return OUTCOME_WIN
+    if counts[1 - player_side] == 0:
+        return OUTCOME_LOSS
+    if not anti_generate(pos):
+        return OUTCOME_WIN if pos["side"] == player_side else OUTCOME_LOSS
+    if repetitions >= 3 or pos["halfmove"] >= 100:
+        return OUTCOME_TIE
+    if anti_dead(pos):
+        return OUTCOME_TIE
+    return OUTCOME_CANCELLED
+
+
+def _anti_square(name):
+    return (ord(name[0]) - ord("a")) + (int(name[1]) - 1) * 8
+
+
+def anti_replay(moves):
+    """Replay a UCI move list under the anti rules, or say which ply is not a game and why."""
+    pos = anti_position()
+    history = [anti_key(pos)]
+    played = []
+    for text in moves:
+        start, end = _anti_square(text[:2]), _anti_square(text[2:4])
+        promo = ANTI_PROMOTIONS[text[4]] if len(text) > 4 else 0
+        legal = anti_generate(pos)
+        if (start, end, promo) not in legal:
+            return None, f"{text} is not a move the pieces allow"
+        # A capture, where one exists, must be played. This is the rule of the game, not a legality test.
+        if promo == 0 or True:
+            if not anti_is_capture(pos, (start, end, promo)) and any(anti_is_capture(pos, m) for m in legal):
+                return None, f"{text} ignores a capture that exists"
+        played.append((start, end, promo))
+        pos = anti_apply(pos, (start, end, promo))
+        history.append(anti_key(pos))
+    return (pos, played, history), None
+
+
+def encode_payload_v2(variant, player_side, claimed, moves):
+    """`result/v2`: the v1 header with `variant` inserted at offset 11, and everything after it one byte later."""
+    out = bytearray()
+    out += bytes([2, GAME_CHESS])
+    out += struct.pack("<I", CHAIN_ID)
+    out += struct.pack("<I", DAY)
+    out += bytes([player_side, variant, 0, claimed])
+    out += struct.pack("<H", len(moves))
+    for start, end, promo in moves:
+        out += bytes([start, end, promo])
+    return bytes(out)
+
+
+def verdict_output_v2(input_frame: bytes, outcome: int, score: int) -> bytes:
+    digest = sha3(b"UltraChess/result/v2" + input_frame + bytes([outcome]) + struct.pack("<I", score))
+    return bytes([ABI_BYTE, outcome]) + struct.pack("<I", score) + digest
+
+
+def scenario_anti(name, moves, must_be=None, note="", player_side=0):
+    """One anti vector: replay here, encode from the spec, and check the declared outcome."""
+    replayed, why = anti_replay(moves)
+    if replayed is None:
+        payload = encode_payload_v2(VARIANT_ANTI, player_side, CLAIM_UNFINISHED,
+                                    [(_anti_square(m[:2]), _anti_square(m[2:4]),
+                                      ANTI_PROMOTIONS[m[4]] if len(m) > 4 else 0) for m in moves])
+        vector = {"name": name, "note": f"{note} — refused: {why}", "outcome": OUTCOME_INVALID,
+                  "input": frame(payload), "expected": None, "anti": True}
+        if must_be is not None and must_be != OUTCOME_INVALID:
+            raise SystemExit(f"{name}: the scenario claims {OUTCOME_NAMES[must_be]} but is refused ({why})")
+        return vector
+    pos, played, history = replayed
+    final_key = history[-1]
+    repetitions = history.count(final_key)
+    outcome = anti_adjudicate(pos, player_side, repetitions)
+    if must_be is not None and outcome != must_be:
+        raise SystemExit(f"{name}: expected {OUTCOME_NAMES[must_be]}, this adjudicator says {OUTCOME_NAMES[outcome]}")
+    payload = encode_payload_v2(VARIANT_ANTI, player_side, CLAIM_UNFINISHED, played)
+    frame_bytes = frame(payload)
+    return {"name": name, "note": note, "outcome": outcome, "input": frame_bytes,
+            "expected": verdict_output_v2(frame_bytes, outcome, len(played)), "anti": True}
 
 
 def scenario(name, moves, fen=None, player_side=0, claimed=CLAIM_UNFINISHED, extra_flags=0,
@@ -349,11 +639,56 @@ def build():
                                           [(48, 56, 0)])),
             "expected": None,
         },
+        # 20. Anti-Chess. Every one of these is a play from the standard position, because `result/v2` forbids a
+        # start in an anti payload (§3) — a scenario that needs a FEN cannot be an anti vector at all.
+        scenario_anti(
+            "anti/legal-move",
+            ["e2e4"],
+            must_be=OUTCOME_CANCELLED,
+            note="1. e4, no capture available, so the game simply goes on",
+        ),
+        scenario_anti(
+            "anti/capture-taken",
+            ["e2e4", "d7d5", "e4d5"],
+            must_be=OUTCOME_CANCELLED,
+            note="1. e4 d5 2. exd5 — a capture, taken because it must be",
+        ),
+        scenario_anti(
+            "anti/mandatory-capture-refused",
+            ["e2e4", "d7d5", "g1f3"],
+            must_be=OUTCOME_INVALID,
+            note="after 1. e4 d5 the pawn on e4 can take, so a knight move is not a move in this game",
+        ),
+        scenario_anti(
+            "anti/castling-refused",
+            ["e1g1"],
+            must_be=OUTCOME_INVALID,
+            note="the king's two-square move is castling, and castling does not exist here",
+        ),
+        scenario_anti(
+            "anti/threefold",
+            ["b1c3", "b8c6", "c3b1", "c6b8", "b1c3", "b8c6", "c3b1", "c6b8"],
+            must_be=OUTCOME_TIE,
+            note="knights out and back twice: the start position occurs for the third time",
+        ),
     ]
     for vector in vectors:
         if vector["expected"] is None:
             vector["expected"] = refusal_output(vector["input"])
     return vectors
+
+
+def reference_label(vectors) -> str:
+    """What decided these expectations.
+
+    It stays exactly `python-chess <version>` while every vector is standard chess, so regenerating a v1-only set
+    is byte-identical to what was there before. An anti vector adds the spec, because python-chess cannot judge
+    Losing Chess and claiming otherwise would be a lie in the file itself.
+    """
+    label = f"python-chess {REFERENCE_VERSION}"
+    if any(vector.get("anti") for vector in vectors):
+        label += f"; {ANTI_REFERENCE}"
+    return label
 
 
 def render(vectors) -> str:
@@ -386,7 +721,7 @@ def render(vectors) -> str:
         "}",
         "",
         f"/// The reference the expectations came from.",
-        f'pub const REFERENCE: &str = "python-chess {REFERENCE_VERSION}";',
+        f'pub const REFERENCE: &str = "{reference_label(vectors)}";',
         "",
         "pub const VECTORS: &[Vector] = &[",
     ]
@@ -407,6 +742,14 @@ def render(vectors) -> str:
 
 
 def main() -> int:
+    if chess is None:
+        print(
+            "this generator needs python-chess to judge the v1 and classic/random vectors:\n"
+            "    python3 -m venv /tmp/h8-venv && /tmp/h8-venv/bin/pip install chess==1.11.2\n"
+            "    /tmp/h8-venv/bin/python scripts/chess-vectors.py",
+            file=sys.stderr,
+        )
+        return 2
     vectors = build()
     rendered = render(vectors)
     if "--check" in sys.argv:

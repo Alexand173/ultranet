@@ -837,6 +837,24 @@ mod tests {
         assert_eq!(anti_outcome(&board::standard(), 0, 0, true), OUTCOME_CANCELLED);
     }
 
+    /// The v2 verdict digest, pinned: the domain is `UltraChess/result/v2`, and these 32 bytes are what the module
+    /// produced for the `anti/legal-move` vector (`e2e4` from the standard position). A change to the domain, the
+    /// encoding or the read-off moves this literal, which is the point — v1's digests are pinned by the 19
+    /// canonical vectors, and v2 needs its own.
+    #[test]
+    fn a_v2_verdict_is_pinned_to_its_bytes() {
+        const PINNED: &str = "18c12805be943bf96b15f321afa9af2a0ad4c107dc3278088c32ae1365443287";
+        let mut expected = [0u8; 32];
+        for (index, byte) in expected.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&PINNED[index * 2..index * 2 + 2], 16).expect("two hex digits");
+        }
+        let anti = payload_v2(VARIANT_ANTI, None, 0, CLAIM_UNFINISHED, &[mv("e2", "e4")]);
+        let verdict = judge(&frame(&PLAYER, &anti));
+        assert_eq!(verdict.outcome, OUTCOME_CANCELLED);
+        assert_eq!(verdict.score, 1);
+        assert_eq!(verdict.digest, expected, "the v2 domain and encoding are pinned here");
+    }
+
     #[test]
     fn the_fifty_move_boundary_is_exactly_one_hundred() {
         let mut pos = board::standard();
