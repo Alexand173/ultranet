@@ -397,6 +397,7 @@ The full set is 24 vectors: these five plus the 19 canonical v1 vectors, which a
 | castling is never generated and never accepted | `castling_is_never_generated_in_anti`, `a_king_two_square_move_is_refused_in_anti`, `the_anti_start_holds_no_castling_rights` |
 | a side that lost everything has won | `an_anti_player_who_lost_every_piece_has_won`, `an_anti_player_whose_opponent_lost_everything_has_lost` |
 | stalemate wins for the stalemated side | `a_stalemated_anti_player_has_won_and_a_stalemated_opponent_has_lost` |
+| a side with pieces and no move wins, on a witness reached by play | `wins by having pieces and no move, on a witness reached by play` (web port) |
 | the fifty-move boundary is exactly 100 plies | `the_fifty_move_boundary_is_exactly_one_hundred` |
 | no later draw rule can relabel an earlier one | `the_earlier_draw_rule_answers_and_no_later_one_can_change_it` |
 | an empty board outranks the clock | `a_piece_less_player_wins_even_when_the_clock_would_draw` |
@@ -423,6 +424,13 @@ standard position. They are **not** called unreachable.
 
 Finding them is a search, not an opinion. The generator's adjudicator can already play a game, so a witness search
 is the natural next step, and every witness found moves a line from this table into 10.1.
+
+One line has already left this table, and not into 10.1: the **side with pieces and no move** was found by a seeded
+search over legal anti games on 2026-12-23. It is 77 plies from the standard position, both kings gone — anti permits
+capturing them, and that is what makes the position exist — leaving three white pieces and two black pawns on `a4`,
+`a5`, `c4`, `c5`, every black pawn blocked head-on with both capture squares empty. Black is to move and has nothing.
+It cannot become a vector, because an anti vector must begin at the standard position, so it lives as a named test in
+the web port and in §10.2 instead.
 
 ### 10.4 A green test that proves nothing
 

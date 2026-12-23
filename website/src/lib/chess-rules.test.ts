@@ -694,6 +694,62 @@ describe("Anti-Chess rules", () => {
     expect(adjudicate(antiFen(fen))).toEqual({ kind: "ongoing" });
   });
 
+  /**
+   * The witness for the no-move branch, found by a seeded search over legal Anti-Chess games (2026-12-23).
+   *
+   * 77 plies from the standard position, and **both kings are gone** — which Anti-Chess permits, and which no other
+   * ruleset here does. What is left is three white pieces and two black pawns, each blocked head-on by a white pawn
+   * with both capture squares empty: `a5` by `a4`, `c5` by `c4`. Black is to move, has two pieces, and has nothing
+   * to play.
+   *
+   * The referee's order answers this with rule 3, not with a draw: neither side has zero pieces, so the count says
+   * nothing, and "cannot move" is a win for the side that cannot move. A classic read-off calls the same board a
+   * stalemate. This is also why the position is hand-played rather than pinned as a vector — an anti vector must
+   * begin at the standard position, and this one only exists after 77 specific plies.
+   */
+  it("wins by having pieces and no move, on a witness reached by play", () => {
+    const moves: ReadonlyArray<readonly [number, number, Promotion]> = [
+      [11, 19, 0], [50, 34, 0], [12, 28, 0], [62, 45, 0], [15, 31, 0], [45, 28, 0],
+      [19, 28, 0], [55, 47, 0], [2, 47, 0], [63, 47, 0], [3, 51, 0], [59, 51, 0],
+      [5, 26, 0], [47, 31, 0], [7, 31, 0], [51, 27, 0], [26, 53, 0], [27, 13, 0],
+      [53, 60, 0], [13, 14, 0], [6, 12, 0], [14, 28, 0], [31, 28, 0], [49, 33, 0],
+      [28, 52, 0], [61, 52, 0], [60, 33, 0], [58, 23, 0], [4, 13, 0], [57, 40, 0],
+      [33, 40, 0], [56, 61, 0], [8, 16, 0], [61, 13, 0], [40, 26, 0], [13, 12, 0],
+      [26, 12, 0], [52, 31, 0], [0, 8, 0], [23, 58, 0], [12, 40, 0], [58, 40, 0],
+      [16, 24, 0], [54, 38, 0], [8, 0, 0], [40, 58, 0], [9, 17, 0], [58, 51, 0],
+      [0, 16, 0], [51, 24, 0], [17, 24, 0], [31, 13, 0], [16, 21, 0], [13, 31, 0],
+      [21, 17, 0], [31, 13, 0], [10, 26, 0], [48, 32, 0], [17, 22, 0], [13, 22, 0],
+      [1, 16, 0], [22, 15, 0], [16, 1, 0], [15, 57, 0], [1, 11, 0], [57, 22, 0],
+      [11, 28, 0], [22, 57, 0], [28, 38, 0], [57, 29, 0], [38, 53, 0], [29, 50, 0],
+      [53, 47, 0], [50, 15, 0], [47, 53, 0], [15, 43, 0], [53, 43, 0],
+    ];
+
+    let game = newGame(antiStart());
+    for (const [from, to, promotion] of moves) {
+      const move: Move = { from, to, promotion };
+      // Every ply is a legal anti move: the pieces allow it, and no capture was on offer and skipped.
+      expect(isPseudoLegal(game.position, move)).toBe(true);
+      expect(captureWasMissed(game.position, move)).toBe(false);
+      const played = playMove(game, move);
+      if (played === null) throw new Error(`the witness refuses ${from}-${to}`);
+      game = played;
+      // Every earlier position is a game still being played, so the last one really is the first terminal one.
+      if (game.moves.length < moves.length) {
+        expect(adjudicate(game.position, { keys: game.keys })).toEqual({ kind: "ongoing" });
+      }
+    }
+
+    expect(toFen(game.position)).toBe("8/8/3N4/p1p5/P1P5/8/8/8 b - - 0 39");
+    expect(pieceCount(game.position, WHITE)).toBe(3);
+    expect(pieceCount(game.position, BLACK)).toBe(2);
+    expect(hasLegalMove(game.position)).toBe(false);
+    expect(antiOutcome(game.position, { keys: game.keys })).toEqual({
+      kind: "anti-win",
+      winner: BLACK,
+      reason: "the-loser-has-no-move",
+    });
+  });
+
   it("puts losing every piece ahead of the clock", () => {
     // Everything about the clock says draw; one side having nothing says the game is over, and it says it first.
     const squares = new Uint8Array(64);
