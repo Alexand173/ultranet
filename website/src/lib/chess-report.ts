@@ -24,8 +24,28 @@ const GAME_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 const ADDRESS_PATTERN = /^[0-9a-f]{64}$/;
 const HEX_PATTERN = /^(?:[0-9a-f]{2})+$/;
 
-/** The two modes a browser reports. Anti-Chess has no variant byte in this payload, so it is never reported here. */
-export type ReportedChessMode = "classic" | "random";
+/**
+ * A name for one game, not for the listing it was played under.
+ *
+ * `game_id` is unique in the service: the first result to claim an id owns it, a second report under the same id
+ * is a duplicate, and a different wallet reporting it is refused with `game_id_conflict`. The catalog listing id
+ * is the same for every game ever played, so it cannot be the report's name. Thirty-two hex characters: inside
+ * `GAME_ID_PATTERN`, and short enough to stay a name.
+ */
+export function newChessGameId(random: Pick<Crypto, "getRandomValues"> = crypto): string {
+  const bytes = new Uint8Array(16);
+  random.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * The three modes a browser reports.
+ *
+ * All three are reportable now: `result/v2` carries the variant in a byte, and the mode names the same ruleset the
+ * payload names. The service refuses a report whose two disagree, so this list and the payload's variant have to be
+ * decided together — see `buildResultPayload`'s `variant`.
+ */
+export type ReportedChessMode = "classic" | "random" | "anti";
 
 export interface ChessResultRequest {
   readonly address: string;
@@ -69,7 +89,7 @@ export interface ReportChessResultInput {
   readonly mode: ReportedChessMode;
   /** Plies the board actually played; it must be the payload's own move count. */
   readonly plies: number;
-  /** The `result/v1` payload, hex. */
+  /** The payload, hex: `result/v1` for Classic, `result/v2` with the mode's variant for Random and Anti-Chess. */
   readonly payloadHex: string;
 }
 
@@ -91,8 +111,8 @@ export async function reportChessResult(
   if (!GAME_ID_PATTERN.test(input.gameId)) {
     throw new ChessReportError("game_id must be 16 to 64 letters, digits, - or _.");
   }
-  if (input.mode !== "classic" && input.mode !== "random") {
-    throw new ChessReportError("Only Classic and Random games are reported.");
+  if (input.mode !== "classic" && input.mode !== "random" && input.mode !== "anti") {
+    throw new ChessReportError("A report names Classic, Random or Anti-Chess.");
   }
   if (!Number.isInteger(input.plies) || input.plies < MIN_CHESS_PLIES) {
     throw new ChessReportError(`A reported game needs at least ${MIN_CHESS_PLIES} plies.`);

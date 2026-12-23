@@ -26,6 +26,19 @@ internal enum class ChessMode(val label: String) {
 
     /** Anti-Chess requires a capture whenever one is available. */
     val capturesAreCompulsory: Boolean get() = this == AntiChess
+
+    /**
+     * The variant byte a `result/v2` payload names, or null where `result/v1` describes the game.
+     *
+     * Classic answers null: it is the ruleset v1 was written for, and a version nobody needs is a version the other
+     * side has to support for nothing. Random and Anti-Chess answer a byte, because a referee has to know that a
+     * Random start was issued and that an anti game's king is not royal.
+     */
+    val payloadVariant: Int? get() = when (this) {
+        Classic -> null
+        Random -> ChessPayload.VARIANT_RANDOM
+        AntiChess -> ChessPayload.VARIANT_ANTI
+    }
 }
 
 /** A move. [promotion] is set only when a pawn reaches the last rank. */

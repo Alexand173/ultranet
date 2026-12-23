@@ -220,9 +220,10 @@ internal fun ChessScreen(
     LaunchedEffect(gameId, playerWon) {
         if (!playerWon) return@LaunchedEffect
         // The game itself travels with the win, so the service's referee can replay it and decide the
-        // result from the position rather than from this screen's word. A game the referee cannot read —
-        // Anti-Chess, or one too long to encode — is reported without a payload rather than not at all:
-        // the win is still recorded, and its receipt says nothing proved it.
+        // result from the position rather than from this screen's word. All three rulesets encode now:
+        // Classic as result/v1, Random and Anti-Chess as result/v2 with their variant. A game too long to
+        // encode is still reported without a payload rather than not at all — the win is recorded, and its
+        // receipt says nothing proved it.
         val payload = runCatching {
             ChessPayload.forWin(
                 mode = mode,
@@ -420,6 +421,9 @@ internal fun ChessScreen(
                             startFen = startFen,
                             moves = moves,
                             side = Side.White,
+                            // The resignation's payload has to name the ruleset, or an anti game is written as
+                            // result/v1 and replayed by standard rules.
+                            mode = mode,
                         )
                         resignScope.launch {
                             val answer = onResign(snapshot)
@@ -455,7 +459,7 @@ internal fun ChessScreen(
 /**
  * A win by the player: what the app reports to the games service.
  *
- * [payloadHex] is the `result/v1` game the service's referee replays — null when this game is one the
+ * [payloadHex] is the `result/v1` or `result/v2` game the service's referee replays — null when this game is one the
  * format cannot describe, which is only Anti-Chess. Nothing about the reward is decided here.
  */
 internal data class ChessWin(

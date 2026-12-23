@@ -16,7 +16,12 @@ import {
 } from "@/lib/games-session";
 import { isGamesApiError } from "@/lib/games-transport";
 import { CHESS_CHAIN_ID, resultPayloadHex } from "@/lib/chess-result";
-import { MIN_CHESS_PLIES, reportChessResult, type ChessResultReport } from "@/lib/chess-report";
+import {
+  MIN_CHESS_PLIES,
+  newChessGameId,
+  reportChessResult,
+  type ChessResultReport,
+} from "@/lib/chess-report";
 import { requestChessStart, type ChessStart } from "@/lib/chess-start";
 import {
   colourOf,
@@ -93,6 +98,9 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const [reporting, setReporting] = useState(false);
   const [sentPayload, setSentPayload] = useState<string | null>(null);
   const reportStarted = useRef(false);
+  // One id per game: the listing id this page is opened with is the same for every game, and the service treats
+  // `game_id` as unique — a second game under it is a duplicate, another wallet's is a conflict.
+  const gameReportId = useRef<string>(newChessGameId());
 
   const outcome: GameOutcome = useMemo(() => gameOutcome(game), [game]);
   const moves: readonly Move[] = useMemo(() => legalMoves(game.position), [game]);
@@ -109,6 +117,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
     setReporting(false);
     setSentPayload(null);
     reportStarted.current = false;
+    gameReportId.current = newChessGameId();
   }, []);
 
   // A lock ends the session wherever it happens, on the same rule the portal uses: a token whose key is gone is
@@ -224,7 +233,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
       void reportChessResult({
         session,
         address: sessionAddress,
-        gameId,
+        gameId: gameReportId.current,
         mode: gameMode,
         plies: game.moves.length,
         payloadHex,

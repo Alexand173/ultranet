@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   CHESS_RESULT_PATH,
   ChessReportError,
+  newChessGameId,
   readChessResultReport,
   reportChessResult,
   type ChessResultRequest,
@@ -34,6 +35,17 @@ function answer(overrides: Record<string, unknown> = {}): Record<string, unknown
     ...overrides,
   };
 }
+
+describe("naming one game", () => {
+  it("gives every game its own id, in the shape the service accepts", () => {
+    const first = newChessGameId();
+    const second = newChessGameId();
+    expect(first).toMatch(/^[0-9a-f]{32}$/);
+    expect(first).not.toBe(second);
+    // The listing id names the game *type*; a report under it can only ever be filed once.
+    expect(first).not.toBe(GAME_ID);
+  });
+});
 
 describe("reading the service's answer", () => {
   it("keeps the service's words rather than improving them", () => {
@@ -110,6 +122,21 @@ describe("reporting a win", () => {
     expect(report.outcome).toBe("recorded");
   });
 
+  it("reports Anti-Chess, which result/v2 made a mode the service can judge", async () => {
+    let body: ChessResultRequest | null = null;
+    const post = async (_path: string, sent: unknown) => {
+      body = sent as ChessResultRequest;
+      return answer();
+    };
+    await reportChessResult(
+      { session: session(), address: ADDRESS, gameId: GAME_ID, mode: "anti", plies: 11, payloadHex: PAYLOAD },
+      post,
+    );
+    // The mode travels as it was given: the service compares it with the payload's variant, so the client may not
+    // quietly relabel an anti game as classic to get past its own check.
+    expect(body !== null ? (body as ChessResultRequest).mode : null).toBe("anti");
+  });
+
   it("normalises the address but never the game id", async () => {
     let body: ChessResultRequest | null = null;
     const post = async (_path: string, sent: unknown) => {
@@ -145,7 +172,7 @@ describe("reporting a win", () => {
     await refuses({ plies: 10.5 }, "plies are whole");
     await refuses({ gameId: "short" }, "a game id is 16 to 64 characters");
     await refuses({ gameId: `${"a".repeat(65)}` }, "and no longer than 64");
-    await refuses({ mode: "anti" }, "Anti-Chess has no variant byte in this payload");
+    await refuses({ mode: "grid" }, "a report names a chess ruleset, and Grid is a different game");
     await refuses({ payloadHex: "0" }, "hex is whole bytes");
     await refuses({ payloadHex: "not hex" }, "and hexadecimal");
     await refuses({ address: "zz".repeat(32) }, "an address is hex");

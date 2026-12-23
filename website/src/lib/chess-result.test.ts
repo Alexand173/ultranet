@@ -5,8 +5,10 @@ import {
   frameResultPayload,
   ResultPayloadError,
   resultPayloadHex,
+  RESULT_FLAG_DRAW_AGREED,
   RESULT_FLAG_FEN_START,
   RESULT_HEADER_BYTES,
+  RESULT_HEADER_BYTES_V2,
   RESULT_MAX_DAY,
   toHex,
   type ResultPayloadOptions,
@@ -16,13 +18,18 @@ import {
   newGame,
   OUTCOME_CANCELLED,
   OUTCOME_LOSS,
+  OUTCOME_TIE,
   OUTCOME_WIN,
   parseFen,
   parseSquare,
   playMove,
   positionKey,
   standardPosition,
+  START_FEN,
   toFen,
+  VARIANT_ANTI,
+  VARIANT_CLASSIC,
+  VARIANT_RANDOM,
   WHITE,
   type ChessGame,
   type Move,
@@ -184,5 +191,86 @@ describe("the result/v1 payload", () => {
     expect(hex).toMatch(/^(?:[0-9a-f]{2})+$/);
     expect(hex.slice(0, 4)).toBe("0102");
     expect(hex).toHaveLength(2 * (RESULT_HEADER_BYTES + 4 * 3));
+  });
+});
+
+/** The standard start under Anti-Chess: the same pieces, no castling rights. */
+function antiStart(): Position {
+  const position = parseFen(START_FEN, VARIANT_ANTI);
+  if (position === null) throw new Error("the anti start must parse");
+  return position;
+}
+
+/**
+ * `result/v2`, which is one byte longer and names the ruleset.
+ *
+ * The proof is the same as v1's: the bytes go through `judgeFrame`, and the referee answers them. What matters here
+ * is that the variant byte is where v2 says it is — a payload at v1's offsets would put the variant where the flags
+ * belong and be refused, or worse, be read as a different game.
+ */
+describe("the result/v2 payload", () => {
+  it("names the variant where v1 keeps its flags, and is judged", () => {
+    const payload = buildResultPayload({ game: foolsMate(), ...CLASSIC, variant: VARIANT_CLASSIC });
+    expect(payload).toHaveLength(RESULT_HEADER_BYTES_V2 + 4 * 3);
+    expect(payload[0]).toBe(2);
+    expect(payload[11]).toBe(VARIANT_CLASSIC);
+    expect(payload[12]).toBe(0); // flags: no start, and no agreement bit to set
+    expect(new DataView(payload.buffer).getUint16(14, true)).toBe(4);
+    // The verdict is the game, not the version: the same mate, under v2's digest domain.
+    expect(judgeFrame(frameResultPayload(payload, PLAYER)).outcome).toBe(OUTCOME_LOSS);
+  });
+
+  it("carries an Anti-Chess game the referee judges as Anti-Chess", () => {
+    const game = play(antiStart(), [move("e2", "e4"), move("e7", "e5")]);
+    const payload = buildResultPayload({ game, ...CLASSIC, variant: VARIANT_ANTI });
+    expect(payload[11]).toBe(VARIANT_ANTI);
+    expect(payload).toHaveLength(RESULT_HEADER_BYTES_V2 + 2 * 3);
+    const verdict = judgeFrame(frameResultPayload(payload, PLAYER));
+    expect(verdict.outcome).toBe(OUTCOME_CANCELLED);
+    expect(verdict.score).toBe(2);
+  });
+
+  it("carries a Random start, which is the one thing v2 still spells out", () => {
+    const fen = "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1";
+    const start = parseFen(fen, VARIANT_RANDOM);
+    if (start === null) throw new Error("the Random fixture must parse");
+    const game = play(start, [move("e2", "e4")]);
+    const payload = buildResultPayload({ game, ...CLASSIC, variant: VARIANT_RANDOM });
+    expect(payload[11]).toBe(VARIANT_RANDOM);
+    expect(payload[12]).toBe(RESULT_FLAG_FEN_START);
+    expect(payload).toHaveLength(RESULT_HEADER_BYTES_V2 + 1 + fen.length + 3);
+    expect(judgeFrame(frameResultPayload(payload, PLAYER)).outcome).toBe(OUTCOME_CANCELLED);
+  });
+
+  it("refuses a start in an anti payload, which the referee would refuse", () => {
+    const start = parseFen("1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1", VARIANT_ANTI);
+    if (start === null) throw new Error("the fixture must parse");
+    expect(() => buildResultPayload({ game: play(start, []), ...CLASSIC, variant: VARIANT_ANTI })).toThrow(
+      ResultPayloadError,
+    );
+  });
+
+  it("refuses the agreement flag, which v2 does not have", () => {
+    expect(() =>
+      buildResultPayload({
+        game: foolsMate(),
+        ...CLASSIC,
+        claimed: "draw",
+        drawAgreed: true,
+        variant: VARIANT_CLASSIC,
+      }),
+    ).toThrow(ResultPayloadError);
+    // v1 still writes it, so the refusal is about the version and not about agreements. The game is a quiet one:
+    // an agreement cannot outrank a mate, which is why the pinned draw-agreed vector is not a mate either.
+    const quiet = play(standardPosition(), [move("e2", "e4"), move("e7", "e5")]);
+    const v1 = buildResultPayload({ game: quiet, ...CLASSIC, claimed: "draw", drawAgreed: true });
+    expect(v1[11] & RESULT_FLAG_DRAW_AGREED).toBe(RESULT_FLAG_DRAW_AGREED);
+    expect(judgeFrame(frameResultPayload(v1, PLAYER)).outcome).toBe(OUTCOME_TIE);
+  });
+
+  it("refuses a variant the board did not play under", () => {
+    expect(() => buildResultPayload({ game: foolsMate(), ...CLASSIC, variant: VARIANT_ANTI })).toThrow(
+      ResultPayloadError,
+    );
   });
 });

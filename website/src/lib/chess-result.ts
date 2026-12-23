@@ -1,4 +1,13 @@
-import { MAX_FEN_BYTES, START_FEN, parseFen, toFen, type ChessGame, type Colour } from "@/lib/chess-rules";
+import {
+  MAX_FEN_BYTES,
+  START_FEN,
+  VARIANT_ANTI,
+  parseFen,
+  toFen,
+  type ChessGame,
+  type Colour,
+  type Variant,
+} from "@/lib/chess-rules";
 
 /**
  * The `result/v1` payload a finished Ultra Chess game is reported with.
@@ -19,10 +28,20 @@ import { MAX_FEN_BYTES, START_FEN, parseFen, toFen, type ChessGame, type Colour 
  */
 
 /** Payload version and the game id Ultra Chess carries. A different version is a different format, never a reuse. */
-export const RESULT_PAYLOAD_VERSION = 1;
+export const RESULT_PAYLOAD_VERSION_V1 = 1;
+export const RESULT_PAYLOAD_VERSION_V2 = 2;
 export const RESULT_GAME_CHESS = 2;
-/** The fixed header: version, game, chain u32, day u32, side, flags, claimed, move count u16. */
-export const RESULT_HEADER_BYTES = 15;
+/** v1's fixed header: version, game, chain u32, day u32, side, flags, claimed, move count u16. */
+export const RESULT_HEADER_BYTES_V1 = 15;
+/**
+ * v2's header: the same, plus the variant byte after the side. Everything from the flags onward moves one place up,
+ * which is why a v2 payload written at v1's offsets is a different request rather than a cosmetic difference.
+ */
+export const RESULT_HEADER_BYTES_V2 = 16;
+/** `result/v1`'s header, under the name it has always had. */
+export const RESULT_HEADER_BYTES = RESULT_HEADER_BYTES_V1;
+/** `result/v1`, under the name it has always had. */
+export const RESULT_PAYLOAD_VERSION = RESULT_PAYLOAD_VERSION_V1;
 /** The most moves a payload may carry (the referee refuses 1,301). */
 export const RESULT_MAX_MOVES = 1_300;
 /** Keeps the calendar arithmetic finite, as the service's own payload check does. */
@@ -34,8 +53,13 @@ export const RESULT_MAX_DAY = 3_650_000;
 export const CHESS_CHAIN_ID = 3;
 /** Bit 0: the game began from the FEN this payload carries. */
 export const RESULT_FLAG_FEN_START = 1;
-/** Bit 1: the players agreed a draw. Only ever with a `draw` claim. */
+/** Bit 1: the players agreed a draw. Only ever with a `draw` claim, and only in `result/v1`. */
 export const RESULT_FLAG_DRAW_AGREED = 2;
+/**
+ * The standard start as Anti-Chess spells it: the same pieces with no castling rights, because that ruleset has no
+ * castling. It is what an anti game must have begun from, and it is never written into a payload.
+ */
+const STANDARD_ANTI_START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1";
 
 /** The claim the reporting side makes. Committed by the payload, never believed by the referee. */
 export type ClaimedResult = "unfinished" | "win" | "loss" | "draw";
@@ -67,8 +91,15 @@ export interface ResultPayloadOptions {
   /** The side the submitting address played. The report route requires White. */
   readonly playerSide: Colour;
   readonly claimed: ClaimedResult;
-  /** The protocol's record of a draw by agreement. Requires `claimed: "draw"`. */
+  /** The protocol's record of a draw by agreement. Requires `claimed: "draw"`, and does not exist in v2. */
   readonly drawAgreed?: boolean;
+  /**
+   * The ruleset to name in the payload. Omitted means `result/v1`, which carries no variant and means Classic.
+   *
+   * Giving it — including `VARIANT_CLASSIC` — asks for `result/v2`. Naming the variant is the whole difference
+   * between the two versions, so a payload that names it is a v2 payload even when the name says "classic".
+   */
+  readonly variant?: Variant;
 }
 
 /**
@@ -94,30 +125,62 @@ export function buildResultPayload(options: ResultPayloadOptions): Uint8Array {
     throw new ResultPayloadError(`A payload carries at most ${RESULT_MAX_MOVES} moves.`);
   }
 
+  const variant = options.variant;
+  const isV2 = variant !== undefined;
+  // The variant a payload names must be the ruleset the board actually played under, or the referee would judge the
+  // moves by rules that never applied to them — a refusal the service would report as a bad game, not a bad build.
+  if (isV2 && variant !== game.start.variant) {
+    throw new ResultPayloadError("A payload's variant must be the ruleset the game was played under.");
+  }
+  // v2 removed the agreement flag. There is no bit to set, and setting an undefined one is a refusal.
+  if (isV2 && drawAgreed) {
+    throw new ResultPayloadError("result/v2 has no draw-agreement flag: claim the draw without it.");
+  }
+
   const fen = toFen(game.start);
-  const withFen = fen !== START_FEN;
+  // Anti-Chess starts from the standard position — the referee refuses a start in an anti payload — so an anti
+  // payload never carries one, and a game that began anywhere else is refused here rather than at the service. The
+  // anti start's own FEN reads `-` where the classic start reads `KQkq`, so it is compared against its own spelling
+  // rather than against `START_FEN`.
+  if (isV2 && variant === VARIANT_ANTI) {
+    if (fen !== STANDARD_ANTI_START_FEN) {
+      throw new ResultPayloadError("Anti-Chess starts from the standard position; a payload cannot carry another.");
+    }
+  }
+  const withFen = isV2 && variant === VARIANT_ANTI ? false : fen !== START_FEN;
   if (withFen) {
     // The referee refuses a FEN it cannot read, so a payload carrying one it would refuse is never built: the
     // failure is the board's, and it is said here rather than at the service.
-    if (parseFen(fen) === null) throw new ResultPayloadError("The game's starting position is not a FEN the referee reads.");
+    if (parseFen(fen, game.start.variant) === null) {
+      throw new ResultPayloadError("The game's starting position is not a FEN the referee reads.");
+    }
     if (fen.length > MAX_FEN_BYTES) throw new ResultPayloadError(`A FEN is at most ${MAX_FEN_BYTES} bytes.`);
     // The parser only accepts ASCII, so the character count is the byte count.
   }
 
+  // v2 is one byte longer, and every field after the player sits one place further along.
+  const header = isV2 ? RESULT_HEADER_BYTES_V2 : RESULT_HEADER_BYTES_V1;
+  const flagsAt = isV2 ? 12 : 11;
+  const claimedAt = isV2 ? 13 : 12;
+  const pliesAt = isV2 ? 14 : 13;
+  const variantAt = 11;
+
   const fenBytes = withFen ? fen.length : 0;
-  const size = RESULT_HEADER_BYTES + (withFen ? 1 + fenBytes : 0) + game.moves.length * 3;
+  const size = header + (withFen ? 1 + fenBytes : 0) + game.moves.length * 3;
   const bytes = new Uint8Array(size);
   const view = new DataView(bytes.buffer);
-  bytes[0] = RESULT_PAYLOAD_VERSION;
+  bytes[0] = isV2 ? RESULT_PAYLOAD_VERSION_V2 : RESULT_PAYLOAD_VERSION_V1;
   bytes[1] = RESULT_GAME_CHESS;
   view.setUint32(2, chainId, true);
   view.setUint32(6, day, true);
   bytes[10] = options.playerSide;
-  bytes[11] = (withFen ? RESULT_FLAG_FEN_START : 0) | (drawAgreed ? RESULT_FLAG_DRAW_AGREED : 0);
-  bytes[12] = claim;
-  view.setUint16(13, game.moves.length, true);
+  if (isV2) bytes[variantAt] = variant;
+  bytes[flagsAt] = withFen ? RESULT_FLAG_FEN_START : 0;
+  if (!isV2) bytes[flagsAt] |= drawAgreed ? RESULT_FLAG_DRAW_AGREED : 0;
+  bytes[claimedAt] = claim;
+  view.setUint16(pliesAt, game.moves.length, true);
 
-  let cursor = RESULT_HEADER_BYTES;
+  let cursor = header;
   if (withFen) {
     bytes[cursor] = fenBytes;
     cursor += 1;

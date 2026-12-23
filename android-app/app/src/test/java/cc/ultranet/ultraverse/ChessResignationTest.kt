@@ -167,20 +167,75 @@ class ChessResignationTest {
     }
 
     @Test
-    fun a_win_the_format_cannot_describe_is_reported_without_a_payload() {
-        // `result/v1` has no variant byte, so a referee reading an Anti-Chess game would apply the standard
-        // rules and refuse a win that really happened. Nothing is invented to fill the gap: the win is still
-        // reported, and its receipt says no board proved it.
-        assertNull(ChessPayload.forWin(ChessMode.AntiChess, 3, 20_700, null, listOf(Move(from = 52, to = 36))))
-        // Random is ordinary chess from a shuffled start, which is exactly what the FEN field is for.
+    fun a_win_is_described_by_the_version_that_knows_its_ruleset() {
+        // Anti-Chess is `result/v2` with variant 2: the referee now knows which rules judged the game, so the win is
+        // proved rather than merely reported. The variant sits where v1 keeps its flags, which is the whole reason
+        // the two offsets cannot be confused.
+        val anti = ChessPayload.forWin(ChessMode.AntiChess, 3, 20_700, null, listOf(Move(from = 52, to = 36)))!!
+        val antiHex = GameEventSigner.toHex(anti)
+        assertEquals(16 + 3, anti.size)
+        assertEquals("02", antiHex.substring(0, 2)) // version
+        assertEquals("02", antiHex.substring(22, 24)) // variant, at offset 11
+        assertEquals("01", antiHex.substring(26, 28)) // claimed: a win, at offset 13
+
+        // Random is ordinary chess from a shuffled start, and names variant 1 with the FEN flag set.
         val random = ChessPayload.forWin(
             ChessMode.Random,
             3,
             20_700,
             "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
             emptyList(),
-        )
-        assertEquals("FEN_START", "01", GameEventSigner.toHex(random!!).substring(22, 24))
+        )!!
+        val randomHex = GameEventSigner.toHex(random)
+        assertEquals("01", randomHex.substring(22, 24)) // variant 1
+        assertEquals("01", randomHex.substring(24, 26)) // FEN_START, at offset 12
+
+        // Classic stays on v1: it is the ruleset that version was written for.
+        val classic = ChessPayload.forWin(ChessMode.Classic, 3, 20_700, null, emptyList())!!
+        assertEquals("01", GameEventSigner.toHex(classic).substring(0, 2))
+    }
+
+    @Test
+    fun an_anti_promotion_names_a_king_and_only_there() {
+        // a7-a8, promoted. Anti-Chess has the fifth code; the other two rulesets have no such promotion to name.
+        val moves = listOf(Move(from = 48, to = 56, promotion = PieceType.King))
+        val anti = ChessPayload.encode(3, 20_000, Side.White, null, moves, variant = ChessPayload.VARIANT_ANTI)
+        assertEquals("05", GameEventSigner.toHex(anti).takeLast(2))
+        val classic = ChessPayload.encode(3, 20_000, Side.White, null, moves)
+        assertEquals("00", GameEventSigner.toHex(classic).takeLast(2))
+    }
+
+    @Test
+    fun v2_refuses_what_it_has_no_way_to_say() {
+        try {
+            // The referee refuses a start in an anti payload, so one is never built.
+            ChessPayload.encode(
+                3,
+                20_000,
+                Side.White,
+                "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+                emptyList(),
+                variant = ChessPayload.VARIANT_ANTI,
+            )
+            fail("an anti payload may not carry a starting position")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("starting position"))
+        }
+        try {
+            // v2 removed the agreement flag; there is no bit to set.
+            ChessPayload.encode(
+                3,
+                20_000,
+                Side.White,
+                null,
+                emptyList(),
+                flags = ChessPayload.FLAG_DRAW_AGREED,
+                variant = ChessPayload.VARIANT_RANDOM,
+            )
+            fail("result/v2 has no draw-agreement flag")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("draw-agreement"))
+        }
     }
 
     @Test

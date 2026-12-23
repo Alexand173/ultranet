@@ -89,6 +89,9 @@ internal class ChessResignationFlow(
                 side = snapshot.side,
                 startFen = snapshot.startFen,
                 moves = snapshot.moves,
+                // The game's ruleset travels with the resignation. Without it an anti game would be written as
+                // result/v1 and judged by standard rules — the quiet wrong answer this payload exists to avoid.
+                variant = snapshot.mode.payloadVariant,
             )
         } catch (problem: IllegalArgumentException) {
             return ChessResignOutcome.Refused("invalid_game", problem.message ?: "The game cannot be described.")

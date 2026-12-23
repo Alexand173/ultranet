@@ -19,8 +19,19 @@ import java.util.UUID
  */
 internal object ChessPayload {
 
-    /** The only payload version this app writes. */
-    const val VERSION = 1
+    /** `result/v1`: no variant byte, and Classic is all it can describe. */
+    const val VERSION_V1 = 1
+
+    /** `result/v2`: one byte longer, and the byte is the ruleset. */
+    const val VERSION_V2 = 2
+
+    /** `result/v1`, under the name this app has always used for it. */
+    const val VERSION = VERSION_V1
+
+    /** The rulesets `result/v2` names, in the payload's numbering. */
+    const val VARIANT_CLASSIC = 0
+    const val VARIANT_RANDOM = 1
+    const val VARIANT_ANTI = 2
 
     /** Ultra Chess's game byte in `result/v1`. UltraGrid is 1. */
     const val GAME = 2
@@ -58,15 +69,21 @@ internal object ChessPayload {
         return (7 - rank) * 8 + file
     }
 
-    /** `1..=4` as the spec numbers them, or 0 for a move that does not promote. */
-    fun promotionCode(type: PieceType?): Int = when (type) {
+    /**
+     * `1..=4` as the spec numbers them, or 0 for a move that does not promote.
+     *
+     * The fifth code is Anti-Chess's alone: a pawn there may become a king, and the payload says so with `5`. In the
+     * other two rulesets a king is not a promotion the referee reads, so the code stays 0.
+     */
+    fun promotionCode(type: PieceType?, variant: Int? = null): Int = when (type) {
         null -> 0
         PieceType.Queen -> 1
         PieceType.Rook -> 2
         PieceType.Bishop -> 3
         PieceType.Knight -> 4
-        // A pawn or a king is not a promotion the referee knows; the app never offers either.
-        PieceType.Pawn, PieceType.King -> 0
+        PieceType.King -> if (variant == VARIANT_ANTI) 5 else 0
+        // A pawn is not a promotion the referee knows, in any ruleset.
+        PieceType.Pawn -> 0
     }
 
     /**
@@ -84,19 +101,35 @@ internal object ChessPayload {
         moves: List<Move>,
         flags: Int = 0,
         claimed: Int = CLAIM_NONE,
+        variant: Int? = null,
     ): ByteArray {
         require(chainId > 0) { "The chain id must be positive." }
         require(day >= 0) { "The day must not be negative." }
         require(moves.size <= MAX_MOVES) { "A game of ${moves.size} moves is longer than the referee reads." }
+        require(variant == null || variant in VARIANT_CLASSIC..VARIANT_ANTI) {
+            "A ruleset is 0, 1 or 2; $variant is none of them."
+        }
+        // Anti-Chess starts from the standard position: the referee refuses a start in an anti payload, so one is
+        // never written. The refusal is here rather than at the service because this is where the game is described.
+        require(variant != VARIANT_ANTI || startFen == null) {
+            "Anti-Chess cannot carry a starting position."
+        }
+        // v2 removed the agreement flag. There is no bit to set, and a bit nobody defined is a refusal.
+        require(variant == null || flags and FLAG_DRAW_AGREED == 0) {
+            "result/v2 has no draw-agreement flag."
+        }
         val fen = startFen?.toByteArray(Charsets.US_ASCII)
         if (fen != null) require(fen.size in 1..MAX_FEN) { "The starting position is not a FEN the referee reads." }
 
-        val out = ByteArrayOutputStream(20 + (fen?.size ?: 0) + moves.size * 3)
-        out.write(VERSION)
+        val named = variant
+        val out = ByteArrayOutputStream(22 + (fen?.size ?: 0) + moves.size * 3)
+        out.write(if (named == null) VERSION_V1 else VERSION_V2)
         out.write(GAME)
         out.write(u32(chainId))
         out.write(u32(day))
         out.write(if (side == Side.White) 0 else 1)
+        // v2 puts the ruleset here, which is why every field below it moves one byte to the right.
+        if (named != null) out.write(named)
         out.write(if (fen != null) flags or FLAG_FEN_START else flags)
         out.write(claimed)
         out.write(u16(moves.size))
@@ -107,21 +140,23 @@ internal object ChessPayload {
         for (move in moves) {
             out.write(square(move.from))
             out.write(square(move.to))
-            out.write(promotionCode(move.promotion))
+            out.write(promotionCode(move.promotion, named))
         }
         return out.toByteArray()
     }
 
     /**
-     * The payload a reported win carries, or `null` when no referee can adjudicate this game.
+     * The payload a reported win carries, one per ruleset.
      *
-     * Classic and Random are ordinary chess from a start position, which is exactly what `result/v1`
-     * describes: the service's referee replays the moves and reads the result off the final position, so the
-     * win it records is the board's, not the screen's.
+     * Classic stays on `result/v1`: nothing about it needs the variant byte, and a version that was never needed is
+     * a version the other side has to support for nothing.
      *
-     * Anti-Chess is not. The format carries no variant byte, so a referee reading an anti game would apply
-     * the standard rules and refuse a win that really happened. `null` here means the win is still reported
-     * and still recorded — its receipt simply says nothing proved it, which is the truth.
+     * Random and Anti-Chess are `result/v2`. Random carries its issued start and names variant 1; Anti-Chess names
+     * variant 2 and carries no start, because that ruleset has exactly one.
+     *
+     * Anti-Chess used to answer `null` here — "report it, prove nothing" — because v1 had no way to say which rules
+     * judged it. That is fixed by the version, not by a client: a referee reading an anti game under standard rules
+     * would refuse a win that really happened, so the variant is now written down and the referee can agree.
      */
     fun forWin(
         mode: ChessMode,
@@ -129,10 +164,13 @@ internal object ChessPayload {
         day: Int,
         startFen: String?,
         moves: List<Move>,
-    ): ByteArray? = if (mode.kingIsRoyal) {
-        encode(chainId, day, Side.White, startFen, moves, claimed = CLAIM_WIN)
-    } else {
-        null
+    ): ByteArray? = when (mode) {
+        ChessMode.Classic ->
+            encode(chainId, day, Side.White, startFen, moves, claimed = CLAIM_WIN)
+        ChessMode.Random ->
+            encode(chainId, day, Side.White, startFen, moves, claimed = CLAIM_WIN, variant = VARIANT_RANDOM)
+        ChessMode.AntiChess ->
+            encode(chainId, day, Side.White, null, moves, claimed = CLAIM_WIN, variant = VARIANT_ANTI)
     }
 
     private fun u16(value: Int) = byteArrayOf((value and 0xFF).toByte(), ((value ushr 8) and 0xFF).toByte())
@@ -157,6 +195,11 @@ internal data class ChessGameSnapshot(
     val startFen: String?,
     val moves: List<Move>,
     val side: Side = Side.White,
+    /**
+     * The ruleset the game is being played under: the resignation's payload has to say which one judged it, or the
+     * referee replays an anti game by standard rules and refuses a board that was finished.
+     */
+    val mode: ChessMode = ChessMode.Classic,
 )
 
 /** What became of a resignation, which is all the screen is allowed to show. */
