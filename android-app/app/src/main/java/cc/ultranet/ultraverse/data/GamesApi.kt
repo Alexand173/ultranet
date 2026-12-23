@@ -463,13 +463,28 @@ internal class UltraNetGamesApi(
         }
     }
 
-    /** A registered match, as the service answers for it. */
+    /**
+     * A registered match, as the service answers for it.
+     *
+     * [nonce] and [timestamp] are the declaration's own terms — what the second player must reproduce to sign the
+     * same match — and are null for a match registered before the service recorded them. [whiteStake] and
+     * [blackStake] are the service's own words for each side's stake: `held`, `charged`, `released`, or null for a
+     * wallet that has not staked. Nothing here is inferred from what this phone did.
+     */
     data class MatchReport(
         val matchId: String,
         val state: String,
         val digest: String,
         val signer: String,
-    )
+        // Absent in an answer from a service that does not record them yet, so they default to "not recorded".
+        val nonce: String? = null,
+        val timestamp: Long? = null,
+        val whiteStake: String? = null,
+        val blackStake: String? = null,
+    ) {
+        /** Both players have staked and neither stake has been used: the only state a PvP game may start in. */
+        val bothStakesHeld: Boolean get() = whiteStake == "held" && blackStake == "held"
+    }
 
     internal fun parseChallenge(json: JSONObject): ChallengeReport = ChallengeReport(
         challengeId = json.getString("challenge_id"),
@@ -486,12 +501,29 @@ internal class UltraNetGamesApi(
         expiresAt = json.getLong("expires_at"),
     )
 
-    internal fun parseMatch(json: JSONObject): MatchReport = MatchReport(
-        matchId = json.getString("match_id"),
-        state = json.getString("state"),
-        digest = json.optString("digest"),
-        signer = json.optString("signer"),
-    )
+    internal fun parseMatch(json: JSONObject): MatchReport {
+        // A service that predates the terms answers without them; null says "not recorded", not zero.
+        val stakes = json.optJSONObject("stakes")
+        return MatchReport(
+            matchId = json.getString("match_id"),
+            state = json.getString("state"),
+            digest = json.optString("digest"),
+            signer = json.optString("signer"),
+            nonce = json.optString("nonce").takeIf { it.isNotEmpty() },
+            timestamp = if (json.has("timestamp") && !json.isNull("timestamp")) json.getLong("timestamp") else null,
+            whiteStake = stakes?.optString("white")?.takeIf { it.isNotEmpty() },
+            blackStake = stakes?.optString("black")?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /**
+     * One registered match, read back: `GET /matches/{game}/{match}`.
+     *
+     * This is what a lobby polls. It is a declaration, not a secret — the players, the state, the terms a joiner
+     * has to sign over, and each side's stake.
+     */
+    suspend fun registeredMatch(gameId: String, matchId: String): GamesResult<MatchReport> =
+        call("GET", "/matches/$gameId/$matchId", null, ::parseMatch)
 
     /**
      * A held stake, as the service answers for it.
