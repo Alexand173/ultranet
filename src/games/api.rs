@@ -930,6 +930,16 @@ async fn grid_answer(
     )
 }
 
+/// The largest stake body this route accepts.
+///
+/// A stake carries a whole signed transfer, hex-encoded: the transfer is a Dilithium-5 public key (2,592 bytes) and
+/// signature (4,627 bytes) as JSON byte arrays, which the node itself caps at 32 KiB, so as hex it is about 60 KiB
+/// before any JSON. The shared 32 KiB could never hold one — a real device's stake measured 59 KB — and widening it
+/// for every route would let any client push that at the sign-in endpoints, so this route declares its own, the
+/// same arrangement the event and verifier routes use. 128 KiB leaves room for the terms, the envelope hash and two
+/// hex proofs over a 32 KiB envelope.
+pub const MAX_STAKE_BODY_BYTES: usize = 128 * 1024;
+
 /// The largest event body this route accepts.
 ///
 /// A draw is two public keys and two signatures, hex (about 20 KB), plus the `result/v1` payload it is
@@ -979,7 +989,7 @@ async fn match_stake(
 ) -> HttpResponse {
     let (game_id, match_id) = path.into_inner();
     let body =
-        match read_limited_json::<StakeHoldRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
+        match read_limited_json::<StakeHoldRequest>(&request, payload, MAX_STAKE_BODY_BYTES).await {
             Ok(body) => body,
             Err(error) => return cors::apply(&request, error_response(&error)),
         };

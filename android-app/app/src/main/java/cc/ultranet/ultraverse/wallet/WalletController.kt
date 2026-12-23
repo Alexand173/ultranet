@@ -394,8 +394,10 @@ internal class WalletController(
         return try {
             check(activeSeed != null) { "Unlock the local wallet before staking a match." }
             request.problem()?.let { throw IllegalArgumentException(it) }
-            val account = state.account ?: throw IllegalStateException("Refresh the account before staking a match.")
-            val publicKeyHex = state.storedWallet?.publicKeyHex ?: error("The local wallet is missing.")
+            // The stored wallet is enough: a stake is signed for a match, not submitted to the node now, so
+            // nothing here needs the account (or a fresh nonce from it) — the caller fixed those already.
+            val wallet = state.storedWallet ?: throw IllegalStateException("The local wallet is missing.")
+            val publicKeyHex = wallet.publicKeyHex
             val generation = operationGeneration
             val seed = activeSeed?.copyOf() ?: throw IllegalStateException("The wallet is locked.")
             val payload = try {
@@ -403,7 +405,7 @@ internal class WalletController(
                     val transfer = TransactionSigner.sign(
                         seed = seed,
                         publicKeyHex = publicKeyHex,
-                        sender = account.address,
+                        sender = wallet.address,
                         recipient = request.payee,
                         amount = request.amountUnits,
                         fee = request.fee,

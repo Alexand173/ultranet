@@ -2849,6 +2849,64 @@ mod http {
         assert_eq!(body["code"], "stake_refused");
     }
 
+    /// A stake is a whole signed transfer, hex-encoded — about 60 KB for a real Dilithium-5 key and signature —
+    /// so the shared 32 KiB body limit would refuse every stake a phone could make. This route has its own, and
+    /// this is the test that keeps it there: a realistic body must reach the rules (and be refused for a reason
+    /// about the stake), while a body over the route's own cap is still refused as too large.
+    #[actix_web::test]
+    async fn a_stake_body_that_carries_a_real_transfer_reaches_the_rules() {
+        let h = harness(Options::default());
+        let app = app!(h);
+        let uri = format!(
+            "/api/games/matches/{}/abcdef0123456789/stake",
+            crate::games::identity::CHESS_REGISTRY_ID
+        );
+        // 30,000 bytes of envelope, hex: the size of a transfer with a real public key and signature in it.
+        let envelope = "ab".repeat(30_000);
+        let body = json!({
+            "payer": "1".repeat(64),
+            "payee": "2".repeat(64),
+            "amount_units": 100,
+            "nonce": "abcdef0123456789",
+            "expires_at": 1_800_000_010_u64,
+            "envelope_hash": "5a".repeat(32),
+            "envelope": envelope,
+            "proof": { "public_key": "ab".repeat(16), "signature": "cd".repeat(16) },
+        });
+        let (status, answer) = json_of(
+            call_service(
+                &app,
+                TestRequest::post()
+                    .uri(&uri)
+                    .insert_header(("Content-Type", "application/json"))
+                    .set_payload(body.to_string())
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_ne!(
+            answer["code"], "payload_too_large",
+            "a real stake body ({status}) is larger than the shared limit and must still reach the route: {answer}"
+        );
+        // Over this route's own cap, it is still refused before parsing — a bigger envelope cannot be smuggled in.
+        let oversized = json!({ "envelope": "ab".repeat(140_000) });
+        let (status, answer) = json_of(
+            call_service(
+                &app,
+                TestRequest::post()
+                    .uri(&uri)
+                    .insert_header(("Content-Type", "application/json"))
+                    .set_payload(oversized.to_string())
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(answer["code"], "payload_too_large");
+    }
+
     /// The retention pass runs on the service's own clock, and its boundary is the window itself: a board
     /// exactly 30 days old is kept, one second older is deleted.
     ///
