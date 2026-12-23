@@ -268,6 +268,27 @@ describe("the result/v2 payload", () => {
     expect(judgeFrame(frameResultPayload(v1, PLAYER)).outcome).toBe(OUTCOME_TIE);
   });
 
+  /**
+   * The one thing two encoders can disagree about without either being obviously wrong: the offsets.
+   *
+   * The literal is written out from the v2 layout — version, game, chain, day, side, variant, flags, claim, plies,
+   * then three moves — rather than from this encoder. The Android suite pins the same 50 characters
+   * (`ChessResignationTest.the_same_anti_game_is_the_same_bytes_on_both_clients`), so both clients agree with a third
+   * source instead of with each other.
+   */
+  it("writes the same bytes Android writes for the same anti game", () => {
+    const game = play(antiStart(), [move("e2", "e4"), move("d7", "d5"), move("e4", "d5")]);
+    const payload = buildResultPayload({
+      game,
+      chainId: 3,
+      day: 20_000,
+      playerSide: WHITE,
+      claimed: "win",
+      variant: VARIANT_ANTI,
+    });
+    expect(toHex(payload)).toBe("020203000000204e00000002000103000c1c003323001c2300");
+  });
+
   it("refuses a variant the board did not play under", () => {
     expect(() => buildResultPayload({ game: foolsMate(), ...CLASSIC, variant: VARIANT_ANTI })).toThrow(
       ResultPayloadError,

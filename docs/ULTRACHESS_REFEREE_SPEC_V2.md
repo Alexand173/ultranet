@@ -432,6 +432,14 @@ capturing them, and that is what makes the position exist — leaving three whit
 It cannot become a vector, because an anti vector must begin at the standard position, so it lives as a named test in
 the web port and in §10.2 instead.
 
+**How strong that witness is, stated plainly.** The search that found it ran through the TypeScript port — the same
+implementation the test then checks — so this is a **proof by the port**, not an independent confirmation. What the
+test does establish is narrow and real: every one of the 77 plies passes the port's own legality gates and no missed
+capture, every earlier position is `ongoing`, and the last one is the first terminal position. What it does not
+establish is that the Rust referee agrees, because nobody has replayed this move list through it. Doing that means a
+Rust test with the same 77 plies, which is a separate hunk — and until it exists, this row is proved by one
+implementation, not two.
+
 ### 10.4 A green test that proves nothing
 
 `website/src/lib/chess-rules.test.ts` reads the JSON these vectors generate, and the port behind it

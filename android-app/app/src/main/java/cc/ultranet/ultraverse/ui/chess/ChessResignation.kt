@@ -198,8 +198,11 @@ internal data class ChessGameSnapshot(
     /**
      * The ruleset the game is being played under: the resignation's payload has to say which one judged it, or the
      * referee replays an anti game by standard rules and refuses a board that was finished.
+     *
+     * Deliberately **not** defaulted. A default would be the same bug in a smaller costume: a construction site that
+     * forgot the ruleset would silently write `result/v1`, and nothing would say so.
      */
-    val mode: ChessMode = ChessMode.Classic,
+    val mode: ChessMode,
 )
 
 /** What became of a resignation, which is all the screen is allowed to show. */

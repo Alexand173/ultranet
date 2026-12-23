@@ -39,13 +39,18 @@ class ChessResignationTest {
         signatureHex = "b".repeat(128),
     )
 
-    private fun snapshot(moves: List<Move> = emptyList(), startFen: String? = null, side: Side = Side.White) =
-        ChessGameSnapshot(
-            matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
-            startFen = startFen,
-            moves = moves,
-            side = side,
-        )
+    private fun snapshot(
+        moves: List<Move> = emptyList(),
+        startFen: String? = null,
+        side: Side = Side.White,
+        mode: ChessMode = ChessMode.Classic,
+    ) = ChessGameSnapshot(
+        matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+        startFen = startFen,
+        moves = moves,
+        side = side,
+        mode = mode,
+    )
 
     private fun flow(
         address: String? = wallet,
@@ -236,6 +241,47 @@ class ChessResignationTest {
         } catch (expected: IllegalArgumentException) {
             assertTrue(expected.message!!.contains("draw-agreement"))
         }
+    }
+
+    @Test
+    fun the_same_anti_game_is_the_same_bytes_on_both_clients() {
+        // 1. e4 d5 2. exd5, chain 3, day 20000, White, a claimed win, Anti-Chess. Written out from the v2 layout
+        // rather than from this encoder; the web suite pins the same 50 characters (`chess-result.test.ts`), so the
+        // two clients agree against a third source instead of against each other.
+        val moves = listOf(
+            Move(from = 52, to = 36), // e2-e4
+            Move(from = 11, to = 27), // d7-d5
+            Move(from = 36, to = 27), // e4xd5
+        )
+        val payload = ChessPayload.encode(
+            3,
+            20_000,
+            Side.White,
+            null,
+            moves,
+            claimed = ChessPayload.CLAIM_WIN,
+            variant = ChessPayload.VARIANT_ANTI,
+        )
+        assertEquals("020203000000204e00000002000103000c1c003323001c2300", GameEventSigner.toHex(payload))
+    }
+
+    @Test
+    fun an_anti_resignation_cannot_travel_as_result_v1() {
+        // The flow is where the quiet bug was: the snapshot had no ruleset, so an anti resignation was written as v1
+        // and would have been judged by standard rules. It now carries the mode, and the payload says so.
+        val seen = mutableListOf<EventSubmission>()
+        val answer = kotlinx.coroutines.runBlocking {
+            flow(seen = seen).resign(
+                snapshot(
+                    moves = listOf(Move(from = 52, to = 36), Move(from = 11, to = 27), Move(from = 36, to = 27)),
+                    mode = ChessMode.AntiChess,
+                ),
+            )
+        }
+        assertTrue("the resignation is recorded", answer is ChessResignOutcome.Recorded)
+        val payload = seen.single().payloadHex
+        assertEquals("a v2 payload", "02", payload.substring(0, 2))
+        assertEquals("variant 2, where v1 keeps its flags", "02", payload.substring(22, 24))
     }
 
     @Test

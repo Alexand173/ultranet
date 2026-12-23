@@ -459,8 +459,9 @@ internal fun ChessScreen(
 /**
  * A win by the player: what the app reports to the games service.
  *
- * [payloadHex] is the `result/v1` or `result/v2` game the service's referee replays — null when this game is one the
- * format cannot describe, which is only Anti-Chess. Nothing about the reward is decided here.
+ * [payloadHex] is the `result/v1` or `result/v2` game the service's referee replays — null when the game could not be
+ * encoded at all, which now means a game too long for the payload rather than a ruleset the format cannot name.
+ * Nothing about the reward is decided here.
  */
 internal data class ChessWin(
     val gameId: String,
