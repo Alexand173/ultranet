@@ -71,8 +71,12 @@ import cc.ultranet.ultraverse.ui.tool.ToolTopBar
  *
  * UltraGrid is here because the platform published it on 2026-12-12 under [GRID_CATALOG_GAME_ID], the id
  * `website/src/lib/builtin-games.ts` resolves to the same game — so the phone and the site open one game for
- * one listing. Ultra Chess has no published listing, and an entry for it would offer a game the catalog does
- * not sell.
+ * one listing. Ultra Chess is here under [CHESS_CATALOG_GAME_ID], the listing that table publishes it as.
+ *
+ * One known inconsistency, and it is not this app's to fix: the catalog row's own copy still reads "Not
+ * available on Android yet", because that sentence lives in the listing the platform serves. This build has
+ * carried the screen since H10d, so the sentence is stale; it should be corrected when the listing is next
+ * edited, and until then a player is told the game is unavailable by the row that opens it.
  */
 internal object NativeGameScreens {
     const val CHESS = "ultra-chess"
@@ -86,8 +90,19 @@ internal object NativeGameScreens {
      */
     const val GRID_CATALOG_GAME_ID = "b32ac38661adf4ef7ed5c39213a03af1"
 
+    /**
+     * The catalog id Ultra Chess is published under, from the same table.
+     *
+     * Also a listing, and the same listing this site plays on the web at `/games/<id>/play`. It is not
+     * `CHESS_REGISTRY_ID`: that is the identity the service files receipts under, and a catalog id is never one.
+     */
+    const val CHESS_CATALOG_GAME_ID = "3ad5f0381149fa50cf608fa87c4e5b48"
+
     /** Published catalog id to the local screen that runs it. */
-    val published: Map<String, String> = mapOf(GRID_CATALOG_GAME_ID to GRID)
+    val published: Map<String, String> = mapOf(
+        GRID_CATALOG_GAME_ID to GRID,
+        CHESS_CATALOG_GAME_ID to CHESS,
+    )
 }
 
 /**

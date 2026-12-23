@@ -27,6 +27,28 @@ class NativeGameScreensTest {
     /** The id the deployed catalog publishes the game under, written out rather than referenced. */
     private val ultraGridCatalogId = "b32ac38661adf4ef7ed5c39213a03af1"
 
+    /**
+     * The listing Ultra Chess is published under, from `website/src/lib/builtin-games.ts`.
+     *
+     * Written out for the same reason: if the owner republishes chess under another id, this is where the
+     * phone learns about it, and the failure names the id that stopped resolving.
+     */
+    private val ultraChessCatalogId = "3ad5f0381149fa50cf608fa87c4e5b48"
+
+    private val ultraChessRow: JSONObject = JSONObject()
+        .put("game_id", ultraChessCatalogId)
+        .put("chain_id", 3)
+        .put("name", "UltraChess")
+        .put("description", "Board")
+        .put("category", "other")
+        .put("hosting_model", "ultranet_hosted")
+        .put("token_model", "none")
+        .put("endpoint", JSONObject.NULL)
+        .put("results_verified", true)
+        .put("published_at", 1_797_073_166L)
+        .put("endpoint_status", JSONObject.NULL)
+        .put("endpoint_source", "unknown")
+
     private val ultraGridRow: JSONObject = JSONObject()
         .put("game_id", ultraGridCatalogId)
         .put("chain_id", 1)
@@ -76,11 +98,27 @@ class NativeGameScreensTest {
     }
 
     @Test
-    fun `only ultraGrid is mapped, and ultra chess is not offered by this change`() {
-        // Ultra Chess has no published listing, so an entry for it would offer a game the catalog does not
-        // sell. The map is exactly the one published id, and its value is the one screen.
-        assertEquals(mapOf(ultraGridCatalogId to "ultragrid"), NativeGameScreens.published)
-        // A screen id is never a catalog id, so the chess screen cannot be reached by its own name.
+    fun `the published ultraChess listing opens the chess screen this build carries`() {
+        val game = gamesOf(ultraChessRow).single()
+
+        assertEquals("UltraChess", game.name)
+        assertEquals(
+            LaunchVerdict.InApp(NativeGameScreens.CHESS),
+            game.launchVerdict(NativeGameScreens.published),
+        )
+    }
+
+    @Test
+    fun `the map is exactly the two published ids, and a screen id is never a catalog id`() {
+        assertEquals(
+            mapOf(
+                ultraGridCatalogId to NativeGameScreens.GRID,
+                ultraChessCatalogId to NativeGameScreens.CHESS,
+            ),
+            NativeGameScreens.published,
+        )
+        // A screen id is never a catalog id, so neither game can be reached by its own local name.
         assertNull(NativeGameScreens.published[NativeGameScreens.CHESS])
+        assertNull(NativeGameScreens.published[NativeGameScreens.GRID])
     }
 }
