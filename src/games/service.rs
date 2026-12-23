@@ -3754,6 +3754,13 @@ impl GamesService {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(error = %error, "pool payout step failed"),
             }
+            // PvP collection: a transfer the loser signed, sent once and followed to the ledger. It takes the
+            // same lock as the pool payout (one signer, one queue) and ignores the pool freeze entirely — the
+            // pools being short has nothing to do with money that is not theirs.
+            match self.process_match_charge_once().await {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error = %error, "PvP charge step failed"),
+            }
             let now = self.now();
             if now.saturating_sub(last_daily) >= 600 {
                 last_daily = now;

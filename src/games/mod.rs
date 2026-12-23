@@ -23,6 +23,7 @@ pub mod fence;
 pub mod hosting;
 pub mod config;
 pub mod identity;
+pub mod match_payouts;
 pub mod matches;
 pub mod operator;
 pub mod ownership;

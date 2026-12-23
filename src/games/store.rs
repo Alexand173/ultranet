@@ -1909,17 +1909,23 @@ impl GamesStore {
     pub fn stake_hold(
         &self,
         binding: &super::matches::StakeBinding<'_>,
-        envelope: &str,
-        envelope_hash: &str,
+        envelope_hex: &str,
         now: u64,
     ) -> Result<(), super::matches::StakeError> {
         use super::matches::{check_stake, StakeError};
+        use sha3::{Digest, Sha3_256};
         check_stake(binding, now)?;
-        if envelope.trim().is_empty() {
+        // The bytes the payer signed over, and the bytes we are about to hold, have to be the same bytes. This is
+        // checked here rather than by a caller because it is the one place a substitution could be introduced.
+        let envelope = hex::decode(envelope_hex.trim())
+            .map_err(|_| StakeError::Invalid("the envelope is not hex"))?;
+        if envelope.is_empty() {
             return Err(StakeError::Invalid("the stake carries no signed transfer"));
         }
-        if envelope_hash.len() != 64 || !envelope_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StakeError::Invalid("the envelope hash is not 32 bytes of hex"));
+        if Sha3_256::digest(&envelope)[..] != binding.envelope_hash[..] {
+            return Err(StakeError::Invalid(
+                "the envelope is not the transfer the stake was signed over",
+            ));
         }
         let connection = self.lock().map_err(|e| StakeError::Store(e.to_string()))?;
         let inserted = connection.execute(
@@ -1932,8 +1938,8 @@ impl GamesStore {
                 to_i64(binding.amount_units)?,
                 binding.nonce,
                 to_i64(binding.expires_at)?,
-                envelope,
-                envelope_hash,
+                envelope_hex.trim(),
+                hex::encode(binding.envelope_hash),
                 to_i64(now)?,
             ],
         );
@@ -1999,6 +2005,7 @@ impl GamesStore {
     /// `held` → `charged` in the same transaction. A draw has no winner and no loser, so it has no call that
     /// reaches this function; an abandonment charges nothing because nothing here is reachable without a
     /// referee-confirmed outcome.
+    /// Claim the loser's stake for one confirmed finish, once.
     pub fn stake_charge(
         &self,
         match_id: &str,
@@ -2006,99 +2013,102 @@ impl GamesStore {
         loser: &str,
         now: u64,
     ) -> Result<MatchChargeRow, super::matches::StakeError> {
-        use super::matches::{StakeError, PVP_STAKE_UNITS};
-        if winner == loser {
-            return Err(StakeError::Invalid(
-                "a charge needs a winner and a loser; a draw charges neither",
-            ));
-        }
+        use super::matches::StakeError;
         let mut guard = self.lock().map_err(|e| StakeError::Store(e.to_string()))?;
         let tx = guard
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StakeError::Store(e.to_string()))?;
-        if let Some(existing) = read_charge(&tx, match_id)? {
-            if existing.winner == winner && existing.loser == loser {
-                return Ok(existing);
-            }
-            return Err(StakeError::Conflict(
-                "this match has already been charged against a different result",
-            ));
-        }
-        let stake = {
-            let row = tx
-                .query_row(
-                    "SELECT payee, amount_units, envelope_hash, state, expires_at FROM match_stakes \
-                     WHERE match_id = ?1 AND payer = ?2",
-                    params![match_id, loser],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, i64>(4)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(|e| StakeError::Store(e.to_string()))?;
-            row.ok_or(StakeError::NotFound("the loser holds no stake for this match"))?
-        };
-        let (payee, amount_units, envelope_hash, state, expires_at) = stake;
-        if payee != winner {
-            return Err(StakeError::Mismatch(
-                "the loser's stake names a different opponent than the winner",
-            ));
-        }
-        if state != "held" {
-            if state == "charged" {
-                return Err(StakeError::AlreadyClaimed);
-            }
-            let why = if state == "released" {
-                "the stake expired and was released; nothing may be charged"
-            } else {
-                "the stake is in a state no charge may start from"
-            };
-            return Err(StakeError::Conflict(why));
-        }
-        if to_u64(expires_at)? <= now {
-            return Err(StakeError::Expired);
-        }
-        if to_u64(amount_units)? != PVP_STAKE_UNITS {
-            return Err(StakeError::Mismatch("a PvP stake is exactly 100 base units"));
-        }
-        let inserted = tx.execute(
-            "INSERT INTO match_charges (match_id, winner, loser, amount_units, envelope_hash, state, \
-             created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)",
-            params![
-                match_id,
-                winner,
-                loser,
-                to_i64(PVP_STAKE_UNITS)?,
-                envelope_hash,
-                to_i64(now)?,
-            ],
-        );
-        match inserted {
-            Ok(_) => {}
-            // Two finishes racing for one match: the key decides, and the loser of the race is told so.
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                return Err(StakeError::AlreadyClaimed)
-            }
-            Err(other) => return Err(StakeError::Store(other.to_string())),
-        }
-        tx.execute(
-            "UPDATE match_stakes SET state = 'charged' WHERE match_id = ?1 AND payer = ?2",
-            params![match_id, loser],
-        )
-        .map_err(|e| StakeError::Store(e.to_string()))?;
-        let charge = read_charge(&tx, match_id)?.ok_or_else(|| {
-            StakeError::Store("the charge was written and cannot be read back".into())
-        })?;
+        let charge = charge_in_tx(&tx, match_id, winner, loser, now)?
+            .ok_or(StakeError::NotFound("the loser holds no stake for this match"))?;
         tx.commit().map_err(|e| StakeError::Store(e.to_string()))?;
         Ok(charge)
+    }
+
+    /// The oldest charge that is not settled, for the worker: queued ones first, then the ones in flight.
+    pub fn match_charge_next_open(&self, now: u64) -> Result<Option<MatchChargeRow>, StoreError> {
+        let connection = self.lock()?;
+        let id = connection
+            .query_row(
+                "SELECT match_id FROM match_charges WHERE state IN ('queued','submitted') \
+                 ORDER BY CASE state WHEN 'queued' THEN 0 ELSE 1 END, updated_at LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let _ = now;
+        match id {
+            None => Ok(None),
+            Some(id) => read_charge(&connection, &id),
+        }
+    }
+
+    pub fn match_charge_mark_submitted(
+        &self,
+        match_id: &str,
+        tx_hash: &str,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE match_charges SET state = 'submitted', tx_hash = ?2, attempts = attempts + 1, \
+             last_attempt_at = ?3, updated_at = ?3 WHERE match_id = ?1 AND state IN ('queued','submitted')",
+            params![match_id, tx_hash, to_i64(now)?],
+        )?;
+        Ok(())
+    }
+
+    /// The node's answer was lost. The hash is unknown, so the same bytes go again next pass; this only counts
+    /// the attempt and says why, which is what an operator reads later.
+    pub fn match_charge_record_attempt(
+        &self,
+        match_id: &str,
+        note: &str,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE match_charges SET attempts = attempts + 1, last_attempt_at = ?2, updated_at = ?2, \
+             detail = ?3 WHERE match_id = ?1 AND state IN ('queued','submitted')",
+            params![match_id, to_i64(now)?, note],
+        )?;
+        Ok(())
+    }
+
+    pub fn match_charge_settle(&self, match_id: &str, now: u64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE match_charges SET state = 'settled', updated_at = ?2 WHERE match_id = ?1 AND state = 'submitted'",
+            params![match_id, to_i64(now)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn match_charge_fail(&self, match_id: &str, reason: &str, now: u64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE match_charges SET state = 'failed', detail = ?2, updated_at = ?3 \
+             WHERE match_id = ?1 AND state IN ('queued','submitted')",
+            params![match_id, reason, to_i64(now)?],
+        )?;
+        Ok(())
+    }
+
+    /// Every charge that has not settled, for the operator's audit.
+    pub fn match_charges_open(&self) -> Result<Vec<MatchChargeRow>, StoreError> {
+        let connection = self.lock()?;
+        let ids = {
+            let mut statement = connection
+                .prepare("SELECT match_id FROM match_charges WHERE state <> 'settled' ORDER BY updated_at")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut charges = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(charge) = read_charge(&connection, &id)? {
+                charges.push(charge);
+            }
+        }
+        Ok(charges)
     }
 
     pub fn match_charge(&self, match_id: &str) -> Result<Option<MatchChargeRow>, StoreError> {
@@ -2225,6 +2235,19 @@ impl GamesStore {
                         None => Err(StoreError::MatchMissing),
                         Some(state) => Err(StoreError::MatchNotOpen(state)),
                     };
+                }
+                // A settled match may have a stake held against it. The loser's transfer is claimed here, in the
+                // transaction that settles the match: there is never a settlement whose charge was lost, and
+                // never a charge for a settlement that did not happen. A draw has no loser and a friendly match
+                // has no stake, and both are `None` rather than an error.
+                if let Some((winner, loser)) = stake_claim(tx, &input.game, &input.match_id, &input.outcome)? {
+                    match charge_in_tx(tx, &input.match_id, &winner, &loser, now) {
+                        Ok(_) => {}
+                        // Nothing to collect is not a failure of the result.
+                        Err(nothing) => {
+                            tracing::debug!(reason = %nothing, match_id = %input.match_id, "no PvP charge for this finish");
+                        }
+                    }
                 }
                 Ok(RecordedSignedEvent {
                     outcome: input.outcome.clone(),
@@ -2566,15 +2589,155 @@ pub struct MatchChargeRow {
     pub state: String,
     pub tx_hash: Option<String>,
     pub detail: Option<String>,
+    /// How many times this charge was submitted. The bytes never change; only this number does.
+    pub attempts: u32,
+    pub last_attempt_at: Option<u64>,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+/// Which side owes the other, from the outcome the referee gave and the wallets the match names. `None` for a
+/// draw, and `None` for a match against a machine: nobody's wallet is charged for a game a program played.
+fn stake_claim(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    match_id: &str,
+    outcome: &str,
+) -> Result<Option<(String, String)>, StoreError> {
+    let (white, black): (String, String) = tx.query_row(
+        "SELECT white, black FROM matches WHERE game = ?1 AND match_id = ?2",
+        params![game, match_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if white == super::matches::NO_WALLET || black == super::matches::NO_WALLET {
+        return Ok(None);
+    }
+    Ok(match outcome {
+        "white_wins" => Some((white, black)),
+        "black_wins" => Some((black, white)),
+        // A draw charges nobody, and neither does an outcome this service does not use to decide a winner.
+        _ => None,
+    })
+}
+
+/// Claim the loser's stake for one finish, inside the caller's transaction.
+///
+/// `Ok(None)` is the friendly match: nothing was staked, so nothing is owed. A refusal (`NotFound`, `Expired`,
+/// `Mismatch`, `AlreadyClaimed`) is a fact about the stakes, not about the result, and the caller records the
+/// result either way. Only a `Store` failure is the transaction's problem.
+fn charge_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    match_id: &str,
+    winner: &str,
+    loser: &str,
+    now: u64,
+) -> Result<Option<MatchChargeRow>, super::matches::StakeError> {
+    use super::matches::{StakeError, PVP_STAKE_UNITS};
+    if winner == loser {
+        return Err(StakeError::Invalid(
+            "a charge needs a winner and a loser; a draw charges neither",
+        ));
+    }
+    if let Some(existing) = read_charge(tx, match_id).map_err(|e| StakeError::Store(e.to_string()))? {
+        if existing.winner == winner && existing.loser == loser {
+            return Ok(Some(existing));
+        }
+        return Err(StakeError::Conflict(
+            "this match has already been charged against a different result",
+        ));
+    }
+    let loser_stake = tx
+        .query_row(
+            "SELECT payee, amount_units, envelope_hash, state, expires_at FROM match_stakes \
+             WHERE match_id = ?1 AND payer = ?2",
+            params![match_id, loser],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| StakeError::Store(e.to_string()))?;
+    let Some((payee, amount_units, envelope_hash, state, expires_at)) = loser_stake else {
+        return Ok(None);
+    };
+    if payee != winner {
+        return Err(StakeError::Mismatch(
+            "the loser's stake names a different opponent than the winner",
+        ));
+    }
+    if state != "held" {
+        if state == "charged" {
+            return Err(StakeError::AlreadyClaimed);
+        }
+        return Err(StakeError::Conflict(
+            "the stake expired and was released; nothing may be charged",
+        ));
+    }
+    if to_u64(expires_at)? <= now {
+        return Err(StakeError::Expired);
+    }
+    if to_u64(amount_units)? != PVP_STAKE_UNITS {
+        return Err(StakeError::Mismatch("a PvP stake is exactly 100 base units"));
+    }
+    // A staked match is symmetric: if the winner never staked, this was not the game the loser signed up for,
+    // and nothing is taken. A friendly match is one where neither side staked.
+    let winner_stake: Option<String> = tx
+        .query_row(
+            "SELECT state FROM match_stakes WHERE match_id = ?1 AND payer = ?2",
+            params![match_id, winner],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| StakeError::Store(e.to_string()))?;
+    match winner_stake.as_deref() {
+        Some(state) if state != "released" => {}
+        _ => {
+            return Err(StakeError::Mismatch(
+                "only one side staked this match, so nothing is collected",
+            ))
+        }
+    }
+    let inserted = tx.execute(
+        "INSERT INTO match_charges (match_id, winner, loser, amount_units, envelope_hash, state, \
+         created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)",
+        params![
+            match_id,
+            winner,
+            loser,
+            to_i64(PVP_STAKE_UNITS)?,
+            envelope_hash,
+            to_i64(now)?,
+        ],
+    );
+    match inserted {
+        Ok(_) => {}
+        // Two finishes racing for one match: the key decides, and the loser of the race is told so.
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            return Err(StakeError::AlreadyClaimed)
+        }
+        Err(other) => return Err(StakeError::Store(other.to_string())),
+    }
+    tx.execute(
+        "UPDATE match_stakes SET state = 'charged' WHERE match_id = ?1 AND payer = ?2",
+        params![match_id, loser],
+    )
+    .map_err(|e| StakeError::Store(e.to_string()))?;
+    read_charge(tx, match_id).map_err(|e| StakeError::Store(e.to_string()))
 }
 
 fn read_charge(connection: &Connection, match_id: &str) -> Result<Option<MatchChargeRow>, StoreError> {
     let row = connection
         .query_row(
-            "SELECT winner, loser, amount_units, envelope_hash, state, tx_hash, detail, created_at, \
-             updated_at FROM match_charges WHERE match_id = ?1",
+            "SELECT winner, loser, amount_units, envelope_hash, state, tx_hash, detail, attempts, \
+             last_attempt_at, created_at, updated_at FROM match_charges WHERE match_id = ?1",
             params![match_id],
             |row| {
                 Ok((
@@ -2586,13 +2749,26 @@ fn read_charge(connection: &Connection, match_id: &str) -> Result<Option<MatchCh
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
                 ))
             },
         )
         .optional()?;
-    let Some((winner, loser, amount_units, envelope_hash, state, tx_hash, detail, created_at, updated_at)) =
-        row
+    let Some((
+        winner,
+        loser,
+        amount_units,
+        envelope_hash,
+        state,
+        tx_hash,
+        detail,
+        attempts,
+        last_attempt_at,
+        created_at,
+        updated_at,
+    )) = row
     else {
         return Ok(None);
     };
@@ -2605,6 +2781,8 @@ fn read_charge(connection: &Connection, match_id: &str) -> Result<Option<MatchCh
         state,
         tx_hash,
         detail,
+        attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        last_attempt_at: last_attempt_at.map(to_u64).transpose()?,
         created_at: to_u64(created_at)?,
         updated_at: to_u64(updated_at)?,
     }))
@@ -3002,6 +3180,8 @@ const MATCH_STAKES_SCHEMA: &str = "
         state TEXT NOT NULL CHECK (state IN ('queued','submitted','settled','failed')),
         tx_hash TEXT UNIQUE,
         detail TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         CHECK (winner <> loser)

@@ -10578,10 +10578,13 @@ mod reward_pools {
     #[tokio::test]
     async fn a_stake_is_charged_once_for_the_winner_the_loser_named() {
         use crate::games::matches::{StakeBinding, StakeError};
+        use sha3::Digest;
         let h = harness(Options::default());
         let store = h.service.store();
         let now = 1_700_000_000;
         let (winner, loser, third) = (player(1), player(2), player(3));
+        let envelope = hex::encode(br#"{"signed":"transfer"}"#);
+        let digest: [u8; 32] = sha3::Sha3_256::digest(br#"{"signed":"transfer"}"#).into();
         let binding = StakeBinding {
             match_id: "match-000000000001",
             payer: &loser,
@@ -10589,15 +10592,23 @@ mod reward_pools {
             amount_units: 100,
             nonce: "0123456789abcdef",
             expires_at: now + 3_600,
+            envelope_hash: digest,
         };
         store
-            .stake_hold(&binding, r#"{"signed":"transfer"}"#, &"ab".repeat(32), now)
+            .stake_hold(&binding, &envelope, now)
             .expect("the loser's stake is held");
+        // A staked match is symmetric: the winner staked too, or nothing is collected. The same envelope bytes
+        // serve both rows here because this test is about the charge, not about the envelopes.
+        let counterpart = StakeBinding {
+            payer: &winner,
+            payee: &loser,
+            ..binding
+        };
+        store
+            .stake_hold(&counterpart, &envelope, now)
+            .expect("the winner's stake is held");
         assert!(
-            matches!(
-                store.stake_hold(&binding, r#"{"signed":"other"}"#, &"cd".repeat(32), now),
-                Err(StakeError::AlreadyClaimed)
-            ),
+            matches!(store.stake_hold(&binding, &envelope, now), Err(StakeError::AlreadyClaimed)),
             "a wallet holds one stake per match; a second is refused rather than replacing the first"
         );
         assert!(
@@ -10640,10 +10651,13 @@ mod reward_pools {
     #[tokio::test]
     async fn an_expired_stake_charges_nothing_and_is_released() {
         use crate::games::matches::{StakeBinding, StakeError};
+        use sha3::Digest;
         let h = harness(Options::default());
         let store = h.service.store();
         let now = 1_700_000_000;
         let (winner, loser) = (player(1), player(2));
+        let envelope = hex::encode(br#"{"signed":"transfer"}"#);
+        let digest: [u8; 32] = sha3::Sha3_256::digest(br#"{"signed":"transfer"}"#).into();
         let binding = StakeBinding {
             match_id: "match-000000000003",
             payer: &loser,
@@ -10651,9 +10665,10 @@ mod reward_pools {
             amount_units: 100,
             nonce: "0123456789abcdef",
             expires_at: now + 60,
+            envelope_hash: digest,
         };
         store
-            .stake_hold(&binding, r#"{"signed":"transfer"}"#, &"ab".repeat(32), now)
+            .stake_hold(&binding, &envelope, now)
             .expect("held while it is live");
         assert_eq!(
             store.stake_charge(binding.match_id, &winner, &loser, now + 61),
@@ -10668,6 +10683,97 @@ mod reward_pools {
             store.stake_charge(binding.match_id, &winner, &loser, now + 62).is_err(),
             "a released stake can never be charged"
         );
+    }
+
+    /// The node accepted the transfer and the answer never arrived.
+    ///
+    /// The service holds no key, so it cannot sign again and must not pretend it knows the hash. It counts the
+    /// attempt and sends **the same bytes** on the next pass; the node answers with the hash it already has for
+    /// them, and the charge follows that to the ledger. One finish, one charge, one transfer.
+    #[tokio::test]
+    async fn an_accepted_envelope_whose_reply_was_lost_is_sent_again_identically() {
+        use crate::games::matches::StakeBinding;
+        use sha3::{Digest, Sha3_256};
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = h.service.now();
+        let (winner, loser) = (player(1), player(2));
+        let match_id = "match-000000000010";
+        let envelope_for = |sender: &str, recipient: &str, nonce: u64| {
+            serde_json::json!({
+                "sender": sender,
+                "sender_public_key": vec![7u8; 2592],
+                "recipient": recipient,
+                "amount": 100u64,
+                "fee": 1u64,
+                "nonce": nonce,
+                "timestamp": 1_700_000_000u64,
+                "nullifier": vec![3u8; 32],
+                "gas_limit": 500_000u64,
+                "gas_price": 1u64,
+                "signature": vec![9u8; 4627],
+                "chain_id": 0u32,
+                "version": 1u32,
+            })
+            .to_string()
+        };
+        let hold = |payer: &str, payee: &str, _nonce: u64, text: String| {
+            let bytes = text.into_bytes();
+            let hash: [u8; 32] = Sha3_256::digest(&bytes).into();
+            let binding = StakeBinding {
+                match_id,
+                payer,
+                payee,
+                amount_units: 100,
+                nonce: "0123456789abcdef",
+                expires_at: now + 3_600,
+                envelope_hash: hash,
+            };
+            store
+                .stake_hold(&binding, &hex::encode(&bytes), now)
+                .expect("the stake is held");
+            hash
+        };
+        hold(&winner, &loser, 41, envelope_for(&winner, &loser, 41));
+        hold(&loser, &winner, 42, envelope_for(&loser, &winner, 42));
+        let charge = store.stake_charge(match_id, &winner, &loser, now).expect("the win charges");
+        assert_eq!(charge.state, "queued");
+
+        // First pass: the node takes the transfer, the reply is lost.
+        *h.node.submit_mode.lock().unwrap() = SubmitMode::Unavailable;
+        assert!(h.service.process_match_charge_once().await.expect("a step runs"));
+        let waiting = store.match_charge(match_id).unwrap().expect("the charge");
+        assert_eq!(waiting.state, "queued", "a lost reply changes no state, because nothing was learned");
+        assert_eq!(waiting.attempts, 1);
+        assert_eq!(h.node.submissions.lock().unwrap().len(), 1);
+
+        // Second pass: the identical bytes, and this time the node answers.
+        *h.node.submit_mode.lock().unwrap() = SubmitMode::Accept;
+        assert!(h.service.process_match_charge_once().await.expect("a step runs"));
+        let submitted = store.match_charge(match_id).unwrap().expect("the charge");
+        assert_eq!(submitted.state, "submitted");
+        assert!(submitted.tx_hash.is_some(), "the node named the transfer");
+        {
+            let submissions = h.node.submissions.lock().unwrap();
+            assert_eq!(submissions.len(), 2, "the second pass submitted");
+            assert_eq!(submissions[0], submissions[1], "the same bytes, byte for byte");
+        }
+
+        // Third pass: the ledger confirms, the charge settles, and the charge stops being open.
+        let hash = submitted.tx_hash.clone().unwrap();
+        h.node.statuses.lock().unwrap().insert(hash, "confirmed".into());
+        assert!(h.service.process_match_charge_once().await.expect("a step runs"));
+        assert_eq!(
+            store.match_charge(match_id).unwrap().expect("the charge").state,
+            "settled"
+        );
+        assert!(store.match_charges_open().unwrap().is_empty(), "nothing is left for the worker");
+        assert_eq!(
+            store.stake_of(match_id, &loser).unwrap().expect("the loser's stake").state,
+            "charged",
+            "the stake was consumed once, by the match it names"
+        );
+        assert!(!h.service.process_match_charge_once().await.expect("an idle step"), "no second charge appears");
     }
 
     // --- paying from a pool: the worker against the fake node's failure modes ---------------------

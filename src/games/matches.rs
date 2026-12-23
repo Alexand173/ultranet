@@ -181,8 +181,9 @@ pub fn match_digest(fields: &MatchFields<'_>) -> [u8; 32] {
 //   || u32le(len) || payer         64 lowercase hex, the wallet the transfer spends from
 //   || u32le(len) || payee         the only wallet it may be paid to: the opponent
 //   || u64le(amount_units)         exactly 100, the same as a pool reward
-//   || u32le(len) || nonce         the transfer's own nonce, which the ledger accepts once
+//   || u32le(len) || nonce         the transfer's own service nonce, which the ledger accepts once
 //   || u64le(expires_at)           after this the stake is dead and must not be sent
+//   || envelope_hash[32]           SHA3-256 of the exact transfer bytes, so the fee cannot be raised
 // )
 // ```
 //
@@ -208,6 +209,10 @@ pub struct StakeBinding<'a> {
     pub amount_units: u64,
     pub nonce: &'a str,
     pub expires_at: u64,
+    /// SHA3-256 of the exact bytes of the signed transfer the server will hold. The transfer's own fee is
+    /// what the payer spends, so the binding has to cover the whole envelope: a server that swapped in a
+    /// costlier transfer with the same recipient and amount would otherwise be spending the payer's money.
+    pub envelope_hash: [u8; 32],
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -245,6 +250,7 @@ pub fn stake_digest(binding: &StakeBinding<'_>) -> [u8; 32] {
     hasher.update((binding.nonce.len() as u32).to_le_bytes());
     hasher.update(binding.nonce.as_bytes());
     hasher.update(binding.expires_at.to_le_bytes());
+    hasher.update(binding.envelope_hash);
     hasher.finalize().into()
 }
 
@@ -280,7 +286,14 @@ pub fn check_stake(binding: &StakeBinding<'_>, now: u64) -> Result<(), StakeErro
     Ok(())
 }
 
-/// Authenticate a stake: the shape first, then the payer's signature over exactly these six fields.
+/// What a settled match claims from the stakes: one winner and one loser, both real wallets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StakeClaim {
+    pub winner: String,
+    pub loser: String,
+}
+
+/// Authenticate a stake: the shape first, then the payer's signature over exactly these fields.
 pub fn verify_stake(
     binding: &StakeBinding<'_>,
     proof: &EventProof,
@@ -515,6 +528,8 @@ mod tests {
                 amount_units: amount,
                 nonce,
                 expires_at: expires,
+                // A stand-in envelope commitment: the digest covers it, which is what this test is about.
+                envelope_hash: [0x5a; 32],
             }
         }
         let payer = QuantumKeyPair::generate();
