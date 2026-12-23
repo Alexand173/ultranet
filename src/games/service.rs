@@ -200,6 +200,14 @@ pub enum GamesError {
     /// The event or registration names a game, chain or pair of players the registration does not.
     #[error("this does not match the registered match: {0}")]
     MatchMismatch(String),
+    /// A stake the service will not hold: the wrong signer, an envelope other than the one signed over, the
+    /// wrong amount, or a deadline that has passed.
+    #[error("the stake was refused: {0}")]
+    StakeRefused(String),
+    /// This wallet already holds a stake for this match. Holding a second would leave the first alive and
+    /// unreferenced, so the first is kept and the second refused.
+    #[error("this wallet already holds a stake for that match")]
+    StakeAlreadyHeld,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -246,6 +254,8 @@ impl GamesError {
             GamesError::MatchNotActive(_) => "match_not_active",
             GamesError::MatchExists => "match_exists",
             GamesError::MatchMismatch(_) => "match_mismatch",
+            GamesError::StakeRefused(_) => "stake_refused",
+            GamesError::StakeAlreadyHeld => "stake_already_held",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -257,7 +267,8 @@ impl GamesError {
             | GamesError::AnswerRefused(_)
             | GamesError::EventProofInvalid(_)
             | GamesError::BoardUndecided(_)
-            | GamesError::NoReferee(_) => 400,
+            | GamesError::NoReferee(_)
+            | GamesError::StakeRefused(_) => 400,
             GamesError::Conflict
             | GamesError::ResultConflict
             | GamesError::EventAlreadyRecorded
@@ -265,6 +276,7 @@ impl GamesError {
             | GamesError::MatchExists
             | GamesError::MatchNotActive(_)
             | GamesError::MatchMismatch(_)
+            | GamesError::StakeAlreadyHeld
             | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -561,6 +573,42 @@ pub struct MatchResponse {
     /// The address the signature proved, derived from its key.
     pub signer: String,
     pub created_at: u64,
+}
+
+/// One side's stake for one match: the transfer the payer signed in advance, and the terms it commits to.
+///
+/// `envelope` is that transfer as the payer signed it — the JSON text, hex-encoded — and `envelope_hash` is
+/// SHA3-256 over exactly those bytes. The service cannot re-sign a player's money, so what is accepted here is
+/// what will be submitted later, byte for byte. Nothing about this request is trusted: the signature covers the
+/// terms, the hash covers the bytes, and the route holds the result rather than sending it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StakeHoldRequest {
+    /// The wallet whose money this is.
+    pub payer: String,
+    /// The opponent it pays if this side loses.
+    pub payee: String,
+    pub amount_units: u64,
+    pub nonce: String,
+    /// The second after which the transfer must not be used.
+    pub expires_at: u64,
+    pub envelope_hash: String,
+    pub envelope: String,
+    pub proof: EventProofBody,
+}
+
+/// A held stake, as the service answers for it. There is no transaction hash in it: nothing has been sent.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct StakeResponse {
+    pub match_id: String,
+    pub payer: String,
+    pub payee: String,
+    pub amount_units: u64,
+    pub envelope_hash: String,
+    /// `held`. A stake that has been charged or released is not answered for by this route.
+    pub state: &'static str,
+    pub expires_at: u64,
+    pub held_at: u64,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -2631,6 +2679,102 @@ impl GamesService {
                 Ok(match_view(&row, &verified.signer))
             }
         }
+    }
+
+    /// Hold one side's pre-signed transfer against one active match.
+    ///
+    /// The order is the rule, and every step is one a client could otherwise skip: the match must exist, be
+    /// `active` and name exactly these two wallets; the envelope must be the bytes its hash names, a transfer
+    /// from this payer to this payee for this amount; and the payer must have signed over the terms. Only then is
+    /// the row written. **No transfer is sent here** — a route that returned could otherwise move money on a
+    /// match that has not been played, so submitting is the worker's job, once the match is decided.
+    pub fn hold_stake(
+        &self,
+        game_id: &str,
+        match_id: &str,
+        request: StakeHoldRequest,
+    ) -> Result<StakeResponse, GamesError> {
+        use super::event::EventProof;
+        use super::matches::{self, StakeBinding, StakeError};
+        use sha3::{Digest, Sha3_256};
+        self.require_accepting()?;
+        let registered = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        // A stake is only meaningful for a match that can still be played: a `pending` one has no agreed
+        // opponent yet, and a `settled` one has already derived whoever owes whom.
+        if registered.state != matches::MatchState::Active {
+            return Err(GamesError::MatchNotActive(registered.state.code().into()));
+        }
+        // The two sides of a stake are the two players of this match, in either order: a stake that pays a
+        // third wallet is a transfer to a stranger dressed as an opponent.
+        let names_the_players = (request.payer == registered.white && request.payee == registered.black)
+            || (request.payer == registered.black && request.payee == registered.white);
+        if !names_the_players {
+            return Err(GamesError::MatchMismatch(
+                "the stake names two wallets that are not the players of this match".into(),
+            ));
+        }
+        let envelope_hash: [u8; 32] = hex::decode(&request.envelope_hash)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| GamesError::Invalid("the envelope hash is not 32 bytes of hex".into()))?;
+        // The bytes behind the hash must be a transfer between exactly these two wallets, for exactly the
+        // staked amount. The worker refuses anything else before the node hears of it; refusing it here as well
+        // keeps a stake that could never be collected out of the store entirely.
+        let envelope = hex::decode(request.envelope.trim())
+            .map_err(|_| GamesError::Invalid("the envelope is not hex".into()))?;
+        if Sha3_256::digest(&envelope)[..] != envelope_hash[..] {
+            return Err(GamesError::StakeRefused(
+                "the envelope is not the transfer its hash names".into(),
+            ));
+        }
+        let transfer: SignedTransferRequest = serde_json::from_slice(&envelope)
+            .map_err(|_| GamesError::Invalid("the envelope is not a signed transfer".into()))?;
+        if transfer.sender != request.payer || transfer.recipient != request.payee {
+            return Err(GamesError::StakeRefused(
+                "the envelope does not pay the opponent of the wallet it is held for".into(),
+            ));
+        }
+        if transfer.amount != request.amount_units {
+            return Err(GamesError::StakeRefused(
+                "the envelope is not for the staked amount".into(),
+            ));
+        }
+        let binding = StakeBinding {
+            match_id,
+            payer: &request.payer,
+            payee: &request.payee,
+            amount_units: request.amount_units,
+            nonce: &request.nonce,
+            expires_at: request.expires_at,
+            envelope_hash,
+        };
+        let proof = EventProof {
+            public_key: request.proof.public_key,
+            signature: request.proof.signature,
+        };
+        let now = self.now();
+        matches::verify_stake(&binding, &proof, now)
+            .map_err(|error| GamesError::StakeRefused(error.to_string()))?;
+        match self.store.stake_hold(&binding, request.envelope.trim(), now) {
+            Ok(()) => {}
+            Err(StakeError::AlreadyClaimed) => return Err(GamesError::StakeAlreadyHeld),
+            Err(StakeError::Store(detail)) => return Err(GamesError::Internal(detail)),
+            Err(other) => return Err(GamesError::StakeRefused(other.to_string())),
+        }
+        Ok(StakeResponse {
+            match_id: match_id.to_string(),
+            payer: binding.payer.to_string(),
+            payee: binding.payee.to_string(),
+            amount_units: binding.amount_units,
+            envelope_hash: hex::encode(binding.envelope_hash),
+            state: "held",
+            expires_at: binding.expires_at,
+            held_at: now,
+        })
     }
 
     /// One registered match, read back. Public: it is a declaration, not a secret, and a client needs it to

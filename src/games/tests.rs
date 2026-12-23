@@ -2788,6 +2788,67 @@ mod http {
         assert_eq!(body["games"][1]["verified"], false);
     }
 
+    /// The stake route, through the router a client actually talks to: a held stake answers `held`, creates no
+    /// charge, and a second one for the same wallet and match is the conflict it is.
+    ///
+    /// The second half of the point is what is *not* here: the route returns a row and no transaction hash,
+    /// because a stake is the payment that would be made if this side loses, not a payment.
+    #[actix_web::test]
+    async fn the_stake_route_holds_the_transfer_and_sends_nothing() {
+        let h = harness(Options::default());
+        let app = app!(h);
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let uri = format!(
+            "/api/games/matches/{}/{match_id}/stake",
+            crate::games::identity::CHESS_REGISTRY_ID
+        );
+        let stake = stake_for(
+            &match_id,
+            &w,
+            &b,
+            &white,
+            "0123456789abcdef",
+            now + 3_600,
+            transfer_envelope(&w, &b, 100, 10),
+        );
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::post().uri(&uri).set_json(&stake).to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["success"], true);
+        assert_eq!(body["state"], "held");
+        assert_eq!(body["payer"], w.as_str());
+        assert_eq!(body["amount_units"], 100);
+        assert!(body.get("tx_hash").is_none(), "{body}");
+        assert_eq!(
+            h.service.store().match_charge(&match_id).unwrap(),
+            None,
+            "the route holds the transfer; the worker is what sends it"
+        );
+
+        // The same wallet, the same match: the first stake is the one on record.
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::post().uri(&uri).set_json(&stake).to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "stake_already_held");
+
+        // And a stake the payer did not sign over is a `400`, not a `409`: it is the request that is wrong.
+        let mut swapped = stake;
+        swapped.envelope = transfer_envelope(&w, &b, 100, 9_999);
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::post().uri(&uri).set_json(&swapped).to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "stake_refused");
+    }
+
     /// The retention pass runs on the service's own clock, and its boundary is the window itself: a board
     /// exactly 30 days old is kept, one second older is deleted.
     ///
@@ -10647,6 +10708,339 @@ mod reward_pools {
         );
     }
 
+    // --- the stake route: what a payer signs, and what the service will not hold --------------------
+
+    fn hold(
+        h: &Harness,
+        match_id: &str,
+        request: crate::games::service::StakeHoldRequest,
+    ) -> Result<crate::games::service::StakeResponse, GamesError> {
+        h.service
+            .hold_stake(crate::games::identity::CHESS_REGISTRY_ID, match_id, request)
+    }
+
+    /// The happy path, and the property that makes it safe: the bytes are stored, and nothing is sent.
+    #[tokio::test]
+    async fn a_stake_is_held_for_the_transfer_its_payer_signed() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 10);
+        let held = hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope.clone()),
+        )
+        .expect("White's stake is held");
+        assert_eq!(held.state, "held");
+        assert_eq!((held.payer.as_str(), held.payee.as_str()), (w.as_str(), b.as_str()));
+        assert_eq!(held.amount_units, 100);
+        let stored = h.service.store().stake_of(&match_id, &w).unwrap().expect("the stake");
+        assert_eq!(
+            stored.envelope, envelope,
+            "the bytes stored are the bytes signed, so the worker can submit them unchanged"
+        );
+        assert_eq!(stored.state, "held");
+        assert_eq!(
+            h.service.store().match_charge(&match_id).unwrap(),
+            None,
+            "holding a stake is not a payment: no charge exists until the match is decided"
+        );
+        assert_eq!(
+            h.service
+                .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+                .unwrap()
+                .state,
+            "active",
+            "a stake says nothing about the result of the match"
+        );
+    }
+
+    /// A stake carries the payer's own signature. A bystander — or the opponent — signing these terms
+    /// authorises nothing, even though the terms are the ones White would sign.
+    #[tokio::test]
+    async fn a_stake_signed_by_the_opponent_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 10);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &black, "0123456789abcdef", now + 3_600, envelope),
+        ) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("somebody other than the payer"), "{reason}")
+            }
+            other => panic!("expected a refused stake, got {other:?}"),
+        }
+        assert_eq!(h.service.store().stake_of(&match_id, &w).unwrap(), None, "nothing was held");
+    }
+
+    /// The hash is the reason the service can hold a transfer it cannot re-sign: the bytes it will send must be
+    /// the bytes the payer signed over. An envelope swapped for one with a larger fee is a different envelope.
+    #[tokio::test]
+    async fn an_envelope_swapped_after_signing_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let signed_over = transfer_envelope(&w, &b, 100, 10);
+        let mut request = stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, signed_over);
+        // The same payer, the same payee, the same amount — and a fee that is not the one signed.
+        request.envelope = transfer_envelope(&w, &b, 100, 9_999);
+        match hold(&h, &match_id, request) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("not the transfer its hash names"), "{reason}")
+            }
+            other => panic!("expected a refused stake, got {other:?}"),
+        }
+    }
+
+    /// A stake pays one wallet: the opponent of this match. Paying a third wallet is a transfer to a stranger.
+    #[tokio::test]
+    async fn a_stake_that_pays_a_third_wallet_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let stranger = address_of(&QuantumKeyPair::generate());
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &stranger, 100, 10);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &stranger, &white, "0123456789abcdef", now + 3_600, envelope),
+        ) {
+            Err(GamesError::MatchMismatch(reason)) => {
+                assert!(reason.contains("not the players of this match"), "{reason}")
+            }
+            other => panic!("expected a mismatch, got {other:?}"),
+        }
+    }
+
+    /// A deadline that has passed is dead: the service will not hold a transfer it may never send.
+    #[tokio::test]
+    async fn an_expired_stake_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 10);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now, envelope),
+        ) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("expired"), "{reason}")
+            }
+            other => panic!("expected an expired stake, got {other:?}"),
+        }
+    }
+
+    /// The amount is not the client's to choose: a PvP stake is 100 base units, one model for all three modes.
+    #[tokio::test]
+    async fn a_stake_for_another_amount_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 50, 10);
+        let mut request =
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope);
+        request.amount_units = 50;
+        match hold(&h, &match_id, request) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("exactly 100 base units"), "{reason}")
+            }
+            other => panic!("expected a refused amount, got {other:?}"),
+        }
+    }
+
+    /// One wallet, one stake, one match. A second hold is refused rather than replacing the first, which would
+    /// leave a transfer the payer signed alive and unreferenced.
+    #[tokio::test]
+    async fn a_second_stake_for_the_same_match_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let request = || {
+            stake_for(
+                &match_id,
+                &w,
+                &b,
+                &white,
+                "0123456789abcdef",
+                now + 3_600,
+                transfer_envelope(&w, &b, 100, 10),
+            )
+        };
+        hold(&h, &match_id, request()).expect("the first stake is held");
+        assert!(
+            matches!(hold(&h, &match_id, request()), Err(GamesError::StakeAlreadyHeld)),
+            "the second hold is refused, so the first transfer stays the one on record"
+        );
+    }
+
+    /// A stake is only meaningful for a match that can still be played: a declaration nobody accepted has no
+    /// agreed opponent, and a match id nobody registered has no match.
+    #[tokio::test]
+    async fn a_stake_on_a_match_that_is_not_active_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let pending = "stake-pending-0001";
+        // White declares it and Black never accepts: the row is `pending`, and no opponent is agreed.
+        h.service
+            .register_match(match_declaration(
+                "create",
+                pending,
+                &w,
+                &b,
+                &white,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("white declares the match");
+        match hold(
+            &h,
+            pending,
+            stake_for(pending, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        ) {
+            Err(GamesError::MatchNotActive(state)) => assert_eq!(state, "pending"),
+            other => panic!("expected a pending match, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                hold(
+                    &h,
+                    "stake-nobody-registered",
+                    stake_for(
+                        "stake-nobody-registered",
+                        &w,
+                        &b,
+                        &white,
+                        "0123456789abcdef",
+                        now + 3_600,
+                        transfer_envelope(&w, &b, 100, 10),
+                    ),
+                ),
+                Err(GamesError::UnknownMatch)
+            ),
+            "a match id nobody registered has no players to stake"
+        );
+    }
+
+    /// One decided match with both sides staked, leaving a `queued` charge behind.
+    fn queued_charge(store: &crate::games::store::GamesStore, match_id: &str, now: u64) {
+        use crate::games::matches::StakeBinding;
+        use sha3::Digest;
+        let (winner, loser) = (player(1), player(2));
+        let bytes = br#"{"signed":"transfer"}"#;
+        let envelope = hex::encode(bytes);
+        let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
+        let binding = StakeBinding {
+            match_id,
+            payer: &loser,
+            payee: &winner,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 3_600,
+            envelope_hash,
+        };
+        store.stake_hold(&binding, &envelope, now).expect("the loser's stake is held");
+        let counterpart = StakeBinding {
+            payer: &winner,
+            payee: &loser,
+            ..binding
+        };
+        store.stake_hold(&counterpart, &envelope, now).expect("the winner's stake is held");
+        store.stake_charge(match_id, &winner, &loser, now).expect("the win charges");
+    }
+
+    /// What `pool-audit` reads: the four states counted apart, and the rows that need a person listed with
+    /// their reason. A settled charge is not among them, because nothing is left to do about it.
+    #[tokio::test]
+    async fn the_audit_separates_queued_submitted_settled_and_failed_charges() {
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = 1_700_000_000;
+        assert_eq!(
+            store.match_charge_counts().unwrap(),
+            crate::games::store::MatchChargeCounts::default(),
+            "nothing has been decided with a stake, so every count is zero"
+        );
+        for match_id in ["audit-queued-0001", "audit-inflight-001", "audit-settled-000", "audit-failed-0001"] {
+            queued_charge(store, match_id, now);
+        }
+        store
+            .match_charge_mark_submitted("audit-inflight-001", &"ab".repeat(32), now)
+            .unwrap();
+        store
+            .match_charge_mark_submitted("audit-settled-000", &"cd".repeat(32), now)
+            .unwrap();
+        store.match_charge_settle("audit-settled-000", now).unwrap();
+        store
+            .match_charge_fail(
+                "audit-failed-0001",
+                "the stored envelope is not the one the stake was signed over",
+                now,
+            )
+            .unwrap();
+
+        let counts = store.match_charge_counts().unwrap();
+        assert_eq!(
+            (counts.queued, counts.submitted, counts.settled, counts.failed),
+            (1, 1, 1, 1),
+            "each state is counted as itself"
+        );
+        assert_eq!(counts.open(), 2, "queued and submitted are the worker's; failed is a person's");
+        let open = store.match_charges_open().unwrap();
+        let mut states: Vec<(&str, &str)> = open
+            .iter()
+            .map(|charge| (charge.state.as_str(), charge.match_id.as_str()))
+            .collect();
+        states.sort();
+        assert_eq!(
+            states,
+            vec![
+                ("failed", "audit-failed-0001"),
+                ("queued", "audit-queued-0001"),
+                ("submitted", "audit-inflight-001"),
+            ],
+            "a settled charge is not open, and a failure is"
+        );
+        let failed = open
+            .iter()
+            .find(|charge| charge.state == "failed")
+            .expect("the failed charge is listed");
+        assert_eq!(
+            failed.detail.as_deref(),
+            Some("the stored envelope is not the one the stake was signed over"),
+            "the operator reads why it failed, not only that it did"
+        );
+        assert_eq!(
+            failed.attempts, 0,
+            "it failed before anything was sent, so no attempt was counted"
+        );
+        assert_eq!(
+            store.match_charge("audit-settled-000").unwrap().expect("the settled charge").state,
+            "settled",
+        );
+    }
+
     /// A stake whose deadline passed is dead: nothing is charged, and the row says so.
     #[tokio::test]
     async fn an_expired_stake_charges_nothing_and_is_released() {
@@ -15097,6 +15491,71 @@ fn signed_event(
 
 const EVENT_MATCH: &str = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44";
 const OTHER_MATCH: &str = "99999999-0000-0000-0000-000000000000";
+
+/// The transfer a payer would sign for one opponent, serialised and hex-encoded: the shape the route
+/// accepts and the worker later submits.
+///
+/// The transfer's own signature is filler, because the service cannot check one without a chain — the node
+/// judges it when the bytes are submitted. What the route does check is that these bytes are a transfer from
+/// this payer to this payee for this amount, and that the payer signed over their hash. `fee` is a parameter
+/// because a swapped envelope that differs only in its fee is exactly the substitution the hash exists to
+/// catch.
+fn transfer_envelope(payer: &str, payee: &str, amount: u64, fee: u64) -> String {
+    let transfer = crate::faucet::models::SignedTransferRequest {
+        sender: payer.to_string(),
+        sender_public_key: vec![0x11; 32],
+        recipient: payee.to_string(),
+        amount,
+        fee,
+        nonce: 7,
+        timestamp: 1_700_000_000,
+        nullifier: vec![0x22; 32],
+        gas_limit: 100_000,
+        gas_price: 1,
+        signature: vec![0x33; 64],
+        chain_id: CHESS_CHAIN,
+        version: 1,
+    };
+    hex::encode(serde_json::to_vec(&transfer).expect("a transfer serialises"))
+}
+
+/// One side's stake, signed by `signer` over exactly the terms the service will hold.
+fn stake_for(
+    match_id: &str,
+    payer_address: &str,
+    payee_address: &str,
+    signer: &QuantumKeyPair,
+    nonce: &str,
+    expires_at: u64,
+    envelope: String,
+) -> crate::games::service::StakeHoldRequest {
+    use crate::games::matches::{stake_digest, StakeBinding, PVP_STAKE_UNITS};
+    use sha3::Digest;
+    let bytes = hex::decode(&envelope).expect("an envelope built here is hex");
+    let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(&bytes).into();
+    let binding = StakeBinding {
+        match_id,
+        payer: payer_address,
+        payee: payee_address,
+        amount_units: PVP_STAKE_UNITS,
+        nonce,
+        expires_at,
+        envelope_hash,
+    };
+    crate::games::service::StakeHoldRequest {
+        payer: payer_address.to_string(),
+        payee: payee_address.to_string(),
+        amount_units: PVP_STAKE_UNITS,
+        nonce: nonce.to_string(),
+        expires_at,
+        envelope_hash: hex::encode(envelope_hash),
+        envelope,
+        proof: crate::games::service::EventProofBody {
+            public_key: hex::encode(&signer.public_key),
+            signature: hex::encode(signer.sign(&stake_digest(&binding))),
+        },
+    }
+}
 
 /// One participant's declaration of a match, signed by `signer`. The message is the same shape for both
 /// signatures: the players, the chain, the match and the signer's own nonce and timestamp.

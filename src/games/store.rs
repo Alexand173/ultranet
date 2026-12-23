@@ -2116,6 +2116,35 @@ impl GamesStore {
         read_charge(&connection, match_id)
     }
 
+    /// How many charges are in each state, for the audit's one line. Counts only: the rows that need a person
+    /// to read them come from [`GamesStore::match_charges_open`], and a state this build does not know is a
+    /// malformed row rather than something to leave out of the total.
+    pub fn match_charge_counts(&self) -> Result<MatchChargeCounts, StoreError> {
+        let connection = self.lock()?;
+        let mut statement =
+            connection.prepare("SELECT state, COUNT(*) FROM match_charges GROUP BY state")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts = MatchChargeCounts::default();
+        for row in rows {
+            let (state, count) = row?;
+            let count = to_u64(count)?;
+            match state.as_str() {
+                "queued" => counts.queued = count,
+                "submitted" => counts.submitted = count,
+                "settled" => counts.settled = count,
+                "failed" => counts.failed = count,
+                other => {
+                    return Err(StoreError::Malformed(format!(
+                        "a match charge is in an unknown state: {other}"
+                    )))
+                }
+            }
+        }
+        Ok(counts)
+    }
+
     /// Stakes whose deadline has passed while they were still held. Nothing may be sent after this, so the row
     /// is released and the payer's transfer dies unmined. Returns how many were released.
     pub fn stakes_release_expired(&self, now: u64) -> Result<usize, StoreError> {
@@ -2594,6 +2623,26 @@ pub struct MatchChargeRow {
     pub last_attempt_at: Option<u64>,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+/// One count per state a charge can be in. `open` is the two the worker is still responsible for; `failed` is
+/// the one a person is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchChargeCounts {
+    pub queued: u64,
+    pub submitted: u64,
+    pub settled: u64,
+    pub failed: u64,
+}
+
+impl MatchChargeCounts {
+    pub fn open(&self) -> u64 {
+        self.queued.saturating_add(self.submitted)
+    }
+
+    pub fn any(&self) -> bool {
+        self.queued > 0 || self.submitted > 0 || self.settled > 0 || self.failed > 0
+    }
 }
 
 /// Which side owes the other, from the outcome the referee gave and the wallets the match names. `None` for a

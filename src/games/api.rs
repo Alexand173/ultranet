@@ -47,7 +47,7 @@
 use super::service::{
     AdminProof,
     date_start, shift_date, ChessResultRequest, ChessStartRequest, GamesError, GamesService,
-    GridAnswerRequest, MatchRequest, SignedEventRequest,
+    GridAnswerRequest, MatchRequest, SignedEventRequest, StakeHoldRequest,
 };
 use super::cors;
 use super::operator::OperatorIdentity;
@@ -576,6 +576,10 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
             "/api/games/matches/{game_id}/{match_id}",
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/stake",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
         .route("/api/games/withdraw", web::method(Method::OPTIONS).to(cors::preflight_session))
         // A verifier submission is written by an owner-signed page, not by an operator: the body carries the
         // owner's proof and the service stores it pending approval, which a browser cannot perform. It is a POST
@@ -641,6 +645,12 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         // And the match those events belong to: a signed declaration by its players, in two steps.
         .route("/api/games/matches", web::post().to(match_register))
         .route("/api/games/matches/{game_id}/{match_id}", web::get().to(match_read))
+        // The stake a player signs before the game: stored, never sent. It is what pays the winner if this
+        // side loses, so it belongs to the match rather than to a game id of its own.
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/stake",
+            web::post().to(match_stake),
+        )
         .route("/api/games/wallet/{address}", web::get().to(wallet))
         .route("/api/games/withdraw", web::post().to(withdraw))
         .route("/api/games/payouts/{id}", web::get().to(payout));
@@ -954,6 +964,26 @@ async fn match_register(
         Err(error) => return cors::apply(&request, error_response(&error)),
     };
     cors::apply(&request, respond(service.register_match(body).await))
+}
+
+/// Hold one side's pre-signed transfer against one active match.
+///
+/// The route stores the envelope and sends nothing: a stake is not a payment, it is the payment that will be
+/// made if this side loses, and the worker submits it when the match is decided. Everything is authenticated by
+/// the payer's signature over the terms plus the hash over the bytes, so no session is involved.
+async fn match_stake(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    let body =
+        match read_limited_json::<StakeHoldRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(error) => return cors::apply(&request, error_response(&error)),
+        };
+    cors::apply(&request, respond(service.hold_stake(&game_id, &match_id, body)))
 }
 
 /// One registered match. A declaration is public: a client needs to know whether its opponent has accepted.
@@ -1819,6 +1849,9 @@ mod tests {
             "/api/games/chess/results",
             "/api/games/events",
             "/api/games/matches",
+            // Holding a stake is a player's own signed write, like a declaration: the payer's key and the hash
+            // over the transfer are the whole authentication, so a browser is exactly who it is for.
+            "/api/games/matches/530bc94d06453de7d659cf0c5ca53487/9a1c4f70-2b3d-4e6a-8c15-7f0e3d2b1a90/stake",
             "/api/games/withdraw",
             // Verifier submission, because it is a developer's owner-signed write and not an operator action:
             // the body carries the proof and what it creates waits for an operator to approve.

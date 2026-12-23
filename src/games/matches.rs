@@ -614,6 +614,61 @@ mod tests {
         assert_eq!(check_shape(&itself), Err(MatchError::SameWallet));
     }
 
+    /// The stake digest and the envelope's own bytes, pinned so `website/src/lib/match-stake.ts` can be compared
+    /// rather than trusted.
+    ///
+    /// Both values were recomputed by an independent implementation (Python) from the layout documented above
+    /// and from the field order `serde_json` writes, and this test is what makes them the server's answer: if the
+    /// layout here changed, the Web client would build a stake the service refuses, and this fails first.
+    #[test]
+    fn the_canonical_stake_and_envelope_bytes_are_pinned_for_the_clients() {
+        use crate::faucet::models::SignedTransferRequest;
+
+        // The bytes a payer hashes and the service holds: the JSON text, with the field order and compact
+        // spacing `serde_json` writes and `JSON.stringify` reproduces.
+        let transfer = SignedTransferRequest {
+            sender: "1".repeat(64),
+            sender_public_key: vec![17, 17, 17],
+            recipient: "2".repeat(64),
+            amount: PVP_STAKE_UNITS,
+            fee: 10,
+            nonce: 7,
+            timestamp: 1_800_000_000,
+            nullifier: vec![34, 34],
+            gas_limit: 100_000,
+            gas_price: 1,
+            signature: vec![51, 51, 51, 51],
+            chain_id: 0,
+            version: 1,
+        };
+        let envelope = serde_json::to_vec(&transfer).expect("a transfer serialises");
+        assert_eq!(
+            String::from_utf8(envelope.clone()).expect("JSON is UTF-8"),
+            r#"{"sender":"1111111111111111111111111111111111111111111111111111111111111111","sender_public_key":[17,17,17],"recipient":"2222222222222222222222222222222222222222222222222222222222222222","amount":100,"fee":10,"nonce":7,"timestamp":1800000000,"nullifier":[34,34],"gas_limit":100000,"gas_price":1,"signature":[51,51,51,51],"chain_id":0,"version":1}"#,
+        );
+        let envelope_hash: [u8; 32] = Sha3_256::digest(&envelope).into();
+        assert_eq!(
+            hex::encode(envelope_hash),
+            "aa9a50356d35e58947e230d77468e5cdc1435a57015a270a3e7797cadd80a4ce",
+        );
+
+        // The stake binds the envelope by that hash, which is the whole point: these are the real bytes of a
+        // real transfer, not a stand-in.
+        let binding = StakeBinding {
+            match_id: "abcdef0123456789",
+            payer: &"1".repeat(64),
+            payee: &"2".repeat(64),
+            amount_units: PVP_STAKE_UNITS,
+            nonce: "abcdef0123456789",
+            expires_at: 1_800_000_000,
+            envelope_hash,
+        };
+        assert_eq!(
+            hex::encode(stake_digest(&binding)),
+            "d5d9c6c397ebddf5d28f55ead675a40d5a673225a3da914a36abede9a4597638",
+        );
+    }
+
     #[test]
     fn the_canonical_bytes_are_pinned_for_the_clients() {
         // Byte for byte, so the Kotlin implementation can be compared rather than trusted. Nothing here is

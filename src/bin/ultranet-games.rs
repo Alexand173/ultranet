@@ -732,6 +732,15 @@ fn audit() -> Result<(), String> {
 ///
 /// Read-only, like `audit` and `status`: it opens the database, and asks the node about the payout wallet only
 /// when it is told where the wallet is. It moves nothing.
+/// Enough of an address to tell two wallets apart on one line. Addresses are 64 lowercase hex characters, so
+/// slicing is safe; anything shorter is left alone rather than panicking on a row that should not exist.
+fn short_address(address: &str) -> String {
+    if address.len() <= 14 || !address.is_ascii() {
+        return address.to_string();
+    }
+    format!("{}…{}", &address[..10], &address[address.len() - 4..])
+}
+
 async fn pool_audit() -> Result<(), String> {
     let store = open_store()?;
     match store.pools_frozen().map_err(|e| e.to_string())? {
@@ -784,6 +793,49 @@ async fn pool_audit() -> Result<(), String> {
             format_units(owed),
             if holdings < owed { " — SHORT, rewards will not be signed" } else { "" },
         );
+    }
+    // A decided PvP match owes the loser's own signed transfer, which is not pool money: it never enters a
+    // reservation, it is not counted against a policy, and it freezes nothing. It is listed here because this
+    // is where an operator already looks, and its four states are kept apart on purpose — `queued` and
+    // `submitted` are the worker's, `settled` is done, and `failed` is the one that needs a person. A failure
+    // changes no pool number and does not affect this command's exit code, which stays about the pools' books.
+    let charges = store.match_charge_counts().map_err(|e| e.to_string())?;
+    let open_charges = store.match_charges_open().map_err(|e| e.to_string())?;
+    if !charges.any() {
+        println!("PvP charges: none — no staked match has been decided");
+    } else {
+        println!(
+            "PvP charges: {} queued, {} submitted, {} settled, {} failed",
+            charges.queued, charges.submitted, charges.settled, charges.failed,
+        );
+        for charge in &open_charges {
+            let attempts = match charge.attempts {
+                1 => "1 attempt".to_string(),
+                other => format!("{other} attempts"),
+            };
+            let tried = match charge.last_attempt_at {
+                Some(at) => format!("last tried {at}"),
+                None => "never tried".to_string(),
+            };
+            println!(
+                "  {:<9} {}  {} → {}  {}  {attempts}, {tried}",
+                charge.state,
+                charge.match_id,
+                short_address(&charge.loser),
+                short_address(&charge.winner),
+                format_units(charge.amount_units),
+            );
+            if let Some(detail) = &charge.detail {
+                println!("            {detail}");
+            }
+        }
+        if charges.failed > 0 {
+            println!(
+                "  {} failed charge(s): the transfer may still be in the chain's mempool; check it before \
+                 assuming the winner was not paid",
+                charges.failed
+            );
+        }
     }
     let issues = store.pool_audit().map_err(|e| e.to_string())?;
     if issues.is_empty() {
