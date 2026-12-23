@@ -903,6 +903,21 @@ export function captureWasMissed(position: Position, move: Move): boolean {
   return !isCapture(position, move) && hasCapture(position);
 }
 
+/** Whether `move` takes something — the question the board asks before it marks a destination. */
+export function takesPiece(position: Position, move: Move): boolean {
+  return isCapture(position, move);
+}
+
+/**
+ * Whether a capture exists for the side to move.
+ *
+ * Only meaningful under Anti-Chess, where it is the difference between "these moves are legal" and "this move is
+ * the only kind available". The board uses it to mark a destination that must be taken, and to say so.
+ */
+export function capturesAvailable(position: Position): boolean {
+  return hasCapture(position);
+}
+
 /**
  * Whether the position is dead: no sequence of legal moves can produce mate, so the game is drawn whatever the *
  * players do.

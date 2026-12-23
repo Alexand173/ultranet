@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useMemo, useRef, useState } from "react";
+import { targetKinds, type TargetKind } from "@/lib/chess-ui";
 import {
   BISHOP,
   colourOf,
@@ -54,11 +55,21 @@ export interface ChessBoardProps {
   readonly position: Position;
   /** The square whose legal destinations are being shown, or `null`. */
   readonly selected: number | null;
-  /** Every legal move from every square of the side to move — the list the marks are drawn from. */
+  /**
+   * The moves the page offers — already filtered to the ones the referee would accept, so in Anti-Chess a move that
+   * skips a capture is not in here and cannot be marked.
+   */
   readonly moves: readonly Move[];
   readonly lastMove: Move | null;
   /** Whether the side to move is in check, which marks its king. */
   readonly inCheck: boolean;
+  /**
+   * Whether the ruleset is forcing a capture right now.
+   *
+   * The board draws a forced destination with a mark no other state uses, because "you may take" and "you must take"
+   * are the same move in a different game, and a player who cannot tell them apart cannot play the second one.
+   */
+  readonly forced?: boolean;
   readonly disabled?: boolean;
   readonly onSquare: (square: number) => void;
 }
@@ -69,19 +80,17 @@ export default function ChessBoard({
   moves,
   lastMove,
   inCheck,
+  forced = false,
   disabled = false,
   onSquare,
 }: ChessBoardProps) {
   const [focused, setFocused] = useState<number>(selected ?? 4);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const targets = useMemo(() => {
-    const map = new Map<number, number>();
-    for (const move of moves) {
-      if (selected !== null && move.from === selected) map.set(move.to, (map.get(move.to) ?? 0) + 1);
-    }
-    return map;
-  }, [moves, selected]);
+  const targets = useMemo(
+    () => targetKinds(position, moves, selected),
+    [position, moves, selected],
+  );
 
   const checkedKing = useMemo(() => {
     if (!inCheck) return null;
@@ -128,7 +137,8 @@ export default function ChessBoard({
                       square={square}
                       position={position}
                       selected={selected === square}
-                      targetCount={targets.get(square) ?? 0}
+                      target={targets.get(square) ?? null}
+                      forced={forced}
                       lastMove={lastMove}
                       checked={checkedKing === square}
                       disabled={disabled}
@@ -163,8 +173,10 @@ interface SquareButtonProps {
   readonly square: number;
   readonly position: Position;
   readonly selected: boolean;
-  /** How many legal moves land here from the selected square; `0` when this square is not a destination. */
-  readonly targetCount: number;
+  /** What a move from the selected square would do here, or `null` when this square is not a destination. */
+  readonly target: TargetKind | null;
+  /** Whether a capture is compulsory, which turns a capture destination into the board's one hazard mark. */
+  readonly forced: boolean;
   readonly lastMove: Move | null;
   readonly checked: boolean;
   readonly disabled: boolean;
@@ -179,7 +191,8 @@ function SquareButton({
   square,
   position,
   selected,
-  targetCount,
+  target,
+  forced,
   lastMove,
   checked,
   disabled,
@@ -191,7 +204,9 @@ function SquareButton({
 }: SquareButtonProps) {
   const pieceByte = position.squares[square];
   const light = ((square >> 3) + (square & 7)) % 2 === 1;
-  const isTarget = targetCount > 0;
+  const isTarget = target !== null;
+  // A capture the ruleset forces is its own state, not a legal move with a different tint.
+  const hazard = isTarget && forced && target === "capture";
   const touched = lastMove !== null && (lastMove.from === square || lastMove.to === square);
   const colour: Colour | null = pieceByte === 0 ? null : colourOf(pieceByte);
 
@@ -199,7 +214,7 @@ function SquareButton({
     squareName(square),
     colour === null ? "empty" : `${colour === WHITE ? "white" : "black"} ${PIECE_NAMES[kindOf(pieceByte)]}`,
     selected ? "selected" : null,
-    isTarget ? `legal move${targetCount > 1 ? " (promotion)" : ""}` : null,
+    hazard ? "must take" : isTarget ? "legal move" : null,
     checked ? "in check" : null,
   ]
     .filter(Boolean)
@@ -232,14 +247,21 @@ function SquareButton({
         "focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-cyan-glow",
       ].join(" ")}
     >
-      {touched ? <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/15" /> : null}
+      {/* A live instruction outranks a historical one: the last-move wash is not painted where the ruleset is
+          telling the player what to do, because the two washes together read as a third colour nobody designed. */}
+      {touched && !hazard && !selected ? (
+        <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/15" />
+      ) : null}
       {selected ? (
-        <span aria-hidden="true" className="absolute inset-0 outline outline-2 -outline-offset-2 outline-cyan-glow" />
+        <>
+          <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/[0.06]" />
+          <span aria-hidden="true" className="absolute inset-0 outline outline-2 -outline-offset-2 outline-cyan-glow" />
+        </>
       ) : null}
       {checked ? (
         <span aria-hidden="true" className="absolute inset-0 outline outline-2 -outline-offset-2 outline-amber-300" />
       ) : null}
-      {isTarget ? <TargetTicks /> : null}
+      {hazard ? <HazardMark /> : isTarget ? <TargetTicks /> : null}
       {pieceByte !== 0 ? (
         <span
           aria-hidden="true"
@@ -255,6 +277,27 @@ function SquareButton({
         </span>
       ) : null}
     </button>
+  );
+}
+
+/**
+ * A destination the ruleset forces you to take.
+ *
+ * Three signals, and none of them is shared with the other two states: the board's only dashed frame, its only hatch,
+ * and a struck cross. "You may take this" and "you must take this" are the same move in two different games, so a
+ * tint would have been the one thing that could not carry the difference.
+ */
+function HazardMark() {
+  return (
+    <span aria-hidden="true" className="absolute inset-0">
+      <span className="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0px,transparent_4px,rgba(252,211,77,0.30)_4px,rgba(252,211,77,0.30)_5px)]" />
+      <span className="absolute inset-[2px] border-2 border-dashed border-amber-300" />
+      {/* On a chip, not a glyph: an × struck in amber over a dark square is the least legible of the three marks,
+          and the one that has to be read at a glance. */}
+      <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center bg-amber-300 font-mono text-[13px] font-bold leading-none text-ink-black">
+        ×
+      </span>
+    </span>
   );
 }
 

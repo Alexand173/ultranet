@@ -24,13 +24,24 @@ import {
 } from "@/lib/chess-report";
 import { requestChessStart, type ChessStart } from "@/lib/chess-start";
 import {
+  MODE_RULES,
+  PLAY_MODES,
+  captureIsForced,
+  promotionName,
+  promotionOptions,
+  type PlayMode,
+} from "@/lib/chess-ui";
+import {
   colourOf,
   gameOutcome,
   isInCheck,
   legalMoves,
   newGame,
+  parseFen,
   playMove,
-  PROMOTION_CODES,
+  START_FEN,
+  takesPiece,
+  VARIANT_ANTI,
   squareName,
   WHITE,
   type ChessGame,
@@ -67,14 +78,22 @@ import {
  *   referee can bind the game to.
  */
 
-const PROMOTION_NAMES: Readonly<Record<number, string>> = { 2: "Rook", 3: "Bishop", 4: "Knight", 1: "Queen" };
+/**
+ * The standard start under Anti-Chess: the same pieces, no castling rights, because that ruleset has no castling.
+ *
+ * Anti-Chess is the one mode whose start is not the Classic one and is not issued by the service either — the
+ * ruleset itself names it. Built once, and never written into a payload: `result/v2` refuses a start in an anti game.
+ */
+const ANTI_START: Position = (() => {
+  const position = parseFen(START_FEN, VARIANT_ANTI);
+  if (position === null) throw new Error("the Anti-Chess start no longer parses");
+  return position;
+})();
 
 export interface ChessPlayProps {
   /** The game's own id, which is what the report names — not the registry identity of Ultra Chess. */
   readonly gameId: string;
 }
-
-type Mode = "classic" | "random";
 
 export default function ChessPlay({ gameId }: ChessPlayProps) {
   const { sessionState, walletAddress, storedWallet, localProvider, unlock } = useWalletSession();
@@ -83,8 +102,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const [signing, setSigning] = useState(false);
   const [signError, setSignError] = useState<string | null>(null);
 
-  const [mode, setMode] = useState<Mode>("classic");
-  const [gameMode, setGameMode] = useState<Mode>("classic");
+  const [mode, setMode] = useState<PlayMode>("classic");
+  const [gameMode, setGameMode] = useState<PlayMode>("classic");
   const [game, setGame] = useState<ChessGame>(() => newGame());
   const [selected, setSelected] = useState<number | null>(null);
   const [promotion, setPromotion] = useState<{ from: number; to: number } | null>(null);
@@ -103,13 +122,26 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const gameReportId = useRef<string>(newChessGameId());
 
   const outcome: GameOutcome = useMemo(() => gameOutcome(game), [game]);
-  const moves: readonly Move[] = useMemo(() => legalMoves(game.position), [game]);
+  /**
+   * The moves the board offers: legal, and in a ruleset that forces captures, only the captures.
+   *
+   * `legalMoves` answers what the pieces allow. Anti-Chess adds a rule on top — a capture that exists must be taken —
+   * and a board that offered the other moves would be offering moves the referee refuses. The filter is asked once,
+   * through `captureIsForced`, and the per-move test is the cheap one, so a position is not re-generated thirty times
+   * to draw one frame.
+   */
+  const moves: readonly Move[] = useMemo(() => {
+    const position = game.position;
+    const legal = legalMoves(position);
+    return captureIsForced(position) ? legal.filter((move) => takesPiece(position, move)) : legal;
+  }, [game]);
+  const forced = useMemo(() => captureIsForced(game.position), [game]);
   const finished = outcome.kind !== "ongoing";
 
-  const begin = useCallback((next: Mode, position?: Position) => {
+  const begin = useCallback((next: PlayMode, position?: Position) => {
     if (next === "random" && position === undefined) return;
     setGameMode(next);
-    setGame(newGame(position));
+    setGame(newGame(next === "anti" ? ANTI_START : position));
     setSelected(null);
     setPromotion(null);
     setReport(null);
@@ -172,12 +204,13 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
    * position the report could not name.
    */
   const chooseMode = useCallback(
-    (next: Mode) => {
+    (next: PlayMode) => {
       setMode(next);
       const untouched = game.moves.length === 0;
       const mayRestart = untouched || finished;
-      if (next === "classic") {
-        if (mayRestart) begin("classic");
+      if (next === "classic" || next === "anti") {
+        // Neither needs the service: Classic has the standard start and Anti-Chess names its own.
+        if (mayRestart) begin(next);
         return;
       }
       if (start !== null) {
@@ -192,9 +225,9 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   );
 
   const startGame = useCallback(
-    async (next: Mode) => {
-      if (next === "classic") {
-        begin("classic");
+    async (next: PlayMode) => {
+      if (next !== "random") {
+        begin(next);
         return;
       }
       const issued = start ?? (await loadStart());
@@ -212,7 +245,10 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
    * game twice would ask the service for a second receipt of one win.
    */
   useEffect(() => {
-    if (outcome.kind !== "mate" || outcome.winner !== WHITE) return;
+    // A win is a win in whatever vocabulary its ruleset ends in: a mate in Classic and Random, and in Anti-Chess the
+    // opponent having lost every piece or having no move left. A mate-only test would have filed no anti win at all.
+    if (outcome.kind !== "mate" && outcome.kind !== "anti-win") return;
+    if (outcome.winner !== WHITE) return;
     if (session === null || sessionAddress === null) return;
     if (sessionAddress.toLowerCase() !== (walletAddress ?? "").toLowerCase()) return;
     if (game.moves.length < MIN_CHESS_PLIES) return;
@@ -228,6 +264,9 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
         day: daysSinceEpoch(),
         playerSide: WHITE,
         claimed: "win",
+        // Classic answers `undefined` and stays on result/v1; Random and Anti-Chess name their variant and go to v2.
+        // The mode is the only place this is decided, so the payload and the `mode` field cannot disagree.
+        variant: MODE_RULES[gameMode].variant,
       });
       setSentPayload(payloadHex);
       void reportChessResult({
@@ -288,7 +327,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
     [game, promotion],
   );
 
-  const status = describeStatus(outcome, game, mode, start !== null);
+  const status = describeStatus(outcome, game, mode, start !== null, forced);
   const lastMove = game.moves.length > 0 ? game.moves[game.moves.length - 1] : null;
 
   return (
@@ -298,8 +337,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
           Ultra Chess
         </h1>
         <p className="mt-3 max-w-2xl text-sm leading-7 text-platinum/60">
-          Classic and Random. Both sides are played on this board; the games service replays every move and files
-          the result.
+          Classic, Random and Anti-Chess. Both sides are played on this board; the games service replays every move
+          and files the result.
         </p>
       </div>
 
@@ -311,6 +350,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
             moves={moves}
             lastMove={lastMove}
             inCheck={!finished && isInCheck(game.position)}
+            forced={!finished && forced}
             disabled={finished}
             onSquare={onSquare}
           />
@@ -321,17 +361,29 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                 Promote {squareName(promotion.from)}–{squareName(promotion.to)} to
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
-                {PROMOTION_CODES.map((code) => (
+                {promotionOptions(gameMode).map((code) => (
                   <button
                     key={code}
                     type="button"
                     onClick={() => commitPromotion(code)}
-                    className="min-h-11 border border-platinum/20 px-4 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum transition-colors hover:border-cyan-glow hover:text-cyan-glow focus:outline-none focus:ring-2 focus:ring-cyan-glow"
+                    aria-label={`Promote to ${promotionName(code)}`}
+                    className={[
+                      "min-h-11 border px-4 font-mono text-[10px] uppercase tracking-[0.14em] transition-colors",
+                      "focus:outline-none focus:ring-2 focus:ring-cyan-glow",
+                      code === 5
+                        ? "border-amber-300/70 text-amber-200 hover:border-amber-300 hover:text-amber-100"
+                        : "border-platinum/20 text-platinum hover:border-cyan-glow hover:text-cyan-glow",
+                    ].join(" ")}
                   >
-                    {PROMOTION_NAMES[code]}
+                    {promotionName(code)}
                   </button>
                 ))}
               </div>
+              {gameMode === "anti" ? (
+                <p className="mt-3 text-xs leading-5 text-amber-200/90">
+                  A king is a piece here, so a pawn may become one. It is the fifth promotion only Anti-Chess has.
+                </p>
+              ) : null}
             </div>
           ) : null}
 
@@ -344,7 +396,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
           </p>
         </div>
 
-        <div className="w-full divide-y divide-platinum/10 border-y border-platinum/15">
+        {/* Kept clear of the corner illustration on wide screens: the rules are read, not decorated over. */}
+        <div className="w-full divide-y divide-platinum/10 border-y border-platinum/15 lg:pr-20">
           <Strip label="Session">
             {sessionState === "checking" ? (
               <p role="status" className="font-mono text-[11px] text-platinum-muted">
@@ -400,8 +453,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
           </Strip>
 
           <Strip label="Mode">
-            <div role="radiogroup" aria-label="Mode for the next game" className="grid grid-cols-2 gap-px bg-platinum/10">
-              {(["classic", "random"] as const).map((candidate) => {
+            <div role="radiogroup" aria-label="Ruleset for the next game" className="grid grid-cols-3 gap-px bg-platinum/10">
+              {PLAY_MODES.map((candidate) => {
                 const active = mode === candidate;
                 return (
                   <button
@@ -411,47 +464,80 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                     aria-checked={active}
                     onClick={() => chooseMode(candidate)}
                     className={[
-                      "min-h-11 bg-ink-black px-3 font-mono text-[10px] uppercase tracking-[0.14em] transition-colors",
+                      "min-h-11 bg-ink-black px-2 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors",
                       "border-b-2",
                       "focus:outline-none focus:ring-2 focus:ring-cyan-glow focus:ring-offset-2 focus:ring-offset-ink-black",
                       active ? "border-cyan-glow text-cyan-glow" : "border-transparent text-platinum-muted hover:text-platinum",
                     ].join(" ")}
                   >
-                    {candidate === "classic" ? "Classic" : "Random"}
+                    {MODE_RULES[candidate].name}
                   </button>
                 );
               })}
             </div>
 
+            {/* The chosen ruleset explains itself here rather than in a separate page: a player is deciding under it. */}
+            <div className="mt-3 border-t border-platinum/10 pt-3">
+              <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-platinum">
+                {MODE_RULES[mode].name} — {MODE_RULES[mode].seal}
+              </p>
+              <dl className="mt-2 space-y-1.5 text-xs leading-5 text-platinum-muted">
+                <RuleLine term="Win" text={MODE_RULES[mode].win} />
+                <RuleLine term="Capture" text={MODE_RULES[mode].capture} />
+                <RuleLine term="King" text={MODE_RULES[mode].king} />
+                <RuleLine term="Draw" text={MODE_RULES[mode].draw} />
+              </dl>
+            </div>
+
+            {gameMode === "anti" && forced ? (
+              <p
+                role="status"
+                className="mt-3 flex items-start gap-2 border border-amber-300/50 px-3 py-2 text-xs leading-5 text-amber-100"
+              >
+                <span aria-hidden="true" className="font-mono text-sm leading-5">
+                  ×
+                </span>
+                A capture exists, so it must be taken. The board offers only those moves until it is.
+              </p>
+            ) : null}
+
             {!finished && mode !== gameMode ? (
               <p className="mt-2 text-xs leading-5 text-platinum-muted">This mode applies to the next game.</p>
             ) : null}
 
-            {starting ? (
-              <p role="status" className="mt-2 flex items-center gap-2 font-mono text-[11px] text-platinum">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> Drawing this wallet&apos;s start…
-              </p>
-            ) : null}
+            {mode === "random" ? (
+              <>
+                {starting ? (
+                  <p role="status" className="mt-2 flex items-center gap-2 font-mono text-[11px] text-platinum">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> Drawing this wallet&apos;s
+                    start…
+                  </p>
+                ) : null}
 
-            {startError !== null ? (
-              <p role="alert" className="mt-2 border border-amber-300/40 px-3 py-2 text-xs leading-5 text-amber-200/90">
-                {startError}
-              </p>
-            ) : null}
+                {startError !== null ? (
+                  <p
+                    role="alert"
+                    className="mt-2 border border-amber-300/40 px-3 py-2 text-xs leading-5 text-amber-200/90"
+                  >
+                    {startError}
+                  </p>
+                ) : null}
 
-            {start === null ? (
-              <p className="mt-2 text-xs leading-5 text-platinum-muted">
-                Random is drawn by the service: one position per wallet per UTC day.
-              </p>
-            ) : (
-              <div className="mt-2 space-y-1">
-                <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
-                  {start.day}
-                  {start.reused ? " — already issued today" : " — issued now"}
-                </p>
-                <p className="break-all font-mono text-[10px] leading-5 text-platinum-muted">{start.fen}</p>
-              </div>
-            )}
+                {start === null ? (
+                  <p className="mt-2 text-xs leading-5 text-platinum-muted">
+                    Random is drawn by the service: one position per wallet per UTC day.
+                  </p>
+                ) : (
+                  <div className="mt-2 space-y-1">
+                    <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
+                      {start.day}
+                      {start.reused ? " — already issued today" : " — issued now"}
+                    </p>
+                    <p className="break-all font-mono text-[10px] leading-5 text-platinum-muted">{start.fen}</p>
+                  </div>
+                )}
+              </>
+            ) : null}
           </Strip>
 
           <Strip label="Position">
@@ -461,7 +547,11 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                 label="Last"
                 value={lastMove === null ? "—" : `${squareName(lastMove.from)}–${squareName(lastMove.to)}`}
               />
-              <Row label="Mode" value={gameMode === "classic" ? "Classic" : "Random"} />
+              <Row label="Ruleset" value={MODE_RULES[gameMode].name} />
+              <Row
+                label="Reported as"
+                value={MODE_RULES[gameMode].variant === undefined ? "result/v1" : "result/v2"}
+              />
             </dl>
             <button
               type="button"
@@ -504,6 +594,18 @@ function Row({ label, value }: { label: string; value: string }) {
     <div className="flex items-baseline justify-between gap-3">
       <dt className="text-platinum-muted">{label}</dt>
       <dd className="text-platinum">{value}</dd>
+    </div>
+  );
+}
+
+/** One rule, with its term held in a column so four rules read as a table rather than as a paragraph. */
+function RuleLine({ term, text }: { readonly term: string; readonly text: string }) {
+  return (
+    <div className="flex gap-3">
+      <dt className="w-14 shrink-0 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
+        {term}
+      </dt>
+      <dd className="min-w-0">{text}</dd>
     </div>
   );
 }
@@ -658,7 +760,7 @@ function ReportPanel({ outcome, report, reportError, reporting, signedIn, plies,
         {payloadHex !== null ? (
           <details className="mt-3">
             <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
-              result/v1 payload
+              {payloadHex.slice(0, 2) === "02" ? "result/v2" : "result/v1"} payload
             </summary>
             <code className="mt-2 block break-all font-mono text-[10px] leading-5 text-platinum/70">{payloadHex}</code>
           </details>
@@ -691,17 +793,41 @@ function ReportPanel({ outcome, report, reportError, reporting, signedIn, plies,
  * A problem with a Random start is said in the MODE strip, where the start lives, and not repeated here: the status
  * line describes the position that is on the board.
  */
-function describeStatus(outcome: GameOutcome, game: ChessGame, mode: Mode, hasStart: boolean): string {
+function describeStatus(
+  outcome: GameOutcome,
+  game: ChessGame,
+  mode: PlayMode,
+  hasStart: boolean,
+  forced: boolean,
+): string {
   if (outcome.kind === "mate") {
-    return `Checkmate. ${outcome.winner === WHITE ? "White" : "Black"} wins after ${game.moves.length} plies.`;
+    return `Checkmate. ${outcome.winner === WHITE ? "White" : "Black"} wins after ${plyCount(game.moves.length)}.`;
+  }
+  if (outcome.kind === "anti-win") {
+    // Anti-Chess's own vocabulary: there is no mate here, and saying so would be a different game's words.
+    const winner = outcome.winner === WHITE ? "White" : "Black";
+    const loser = outcome.winner === WHITE ? "Black" : "White";
+    const how =
+      outcome.reason === "the-loser-has-no-pieces"
+        ? `${loser} has lost every piece`
+        : `${loser} has no legal move left`;
+    return `${winner} wins: ${how}, after ${plyCount(game.moves.length)}.`;
   }
   if (outcome.kind === "draw") {
-    return `Draw (${outcome.reason}) after ${game.moves.length} plies.`;
+    return `Draw (${outcome.reason}) after ${plyCount(game.moves.length)}.`;
   }
   const side = game.position.sideToMove === WHITE ? "White" : "Black";
-  const check = isInCheck(game.position) ? ", in check" : "";
+  // There is no check in Anti-Chess, so the sentence does not offer one.
+  const check = mode !== "anti" && isInCheck(game.position) ? ", in check" : "";
+  // Asked once, by the component, and passed in: the sentence must not generate a second move list to say it.
+  const mustTake = forced ? " A capture must be taken." : "";
   const random = mode === "random" && !hasStart ? " Random needs a start from the service." : "";
-  return `${side} to move${check}. ${game.moves.length} plies played.${random}`;
+  return `${side} to move${check}. ${plyCount(game.moves.length)} played.${mustTake}${random}`;
+}
+
+/** "1 ply", "0 plies", "2 plies" — a count and its word, so a one-move game does not read as a typo. */
+function plyCount(plies: number): string {
+  return `${plies} ${plies === 1 ? "ply" : "plies"}`;
 }
 
 function describeFailure(error: unknown): string {
