@@ -105,11 +105,35 @@ internal object MatchStake {
     fun envelopeHex(transfer: SignedTransfer): String = GameEventSigner.toHex(envelopeBytes(transfer))
 
     /**
-     * The payload, from a transfer the wallet already signed and the two proofs over it.
+     * The payload, from a transfer the wallet already signed and the hash of exactly those bytes.
      *
-     * The envelope hash is taken from the bytes rather than from a caller, so what is signed and what is sent
-     * cannot be two different transfers.
+     * The hash is a parameter rather than computed here because the caller has to sign over it first: one
+     * authority, made over one set of bytes. [envelopeHex] is derived from the same transfer, so the bytes hashed
+     * and the bytes sent cannot be two different transfers.
      */
+    fun payloadOf(
+        request: MatchStakeRequest,
+        transfer: SignedTransfer,
+        envelopeHash: ByteArray,
+        publicKeyHex: String,
+        signatureHex: String,
+    ): MatchStakePayload {
+        require(envelopeHash.size == 32) { "A stake commits to a 32-byte envelope hash." }
+        return MatchStakePayload(
+            matchId = request.matchId,
+            payer = request.payer,
+            payee = request.payee,
+            amountUnits = request.amountUnits,
+            nonce = request.nonce,
+            expiresAt = request.expiresAt,
+            envelopeHex = envelopeHex(transfer),
+            envelopeHashHex = GameEventSigner.toHex(envelopeHash),
+            publicKeyHex = publicKeyHex,
+            signatureHex = signatureHex,
+        )
+    }
+
+    /** The same payload, hashing the transfer here — for a caller that has not hashed it yet. */
     fun payload(
         request: MatchStakeRequest,
         transfer: SignedTransfer,
@@ -123,23 +147,11 @@ internal object MatchStake {
         } finally {
             bytes.fill(0)
         }
-        val envelopeHashHex = try {
-            GameEventSigner.toHex(envelopeHash)
+        return try {
+            payloadOf(request, transfer, envelopeHash, publicKeyHex, signatureHex)
         } finally {
             envelopeHash.fill(0)
         }
-        return MatchStakePayload(
-            matchId = request.matchId,
-            payer = request.payer,
-            payee = request.payee,
-            amountUnits = request.amountUnits,
-            nonce = request.nonce,
-            expiresAt = request.expiresAt,
-            envelopeHex = envelopeHex(transfer),
-            envelopeHashHex = envelopeHashHex,
-            publicKeyHex = publicKeyHex,
-            signatureHex = signatureHex,
-        )
     }
 
     private fun StringBuilder.appendBytes(bytes: ByteArray): StringBuilder {

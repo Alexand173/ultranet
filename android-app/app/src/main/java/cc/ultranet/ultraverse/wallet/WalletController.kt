@@ -420,7 +420,6 @@ internal class WalletController(
                             envelope.fill(0)
                         }
                         try {
-                            val envelopeHex = GameEventSigner.toHex(MatchStake.envelopeBytes(transfer))
                             val digest = GameEventSigner.stakeDigest(
                                 matchId = request.matchId,
                                 payer = request.payer,
@@ -437,15 +436,10 @@ internal class WalletController(
                             }
                             val publicKey = NativeDilithium.publicKey(seed)
                             try {
-                                MatchStakePayload(
-                                    matchId = request.matchId,
-                                    payer = request.payer,
-                                    payee = request.payee,
-                                    amountUnits = request.amountUnits,
-                                    nonce = request.nonce,
-                                    expiresAt = request.expiresAt,
-                                    envelopeHex = envelopeHex,
-                                    envelopeHashHex = GameEventSigner.toHex(envelopeHash),
+                                MatchStake.payloadOf(
+                                    request = request,
+                                    transfer = transfer,
+                                    envelopeHash = envelopeHash,
                                     publicKeyHex = GameEventSigner.toHex(publicKey),
                                     signatureHex = GameEventSigner.toHex(signature),
                                 )
