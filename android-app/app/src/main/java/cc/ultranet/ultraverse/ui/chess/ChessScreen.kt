@@ -124,22 +124,31 @@ internal fun ChessScreen(
     var startNote by remember { mutableStateOf<String?>(null) }
     val startScope = rememberCoroutineScope()
 
-    // A resignation the service has recorded is a finished game, whatever the board says — and the board
-    // stays exactly where it was, because that position is what was resigned.
-    val outcome = if (resigned) {
-        ChessOutcome.Win(Side.Black, WinReason.Resignation)
-    } else {
-        // Repetition is counted from the positions this game has played through, because it is a fact about the
-        // game rather than about the board: the same board in a different game has not repeated anything.
-        val repetitions = remember(position, history) {
-            1 + history.count { it.repetitionKey() == position.repetitionKey() }
+    // Repetition is counted from the positions this game has played through, because it is a fact about the game
+    // rather than about the board: the same board in a different game has not repeated anything.
+    val repetitions = remember(position, history) {
+        1 + history.count { it.repetitionKey() == position.repetitionKey() }
+    }
+    // A resignation the service has recorded is a finished game, whatever the board says — and the board stays
+    // exactly where it was, because that position is what was resigned.
+    //
+    // Remembered on what it is computed from: reading the position is the expensive part of a frame (it generates
+    // the legal moves to decide mate, stalemate and the draws), and a tap that only changes the selection must not
+    // pay for it again.
+    val outcome = remember(resigned, position, mode, repetitions) {
+        if (resigned) {
+            ChessOutcome.Win(Side.Black, WinReason.Resignation)
+        } else {
+            ChessRules.outcome(position, mode, repetitions)
         }
-        ChessRules.outcome(position, mode, repetitions)
     }
     val legalMoves = remember(position, mode) { ChessRules.legalMoves(position, mode) }
     // Whether the ruleset is forcing a capture right now: the board marks it and the rail says it, because a
-    // player whose quiet move does nothing needs to know it was the rules rather than a broken tap.
-    val forcedCapture = remember(position, mode, legalMoves) { ChessRules.captureIsCompulsory(position, mode) }
+    // player whose quiet move does nothing needs to know it was the rules rather than a broken tap. Asked of the
+    // move list this frame already has, not of a second generation of it.
+    val forcedCapture = remember(position, mode, legalMoves) {
+        ChessRules.captureIsCompulsory(position, legalMoves, mode)
+    }
     val lastFrom = lastMove?.from
     val lastTo = lastMove?.to
 

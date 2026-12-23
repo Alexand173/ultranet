@@ -651,7 +651,7 @@ internal object ChessRules {
      * in a won position, so anything wider than this exact shape falls to repetition or the hundred-ply rule.
      */
     fun isProvablyDeadAnti(position: ChessPosition): Boolean {
-        var squares = IntArray(2)
+        val squares = IntArray(2)
         var seen = 0
         for (square in 0 until 64) {
             val piece = position.pieceAt(square)
@@ -695,9 +695,17 @@ internal object ChessRules {
     }
 
     /** Whether a capture is available, and the ruleset is one that makes it compulsory. */
-    fun captureIsCompulsory(position: ChessPosition, mode: ChessMode): Boolean {
+    fun captureIsCompulsory(position: ChessPosition, mode: ChessMode): Boolean =
+        captureIsCompulsory(position, legalMoves(position, mode), mode)
+
+    /**
+     * The same question, asked of a move list the caller already has.
+     *
+     * The screen generates the legal moves for the board on every frame; asking this of that list rather than of a
+     * second generation is the difference between one enumeration per frame and two, on a phone.
+     */
+    fun captureIsCompulsory(position: ChessPosition, moves: List<Move>, mode: ChessMode): Boolean {
         if (!mode.capturesAreCompulsory) return false
-        val moves = legalMoves(position, mode)
         return moves.isNotEmpty() && moves.all { isCapture(position, it) }
     }
 }
