@@ -27,6 +27,7 @@ import {
   MODE_RULES,
   PLAY_MODES,
   captureIsForced,
+  describeStatus,
   promotionName,
   promotionOptions,
   type PlayMode,
@@ -327,7 +328,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
     [game, promotion],
   );
 
-  const status = describeStatus(outcome, game, mode, start !== null, forced);
+  const status = describeStatus({ outcome, game, gameMode, forced });
   const lastMove = game.moves.length > 0 ? game.moves[game.moves.length - 1] : null;
 
   return (
@@ -785,49 +786,6 @@ function ReportPanel({ outcome, report, reportError, reporting, signedIn, plies,
       ) : null}
     </div>
   );
-}
-
-/**
- * What the board is doing, in one sentence: whose move, whether it is check, and how many plies have been played.
- *
- * A problem with a Random start is said in the MODE strip, where the start lives, and not repeated here: the status
- * line describes the position that is on the board.
- */
-function describeStatus(
-  outcome: GameOutcome,
-  game: ChessGame,
-  mode: PlayMode,
-  hasStart: boolean,
-  forced: boolean,
-): string {
-  if (outcome.kind === "mate") {
-    return `Checkmate. ${outcome.winner === WHITE ? "White" : "Black"} wins after ${plyCount(game.moves.length)}.`;
-  }
-  if (outcome.kind === "anti-win") {
-    // Anti-Chess's own vocabulary: there is no mate here, and saying so would be a different game's words.
-    const winner = outcome.winner === WHITE ? "White" : "Black";
-    const loser = outcome.winner === WHITE ? "Black" : "White";
-    const how =
-      outcome.reason === "the-loser-has-no-pieces"
-        ? `${loser} has lost every piece`
-        : `${loser} has no legal move left`;
-    return `${winner} wins: ${how}, after ${plyCount(game.moves.length)}.`;
-  }
-  if (outcome.kind === "draw") {
-    return `Draw (${outcome.reason}) after ${plyCount(game.moves.length)}.`;
-  }
-  const side = game.position.sideToMove === WHITE ? "White" : "Black";
-  // There is no check in Anti-Chess, so the sentence does not offer one.
-  const check = mode !== "anti" && isInCheck(game.position) ? ", in check" : "";
-  // Asked once, by the component, and passed in: the sentence must not generate a second move list to say it.
-  const mustTake = forced ? " A capture must be taken." : "";
-  const random = mode === "random" && !hasStart ? " Random needs a start from the service." : "";
-  return `${side} to move${check}. ${plyCount(game.moves.length)} played.${mustTake}${random}`;
-}
-
-/** "1 ply", "0 plies", "2 plies" — a count and its word, so a one-move game does not read as a typo. */
-function plyCount(plies: number): string {
-  return `${plies} ${plies === 1 ? "ply" : "plies"}`;
 }
 
 function describeFailure(error: unknown): string {

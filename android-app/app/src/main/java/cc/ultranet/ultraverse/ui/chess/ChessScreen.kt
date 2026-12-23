@@ -126,8 +126,20 @@ internal fun ChessScreen(
 
     // A resignation the service has recorded is a finished game, whatever the board says — and the board
     // stays exactly where it was, because that position is what was resigned.
-    val outcome = if (resigned) ChessOutcome.Win(Side.Black) else ChessRules.outcome(position, mode)
+    val outcome = if (resigned) {
+        ChessOutcome.Win(Side.Black, WinReason.Resignation)
+    } else {
+        // Repetition is counted from the positions this game has played through, because it is a fact about the
+        // game rather than about the board: the same board in a different game has not repeated anything.
+        val repetitions = remember(position, history) {
+            1 + history.count { it.repetitionKey() == position.repetitionKey() }
+        }
+        ChessRules.outcome(position, mode, repetitions)
+    }
     val legalMoves = remember(position, mode) { ChessRules.legalMoves(position, mode) }
+    // Whether the ruleset is forcing a capture right now: the board marks it and the rail says it, because a
+    // player whose quiet move does nothing needs to know it was the rules rather than a broken tap.
+    val forcedCapture = remember(position, mode, legalMoves) { ChessRules.captureIsCompulsory(position, mode) }
     val lastFrom = lastMove?.from
     val lastTo = lastMove?.to
 
@@ -281,6 +293,32 @@ internal fun ChessScreen(
             )
         }
 
+        // The ruleset says what it changes rather than only its name: a player choosing Anti-Chess is choosing a
+        // different game, and the one sentence that decides it is cheaper than a rules page nobody opens.
+        Text(
+            text = modeNote(mode),
+            color = UltraVerseColors.dim,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp)
+                .testTag("chess-mode-note"),
+        )
+
+        if (forcedCapture) {
+            Text(
+                text = "× A capture exists, so it must be taken. Only the captures are offered.",
+                color = UltraVerseColors.gold,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .testTag("chess-forced-capture"),
+            )
+        }
+
         Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Spacer(Modifier.height(10.dp))
             ChessBoard(
@@ -290,6 +328,7 @@ internal fun ChessScreen(
                 lastFrom = lastFrom,
                 lastTo = lastTo,
                 mode = mode,
+                forcedCapture = forcedCapture,
                 enabled = outcome == ChessOutcome.Ongoing && !thinking && position.sideToMove == Side.White,
                 onSquare = { square ->
                     val alreadySelected = selected
@@ -315,10 +354,15 @@ internal fun ChessScreen(
                 outcome = outcome,
                 mode = mode,
                 thinking = thinking,
-                check = position.sideToMove == Side.White && ChessRules.isInCheck(position, Side.White),
+                // There is no check in Anti-Chess, so there is no sentence about one: a royal king is what "in check"
+                // describes, and that ruleset does not have one.
+                check = mode.kingIsRoyal &&
+                    position.sideToMove == Side.White &&
+                    ChessRules.isInCheck(position, Side.White),
                 position = position,
                 lastMoveLabel = lastMoveLabel,
                 rewardNote = rewardNote,
+                forcedCapture = forcedCapture,
             )
 
             Spacer(Modifier.height(10.dp))
@@ -384,10 +428,20 @@ internal fun ChessScreen(
         AlertDialog(
             onDismissRequest = { pendingPromotion = null },
             title = { Text("Promote the pawn") },
-            text = { Text("The pawn reaches the last rank and must become another piece.") },
+            text = {
+                // The fifth choice is explained where it is offered: a king is a surprising promotion, and Anti-Chess
+                // is the only ruleset in which it is not a position the rules cannot describe.
+                Text(
+                    if (mode.allowsKingPromotion) {
+                        "The pawn reaches the last rank. Here a king is an ordinary piece, so it may become one."
+                    } else {
+                        "The pawn reaches the last rank and must become another piece."
+                    },
+                )
+            },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(PieceType.Queen, PieceType.Rook, PieceType.Bishop, PieceType.Knight).forEach { type ->
+                    ChessRules.promotionTypes(mode).forEach { type ->
                         TextButton(
                             onClick = {
                                 play(move.copy(promotion = type))
@@ -480,6 +534,19 @@ internal fun ChessMode.serverCode(): String = when (this) {
 /** 36 characters of hex and hyphens: inside the server's 16 to 64 letters, digits, `-` and `_`. */
 internal fun newChessGameId(): String = java.util.UUID.randomUUID().toString()
 
+/**
+ * The one sentence that decides each ruleset, shown under the chips.
+ *
+ * Only the part a player would otherwise get wrong: Classic does not need to be told it is chess, and Anti-Chess
+ * cannot be played at all without knowing that the capture is not optional.
+ */
+internal fun modeNote(mode: ChessMode): String = when (mode) {
+    ChessMode.Classic -> "Checkmate wins. Repetition, the fifty-move rule or an agreed draw ends it level."
+    ChessMode.Random -> "Classic rules, from the start the service issued to this wallet today."
+    ChessMode.AntiChess ->
+        "Capture is compulsory, the king is not royal, and you win by losing every piece or by being stalemated."
+}
+
 private fun subtitle(mode: ChessMode, position: ChessPosition, outcome: ChessOutcome): String = when (outcome) {
     is ChessOutcome.Win -> if (outcome.side == Side.White) "You won" else "The computer won"
     ChessOutcome.Draw -> "Draw"
@@ -541,12 +608,17 @@ private fun ChessBoard(
     lastFrom: Int?,
     lastTo: Int?,
     mode: ChessMode,
+    forcedCapture: Boolean,
     enabled: Boolean,
     onSquare: (Int) -> Unit,
 ) {
     val destinations = remember(legalMoves, selected) {
         if (selected == null) emptySet() else legalMoves.filter { it.from == selected }.map { it.to }.toSet()
     }
+    // A destination the ruleset forces is drawn in the warning colour, not in the ordinary cyan: "you may take" and
+    // "you must take" are the same move in two different games, and a mark that cannot tell them apart cannot be
+    // played by.
+    val destinationColour = if (forcedCapture) UltraVerseColors.gold else UltraVerseColors.cyan
     val checkedKing = remember(position, mode) {
         if (!mode.kingIsRoyal) return@remember null
         val side = position.sideToMove
@@ -577,7 +649,11 @@ private fun ChessBoard(
                                 .clickable(enabled = enabled, onClick = { onSquare(square) })
                                 .semantics {
                                     contentDescription = squareDescription(position, square) +
-                                        if (square in destinations) ", legal destination" else ""
+                                        when {
+                                            square !in destinations -> ""
+                                            forcedCapture -> ", must take"
+                                            else -> ", legal destination"
+                                        }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -612,14 +688,14 @@ private fun ChessBoard(
                                 Box(
                                     Modifier
                                         .size(squareSize * 0.22f)
-                                        .background(UltraVerseColors.cyan.copy(alpha = 0.55f), CircleShape),
+                                        .background(destinationColour.copy(alpha = 0.55f), CircleShape),
                                 )
                             }
                             if (square in destinations && piece != ' ') {
                                 Box(
                                     Modifier
                                         .size(squareSize * 0.86f)
-                                        .border(3.dp, UltraVerseColors.cyan.copy(alpha = 0.7f), CircleShape),
+                                        .border(3.dp, destinationColour.copy(alpha = 0.7f), CircleShape),
                                 )
                             }
                         }
@@ -640,18 +716,27 @@ private fun StatusRail(
     position: ChessPosition,
     lastMoveLabel: String?,
     rewardNote: String?,
+    forcedCapture: Boolean,
 ) {
+    // A result is stated in the vocabulary of the ruleset that ended it. In Anti-Chess nothing is "mated": there are
+    // two ways to win, and each says which one happened, from the winner's point of view and from this player's.
     val headline = when (outcome) {
-        is ChessOutcome.Win -> when {
-            outcome.side == Side.White && mode.kingIsRoyal -> "You won — Black is mated"
-            outcome.side == Side.White -> "You won — Black has no pieces left"
-            mode.kingIsRoyal -> "The computer won"
-            else -> "The computer lost every piece first"
+        is ChessOutcome.Win -> {
+            val player = outcome.side == Side.White
+            when (outcome.reason) {
+                WinReason.Checkmate -> if (player) "You won — Black is mated" else "The computer won — you are mated"
+                WinReason.AllPiecesLost ->
+                    if (player) "You won — you gave away every piece" else "The computer won — it gave away every piece"
+                WinReason.NoLegalMove ->
+                    if (player) "You won — you were stalemated" else "The computer won — it was stalemated"
+                WinReason.Resignation -> "You resigned — Black wins"
+            }
         }
         ChessOutcome.Draw -> "Draw"
         ChessOutcome.Ongoing -> when {
             thinking -> "Computer thinking…"
             check -> "Check — your move"
+            forcedCapture -> "Your move — the capture is the move"
             else -> "Your move"
         }
     }

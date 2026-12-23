@@ -4,8 +4,12 @@ import {
   PROMOTION_KING,
   VARIANT_ANTI,
   VARIANT_RANDOM,
+  WHITE,
   capturesAvailable,
+  isInCheck,
   takesPiece,
+  type ChessGame,
+  type GameOutcome,
   type Move,
   type Position,
   type Promotion,
@@ -139,4 +143,57 @@ export function targetKinds(
  */
 export function captureIsForced(position: Position): boolean {
   return position.variant === VARIANT_ANTI && capturesAvailable(position);
+}
+
+/** Everything the status line may look at. Named, because six positional arguments is where facts get swapped. */
+export interface StatusFacts {
+  readonly outcome: GameOutcome;
+  readonly game: ChessGame;
+  /**
+   * The ruleset the game on the board is played under — not the one selected for the next one.
+   *
+   * These differ for as long as a player has picked a new mode without starting it, and the line is about the
+   * position in front of them: "in check" and "no check in this ruleset" are facts about that game.
+   */
+  readonly gameMode: PlayMode;
+  /** Whether a capture is compulsory in the position on the board. */
+  readonly forced: boolean;
+}
+
+/**
+ * What the board is doing, in one sentence: whose move, whether it is check, and how many plies have been played.
+ *
+ * Nothing about a mode the player has only *chosen* appears here. A missing Random start is said in the MODE strip,
+ * where the start lives; a sentence under the board that talks about the next game while this one is still being
+ * played reads as a fault in the board.
+ */
+export function describeStatus(facts: StatusFacts): string {
+  const { outcome, game, gameMode, forced } = facts;
+  if (outcome.kind === "mate") {
+    return `Checkmate. ${outcome.winner === WHITE ? "White" : "Black"} wins after ${plyCount(game.moves.length)}.`;
+  }
+  if (outcome.kind === "anti-win") {
+    // Anti-Chess's own vocabulary: there is no mate here, and saying so would be a different game's words.
+    const winner = outcome.winner === WHITE ? "White" : "Black";
+    const loser = outcome.winner === WHITE ? "Black" : "White";
+    const how =
+      outcome.reason === "the-loser-has-no-pieces"
+        ? `${loser} has lost every piece`
+        : `${loser} has no legal move left`;
+    return `${winner} wins: ${how}, after ${plyCount(game.moves.length)}.`;
+  }
+  if (outcome.kind === "draw") {
+    return `Draw (${outcome.reason}) after ${plyCount(game.moves.length)}.`;
+  }
+  const side = game.position.sideToMove === WHITE ? "White" : "Black";
+  // There is no check in Anti-Chess, so the sentence does not offer one.
+  const check = gameMode !== "anti" && isInCheck(game.position) ? ", in check" : "";
+  // Asked once, by the caller, and passed in: the sentence must not generate a second move list to say it.
+  const mustTake = forced ? " A capture must be taken." : "";
+  return `${side} to move${check}. ${plyCount(game.moves.length)} played.${mustTake}`;
+}
+
+/** "1 ply", "0 plies", "2 plies" — a count and its word, so a one-move game does not read as a typo. */
+export function plyCount(plies: number): string {
+  return `${plies} ${plies === 1 ? "ply" : "plies"}`;
 }

@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   captureIsForced,
+  describeStatus,
   MODE_RULES,
   PLAY_MODES,
   promotionName,
   promotionOptions,
   targetKinds,
+  type PlayMode,
 } from "@/lib/chess-ui";
 import {
+  BLACK,
   captureWasMissed,
+  gameOutcome,
   legalMoves,
   newGame,
   parseFen,
@@ -18,6 +22,7 @@ import {
   VARIANT_ANTI,
   VARIANT_CLASSIC,
   VARIANT_RANDOM,
+  WHITE,
   type ChessGame,
   type Move,
 } from "@/lib/chess-rules";
@@ -131,5 +136,79 @@ describe("what the board is allowed to offer", () => {
     if (start === null) throw new Error("the fixture must parse");
     const kinds = targetKinds(start, legalMoves(start), square("e7"));
     expect(kinds.get(square("e8"))).toBe("move");
+  });
+});
+
+describe("the sentence under the board", () => {
+  function statusOf(game: ChessGame, gameMode: PlayMode) {
+    return describeStatus({
+      outcome: gameOutcome(game),
+      game,
+      gameMode,
+      forced: captureIsForced(game.position),
+    });
+  }
+
+  it("counts one ply as a ply", () => {
+    expect(statusOf(play(newGame(), "e2", "e4"), "classic")).toBe("Black to move. 1 ply played.");
+    expect(statusOf(newGame(), "classic")).toBe("White to move. 0 plies played.");
+  });
+
+  it("says check in the rulesets that have one", () => {
+    // A rook on e2 attacks the white king on e1; the king may step aside, so the game goes on.
+    const inCheck = parseFen("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1", VARIANT_CLASSIC);
+    if (inCheck === null) throw new Error("the fixture must parse");
+    expect(statusOf(newGame(inCheck), "classic")).toContain("in check");
+  });
+
+  it("reads a position under the ruleset that is playing it", () => {
+    // The same board is check in Classic and nothing at all in Anti-Chess, where the king is a piece.
+    const attacked = parseFen("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1", VARIANT_ANTI);
+    if (attacked === null) throw new Error("the fixture must parse");
+    expect(statusOf(newGame(attacked), "anti")).not.toContain("in check");
+    const classic = parseFen("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1", VARIANT_CLASSIC);
+    if (classic === null) throw new Error("the fixture must parse");
+    expect(statusOf(newGame(classic), "classic")).toContain("in check");
+  });
+
+  it("says nothing about a mode the player has only chosen", () => {
+    // The Random start belongs to the MODE strip; a sentence about it here reads as a fault in the board.
+    const game = afterED5();
+    for (const mode of PLAY_MODES) {
+      expect(statusOf(game, mode)).not.toContain("Random");
+    }
+  });
+
+  it("names the compulsory capture only when one is being forced", () => {
+    expect(statusOf(afterED5(), "anti")).toContain("A capture must be taken.");
+    expect(statusOf(newGame(antiStart()), "anti")).not.toContain("must be taken");
+  });
+
+  it("states a win in the vocabulary of its ruleset", () => {
+    const game = afterED5();
+    expect(
+      describeStatus({
+        outcome: { kind: "anti-win", winner: BLACK, reason: "the-loser-has-no-move" },
+        game,
+        gameMode: "anti",
+        forced: false,
+      }),
+    ).toBe("Black wins: White has no legal move left, after 2 plies.");
+    expect(
+      describeStatus({
+        outcome: { kind: "anti-win", winner: WHITE, reason: "the-loser-has-no-pieces" },
+        game,
+        gameMode: "anti",
+        forced: false,
+      }),
+    ).toBe("White wins: Black has lost every piece, after 2 plies.");
+    expect(
+      describeStatus({
+        outcome: { kind: "draw", reason: "threefold-repetition" },
+        game,
+        gameMode: "anti",
+        forced: false,
+      }),
+    ).toBe("Draw (threefold-repetition) after 2 plies.");
   });
 });

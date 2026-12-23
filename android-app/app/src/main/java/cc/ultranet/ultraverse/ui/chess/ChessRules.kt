@@ -28,6 +28,14 @@ internal enum class ChessMode(val label: String) {
     val capturesAreCompulsory: Boolean get() = this == AntiChess
 
     /**
+     * Whether a pawn may become a king, which only Anti-Chess allows (B1.6).
+     *
+     * In the other two rulesets a king is royal, so a second one would be a position the rules cannot describe:
+     * the king that may not be left attacked has to be findable.
+     */
+    val allowsKingPromotion: Boolean get() = this == AntiChess
+
+    /**
      * The variant byte a `result/v2` payload names, or null where `result/v1` describes the game.
      *
      * Classic answers null: it is the ruleset v1 was written for, and a version nobody needs is a version the other
@@ -132,6 +140,23 @@ internal class ChessPosition internal constructor(
         append(' ').append(fullmoveNumber)
     }
 
+    /**
+     * What a repetition compares: the placement, the side to move, the castling rights and the en-passant square.
+     *
+     * The two clocks are dropped, because the same board reached again is the same position however much time has
+     * passed, and a key that kept them would never repeat. The en-passant square is kept even where no pawn could
+     * capture on it, which makes this key *stricter* than the referee's: a repetition it misses is a draw the client
+     * does not claim early, and that is the only direction a client may err in.
+     */
+    fun repetitionKey(): String {
+        val fen = toFen()
+        return fen.substringBeforeLast(' ').substringBeforeLast(' ')
+    }
+
+    /** A square's colour, as the bishops' complexes: `a1` is dark, `a8` is light. */
+    fun isLightSquare(square: Int): Boolean =
+        (ChessPosition.fileOf(square) + ChessPosition.rankOf(square)) % 2 == 0
+
     companion object {
         const val WHITE_KINGSIDE = 1
         const val WHITE_QUEENSIDE = 2
@@ -228,11 +253,31 @@ internal class ChessPosition internal constructor(
     }
 }
 
+/**
+ * Why a game ended, in the words of the ruleset that ended it.
+ *
+ * A mate is a thing only a royal king can suffer; in Anti-Chess the two ways to win are losing every piece and
+ * being unable to move, and the screen that called all three "mated" would be describing a different game.
+ */
+internal enum class WinReason {
+    /** Classic and Random: the side to move has no legal move and is in check. */
+    Checkmate,
+
+    /** Anti-Chess: the winner has no pieces left. */
+    AllPiecesLost,
+
+    /** Anti-Chess: the winner had no legal move, so a stalemate is a win rather than a draw. */
+    NoLegalMove,
+
+    /** The player resigned; the service recorded it. */
+    Resignation,
+}
+
 /** What the game is, after a move. */
 internal sealed interface ChessOutcome {
     data object Ongoing : ChessOutcome
 
-    data class Win(val side: Side) : ChessOutcome
+    data class Win(val side: Side, val reason: WinReason = WinReason.Checkmate) : ChessOutcome
 
     data object Draw : ChessOutcome
 }
@@ -283,7 +328,10 @@ internal object ChessRules {
                     PieceType.Rook -> 'r'
                     PieceType.Bishop -> 'b'
                     PieceType.Knight -> 'n'
-                    PieceType.Queen, PieceType.Pawn, PieceType.King -> 'q'
+                    // A king, not a queen: in Anti-Chess the promotion is legal and it has to be the piece that was
+                    // paid for — a pawn spent to gain a king must not arrive as the strongest piece instead.
+                    PieceType.King -> 'k'
+                    PieceType.Queen, PieceType.Pawn -> 'q'
                 }
                 if (white) promoted.uppercaseChar() else promoted
             }
@@ -385,7 +433,7 @@ internal object ChessRules {
             if ((piece.isUpperCase()) != (side == Side.White)) continue
             val white = side == Side.White
             when (piece.lowercaseChar()) {
-                'p' -> pawnMoves(position, from, white, moves)
+                'p' -> pawnMoves(position, from, white, mode, moves)
                 'n' -> steps(position, from, white, KNIGHT_STEPS, moves)
                 'b' -> slides(position, from, white, BISHOP_DIRS, moves)
                 'r' -> slides(position, from, white, ROOK_DIRS, moves)
@@ -446,7 +494,13 @@ internal object ChessRules {
         }
     }
 
-    private fun pawnMoves(position: ChessPosition, from: Int, white: Boolean, moves: MutableList<Move>) {
+    private fun pawnMoves(
+        position: ChessPosition,
+        from: Int,
+        white: Boolean,
+        mode: ChessMode,
+        moves: MutableList<Move>,
+    ) {
         val forward = if (white) -1 else 1
         val file = ChessPosition.fileOf(from)
         val rank = ChessPosition.rankOf(from)
@@ -454,7 +508,7 @@ internal object ChessRules {
         if (nextRank !in 0..7) return
 
         if (position.pieceAt(ChessPosition.square(file, nextRank)) == ' ') {
-            addPawnMove(from, ChessPosition.square(file, nextRank), white, moves)
+            addPawnMove(from, ChessPosition.square(file, nextRank), white, mode, moves)
             val startRank = if (white) 6 else 1
             val doubleRank = rank + forward * 2
             if (rank == startRank && position.pieceAt(ChessPosition.square(file, doubleRank)) == ' ') {
@@ -467,23 +521,37 @@ internal object ChessRules {
             val target = ChessPosition.square(targetFile, nextRank)
             val occupant = position.pieceAt(target)
             if (occupant != ' ' && occupant.isUpperCase() != white) {
-                addPawnMove(from, target, white, moves)
+                addPawnMove(from, target, white, mode, moves)
             } else if (occupant == ' ' && target == position.enPassant) {
                 moves.add(Move(from, target, enPassant = true))
             }
         }
     }
 
-    private fun addPawnMove(from: Int, to: Int, white: Boolean, moves: MutableList<Move>) {
+    private fun addPawnMove(
+        from: Int,
+        to: Int,
+        white: Boolean,
+        mode: ChessMode,
+        moves: MutableList<Move>,
+    ) {
         val promotes = ChessPosition.rankOf(to) == if (white) 0 else 7
         if (!promotes) {
             moves.add(Move(from, to))
             return
         }
-        // Landing on the last rank must promote; anti-chess still forbids a second king.
-        listOf(PieceType.Queen, PieceType.Rook, PieceType.Bishop, PieceType.Knight)
-            .forEach { moves.add(Move(from, to, promotion = it)) }
+        // Landing on the last rank must promote, and the pieces on offer are the ruleset's: Anti-Chess alone lets a
+        // pawn become a king (B1.6), because there a king is not royal and a side may hold two.
+        promotionTypes(mode).forEach { moves.add(Move(from, to, promotion = it)) }
     }
+
+    /** The pieces a pawn may become in [mode], in the order the chooser shows them. */
+    fun promotionTypes(mode: ChessMode): List<PieceType> =
+        if (mode.allowsKingPromotion) {
+            listOf(PieceType.Queen, PieceType.Rook, PieceType.Bishop, PieceType.Knight, PieceType.King)
+        } else {
+            listOf(PieceType.Queen, PieceType.Rook, PieceType.Bishop, PieceType.Knight)
+        }
 
     private fun castlingMoves(position: ChessPosition, from: Int, white: Boolean, moves: MutableList<Move>) {
         val rank = if (white) 7 else 0
@@ -520,29 +588,116 @@ internal object ChessRules {
     }
 
     /**
-     * What the game is after this position.
+     * What the game is after this position, in the order the referee reads it.
      *
-     * Classic and Random: no legal moves is checkmate (a loss) or stalemate (a draw).
-     * Anti-Chess: no legal moves **wins** for the side that cannot move — that is the losing-chess
-     * rule, and it is why the king is not royal there. Two bare kings can never resolve, so that is
-     * reported as a draw rather than looping forever.
+     * [repetitions] is how many times the position on the board has now occurred, this occurrence included; 1 means
+     * "once", which is what a caller with no history passes. The screen counts them from the positions it has played
+     * through, so the two agree about what a repetition is.
+     *
+     * Classic and Random follow `result/v1` §4: mate and stalemate first, then material, then the repetition ladder
+     * (fivefold, seventy-five moves) and the ordinary one (threefold, fifty moves).
+     *
+     * Anti-Chess follows `result/v2` §5.3, and its order is the interesting part: a finished game outranks a clock,
+     * and a stalemate is a **win** here, so the clock may never be consulted before it. There is no fivefold and no
+     * seventy-five-move rule — the ladder is three and a hundred — and a position is called dead only when §5.4
+     * proves it.
      */
-    fun outcome(position: ChessPosition, mode: ChessMode): ChessOutcome {
-        val moves = legalMoves(position, mode)
-        if (mode.kingIsRoyal) {
-            if (moves.isNotEmpty()) return ChessOutcome.Ongoing
+    fun outcome(position: ChessPosition, mode: ChessMode, repetitions: Int = 1): ChessOutcome =
+        if (mode.kingIsRoyal) classicOutcome(position, repetitions) else antiOutcome(position, repetitions)
+
+    private fun classicOutcome(position: ChessPosition, repetitions: Int): ChessOutcome {
+        val moves = legalMoves(position, ChessMode.Classic)
+        if (moves.isEmpty()) {
             return if (isInCheck(position, position.sideToMove)) {
-                ChessOutcome.Win(position.sideToMove.opponent())
+                ChessOutcome.Win(position.sideToMove.opponent(), WinReason.Checkmate)
             } else {
                 ChessOutcome.Draw
             }
         }
+        if (isInsufficientMaterial(position)) return ChessOutcome.Draw
+        if (repetitions >= 5) return ChessOutcome.Draw
+        if (position.halfmoveClock >= 150) return ChessOutcome.Draw
+        if (repetitions >= 3) return ChessOutcome.Draw
+        if (position.halfmoveClock >= 100) return ChessOutcome.Draw
+        return ChessOutcome.Ongoing
+    }
+
+    /**
+     * Anti-Chess, in §5.3 order: pieces, then the stalemate, then the draws, then nothing.
+     *
+     * Counting pieces decides nothing here (§5.2): king against king is a win, because with kings two squares apart
+     * the side to move steps into contact, the opponent must capture, and capturing the last enemy piece loses. That
+     * is why the old "one piece each is a draw" shortcut is gone rather than tuned.
+     */
+    private fun antiOutcome(position: ChessPosition, repetitions: Int): ChessOutcome {
         val whitePieces = position.count(Side.White)
         val blackPieces = position.count(Side.Black)
-        if (whitePieces == 0) return ChessOutcome.Win(Side.White)
-        if (blackPieces == 0) return ChessOutcome.Win(Side.Black)
-        if (whitePieces == 1 && blackPieces == 1) return ChessOutcome.Draw
-        if (moves.isEmpty()) return ChessOutcome.Win(position.sideToMove)
+        if (whitePieces == 0) return ChessOutcome.Win(Side.White, WinReason.AllPiecesLost)
+        if (blackPieces == 0) return ChessOutcome.Win(Side.Black, WinReason.AllPiecesLost)
+        if (legalMoves(position, ChessMode.AntiChess).isEmpty()) {
+            return ChessOutcome.Win(position.sideToMove, WinReason.NoLegalMove)
+        }
+        if (repetitions >= 3) return ChessOutcome.Draw
+        if (position.halfmoveClock >= 100) return ChessOutcome.Draw
+        if (isProvablyDeadAnti(position)) return ChessOutcome.Draw
         return ChessOutcome.Ongoing
+    }
+
+    /**
+     * §5.4's predicate, and only it: exactly two pieces, one bishop each, on opposite complexes.
+     *
+     * Sound and deliberately incomplete. With two or more bishops on one side, its own pieces can block its
+     * diagonals, and a self-blocked cluster is a stalemate — which wins. Calling that dead would be a draw declared
+     * in a won position, so anything wider than this exact shape falls to repetition or the hundred-ply rule.
+     */
+    fun isProvablyDeadAnti(position: ChessPosition): Boolean {
+        var squares = IntArray(2)
+        var seen = 0
+        for (square in 0 until 64) {
+            val piece = position.pieceAt(square)
+            if (piece == ' ') continue
+            if (piece.lowercaseChar() != 'b') return false
+            if (seen == 2) return false
+            squares[seen] = square
+            seen += 1
+        }
+        if (seen != 2) return false
+        return position.isLightSquare(squares[0]) != position.isLightSquare(squares[1])
+    }
+
+    /**
+     * `result/v1`'s material rule: a position nobody can mate from.
+     *
+     * The three cases that are certain — bare kings, a lone minor, and opposite sides' bishops on one colour — and
+     * nothing wider. A wider test would need a proof, and this one only ever stops a game, so it claims the minimum.
+     */
+    fun isInsufficientMaterial(position: ChessPosition): Boolean {
+        var whiteMinors = 0
+        var blackMinors = 0
+        var bishopSquares = mutableListOf<Int>()
+        for (square in 0 until 64) {
+            val piece = position.pieceAt(square)
+            if (piece == ' ') continue
+            when (piece.lowercaseChar()) {
+                'p', 'r', 'q' -> return false
+                'b' -> {
+                    bishopSquares.add(square)
+                    if (piece.isUpperCase()) whiteMinors += 1 else blackMinors += 1
+                }
+                else -> if (piece.isUpperCase()) whiteMinors += 1 else blackMinors += 1
+            }
+        }
+        if (whiteMinors + blackMinors <= 1) return true
+        if (whiteMinors == 1 && blackMinors == 1 && bishopSquares.size == 2) {
+            return position.isLightSquare(bishopSquares[0]) == position.isLightSquare(bishopSquares[1])
+        }
+        return false
+    }
+
+    /** Whether a capture is available, and the ruleset is one that makes it compulsory. */
+    fun captureIsCompulsory(position: ChessPosition, mode: ChessMode): Boolean {
+        if (!mode.capturesAreCompulsory) return false
+        val moves = legalMoves(position, mode)
+        return moves.isNotEmpty() && moves.all { isCapture(position, it) }
     }
 }
