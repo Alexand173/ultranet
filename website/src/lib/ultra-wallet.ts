@@ -13,6 +13,15 @@ export const ULTRA_WALLET_SIGN_TRANSACTION = "ultranet_signTransaction" as const
  * signature — there is no field in which a secret key could travel.
  */
 export const ULTRA_WALLET_SIGN_GAME_ADMIN = "ultranet_signGameAdmin" as const;
+/**
+ * Signs one 32-byte match-stake digest (`src/lib/match-stake.ts`).
+ *
+ * It is a separate method from `ultranet_signTransaction` because it authorises something different: not a
+ * transfer the page is making now, but the transfer the service may submit later, if this side loses. The digest
+ * commits to the whole envelope including its fee, so the service cannot send a costlier transfer than the one
+ * the wallet signed — and the payload is the digest alone, so a page cannot re-word what is being authorised.
+ */
+export const ULTRA_WALLET_SIGN_MATCH_STAKE = "ultranet_signMatchStake" as const;
 export const ULTRA_WALLET_SIGNING_ENVELOPE_VERSION = 2 as const;
 export const ULTRA_WALLET_TRANSACTION_VERSION = 1 as const;
 export const ULTRA_WALLET_AUTH_VERSION = 1 as const;
@@ -71,6 +80,16 @@ export interface SignGameAdminParams {
 export interface UltraWalletSignGameAdminRequest {
   method: typeof ULTRA_WALLET_SIGN_GAME_ADMIN;
   params: SignGameAdminParams;
+}
+
+export interface SignMatchStakeParams {
+  /** The 32 bytes the stake commits to. Bytes, not hex, for the same reason a game-administration proof is. */
+  digest: JsonByteArray;
+}
+
+export interface UltraWalletSignMatchStakeRequest {
+  method: typeof ULTRA_WALLET_SIGN_MATCH_STAKE;
+  params: SignMatchStakeParams;
 }
 
 /** What a game-administration signature is: a public key and a signature over one digest. Never a secret. */
@@ -134,7 +153,8 @@ export interface UltraWalletProvider {
       | UltraWalletSignValidatorProposalRequest
       | UltraWalletSignAuthenticationChallengeRequest
       | UltraWalletSignTransactionRequest
-      | UltraWalletSignGameAdminRequest,
+      | UltraWalletSignGameAdminRequest
+      | UltraWalletSignMatchStakeRequest,
   ): Promise<unknown>;
 }
 
