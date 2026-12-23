@@ -101,3 +101,8 @@ _Gemini*
 
 # Native build output for the pqc Python binding (see tools/pqclean_dilithium5/README.md)
 tools/pqclean_dilithium5/build/
+tools/pqclean_dilithium5/pqc/sign/*.so
+
+# One signed verifier submission, for one moment in time. Never evidence, never committed: the unsigned
+# package beside it is the record (scripts/p32-chess-submit.py writes this).
+deploy/games-gate2/p3-2/submission-signed.json
