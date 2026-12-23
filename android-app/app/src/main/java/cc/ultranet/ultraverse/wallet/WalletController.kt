@@ -373,6 +373,112 @@ internal class WalletController(
     }
 
     /**
+     * Signs one PvP stake: the transfer this wallet pays if it loses, and the binding over that transfer's bytes.
+     *
+     * Two signatures from one key, made in one pass so the seed is copied, used and wiped once. The transfer is
+     * signed first by [TransactionSigner] — the same mechanism, and the same nullifier discipline, as any other
+     * transfer — and then [GameEventSigner.stakeDigest] is signed over a digest that includes SHA3-256 of exactly
+     * those transfer bytes. A service that swapped in a costlier transfer with the same recipient and amount
+     * would have nothing whose hash it could reproduce, so it could not send it.
+     *
+     * The nonce and the deadline arrive fixed by the caller ([MatchStakeRequest]) and are never regenerated here.
+     * The returned [MatchStakePayload] is every byte the stake will ever send: retrying it after an interrupted
+     * answer resends the same transfer and the same signature, which is what keeps one match to one authority.
+     *
+     * Nothing leaves this class except the payload: the seed, the transient transfer fields and the digest are
+     * all wiped, and a wallet that locked mid-signing returns `null` rather than a signature that outlived its
+     * authorisation.
+     */
+    suspend fun signMatchStake(request: MatchStakeRequest): MatchStakePayload? {
+        state = state.copy(isBusy = true, error = null)
+        return try {
+            check(activeSeed != null) { "Unlock the local wallet before staking a match." }
+            request.problem()?.let { throw IllegalArgumentException(it) }
+            val account = state.account ?: throw IllegalStateException("Refresh the account before staking a match.")
+            val publicKeyHex = state.storedWallet?.publicKeyHex ?: error("The local wallet is missing.")
+            val generation = operationGeneration
+            val seed = activeSeed?.copyOf() ?: throw IllegalStateException("The wallet is locked.")
+            val payload = try {
+                withContext(Dispatchers.Default) {
+                    val transfer = TransactionSigner.sign(
+                        seed = seed,
+                        publicKeyHex = publicKeyHex,
+                        sender = account.address,
+                        recipient = request.payee,
+                        amount = request.amountUnits,
+                        fee = request.fee,
+                        nonce = request.transferNonce,
+                        timestamp = request.transferTimestamp,
+                        gasLimit = request.gasLimit,
+                        gasPrice = request.gasPrice,
+                    )
+                    try {
+                        val envelope = MatchStake.envelopeBytes(transfer)
+                        val envelopeHash = try {
+                            NativeDilithium.sha3_256(envelope)
+                        } finally {
+                            envelope.fill(0)
+                        }
+                        try {
+                            val envelopeHex = GameEventSigner.toHex(MatchStake.envelopeBytes(transfer))
+                            val digest = GameEventSigner.stakeDigest(
+                                matchId = request.matchId,
+                                payer = request.payer,
+                                payee = request.payee,
+                                amountUnits = request.amountUnits,
+                                nonce = request.nonce,
+                                expiresAt = request.expiresAt,
+                                envelopeHash = envelopeHash,
+                            )
+                            val signature = try {
+                                NativeDilithium.sign(seed, digest)
+                            } finally {
+                                digest.fill(0)
+                            }
+                            val publicKey = NativeDilithium.publicKey(seed)
+                            try {
+                                MatchStakePayload(
+                                    matchId = request.matchId,
+                                    payer = request.payer,
+                                    payee = request.payee,
+                                    amountUnits = request.amountUnits,
+                                    nonce = request.nonce,
+                                    expiresAt = request.expiresAt,
+                                    envelopeHex = envelopeHex,
+                                    envelopeHashHex = GameEventSigner.toHex(envelopeHash),
+                                    publicKeyHex = GameEventSigner.toHex(publicKey),
+                                    signatureHex = GameEventSigner.toHex(signature),
+                                )
+                            } finally {
+                                publicKey.fill(0)
+                                signature.fill(0)
+                            }
+                        } finally {
+                            envelopeHash.fill(0)
+                        }
+                    } finally {
+                        transfer.wipeTransient()
+                    }
+                }
+            } finally {
+                seed.fill(0)
+            }
+            if (generation != operationGeneration) {
+                throw IllegalStateException("The wallet was locked before the stake could be signed.")
+            }
+            recordInteraction()
+            payload
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            state = state.copy(error = error.message ?: "Unable to sign the stake locally.")
+            null
+        } finally {
+            state = state.copy(isBusy = false)
+        }
+    }
+
+    /**
      * Signs a validator join proposal locally. It carries zero value, so it deliberately does not
      * touch the fee estimate or the unresolved-transfer guard that protects value transfers.
      */

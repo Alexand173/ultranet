@@ -20,6 +20,13 @@ internal object GameEventSigner {
     const val DOMAIN = "UltraNet/game-event/v1"
     const val STATE_DOMAIN = "UltraNet/game-state/v1"
     const val MATCH_DOMAIN = "UltraNet/game-match/v1"
+    const val STAKE_DOMAIN = "UltraNet/match-stake/v1"
+
+    /** What a PvP win is worth: the same 100 base units every chess win is worth, in every mode. */
+    const val STAKE_UNITS = 100L
+
+    /** The longest a stake may stay claimable. An authority to take money that survives for a year is not one. */
+    const val STAKE_MAX_LIFETIME_SECONDS = 24 * 3_600L
 
     const val RESIGN = "resign"
     const val DRAW_AGREED = "draw_agreed"
@@ -162,6 +169,76 @@ internal object GameEventSigner {
         nonce: String,
         timestamp: Long,
     ): ByteArray = NativeDilithium.sha3_256(matchPreimage(gameId, chainId, matchId, white, black, nonce, timestamp))
+
+    /**
+     * The bytes a payer signs to stake a match: the counterpart of `matches::stake_digest`.
+     *
+     * ```text
+     * "UltraNet/match-stake/v1"
+     *   || u32le(len) || matchId
+     *   || u32le(len) || payer
+     *   || u32le(len) || payee
+     *   || u64le(amountUnits)        exactly [STAKE_UNITS]
+     *   || u32le(len) || nonce
+     *   || u64le(expiresAt)
+     *   || envelopeHash              32 bytes: SHA3-256 of the transfer's own bytes
+     * ```
+     *
+     * The transfer is signed first, by the same wallet; its bytes are what [envelopeHash] commits to. Writing
+     * that hash into the digest is what stops a substitution: a service that swapped in a transfer with the same
+     * recipient and amount but a larger fee would have nothing whose hash it could reproduce, so it could not
+     * send it. The service cannot re-sign a player's money, so the stake is the only authority it has.
+     */
+    fun stakePreimage(
+        matchId: String,
+        payer: String,
+        payee: String,
+        amountUnits: Long,
+        nonce: String,
+        expiresAt: Long,
+        envelopeHash: ByteArray,
+    ): ByteArray {
+        require(MATCH.matches(matchId)) { "The match id must be 16 to 64 of a-z, 0-9, - and _." }
+        require(ADDRESS.matches(payer) && ADDRESS.matches(payee)) {
+            "Both sides of a stake must be 64 lowercase hexadecimal addresses."
+        }
+        require(payer != payee) { "A wallet cannot stake against itself." }
+        require(payee != NO_WALLET) { "A machine has no wallet to charge, so it cannot be staked against." }
+        require(amountUnits == STAKE_UNITS) { "A PvP stake is exactly $STAKE_UNITS base units." }
+        require(NONCE.matches(nonce)) { "The nonce must be 16 to 64 lowercase hexadecimal characters." }
+        require(expiresAt > 0) { "A stake needs a deadline." }
+        require(envelopeHash.size == 32) { "A stake commits to a 32-byte envelope hash." }
+
+        val out = ByteArrayOutputStream(256)
+        out.write(STAKE_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        for (part in listOf(matchId, payer, payee)) {
+            out.write(u32(part.length))
+            out.write(part.toByteArray(StandardCharsets.UTF_8))
+        }
+        out.write(u64(amountUnits))
+        out.write(u32(nonce.length))
+        out.write(nonce.toByteArray(StandardCharsets.UTF_8))
+        out.write(u64(expiresAt))
+        out.write(envelopeHash)
+        return out.toByteArray()
+    }
+
+    /**
+     * The digest a payer signs over a stake.
+     *
+     * The hasher is a parameter so a JVM test can prove the pinned vector without the native library: SHA3-256
+     * is the only step here that needs it, and the bytes above are the part that has to match the node.
+     */
+    fun stakeDigest(
+        matchId: String,
+        payer: String,
+        payee: String,
+        amountUnits: Long,
+        nonce: String,
+        expiresAt: Long,
+        envelopeHash: ByteArray,
+        hash: (ByteArray) -> ByteArray = { NativeDilithium.sha3_256(it) },
+    ): ByteArray = hash(stakePreimage(matchId, payer, payee, amountUnits, nonce, expiresAt, envelopeHash))
 
     /** The bytes the commitment is taken over: the exact payload the referee will replay. */
     fun stateCommitmentPreimage(gameId: String, chainId: Int, matchId: String, payload: ByteArray): ByteArray {

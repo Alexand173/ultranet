@@ -126,6 +126,34 @@ internal data class AnswerTurn(val cell: Int, val turns: Int)
 internal fun chessStartBody(address: String): JSONObject = JSONObject().put("address", address)
 
 /**
+ * The body of `POST /matches/{game}/{match}/stake`, built as a pure function so a JVM test can read it without a
+ * server.
+ *
+ * Every field comes straight out of a `MatchStakePayload`, and the payload is not rebuilt here: a retry passes
+ * the same values and therefore sends the same envelope and the same signature. `envelope` is the signed transfer
+ * as hex — the service's `deny_unknown_fields` struct declares these eight keys and no others.
+ */
+internal fun matchStakeBody(
+    payer: String,
+    payee: String,
+    amountUnits: Long,
+    nonce: String,
+    expiresAt: Long,
+    envelopeHex: String,
+    envelopeHashHex: String,
+    publicKeyHex: String,
+    signatureHex: String,
+): JSONObject = JSONObject()
+    .put("payer", payer)
+    .put("payee", payee)
+    .put("amount_units", amountUnits)
+    .put("nonce", nonce)
+    .put("expires_at", expiresAt)
+    .put("envelope_hash", envelopeHashHex)
+    .put("envelope", envelopeHex)
+    .put("proof", JSONObject().put("public_key", publicKeyHex).put("signature", signatureHex))
+
+/**
  * The body of `POST /chess/results`, built as a pure function so a JVM test can read it without a server.
  *
  * `payload` is the hex of the `result/v1` bytes, which is what the service's approved referee reads; absent means the
@@ -345,6 +373,21 @@ internal class UltraNetGamesApi(
         return call("POST", "/events", body, ::parseEvent)
     }
 
+    /**
+     * Hold this side's pre-signed transfer against one active match.
+     *
+     * A stake is a signed statement, not a session: the payer's key and the hash over the transfer are the whole
+     * authentication, exactly like a match declaration. The body carries the envelope verbatim — the same bytes
+     * that were signed — because the service stores them and submits them unchanged if this side loses. Nothing
+     * is sent to the node here and no money moves: the route returns `held` and a transaction hash never exists
+     * until the match is decided.
+     */
+    suspend fun declareStake(
+        gameId: String,
+        matchId: String,
+        body: JSONObject,
+    ): GamesResult<StakeReport> = call("POST", "/matches/$gameId/$matchId/stake", body, ::parseStake)
+
     suspend fun wallet(address: String): GamesResult<WalletReport> =
         call("GET", "/wallet/$address", null, ::parseWallet)
 
@@ -448,6 +491,34 @@ internal class UltraNetGamesApi(
         state = json.getString("state"),
         digest = json.optString("digest"),
         signer = json.optString("signer"),
+    )
+
+    /**
+     * A held stake, as the service answers for it.
+     *
+     * There is no transaction hash: a stake is the payment that would be made if this side loses, not a payment.
+     * `state` is `held` for a stake this route accepted; a charged or released one is not answered for here.
+     */
+    data class StakeReport(
+        val matchId: String,
+        val payer: String,
+        val payee: String,
+        val amountUnits: Long,
+        val envelopeHash: String,
+        val state: String,
+        val expiresAt: Long,
+        val heldAt: Long,
+    )
+
+    internal fun parseStake(json: JSONObject): StakeReport = StakeReport(
+        matchId = json.getString("match_id"),
+        payer = json.getString("payer"),
+        payee = json.getString("payee"),
+        amountUnits = json.getLong("amount_units"),
+        envelopeHash = json.optString("envelope_hash"),
+        state = json.optString("state"),
+        expiresAt = json.optLong("expires_at"),
+        heldAt = json.optLong("held_at"),
     )
 
     /** What the service decided about a signed event. */
