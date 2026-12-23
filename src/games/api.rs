@@ -1922,4 +1922,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(response.headers().get("access-control-allow-origin").is_none());
     }
+
+    /// The committed submission package is a body **this route** reads.
+    ///
+    /// `VerifierSubmitBody` refuses unknown fields, so a package generated from the vectors alone could still be
+    /// refused at the door for a field named `class` instead of `verifier_class` — and the operator would find that
+    /// out after signing it. This is the gap between the package and the route, closed here: the bytes an operator
+    /// signs deserialise, the vectors decode, and the set hashes to the commitment the manifest publishes.
+    #[test]
+    fn the_committed_package_is_a_body_this_route_accepts() {
+        let committed = include_str!("../../deploy/games-gate2/p3-2/submission-body.json");
+        let body: VerifierSubmitBody =
+            serde_json::from_str(committed).expect("the package is a body this route reads");
+
+        let (submission, nonce, timestamp, public_key, signature) =
+            body.into_parts().expect("every field decodes");
+        assert_eq!(submission.version, 2, "the package is the second judge");
+        assert_eq!(submission.input_schema, "result/v2");
+        assert_eq!(submission.vectors.len(), 24);
+        // As committed it is unsigned, which is why nothing here posts it: the four fields below are the wallet's.
+        assert!(nonce.is_empty() && timestamp == 0 && public_key.is_empty() && signature.is_empty());
+
+        // The bytes the route just decoded are the vectors the manifest commits to.
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../deploy/games-gate2/p3-2/manifest.json"))
+                .expect("the manifest is JSON");
+        assert_eq!(
+            hex::encode(verifier::vectors_hash(&submission.vectors)),
+            manifest["submission"]["test_vectors_hash"]
+                .as_str()
+                .expect("the manifest publishes the commitment"),
+        );
+    }
 }
