@@ -573,6 +573,33 @@ pub struct MatchResponse {
     /// The address the signature proved, derived from its key.
     pub signer: String,
     pub created_at: u64,
+    /// The declaration's nonce and timestamp — what a joiner must reproduce to sign the same match. `None` for a
+    /// match registered before the service recorded them, which a client reads as "declare again".
+    pub nonce: Option<String>,
+    pub timestamp: Option<u64>,
+    /// What each side's stake is, as the service holds it. `None` means that wallet has not staked.
+    pub stakes: MatchStakes,
+}
+
+/// One side's stake, or the absence of one. The value is the store's own word: `held`, `charged` or `released`.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MatchStakes {
+    pub white: Option<String>,
+    pub black: Option<String>,
+}
+
+impl MatchStakes {
+    /// Whether both players have staked and neither stake has been used — the only state a PvP game may start in.
+    pub fn both_held(&self) -> bool {
+        self.white.as_deref() == Some("held") && self.black.as_deref() == Some("held")
+    }
+}
+
+impl MatchStakes {
+    /// Neither side has staked — what a freshly registered match reads as.
+    pub fn none() -> Self {
+        Self::default()
+    }
 }
 
 /// One side's stake for one match: the transfer the payer signed in advance, and the terms it commits to.
@@ -966,7 +993,7 @@ fn valid_game_id(value: &str) -> bool {
 }
 
 /// One registered match as the service answers for it, and the signer of the declaration being answered.
-fn match_view(row: &super::store::MatchRow, signer: &str) -> MatchResponse {
+fn match_view(row: &super::store::MatchRow, signer: &str, stakes: MatchStakes) -> MatchResponse {
     MatchResponse {
         game: row.game.clone(),
         match_id: row.match_id.clone(),
@@ -978,6 +1005,9 @@ fn match_view(row: &super::store::MatchRow, signer: &str) -> MatchResponse {
         digest: hex::encode(row.digest),
         signer: signer.to_string(),
         created_at: row.created_at,
+        nonce: row.nonce.clone(),
+        timestamp: row.declared_at,
+        stakes,
     }
 }
 
@@ -2635,9 +2665,11 @@ impl GamesService {
                     creator: verified.signer.clone(),
                     state: verified.state,
                     digest: verified.digest,
+                    nonce: request.nonce.clone(),
+                    declared_at: request.timestamp,
                 };
                 match self.store.insert_match(&input, now) {
-                    Ok(row) => Ok(match_view(&row, &verified.signer)),
+                    Ok(row) => Ok(match_view(&row, &verified.signer, MatchStakes::none())),
                     Err(super::store::StoreError::MatchExists) => Err(GamesError::MatchExists),
                     Err(error) => Err(GamesError::Internal(error.to_string())),
                 }
@@ -2676,7 +2708,7 @@ impl GamesService {
                     .match_row(&request.game_id, &request.match_id)
                     .map_err(|error| GamesError::Internal(error.to_string()))?
                     .ok_or(GamesError::UnknownMatch)?;
-                Ok(match_view(&row, &verified.signer))
+                Ok(match_view(&row, &verified.signer, MatchStakes::none()))
             }
         }
     }
@@ -2785,7 +2817,19 @@ impl GamesService {
             .match_row(game_id, match_id)
             .map_err(|error| GamesError::Internal(error.to_string()))?
             .ok_or(GamesError::UnknownMatch)?;
-        Ok(match_view(&row, &row.creator))
+        // Both stakes, by the wallets the declaration names: this is what a client gates the game on, and it must
+        // be the service's answer rather than a phone's memory, because a player who reconnects has neither.
+        let stake_state = |address: &str| {
+            self.store
+                .stake_of(match_id, address)
+                .map(|held| held.map(|stake| stake.state))
+                .map_err(|error| GamesError::Internal(error.to_string()))
+        };
+        let stakes = MatchStakes {
+            white: stake_state(&row.white)?,
+            black: stake_state(&row.black)?,
+        };
+        Ok(match_view(&row, &row.creator, stakes))
     }
 
     // --- Ultra Chess -----------------------------------------------------------------------

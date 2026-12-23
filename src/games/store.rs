@@ -36,7 +36,7 @@ use thiserror::Error;
 /// identity link that binds Ultra Chess's catalog listing to the built-in runtime it is played on; 25 adds
 /// the Random start the service issued to a wallet for one UTC day — the position a Random game is played
 /// from, so that the client can no longer choose it.
-pub(crate) const SCHEMA_VERSION: i64 = 26;
+pub(crate) const SCHEMA_VERSION: i64 = 27;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1812,7 +1812,7 @@ impl GamesStore {
         let connection = self.lock()?;
         let written = connection.execute(
             "INSERT INTO matches (game, match_id, chain_id, white, black, creator, state, digest, \
-             created_at, activated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             created_at, activated_at, nonce, declared_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 input.game,
                 input.match_id,
@@ -1827,6 +1827,8 @@ impl GamesStore {
                     super::matches::MatchState::Active => Some(to_i64(now)?),
                     _ => None,
                 },
+                input.nonce,
+                to_i64(input.declared_at)?,
             ],
         );
         match written {
@@ -1843,6 +1845,8 @@ impl GamesStore {
                 created_at: now,
                 activated_at: (input.state == super::matches::MatchState::Active).then_some(now),
                 settled_at: None,
+                nonce: Some(input.nonce.clone()),
+                declared_at: Some(input.declared_at),
             }),
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -1859,7 +1863,7 @@ impl GamesStore {
         let row = connection
             .query_row(
                 "SELECT chain_id, white, black, creator, state, outcome, digest, created_at, \
-                 activated_at, settled_at FROM matches WHERE game = ?1 AND match_id = ?2",
+                 activated_at, settled_at, nonce, declared_at FROM matches WHERE game = ?1 AND match_id = ?2",
                 params![game, match_id],
                 |row| {
                     Ok((
@@ -1873,11 +1877,27 @@ impl GamesStore {
                         row.get::<_, i64>(7)?,
                         row.get::<_, Option<i64>>(8)?,
                         row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<i64>>(11)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((chain_id, white, black, creator, state, outcome, digest, created_at, activated_at, settled_at)) = row else {
+        let Some((
+            chain_id,
+            white,
+            black,
+            creator,
+            state,
+            outcome,
+            digest,
+            created_at,
+            activated_at,
+            settled_at,
+            nonce,
+            declared_at,
+        )) = row
+        else {
             return Ok(None);
         };
         Ok(Some(MatchRow {
@@ -1897,6 +1917,8 @@ impl GamesStore {
             created_at: to_u64(created_at)?,
             activated_at: activated_at.map(to_u64).transpose()?,
             settled_at: settled_at.map(to_u64).transpose()?,
+            nonce,
+            declared_at: declared_at.map(to_u64).transpose()?,
         }))
     }
 
@@ -2568,6 +2590,10 @@ pub struct MatchInput {
     /// `Active` when the other side has no wallet, `Pending` when it must still sign.
     pub state: super::matches::MatchState,
     pub digest: [u8; 32],
+    /// The declaration's nonce and timestamp: what the second signature has to reproduce, so a joiner who knows
+    /// only the match id can rebuild the same digest.
+    pub nonce: String,
+    pub declared_at: u64,
 }
 
 /// A registered match, as it is read back.
@@ -2587,6 +2613,9 @@ pub struct MatchRow {
     pub created_at: u64,
     pub activated_at: Option<u64>,
     pub settled_at: Option<u64>,
+    /// The declaration's own terms, `None` for a match registered before schema 27.
+    pub nonce: Option<String>,
+    pub declared_at: Option<u64>,
 }
 
 /// One wallet's stake for one match: the transfer it signed, and what that transfer is allowed to be used for.
@@ -2881,7 +2910,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 25] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 26] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -2907,6 +2936,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (24, upgrade_to_game_identities),
         (25, upgrade_to_chess_start),
         (26, upgrade_to_match_stakes),
+        (27, upgrade_to_match_declaration_fields),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -3240,6 +3270,21 @@ const MATCH_STAKES_SCHEMA: &str = "
 
 fn upgrade_to_match_stakes(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, MATCH_STAKES_SCHEMA, 26)
+}
+
+/// Schema 26 to 27: the declaration's own nonce and timestamp, kept beside the digest they produced.
+///
+/// A second player joins by entering a match id and nothing else, and to produce the second signature it must
+/// rebuild exactly the digest the first player signed — which covers that player's nonce and its timestamp. Those
+/// two were only ever inside the digest, where nothing can read them back, so a joiner could not sign at all. They
+/// are recorded now, at the moment the declaration is accepted. Rows written before this step carry NULL, which a
+/// client reads as "sign a fresh declaration" rather than as a zero.
+fn upgrade_to_match_declaration_fields(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 27, |connection| {
+        add_column_if_missing(connection, "matches", "nonce", "TEXT")?;
+        add_column_if_missing(connection, "matches", "declared_at", "INTEGER")?;
+        Ok(())
+    })
 }
 
 /// Schema 15 to 16: one Grid board per address, and the day columns that name the derivation.

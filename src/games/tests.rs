@@ -11099,6 +11099,51 @@ mod reward_pools {
         );
     }
 
+    /// What a lobby reads, and what a client may gate a game on: the declaration's own terms (so a joiner who
+    /// knows only the match id can rebuild the digest), and each side's stake as the service holds it.
+    #[tokio::test]
+    async fn the_match_read_carries_the_terms_a_joiner_signs_and_both_stakes() {
+        use crate::games::service::MatchStakes;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let read = || {
+            h.service
+                .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+                .expect("the match is readable")
+        };
+
+        let before = read();
+        assert_eq!(before.nonce.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(before.timestamp, Some(now), "the declaration's own timestamp, not the row's");
+        assert_eq!(before.stakes, MatchStakes::none());
+        assert!(!before.stakes.both_held());
+
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+        let one = read();
+        assert_eq!(one.stakes.white.as_deref(), Some("held"));
+        assert_eq!(one.stakes.black, None);
+        assert!(!one.stakes.both_held(), "one side staked is not a game that may start");
+
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &b, &w, &black, "fedcba9876543210", now + 3_600, transfer_envelope(&b, &w, 100, 12)),
+        )
+        .expect("Black's stake is held");
+        let both = read();
+        assert_eq!(both.stakes.white.as_deref(), Some("held"));
+        assert_eq!(both.stakes.black.as_deref(), Some("held"));
+        assert!(both.stakes.both_held(), "both sides held is the only startable state");
+    }
+
     /// A stake whose deadline passed is dead: nothing is charged, and the row says so.
     #[tokio::test]
     async fn an_expired_stake_charges_nothing_and_is_released() {
