@@ -1,11 +1,11 @@
 {
   "game_id": "530bc94d06453de7d659cf0c5ca53487",
   "chain_id": 3,
-  "version": 1,
-  "module_hash": "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+  "version": 2,
+  "module_hash": "3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c",
   "abi_version": 1,
   "verifier_class": "replay",
-  "input_schema": "result/v1",
+  "input_schema": "result/v2",
   "output_schema": "judgement/v1",
   "fuel": 5000000,
   "memory_pages": 16,
@@ -13,11 +13,60 @@
   "max_run_ms": 2000,
   "test_vectors": [
     {
+      "name": "anti/capture-taken",
+      "input_hash": "93c4f007c5626cea37cff2db3117d431f56c83b5510e91f2f0973d104e5c7ccd",
+      "expected_output_hash": "ec60684c1b11aae2bdb17f2a490e5d125bbe7eecb0448980e86be726c3dfb463",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c003323001c2300",
+      "expected_output": "010403000000f2ca03aa4d9ee7ad368290e0d703950c7e131a9db2bc13078b0ce56a99858b87"
+    },
+    {
+      "name": "anti/castling-refused",
+      "input_hash": "3e10383fe14b1e9a0fe97ffca62a313a154165f63b6de42f37c933e68259a37f",
+      "expected_output_hash": "457cbf78c88688100f9542329170fa1b80b85e526deac0870f3270454badacb3",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e0000000200000100040600",
+      "expected_output": "0100000000003a076e10086549bef2aa2f32be6e39e3bb61c9001f828e10162dfa2547d3a090"
+    },
+    {
+      "name": "anti/legal-move",
+      "input_hash": "881a59222379d8f1f660aee10c8b8ecee2d366554a371eaf56cc7942a566b454",
+      "expected_output_hash": "ee0f2cbec678b80a3f189128ef46355fd14a6113ef6591452569003f0c053b4b",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e00000002000001000c1c00",
+      "expected_output": "01040100000018c12805be943bf96b15f321afa9af2a0ad4c107dc3278088c32ae1365443287"
+    },
+    {
+      "name": "anti/mandatory-capture-refused",
+      "input_hash": "0b29cf4190567ea436d4d9cfdb91ed51b6f1939de382d52b6db65af3778dd327",
+      "expected_output_hash": "27f9af26f31455406362757b1f39018a4cf2f271b083c68eeb5dd159f5a3a00f",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c00332300061500",
+      "expected_output": "010000000000462547432bda00ec92b8d9b6afcea05d44a8079aa9aa1756883703747420b42e"
+    },
+    {
+      "name": "anti/threefold",
+      "input_hash": "1fbe5b9da4689214b08d7f85bcc035c3c867d1c1cbb6cff6b64b43ae88dac30d",
+      "expected_output_hash": "98154e73f2acf6fbb37267efba30f57029f7bcfbe40304cddcdb4b676d3bf48a",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b28000000020203000000204e0000000200000800011200392a001201002a3900011200392a001201002a3900",
+      "expected_output": "01030800000018c9d8502b70574ec2b79c34a3b7ccb6961a0e139fc56736b9603c64385d09ff"
+    },
+    {
+      "name": "castling/kingside",
+      "input_hash": "20b58ec44e4a3f4a5edc4e039fdae877a34ce53662c49f74421a606d25472548",
+      "expected_output_hash": "87f22ee8379486e8ff848aaa5683cc4ac7e80a76e79624e9473956710e6affdd",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b24000000010203000000204e000000000007000c1c00342400061500392a00051a003e2d00040600",
+      "expected_output": "01040700000051612014ed828df2865cb078e856cfb737f3ec0c4340a0e78834217def30b42e"
+    },
+    {
       "name": "castling/long-castle-then-rook-to-the-eighth",
       "input_hash": "d062f6b928045fe876e24e75f296775b4d8ab0034fbbb0717bae2de1549ac5bf",
       "expected_output_hash": "783a9c5ef6b92b5c59e6472b7adcc6b13a6fbaf55b11e1c8f165a3cfdca149a3",
       "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b3d000000010203000000204e000000010003002472336b32722f382f382f382f382f382f382f52334b32522077204b516b71202d20302031040200383900033b00",
       "expected_output": "010403000000699e78d1f8e33b526ba163c03dc1fc273c13aca2d5ba97a7f35c29ea55b0718b"
+    },
+    {
+      "name": "castling/through-check",
+      "input_hash": "dfce638b19d045f308e705700bd937001a2fb754f7217c1cbea99d9f99bf7d53",
+      "expected_output_hash": "fd3664657fb74795f1d32b8120f78150493faff03a2a32d18ff07dcc9becb1cf",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b32000000010203000000204e000000010001001f346b332f382f62372f382f382f382f382f344b32522077204b202d20302031040600",
+      "expected_output": "0100000000001c539fb2e985765127e343d3aa20eb84684531f24f7507b843cd03ed199a052e"
     },
     {
       "name": "checkmate/back-rank-rook",
@@ -95,6 +144,13 @@
       "expected_output_hash": "11ab94cfea7258095e327aed4d845b0fa46f52514947ae20394c88c2e9f7a588",
       "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000010203000000204e000000000001000c1c0000",
       "expected_output": "010000000000955dfccc1a23175067fb1d720b254e755caa9441da7ed1d0da76edce698067c7"
+    },
+    {
+      "name": "promotion/capture",
+      "input_hash": "be48cb847203b1b6a45aaafe4c8bf9ab54b95f66b7468296f6f1e45318833969",
+      "expected_output_hash": "7d5ce8b345780799762b99026a769990843a31ac95242140a0782538822a93e4",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b33000000010203000000204e000000010001002072336b332f3150362f382f382f382f382f382f344b332077202d202d20302031313801",
+      "expected_output": "0104010000005bdb6a55b46edbc7f5acd82eb77ecd7f386daa685f2f3aba9a6e781fc6c3f299"
     },
     {
       "name": "promotion/queen-mates",

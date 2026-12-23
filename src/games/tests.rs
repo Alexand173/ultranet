@@ -17270,8 +17270,14 @@ mod chess_verified {
                     assert_ne!(mode, "random", "a Random report is refused before the referee runs: {message}");
                     assert!(message.contains("unfinished"), "{mode}: {message}");
                 }
+                // Two refusals happen before the referee runs, and they are the same point: a report may not
+                // choose the vocabulary its result would be read in. Random must carry the issued start, and an
+                // Anti-Chess game must be `result/v2`, because v1 has no way to say which ruleset judged it.
                 Err(GamesError::Invalid(message)) if mode == "random" => {
                     assert!(message.contains("must carry the start"), "{message}")
+                }
+                Err(GamesError::Invalid(message)) if mode == "anti" => {
+                    assert!(message.contains("result/v2"), "{message}")
                 }
                 other => panic!("{mode} must not record an undecided game, got {other:?}"),
             }

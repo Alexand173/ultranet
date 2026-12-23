@@ -52,7 +52,10 @@ MANIFEST_OUT = OUTPUT_DIR / "manifest.json"
 
 # `verifier::CLASS_REPLAY` — the referee replays the initial state and the ordered actions.
 VERIFIER_CLASS = "replay"
-VERSION = 1
+# The version this package registers. Version 1 is the referee that shipped first and is already approved, and
+# the registry refuses a second row under a version it holds, so the second judge for the same game is the next
+# version. A bump here and in `p3_2_package::declared_version` is one change, made on purpose.
+VERSION = 2
 # `adapter::ABI_VERSION`. Every frame in the vector file begins with this byte; asserted below.
 ABI_VERSION = 1
 # `adapter::OUTPUT_BYTES` — the ABI's fixed verdict length.
@@ -60,8 +63,9 @@ OUTPUT_BYTES = 38
 
 # The schema names the shipped referee is described by, the same pair the in-tree verifier row uses in
 # `adapters.rs::tests::verifier_row`. They are names, not documents; the documents are
-# `docs/ULTRACHESS_REFEREE_SPEC_V1.md` and the referee's own source.
-INPUT_SCHEMA = "result/v1"
+# `docs/ULTRACHESS_REFEREE_SPEC_V2.md` and the referee's own source. `result/v1` still exists and is still what
+# the first referee was approved for; the payload this one reads is the version that can name a ruleset.
+INPUT_SCHEMA = "result/v2"
 OUTPUT_SCHEMA = "judgement/v1"
 
 # `adapter::RuntimeLimits::default()`, which is what the approval run and the result hook both apply:
@@ -89,6 +93,10 @@ EXAMPLE_TIMESTAMP = 0
 #
 # * `chess-oracle` — `scenario()`: python-chess decided the outcome. For the two `illegal/*` vectors it
 #   decided legality itself, by refusing a move outside `board.legal_moves`.
+# * `anti-spec` — the five `anti/*` vectors: no third-party engine implements losing chess, so their
+#   expectation comes from the rules of `docs/ULTRACHESS_REFEREE_SPEC_V2.md` §5 implemented in the generator
+#   (`anti_adjudicate`). That is independent code, not an independent engine: it follows the same document the
+#   Rust referee follows, so a misreading of §5 shared by both would pass.
 # * `frame-decoder-only` — the two `malformed/*` vectors are built by hand in the generator and never reach
 #   an adjudicator: their expectation is the spec's refusal for a frame that is not well formed, computed
 #   by the generator's own encoder. There is no independent oracle behind them.
@@ -103,8 +111,18 @@ PROVENANCE = {
             "independent implementation stands behind it, not two"
         ),
     },
+    "anti-spec": {
+        "decided_by": "scripts/chess-vectors.py (`anti_adjudicate`), from docs/ULTRACHESS_REFEREE_SPEC_V2.md §5",
+        "independent_of_the_module": True,
+        "independent_of_the_encoder": False,
+        "note": (
+            "no third-party engine implements losing chess, so the verdict comes from the spec's rules "
+            "re-implemented in the generator; it is independent of the referee and of its encoder, but not of "
+            "the document both follow, so a shared misreading of §5 would not be caught here"
+        ),
+    },
     "frame-decoder-only": {
-        "decided_by": "scripts/chess-vectors.py, from docs/ULTRACHESS_REFEREE_SPEC_V1.md §2",
+        "decided_by": "scripts/chess-vectors.py, from docs/ULTRACHESS_REFEREE_SPEC_V2.md §2",
         "independent_of_the_module": False,
         "independent_of_the_encoder": False,
         "note": (
@@ -114,6 +132,15 @@ PROVENANCE = {
     },
 }
 FRAME_DECODER_ONLY = {"malformed/trailing-byte", "malformed/missing-promotion"}
+
+
+def provenance_of(name: str) -> str:
+    """Which reference decided this vector's expectation, by family rather than by guesswork."""
+    if name in FRAME_DECODER_ONLY:
+        return "frame-decoder-only"
+    if name.startswith("anti/"):
+        return "anti-spec"
+    return "chess-oracle"
 
 OUTCOME_NAMES = {0: "invalid", 1: "win", 2: "loss", 3: "tie", 4: "cancelled"}
 
@@ -397,10 +424,11 @@ def build() -> tuple[dict, dict]:
             "independent_oracles": 1,
             "independently_verified_as_a_package": False,
             "why_not": (
-                "one independent rules engine stands behind the adjudicated vectors and it is the same engine "
-                "that produced them; the encoder that turns its verdict into 38 bytes exists once, and the two "
-                "malformed vectors have no adjudicator at all. This package reproduces that provenance, it does "
-                "not add a second opinion"
+                "one independent rules engine stands behind the classic and random vectors and it is the same "
+                "engine that produced them; no third-party engine implements losing chess, so the five anti "
+                "vectors are decided by the spec implemented in the generator rather than by an oracle, and the "
+                "encoder that turns a verdict into 38 bytes exists once. The two malformed vectors have no "
+                "adjudicator at all. This package reproduces that provenance, it does not add a second opinion"
             ),
             "classes": PROVENANCE,
         },
@@ -424,7 +452,7 @@ def build() -> tuple[dict, dict]:
                     "sha256": sha256(vector["expected_output"]).hex(),
                     "sha3_256": vector["expected_output_hash"],
                 },
-                "provenance": "frame-decoder-only" if vector["name"] in FRAME_DECODER_ONLY else "chess-oracle",
+                "provenance": provenance_of(vector["name"]),
             }
             for index, vector in enumerate(ordered, start=1)
         ],
