@@ -10475,6 +10475,58 @@ mod reward_pools {
         assert!(h.service.reserve_reward(&game.game_id, "after", &player(2), &win).is_ok());
     }
 
+    /// The one hand-operated pool transition. Freezing needs nobody's permission; clearing it needs a reason,
+    /// an address, and something to clear — and a refusal must leave the freeze exactly where it was.
+    #[tokio::test]
+    async fn an_unfreeze_needs_a_reason_a_freeze_and_an_operator() {
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let operator = player(9);
+        let now = 1_700_000_000;
+        assert!(
+            matches!(
+                store.pools_unfreeze("topped up", &operator, now),
+                Err(crate::games::pools::PoolError::Invalid(_))
+            ),
+            "nothing is frozen, so there is nothing to undo"
+        );
+        store
+            .pools_set_frozen(true, Some("the payout wallet holds 500 but 1,000 is owed"))
+            .unwrap();
+        for (reason, who) in [("   ", operator.as_str()), ("the wallet was topped up", "not-a-wallet")] {
+            assert!(
+                matches!(
+                    store.pools_unfreeze(reason, who, now),
+                    Err(crate::games::pools::PoolError::Invalid(_))
+                ),
+                "{reason:?} by {who} must be refused"
+            );
+        }
+        assert!(store.pools_frozen().unwrap().is_some(), "a refused unfreeze changes nothing");
+        store.pools_unfreeze("the wallet was topped up to 5,000", &operator, now).unwrap();
+        assert!(store.pools_frozen().unwrap().is_none(), "the holds are off");
+        assert!(
+            matches!(
+                store.pools_unfreeze("again", &operator, now),
+                Err(crate::games::pools::PoolError::Invalid(_))
+            ),
+            "the second unfreeze has nothing to do"
+        );
+    }
+
+    /// What the operator's audit reads: every pool once, with the numbers a `read_pool` gives.
+    #[tokio::test]
+    async fn the_pool_audit_lists_every_pool_with_what_it_holds() {
+        let h = harness(Options::default());
+        assert!(h.service.store().pools_all().unwrap().is_empty(), "no pool before anything is funded");
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let pools = h.service.store().pools_all().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].game_id, game.game_id);
+        assert_eq!(pools[0].funded, 1_000);
+        assert_eq!(pools[0].available, 1_000, "nothing reserved yet, so all of it is available");
+    }
+
     // --- paying from a pool: the worker against the fake node's failure modes ---------------------
 
     async fn queued_reward(h: &Harness, chain: u32, funds: u64) -> (CatalogGame, crate::games::pools::Credit, crate::games::pool_payouts::PoolPayout) {

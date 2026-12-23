@@ -7,6 +7,9 @@
 //! ultranet-games check-config     validate the environment and credentials; no network, no listener
 //! ultranet-games status           the state, the totals, the open payouts and the recent days
 //! ultranet-games audit            re-derive every balance; exits 1 on any disagreement
+//! ultranet-games pool-audit       every pool, its policy, the freeze state and the owed totals
+//! ultranet-games pools-unfreeze --reason "..." --operator <64-hex>
+//!                                 lift a freeze, once the wallet covers everything owed
 //! ultranet-games catalog-history --game <grid|chess|32-hex id> [--action <a>] [--limit <n>]
 //!                                 the catalog's audit history; read-only, needs no session
 //! ultranet-games disable [--accepting] [--paying] --reason "..."     (no flag = both)
@@ -35,7 +38,10 @@ use std::{
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 use UltraNet::{
-    faucet::{node_client::NodeClient, signer::FaucetSigner},
+    faucet::{
+        node_client::{NodeApi, NodeClient},
+        signer::FaucetSigner,
+    },
     games::{
         adapters,
         anchor::{Anchorer, RemoteAnchorer},
@@ -72,13 +78,16 @@ async fn main() {
         "verifier-list" => verifier_list(),
         "verifier-approve" => verifier_approve(&args[1..]),
         "verifier-revoke" => verifier_revoke(&args[1..]),
+        "pool-audit" => pool_audit().await,
+        "pools-unfreeze" => pools_unfreeze(&args[1..]).await,
         "checkpoint-policy" => checkpoint_policy(&args[1..]),
         "checkpoint-list" => checkpoint_list(&args[1..]),
         "checkpoint-build" => checkpoint_build().await,
         "checkpoint-resolve" => checkpoint_resolve(&args[1..]),
-        _ => Err("use serve, check-config, status, audit, catalog-history, disable, enable, payouts, \
-                  payout-resolve, close-day, backup, verifier-list, verifier-approve, verifier-revoke, \
-                  checkpoint-policy, checkpoint-list, checkpoint-build or checkpoint-resolve"
+        _ => Err("use serve, check-config, status, audit, pool-audit, catalog-history, disable, enable, \
+                  payouts, payout-resolve, pools-unfreeze, close-day, backup, verifier-list, \
+                  verifier-approve, verifier-revoke, checkpoint-policy, checkpoint-list, checkpoint-build or \
+                  checkpoint-resolve"
             .into()),
     };
     if let Err(error) = result {
@@ -716,6 +725,137 @@ fn audit() -> Result<(), String> {
         println!("PROBLEM: {issue}");
     }
     std::process::exit(1);
+}
+
+/// Every pool, what it holds, what it promised, and the two questions that come first when a reward did not
+/// arrive: is anything frozen, and do the books still add up.
+///
+/// Read-only, like `audit` and `status`: it opens the database, and asks the node about the payout wallet only
+/// when it is told where the wallet is. It moves nothing.
+async fn pool_audit() -> Result<(), String> {
+    let store = open_store()?;
+    match store.pools_frozen().map_err(|e| e.to_string())? {
+        Some(reason) => println!("frozen: yes — {reason}"),
+        None => println!("frozen: no"),
+    }
+    let now = now_unix();
+    let pools = store.pools_all().map_err(|e| e.to_string())?;
+    if pools.is_empty() {
+        println!("no pool has been funded, so nothing can be promised");
+    }
+    for pool in &pools {
+        println!(
+            "{}  funded {}  reserved {}  paid {}  withdrawn {}  available {}",
+            pool.game_id,
+            format_units(pool.funded),
+            format_units(pool.reserved),
+            format_units(pool.paid),
+            format_units(pool.withdrawn),
+            format_units(pool.available),
+        );
+        match store.policy_active(&pool.game_id, now).map_err(|e| e.to_string())? {
+            Some(policy) => println!(
+                "  policy v{}: {} for [{}], per player/day {}, per game/day {}, effective from {}",
+                policy.version,
+                format_units(policy.reward_units),
+                policy.eligible_outcomes,
+                policy.per_player_per_day,
+                policy.per_game_per_day,
+                policy.effective_from,
+            ),
+            None => println!("  policy: none active, so nothing in this pool can be promised"),
+        }
+    }
+    let legacy = store.legacy_owed_total().map_err(|e| e.to_string())?;
+    let pools_owed = store.pool_unspent_total().map_err(|e| e.to_string())?;
+    let in_flight = store.pool_in_flight_total().map_err(|e| e.to_string())?;
+    println!(
+        "owed: {} from the older balances and {} from the pools ({} in flight)",
+        format_units(legacy),
+        format_units(pools_owed),
+        format_units(in_flight),
+    );
+    if let Ok((address, balance)) = payout_wallet_balance().await {
+        let holdings = balance.saturating_add(in_flight);
+        let owed = legacy.saturating_add(pools_owed);
+        println!(
+            "wallet {address}: holds {} against {} owed{}",
+            format_units(balance),
+            format_units(owed),
+            if holdings < owed { " — SHORT, rewards will not be signed" } else { "" },
+        );
+    }
+    let issues = store.pool_audit().map_err(|e| e.to_string())?;
+    if issues.is_empty() {
+        println!("books: every pool is explained by its deposits, credits and withdrawals");
+        return Ok(());
+    }
+    for issue in &issues {
+        println!("PROBLEM: {issue}");
+    }
+    std::process::exit(1);
+}
+
+/// Lift a freeze, deliberately and on the record.
+///
+/// The freeze itself is automatic: the worker and the solvency check set it without being asked, and nothing
+/// they do can be argued with. Clearing it is a person's decision, so the reason is required, the address that
+/// made it is written into the audit, and the wallet must actually cover what is owed — including the transfers
+/// already in flight. A shortfall is refused here rather than discovered later by a worker that would sign a
+/// transfer the wallet cannot pay for.
+async fn pools_unfreeze(args: &[String]) -> Result<(), String> {
+    let reason = flag(args, "--reason").ok_or("pools-unfreeze needs --reason \"why it is safe now\"")?;
+    let operator = flag(args, "--operator").ok_or("pools-unfreeze needs --operator <64-hex address>")?;
+    let store = open_store()?;
+    if store.pools_frozen().map_err(|e| e.to_string())?.is_none() {
+        return Err("the pools are not frozen; there is nothing to undo".into());
+    }
+    let owed = store
+        .legacy_owed_total()
+        .map_err(|e| e.to_string())?
+        .checked_add(store.pool_unspent_total().map_err(|e| e.to_string())?)
+        .ok_or("the owed totals do not fit in a u64; the books are not readable")?;
+    let in_flight = store.pool_in_flight_total().map_err(|e| e.to_string())?;
+    let (address, balance) = payout_wallet_balance().await?;
+    let holdings = balance.saturating_add(in_flight);
+    if holdings < owed {
+        return Err(format!(
+            "the payout wallet {address} holds {} and {} is owed ({} short); unfreezing would let the worker \
+             sign a transfer the wallet cannot cover — fund the wallet first",
+            format_units(balance),
+            format_units(owed),
+            format_units(owed - holdings),
+        ));
+    }
+    store
+        .pools_unfreeze(&reason, &operator, now_unix())
+        .map_err(|e| e.to_string())?;
+    println!(
+        "unfroze the pools: {} held against {} owed; recorded as pools-unfreeze by {operator}",
+        format_units(holdings),
+        format_units(owed),
+    );
+    println!("the payout worker resumes on its next pass");
+    Ok(())
+}
+
+/// The wallet the pools are paid from as the node reports it now: `GAMES_PAYOUT_ADDRESS` on
+/// `GAMES_NODE_API_BASE_URL`. Read-only; nothing is signed here.
+async fn payout_wallet_balance() -> Result<(String, u64), String> {
+    let address = env::var("GAMES_PAYOUT_ADDRESS").map_err(|_| {
+        "GAMES_PAYOUT_ADDRESS is not set, so the wallet to check is not named".to_string()
+    })?;
+    let base = env::var("GAMES_NODE_API_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8081".into());
+    let node = NodeClient::new(base.clone()).map_err(|e| format!("{base}: {e}"))?;
+    let account = node
+        .account(&address)
+        .await
+        .map_err(|e| format!("the node at {base} could not be asked about {address}: {e}"))?;
+    let balance = account
+        .balance_base_units()
+        .ok_or_else(|| format!("the node reported a balance for {address} this service cannot read"))?;
+    Ok((address, balance))
 }
 
 /// The catalog's audit history for one game, as the operator reads it on the host.
