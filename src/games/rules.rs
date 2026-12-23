@@ -367,6 +367,18 @@ pub fn decide(
     if policy.require_chain_presence && !on_chain {
         return Verdict::Recorded(RecordedReason::NotOnChain);
     }
+    // A game whose results only an approved module may give pays from its own pool, and there the approved
+    // policy is the only limit. The counters below are the platform's older answer to money it pays out of a
+    // shared balance: a per-address cap, a per-game cap, a global backstop and a solvency test against the
+    // legacy balance. Applying them here as well would refuse a win the policy allows — and would do it for a
+    // balance the result never touches. `pools::reserve_in` applies the policy's own per-player and per-game
+    // limits and asks the pool for the money, in the transaction that creates the promise. What the platform
+    // still decides, above this point, is *who* may be paid at all.
+    if game.verification == Verification::AdapterRegistry {
+        return Verdict::Rewarded {
+            units: game.reward_units,
+        };
+    }
     if counters.address_in_game >= game.rewarded_per_address_per_day {
         return Verdict::Recorded(RecordedReason::AddressLimit);
     }

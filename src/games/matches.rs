@@ -44,6 +44,7 @@
 use super::event::{self, EventProof};
 use crate::QuantumKeyPair;
 use sha3::{Digest, Sha3_256};
+use thiserror::Error;
 
 /// The domain separator. Changing it invalidates every registration a client has been taught to build.
 pub const MATCH_DOMAIN: &str = "UltraNet/game-match/v1";
@@ -167,6 +168,146 @@ pub fn match_digest(fields: &MatchFields<'_>) -> [u8; 32] {
 }
 
 /// Whether `address` is one of the two players of a declaration.
+// --- the PvP stake: a pre-signed transfer, bound to one match --------------------------------------
+//
+// A PvP win is paid out of the **loser's wallet**, not out of a pool, so the service cannot pay it the way it
+// pays a pool reward: it holds no key that may move a player's money. What it holds instead is a transfer the
+// payer signed in advance, and a binding that says exactly what that transfer is for:
+//
+// ```text
+// digest = SHA3-256(
+//     "UltraNet/match-stake/v1"
+//   || u32le(len) || match_id      the match this transfer may be used for, and no other
+//   || u32le(len) || payer         64 lowercase hex, the wallet the transfer spends from
+//   || u32le(len) || payee         the only wallet it may be paid to: the opponent
+//   || u64le(amount_units)         exactly 100, the same as a pool reward
+//   || u32le(len) || nonce         the transfer's own nonce, which the ledger accepts once
+//   || u64le(expires_at)           after this the stake is dead and must not be sent
+// )
+// ```
+//
+// The transfer bytes travel beside this binding and are stored with it. The service verifies what it can prove
+// — that the payer signed this exact match, opponent, amount, nonce and deadline — and stores the pair keyed by
+// `(match_id, payer)`. Consuming it is `GamesStore::stake_charge`: one row per match, written before anything
+// is submitted, so a finish can be charged once and a second submission finds the charge rather than a second
+// transfer.
+
+/// The domain separator for a stake binding. Changing it invalidates every stake a client has been taught to
+/// build, which is the point of having one.
+pub const STAKE_DOMAIN: &str = "UltraNet/match-stake/v1";
+/// What a PvP win is worth: the same 100 base units every chess win is worth, in every mode.
+pub const PVP_STAKE_UNITS: u64 = 100;
+/// The longest a stake may stay claimable. An authority to take money that survives for a year is not a stake.
+pub const MAX_STAKE_LIFETIME_SECONDS: u64 = 24 * 3_600;
+
+/// What a stake commits to. Every field is in the digest, so none of them can be changed after signing.
+pub struct StakeBinding<'a> {
+    pub match_id: &'a str,
+    pub payer: &'a str,
+    pub payee: &'a str,
+    pub amount_units: u64,
+    pub nonce: &'a str,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StakeError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("{0}")]
+    Mismatch(&'static str),
+    #[error("that stake has already been used")]
+    AlreadyClaimed,
+    #[error("that stake has expired")]
+    Expired,
+    #[error("{0}")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("{0}")]
+    Store(String),
+}
+
+impl From<super::store::StoreError> for StakeError {
+    fn from(error: super::store::StoreError) -> Self {
+        StakeError::Store(error.to_string())
+    }
+}
+
+pub fn stake_digest(binding: &StakeBinding<'_>) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(STAKE_DOMAIN.as_bytes());
+    for text in [binding.match_id, binding.payer, binding.payee] {
+        hasher.update((text.len() as u32).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    hasher.update(binding.amount_units.to_le_bytes());
+    hasher.update((binding.nonce.len() as u32).to_le_bytes());
+    hasher.update(binding.nonce.as_bytes());
+    hasher.update(binding.expires_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// The rules a stake must satisfy before its signature is even looked at.
+pub fn check_stake(binding: &StakeBinding<'_>, now: u64) -> Result<(), StakeError> {
+    if !event::valid_match_id(binding.match_id) {
+        return Err(StakeError::Invalid("match_id is not 16..64 of [a-z0-9_-]"));
+    }
+    if !event::valid_address(binding.payer) || !event::valid_address(binding.payee) {
+        return Err(StakeError::Invalid("a stake address is not 64 lowercase hex characters"));
+    }
+    // A stake against a machine is not a stake: nobody's wallet may be charged for a game a program played.
+    if binding.payer == binding.payee || binding.payee == NO_WALLET || binding.payer == NO_WALLET {
+        return Err(StakeError::Invalid("the two sides of a stake must be different wallets"));
+    }
+    if binding.amount_units != PVP_STAKE_UNITS {
+        return Err(StakeError::Mismatch("a PvP stake is exactly 100 base units"));
+    }
+    if !(16..=64).contains(&binding.nonce.len())
+        || !binding
+            .nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(StakeError::Invalid("the nonce is not 16..64 lowercase hex characters"));
+    }
+    if binding.expires_at <= now {
+        return Err(StakeError::Expired);
+    }
+    if binding.expires_at > now.saturating_add(MAX_STAKE_LIFETIME_SECONDS) {
+        return Err(StakeError::Invalid("a stake may not outlive the next 24 hours"));
+    }
+    Ok(())
+}
+
+/// Authenticate a stake: the shape first, then the payer's signature over exactly these six fields.
+pub fn verify_stake(
+    binding: &StakeBinding<'_>,
+    proof: &EventProof,
+    now: u64,
+) -> Result<(), StakeError> {
+    check_stake(binding, now)?;
+    if proof.public_key.is_empty()
+        || proof.public_key.len() > MAX_HEX_CHARS
+        || proof.signature.is_empty()
+        || proof.signature.len() > MAX_HEX_CHARS
+    {
+        return Err(StakeError::Invalid("the stake carries no usable proof"));
+    }
+    let public_key = hex::decode(&proof.public_key)
+        .map_err(|_| StakeError::Invalid("the public key is not hex"))?;
+    let signature =
+        hex::decode(&proof.signature).map_err(|_| StakeError::Invalid("the signature is not hex"))?;
+    if !QuantumKeyPair::verify(&public_key, &stake_digest(binding), &signature) {
+        return Err(StakeError::Invalid("the stake is not signed over these terms"));
+    }
+    // The signature must be the payer's own. A stake a bystander signed authorises nothing.
+    if QuantumKeyPair::address_from_public_key(&public_key) != binding.payer {
+        return Err(StakeError::Invalid("the stake is signed by somebody other than the payer"));
+    }
+    Ok(())
+}
+
 pub fn is_participant(fields: &MatchFields<'_>, address: &str) -> bool {
     address == fields.white || address == fields.black
 }
@@ -353,6 +494,79 @@ mod tests {
         let both = [proof(&pair.white, &declared), proof(&pair.black, &declared)];
         assert_eq!(verify(&declared, &both, NOW), Err(MatchError::WrongSignatureCount(2)));
         assert_eq!(verify(&declared, &[], NOW), Err(MatchError::WrongSignatureCount(0)));
+    }
+
+    /// A stake is bound to all six fields, so the payer's signature cannot be moved to a different match, a
+    /// different opponent, a different amount, a different nonce or a later deadline.
+    #[test]
+    fn a_stake_is_bound_to_its_match_opponent_amount_nonce_and_deadline() {
+        fn stake<'a>(
+            payer: &'a str,
+            payee: &'a str,
+            match_id: &'a str,
+            nonce: &'a str,
+            amount: u64,
+            expires: u64,
+        ) -> StakeBinding<'a> {
+            StakeBinding {
+                match_id,
+                payer,
+                payee,
+                amount_units: amount,
+                nonce,
+                expires_at: expires,
+            }
+        }
+        let payer = QuantumKeyPair::generate();
+        let payee = QuantumKeyPair::generate();
+        let bystander = QuantumKeyPair::generate();
+        let (payer_address, payee_address) = (payer.address(), payee.address());
+        let signed = stake(&payer_address, &payee_address, MATCH, NONCE, PVP_STAKE_UNITS, NOW + 3_600);
+        let proof = |key: &QuantumKeyPair, binding: &StakeBinding<'_>| EventProof {
+            public_key: hex::encode(&key.public_key),
+            signature: hex::encode(key.sign(&stake_digest(binding))),
+        };
+        let proof_of_payer = proof(&payer, &signed);
+        assert_eq!(verify_stake(&signed, &proof_of_payer, NOW), Ok(()), "the stake as signed");
+
+        // Every field, changed on its own, carrying the signature that was made for the original.
+        let another_match = stake(&payer_address, &payee_address, "9a1c4f70-2b3d-4e6a-8c15-7f0e3d2b1a91", NONCE, PVP_STAKE_UNITS, NOW + 3_600);
+        assert!(verify_stake(&another_match, &proof_of_payer, NOW).is_err(), "a stake for another match");
+        let another_nonce = stake(&payer_address, &payee_address, MATCH, "fedcba9876543210", PVP_STAKE_UNITS, NOW + 3_600);
+        assert!(verify_stake(&another_nonce, &proof_of_payer, NOW).is_err(), "a stake with another nonce");
+        let later = stake(&payer_address, &payee_address, MATCH, NONCE, PVP_STAKE_UNITS, NOW + 7_200);
+        assert!(verify_stake(&later, &proof_of_payer, NOW).is_err(), "a stake given a longer life");
+        let smaller = stake(&payer_address, &payee_address, MATCH, NONCE, 50, NOW + 3_600);
+        assert_eq!(
+            verify_stake(&smaller, &proof_of_payer, NOW),
+            Err(StakeError::Mismatch("a PvP stake is exactly 100 base units")),
+            "an amount other than 100"
+        );
+
+        // A stake names one opponent: paying a third wallet is not the same statement.
+        let other_payee_address = QuantumKeyPair::generate().address();
+        let elsewhere = stake(&payer_address, &other_payee_address, MATCH, NONCE, PVP_STAKE_UNITS, NOW + 3_600);
+        assert!(verify_stake(&elsewhere, &proof_of_payer, NOW).is_err(), "a stake paid to somebody else");
+
+        // And only the payer may sign it: anybody can sign these bytes, but only the payer's key makes it a
+        // stake — the signer's address is derived from the key, not taken from the message.
+        assert_eq!(
+            verify_stake(&signed, &proof(&bystander, &signed), NOW),
+            Err(StakeError::Invalid("the stake is signed by somebody other than the payer"))
+        );
+
+        // A stake past its deadline is dead, and one that would outlive the day is refused outright.
+        assert_eq!(verify_stake(&signed, &proof_of_payer, NOW + 3_600), Err(StakeError::Expired));
+        let too_long = stake(&payer_address, &payee_address, MATCH, NONCE, PVP_STAKE_UNITS, NOW + MAX_STAKE_LIFETIME_SECONDS + 1);
+        assert_eq!(
+            verify_stake(&too_long, &proof(&payer, &too_long), NOW),
+            Err(StakeError::Invalid("a stake may not outlive the next 24 hours"))
+        );
+        // A wallet cannot stake against itself, and a machine has no wallet to charge.
+        let itself = stake(&payer_address, &payer_address, MATCH, NONCE, PVP_STAKE_UNITS, NOW + 3_600);
+        assert!(verify_stake(&itself, &proof_of_payer, NOW).is_err(), "a stake against itself");
+        let machine = stake(&payer_address, NO_WALLET, MATCH, NONCE, PVP_STAKE_UNITS, NOW + 3_600);
+        assert!(verify_stake(&machine, &proof_of_payer, NOW).is_err(), "a stake against a machine");
     }
 
     #[test]

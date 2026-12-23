@@ -9221,6 +9221,49 @@ mod reward_pools {
         assert_eq!(credit.amount_units, 100);
         assert_eq!(h.service.wallet(&white_address).unwrap().credited_units, before.credited_units,
             "a pool-paid result must never move the legacy balance");
+        // The payout is not left for the worker's sweep: the reservation and the network fee it will be sent
+        // with are one commitment, written in the transaction that promised the money.
+        let queued = h.service.store().pool_payouts_for(crate::games::identity::CHESS_REGISTRY_ID).unwrap();
+        assert_eq!(queued.len(), 1, "the reward is already queued when the result is recorded");
+        assert_eq!(queued[0].to_address, white_address);
+        assert_eq!(queued[0].amount_units, 100);
+    }
+
+    /// A game paid from its own pool is limited by its approved policy, not by the platform's older counters.
+    ///
+    /// The counters and the legacy solvency answer "may this be promised out of a shared balance". A pool game's
+    /// money is not in that balance: `reserve_in` applies the policy's per-player and per-game limits and asks
+    /// the pool, in the transaction that creates the promise. Gating the two paths twice would refuse a win the
+    /// owner's policy allows, and blame a balance the result never touches.
+    #[test]
+    fn a_pool_game_is_not_gated_by_the_legacy_counters() {
+        use crate::games::rules::{decide, Counters, RecordedReason, Solvency, Verification, Verdict};
+        let policy = crate::games::rules::Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID)
+            .with_chess_paying();
+        let chess = policy.game("chess").expect("chess has terms");
+        let spent = Counters {
+            address_in_game: 99,
+            game: 9_999,
+            global: 99_999,
+            client: 999,
+        };
+        let nothing_left = Solvency {
+            pool_units: 0,
+            outstanding_units: 0,
+            reserve_units: 0,
+        };
+        assert_eq!(
+            decide(&policy, &chess, &spent, true, &nothing_left),
+            Verdict::Rewarded { units: chess.reward_units },
+            "the policy and the pool decide; neither the counters nor the legacy balance is asked"
+        );
+        // The same counters still stop a game that pays from the legacy balance: that path is untouched.
+        let mut legacy_paid = chess.clone();
+        legacy_paid.verification = Verification::NativeEngine;
+        assert_eq!(
+            decide(&policy, &legacy_paid, &spent, true, &nothing_left),
+            Verdict::Recorded(RecordedReason::AddressLimit)
+        );
     }
 
     fn verdict(outcome: Outcome, module: [u8; 32]) -> ValidatedResult {
@@ -10525,6 +10568,106 @@ mod reward_pools {
         assert_eq!(pools[0].game_id, game.game_id);
         assert_eq!(pools[0].funded, 1_000);
         assert_eq!(pools[0].available, 1_000, "nothing reserved yet, so all of it is available");
+    }
+
+    /// A PvP stake is consumed once, for the winner the loser named, and never for a draw.
+    ///
+    /// The safety is in the keys: `match_stakes` is keyed by `(match_id, payer)` and `match_charges` by
+    /// `match_id` alone, so the second report of one finish finds the first charge instead of producing a second
+    /// transfer, and a second wallet cannot add a stake to a match that already has one from it.
+    #[tokio::test]
+    async fn a_stake_is_charged_once_for_the_winner_the_loser_named() {
+        use crate::games::matches::{StakeBinding, StakeError};
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = 1_700_000_000;
+        let (winner, loser, third) = (player(1), player(2), player(3));
+        let binding = StakeBinding {
+            match_id: "match-000000000001",
+            payer: &loser,
+            payee: &winner,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 3_600,
+        };
+        store
+            .stake_hold(&binding, r#"{"signed":"transfer"}"#, &"ab".repeat(32), now)
+            .expect("the loser's stake is held");
+        assert!(
+            matches!(
+                store.stake_hold(&binding, r#"{"signed":"other"}"#, &"cd".repeat(32), now),
+                Err(StakeError::AlreadyClaimed)
+            ),
+            "a wallet holds one stake per match; a second is refused rather than replacing the first"
+        );
+        assert!(
+            matches!(store.stake_charge(binding.match_id, &winner, &winner, now), Err(StakeError::Invalid(_))),
+            "a draw names one address twice and charges nobody"
+        );
+        assert!(
+            matches!(store.stake_charge(binding.match_id, &third, &loser, now), Err(StakeError::Mismatch(_))),
+            "the stake pays the opponent it names, not whoever happened to win"
+        );
+        let charge = store.stake_charge(binding.match_id, &winner, &loser, now).expect("the win charges");
+        assert_eq!(charge.state, "queued");
+        assert_eq!(charge.amount_units, 100);
+        assert_eq!(
+            store.stake_of(binding.match_id, &loser).unwrap().expect("the stake").state,
+            "charged"
+        );
+        assert_eq!(
+            store.stake_charge(binding.match_id, &winner, &loser, now).unwrap(),
+            charge,
+            "the same finish reported again is the same charge, never a second transfer"
+        );
+        assert!(
+            matches!(
+                store.stake_charge(binding.match_id, &loser, &winner, now),
+                Err(StakeError::Conflict(_)) | Err(StakeError::AlreadyClaimed)
+            ),
+            "a different result for a match already charged is refused"
+        );
+        assert!(
+            matches!(
+                store.stake_charge("match-000000000002", &loser, &winner, now),
+                Err(StakeError::NotFound(_))
+            ),
+            "the winner held no stake, so nothing may be claimed from them"
+        );
+    }
+
+    /// A stake whose deadline passed is dead: nothing is charged, and the row says so.
+    #[tokio::test]
+    async fn an_expired_stake_charges_nothing_and_is_released() {
+        use crate::games::matches::{StakeBinding, StakeError};
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = 1_700_000_000;
+        let (winner, loser) = (player(1), player(2));
+        let binding = StakeBinding {
+            match_id: "match-000000000003",
+            payer: &loser,
+            payee: &winner,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 60,
+        };
+        store
+            .stake_hold(&binding, r#"{"signed":"transfer"}"#, &"ab".repeat(32), now)
+            .expect("held while it is live");
+        assert_eq!(
+            store.stake_charge(binding.match_id, &winner, &loser, now + 61),
+            Err(StakeError::Expired)
+        );
+        assert_eq!(store.stakes_release_expired(now + 61).unwrap(), 1, "the row is released");
+        assert_eq!(
+            store.stake_of(binding.match_id, &loser).unwrap().expect("the row").state,
+            "released"
+        );
+        assert!(
+            store.stake_charge(binding.match_id, &winner, &loser, now + 62).is_err(),
+            "a released stake can never be charged"
+        );
     }
 
     // --- paying from a pool: the worker against the fake node's failure modes ---------------------
