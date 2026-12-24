@@ -64,6 +64,12 @@ internal class PvpStakeFlow(
     private val sign: suspend (MatchStakeRequest) -> MatchStakePayload?,
     private val declare: suspend (gameId: String, matchId: String, body: JSONObject) -> GamesResult<UltraNetGamesApi.StakeReport>,
     private val newNonce: () -> String = { ByteArray(16).also(SecureRandom()::nextBytes).joinToString("") { byte -> "%02x".format(byte) } },
+    /**
+     * The phone's own clock, used for **one** thing: naming a term that is obviously dead before a signature is
+     * spent. It never stamps a stake — the values come from [PvpStakeTerms] — and a term it accepts is not thereby
+     * valid: the service decides that.
+     */
+    private val phoneNowSeconds: () -> Long = { System.currentTimeMillis() / 1_000L },
     private val gameId: String = CHESS_REGISTRY_ID,
 ) {
 
@@ -194,6 +200,11 @@ internal class PvpStakeFlow(
         // The same four rules the service applies without the signature; failing here names the rule instead of
         // spending a signature on a body that would be refused.
         request.problem(now)?.let { return Built.BadTerms(it) }
+        // A deadline already behind this phone's clock is dead whatever the server thinks of it, and a signature
+        // over it is spent for nothing. This is the screen the decision asked for: a courtesy, not a proof.
+        if (request.expiresAt <= phoneNowSeconds()) {
+            return Built.BadTerms("That deadline has already passed, so the transfer could never be used.")
+        }
         val payload = sign(request) ?: return Built.Unsigned
         pending = payload
         return Built.Signed(payload)

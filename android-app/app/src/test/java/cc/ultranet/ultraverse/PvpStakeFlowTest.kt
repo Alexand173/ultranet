@@ -65,6 +65,7 @@ class PvpStakeFlowTest {
         signable: Boolean = true,
         nodeAnswered: Boolean = true,
         terms: PvpStakeTerms? = null,
+        phoneNow: Long = now,
     ): PvpStakeFlow = PvpStakeFlow(
         address = { wallet },
         read = { _, _ ->
@@ -96,6 +97,7 @@ class PvpStakeFlowTest {
             recorder.bodies += body
             recorder.answer
         },
+        phoneNowSeconds = { phoneNow },
         newNonce = {
             // A fresh nonce per call is the bug this flow must not have on a retry: every call returns a different
             // value, so a resent body with the same nonce proves the payload was reused and not rebuilt.
@@ -221,6 +223,18 @@ class PvpStakeFlowTest {
         assertEquals("bad_terms", refused.code)
         assertTrue("the wallet is not the problem: ${refused.message}", refused.message.contains("deadline"))
         assertTrue(recorder.bodies.isEmpty())
+    }
+
+    @Test
+    fun aDeadlineBehindThePhoneClockIsRefusedBeforeASignatureIsSpent() = runBlocking {
+        val recorder = Recorder()
+        // The server's frame is self-consistent — the deadline is an hour after the clock the terms carry — but the
+        // phone's clock says that moment is already past. The phone only names it; the service still decides.
+        val behind = schedule.copy(serverNowSeconds = now - 7_200)
+        val outcome = flow(recorder, terms = behind, phoneNow = now).stake(code)
+
+        assertEquals("bad_terms", (outcome as PvpStakeOutcome.Refused).code)
+        assertTrue("nothing may be signed over a dead term", recorder.requests.isEmpty())
     }
 
     @Test

@@ -115,77 +115,120 @@ class PvpStakeDeviceTest {
     }
 
     @Test
-    fun announce() = runBlocking {
+    fun announce() {
         assumeTrue(role() == "announce")
-        val controller = unlocked()
-        val address = controller.state.storedWallet?.address ?: error("no wallet")
-        Log.i(TAG, "ADDRESS=$address")
+        runBlocking {
+            val controller = unlocked()
+            val address = controller.state.storedWallet?.address ?: error("no wallet")
+            Log.i(TAG, "ADDRESS=$address")
+        }
     }
 
     @Test
-    fun declareAndStake() = runBlocking {
+    fun declareAndStake() {
         assumeTrue(role() == "declare")
         val host = argument("pvpHostAddress") ?: error("pvpHostAddress is required for the declaring device")
-        val controller = unlocked()
+        runBlocking {
+            val controller = unlocked()
 
-        val created = when (val outcome = lobby(controller).create(host)) {
-            is PvpLobbyOutcome.Created -> outcome
-            else -> throw AssertionError("the declaration was refused: $outcome")
+            val created = when (val outcome = lobby(controller).create(host)) {
+                is PvpLobbyOutcome.Created -> outcome
+                else -> throw AssertionError("the declaration was refused: $outcome")
+            }
+            Log.i(TAG, "DECLARED=${created.code}")
+
+            // The other device joins; this one is bound only when the service says so.
+            // `pending` is a state too: the probe must wait for the one state that allows a stake, or this device
+            // stakes before the other has accepted and is refused.
+            await("active") {
+                (api.registeredMatch(CHESS_REGISTRY_ID, created.code) as? GamesResult.Ok)
+                    ?.value?.takeIf { it.state == "active" }?.state
+            }
+
+            val staked = stake(controller, created.code)
+            Log.i(TAG, "STAKED=$staked")
+            assertTrue(
+                "this device's stake was not held: $staked",
+                staked is PvpStakeOutcome.Held || staked is PvpStakeOutcome.Waiting,
+            )
+
+            val both = await("both stakes") {
+                (api.registeredMatch(CHESS_REGISTRY_ID, created.code) as? GamesResult.Ok)
+                    ?.value?.takeIf { it.bothStakesHeld }?.state
+            }
+            assertEquals("active", both)
+            Log.i(TAG, "BOTH_HELD=${created.code}")
         }
-        Log.i(TAG, "DECLARED=${created.code}")
-
-        // The other device joins; this one is bound only when the service says so.
-        await("active") { (api.registeredMatch(CHESS_REGISTRY_ID, created.code) as? GamesResult.Ok)?.value?.state }
-
-        val staked = stake(controller, created.code)
-        Log.i(TAG, "STAKED=${staked::class.simpleName}")
-
-        val both = await("both stakes") {
-            (api.registeredMatch(CHESS_REGISTRY_ID, created.code) as? GamesResult.Ok)
-                ?.value?.takeIf { it.bothStakesHeld }?.state
-        }
-        assertEquals("active", both)
-        Log.i(TAG, "BOTH_HELD=${created.code}")
     }
 
     @Test
-    fun acceptAndStake() = runBlocking {
+    fun acceptAndStake() {
         assumeTrue(role() == "accept")
         val code = argument("pvpCode") ?: error("pvpCode is required for the accepting device")
-        val controller = unlocked()
+        runBlocking {
+            val controller = unlocked()
 
-        val joined = lobby(controller).join(code)
-        assertTrue("the join was refused: $joined", joined is PvpLobbyOutcome.Joined || joined is PvpLobbyOutcome.Waiting)
+            val joined = lobby(controller).join(code)
+            assertTrue(
+                "the join was refused: $joined",
+                joined is PvpLobbyOutcome.Joined || joined is PvpLobbyOutcome.Waiting,
+            )
 
-        val staked = stake(controller, code)
-        Log.i(TAG, "STAKED=${staked::class.simpleName}")
+            // The negative case runs here, on this match and before this side has staked: a deadline the service
+            // considers dead must be refused with `bad_terms`, and the match must still show neither side held.
+            // (After the positive stake the same attempt would be answered `Waiting` — the stake is already in —
+            // which would prove nothing.)
+            if (argument("pvpSkew") == "dead") {
+                val stale = stakeFlow(controller, offsetSeconds = -7_200L).stake(code)
+                assertTrue("a dead term was not refused: $stale", stale is PvpStakeOutcome.Refused)
+                assertEquals("bad_terms", (stale as PvpStakeOutcome.Refused).code)
+                val untouched = (api.registeredMatch(CHESS_REGISTRY_ID, code) as GamesResult.Ok).value
+                assertTrue(
+                    "a refused stake must not look held",
+                    untouched.whiteStake != "held" && untouched.blackStake != "held",
+                )
+                Log.i(TAG, "STALE_REFUSED=${stale.code}")
+            }
 
-        val both = await("both stakes") {
-            (api.registeredMatch(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)
-                ?.value?.takeIf { it.bothStakesHeld }?.state
+            val staked = stake(controller, code)
+            Log.i(TAG, "STAKED=$staked")
+            assertTrue(
+                "this device's stake was not held: $staked",
+                staked is PvpStakeOutcome.Held || staked is PvpStakeOutcome.Waiting,
+            )
+
+            val both = await("both stakes") {
+                (api.registeredMatch(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)
+                    ?.value?.takeIf { it.bothStakesHeld }?.state
+            }
+            assertEquals("active", both)
+            Log.i(TAG, "BOTH_HELD=$code")
         }
-        assertEquals("active", both)
-        Log.i(TAG, "BOTH_HELD=$code")
     }
 
-    /** The negative case: terms the server considers dead must be refused, and nothing may look agreed. */
+    /**
+     * The same negative case, for a device run on its own. In the script it runs inside `acceptAndStake` instead,
+     * because it has to happen **before** this side stakes: after a stake is held the flow answers `Waiting`, which
+     * is correct and proves nothing about a dead deadline.
+     */
     @Test
-    fun aSkewedServerClockIsRefused() = runBlocking {
+    fun aSkewedServerClockIsRefused() {
         assumeTrue(role() == "skewed")
         val code = argument("pvpCode") ?: error("pvpCode is required")
-        val controller = unlocked()
-
         // The skew arrives as a word, not a number: a leading `-` reads as an option to `am`.
-        val skew = when (argument("pvpSkew")) {
-            "dead" -> -7_200L
-            else -> -7_200L
+        val skew = if (argument("pvpSkew") == "dead") -7_200L else -7_200L
+        runBlocking {
+            val controller = unlocked()
+            val outcome = stakeFlow(controller, offsetSeconds = skew).stake(code)
+            assertTrue("a dead term was not refused: $outcome", outcome is PvpStakeOutcome.Refused)
+            assertEquals("bad_terms", (outcome as PvpStakeOutcome.Refused).code)
+            val after = (api.registeredMatch(CHESS_REGISTRY_ID, code) as GamesResult.Ok).value
+            assertTrue(
+                "a refused stake must not look held",
+                after.whiteStake != "held" && after.blackStake != "held",
+            )
+            Log.i(TAG, "STALE_REFUSED=${outcome.code}")
         }
-        val outcome = stakeFlow(controller, offsetSeconds = skew).stake(code)
-        assertTrue("a dead term was not refused: $outcome", outcome is PvpStakeOutcome.Refused)
-        assertEquals("bad_terms", (outcome as PvpStakeOutcome.Refused).code)
-        val after = (api.registeredMatch(CHESS_REGISTRY_ID, code) as GamesResult.Ok).value
-        assertTrue("a refused stake must not look held", after.whiteStake != "held" && after.blackStake != "held")
-        Log.i(TAG, "STALE_REFUSED=${outcome.code}")
     }
 
     // --- plumbing ---------------------------------------------------------------------------------
@@ -241,11 +284,13 @@ class PvpStakeDeviceTest {
     }
 
     private suspend fun await(what: String, probe: suspend () -> String?): String? {
-        repeat(60) {
+        var last: String? = null
+        repeat(20) {
             probe()?.let { return it }
+            last = "still waiting"
             delay(3_000)
         }
-        throw AssertionError("the service never reported $what")
+        throw AssertionError("the service never reported $what ($last)")
     }
 
     private fun chainId(): Int {

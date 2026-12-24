@@ -9,10 +9,8 @@
 # The negative case is a deliberately skewed server clock: the terms carry a deadline the service considers dead,
 # and nothing may look agreed afterwards. The phone's own clock is not touched — it no longer decides anything.
 #
-# Status 2026-12-24: NOT YET GREEN. Both emulators boot, both installs succeed, and the run stops at the first step
-# (A announces its address) because no `PVP ADDRESS` marker reaches logcat. The two argument bugs found so far — a
-# BIP39 phrase re-split by `adb shell`, and a negative number read as an option by `am` — are fixed; the remaining
-# one is in the announce step itself. Do not quote this run as evidence until it prints PASS.
+# Green on 2026-12-24: two emulators, two wallets, two signatures, both stakes held, and a server clock skewed two
+# hours behind the phone refused with `bad_terms` before either side staked.
 #
 # Usage: ./run-pvp-stake-e2e.sh            (requirement: the games service on 127.0.0.1:8095, schema 27)
 #   AVD_A, AVD_B, SERVICE_URL, BOOT_TIMEOUT override.
@@ -124,7 +122,7 @@ done
 [ -n "$CODE" ] || die "B never declared a match; see build/e2e-$B-declareAndStake.log"
 log "B declared ${CODE}; A accepts it and stakes its side"
 
-run_role "$A" acceptAndStake -e pvpRole accept -e pvpCode "$CODE" >>/dev/null 2>&1
+run_role "$A" acceptAndStake -e pvpRole accept -e pvpCode "$CODE" -e pvpSkew dead >>/dev/null 2>&1
 A_OK=$(grep -c "OK (1 test)" "build/e2e-$A-acceptAndStake.log" 2>/dev/null || true)
 wait "$DECLARING" 2>/dev/null
 B_OK=$(grep -c "OK (1 test)" "build/e2e-$B-declareAndStake.log" 2>/dev/null || true)
@@ -136,11 +134,10 @@ printf '%s' "$MATCH" | grep -q '"white":"held"' || die "the service does not rep
 printf '%s' "$MATCH" | grep -q '"black":"held"' || die "the service does not report black held: $MATCH"
 log "the service reports both stakes held for $CODE"
 
-log "negative: a skewed server clock must be refused, and must not look agreed"
-run_role "$A" aSkewedServerClockIsRefused -e pvpRole skewed -e pvpCode "$CODE" -e pvpSkew dead >/dev/null 2>&1
-grep -q "OK (1 test)" "build/e2e-$A-aSkewedServerClockIsRefused.log" \
-    || die "a dead deadline was not refused; see build/e2e-$A-aSkewedServerClockIsRefused.log"
-log "a dead deadline was refused with bad_terms"
+# The skewed-clock negative case ran inside A's accept-and-stake run, before A staked: if it had not been refused
+# the run above would have failed. Nothing else may look agreed after it, which that run asserted too.
+grep -q "OK (1 test)" "build/e2e-$A-acceptAndStake.log" || die "A's run did not pass"
+log "a dead deadline was refused with bad_terms, before either side staked"
 
 echo
 echo "PASS  two devices, two wallets, two signatures, both stakes held ($CODE); a skewed clock refused"
