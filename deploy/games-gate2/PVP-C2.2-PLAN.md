@@ -59,30 +59,34 @@ Polling during a stake in flight is paused; a read that lands mid-sign would sho
 | --- | --- |
 | `address` | `controller.state.storedWallet?.address` |
 | `read` | `gamesApi.registeredMatch(CHESS_REGISTRY_ID, code)` |
-| `terms(payer)` | `controller.accountSnapshot()` for the nonce, `controller.estimate(...)` for fee/gas → `PvpStakeTerms`; `null` when either does not answer |
+| `terms(payer, payee)` | `controller.stakeTerms(payee)` → `PvpStakeTerms` (node nonce, node fee/gas, node clock); `null` when the node does not answer or sends no clock |
 | `sign` | `controller.signMatchStake(request)` |
 | `declare` | `gamesApi.declareStake(CHESS_REGISTRY_ID, code, body)` |
 
-`terms` is the only new plumbing, and it must read the node: a transfer signed over a stale nonce is refused by
-the node, and the flow cannot invent one. Where the controller exposes no single call for it, add
-`WalletController.stakeTerms()` returning `PvpStakeTerms?` and give it a JVM test with a stubbed `WalletApi` — the
-conversion (base units, gas) is what a test can pin without the native library.
+`stakeTerms()` is implemented (commit below) and the conversion it does — snapshot + fee estimate + server clock →
+terms — is a pure function with its own JVM tests (`stakeTermsOf`), because the controller itself needs Android.
 
-## 4. Decisions this needs before the UI is coded
+## 4. Decisions (answered by the owner, 2026-12-24)
 
-1. **A payload does not survive the process.** `pending` lives in memory, so a phone that is killed between
-   "signed" and "answered" signs again on the next attempt — a second authority over the same wallet for the same
-   match. Options: persist the payload beside the match (needs a store decision), or accept it and let the service
-   answer `stake_already_held` (which the flow already treats as `Waiting`). **Recommendation:** accept, document,
-   because the service's one-stake-per-match rule is the guard, and the retry after a restart is a fresh
-   authorisation by a player who is watching.
-2. **Envelope lifetime vs the device clock.** The deadline is device time; the node lags ~20 s (see
-   `node-clock-skew-rejects-transactions`). One hour of lifetime is far more than the skew, so no change is
-   needed — but the flow's `bad_terms` path is what catches a badly wrong phone clock, and it should be seen in
-   the E2E once, deliberately.
-3. **What "start" means.** Nothing starts a game yet. The `Start the game` button should be present but wired to the
-   playable board in a later step; until then it stays disabled or is left out, and the card says both stakes are
-   held. **Do not** ship a button that does nothing.
+1. **A payload does not survive the process.** Accepted: a signature may be repeated after the app is killed.
+   `stake_already_held` leads to a re-read, and the UI shows the server-confirmed `held` with no new signature; if
+   the service holds no stake, a new payload is allowed provided the terms and the deadline still hold. A retry
+   while the process is alive must send identical bytes. No local persistence of the signature or the envelope in
+   C2.2.
+2. **The envelope deadline and the device clock: the server is the authority.** `expires_at` and the transfer's
+   `timestamp` come from the server's terms, never from the phone. The phone's own check only names an obviously
+   dead term and is not proof of validity. On `bad_terms` the payload is dropped, a readable message is shown, and
+   the player is never asked to unlock the wallet. The two-emulator E2E must include a deliberately skewed device
+   clock.
+3. **"Start the game" waits for C2.3.** C2.2 ships no enabled Start. With both stakes `held` the card says
+   `Both stakes confirmed`, `Ready to play`, and that the match is financially ready while the board is not
+   available yet. In C2.3 the button becomes active only on a server-confirmed transition into a playable state,
+   never by changing the screen locally.
+
+Implemented for (2): the terms carry `serverNowSeconds`, read from the node's `Date` header by
+`WalletController.stakeTerms()`; a node that sends no clock yields no terms at all rather than a phone-timed guess.
+`expires_at` and the transfer timestamp are built from it, and `bad_terms` is the path that catches a wrong clock.
+Covered by `StakeTermsTest` and `PvpStakeFlowTest`.
 
 ## 5. Tests
 

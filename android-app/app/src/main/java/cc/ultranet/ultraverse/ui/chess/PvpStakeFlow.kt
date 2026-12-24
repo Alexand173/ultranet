@@ -6,6 +6,7 @@ import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.wallet.MatchStakePayload
 import cc.ultranet.ultraverse.wallet.MatchStakeRequest
+import cc.ultranet.ultraverse.wallet.PvpStakeTerms
 import org.json.JSONObject
 import java.security.SecureRandom
 
@@ -52,34 +53,18 @@ internal sealed interface PvpStakeOutcome {
     data class Unavailable(val message: String) : PvpStakeOutcome
 }
 
-/**
- * What the node must say before a transfer can be signed: the wallet's own account nonce, and the fee schedule.
- *
- * Nothing here is a secret or a decision — the numbers come from the node and from the service's terms — but they
- * have to be fixed *before* signing, because the signature covers them.
- */
-internal data class PvpStakeTerms(
-    val accountNonce: Long,
-    val fee: Long,
-    val gasLimit: Long,
-    val gasPrice: Long,
-)
-
 internal class PvpStakeFlow(
     /** This wallet's address, or null while it is locked. */
     private val address: () -> String?,
     /** One registered match, as the service answers it. */
     private val read: suspend (gameId: String, matchId: String) -> GamesResult<UltraNetGamesApi.MatchReport>,
     /** The node's terms for this wallet's next transfer, or null when the node did not answer. */
-    private val terms: suspend (payer: String) -> PvpStakeTerms?,
+    private val terms: suspend (payer: String, payee: String) -> PvpStakeTerms?,
     /** Sign the transfer and the binding over it. Never called for a match this side cannot stake. */
     private val sign: suspend (MatchStakeRequest) -> MatchStakePayload?,
     private val declare: suspend (gameId: String, matchId: String, body: JSONObject) -> GamesResult<UltraNetGamesApi.StakeReport>,
     private val newNonce: () -> String = { ByteArray(16).also(SecureRandom()::nextBytes).joinToString("") { byte -> "%02x".format(byte) } },
-    private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1_000L },
     private val gameId: String = CHESS_REGISTRY_ID,
-    /** How long the transfer stays usable. Long enough to play, and well inside the service's 24-hour ceiling. */
-    private val lifetimeSeconds: Long = DEFAULT_LIFETIME_SECONDS,
 ) {
 
     /**
@@ -128,7 +113,7 @@ internal class PvpStakeFlow(
             ?: run {
                 // The nonce and the fee come from the node, and a signature over terms nobody supplied would be a
                 // transfer the service could not use.
-                val schedule = terms(me) ?: return PvpStakeOutcome.Unavailable(
+                val schedule = terms(me, payee) ?: return PvpStakeOutcome.Unavailable(
                     "The node did not answer with this wallet's nonce, so nothing was signed.",
                 )
                 when (val built = build(code, me, payee, schedule)) {
@@ -192,7 +177,8 @@ internal class PvpStakeFlow(
         payee: String,
         schedule: PvpStakeTerms,
     ): Built {
-        val now = nowSeconds()
+        // The node's clock, not the phone's: see `PvpStakeTerms`.
+        val now = schedule.serverNowSeconds
         val request = MatchStakeRequest(
             matchId = matchId,
             payer = payer,
@@ -203,7 +189,7 @@ internal class PvpStakeFlow(
             gasLimit = schedule.gasLimit,
             gasPrice = schedule.gasPrice,
             nonce = newNonce(),
-            expiresAt = now + lifetimeSeconds,
+            expiresAt = now + schedule.lifetimeSeconds,
         )
         // The same four rules the service applies without the signature; failing here names the rule instead of
         // spending a signature on a body that would be refused.
@@ -213,9 +199,6 @@ internal class PvpStakeFlow(
         return Built.Signed(payload)
     }
 
-    private companion object {
-        const val DEFAULT_LIFETIME_SECONDS = 3_600L
-    }
 }
 
 /**

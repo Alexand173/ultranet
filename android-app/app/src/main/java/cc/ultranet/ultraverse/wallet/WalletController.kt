@@ -389,6 +389,39 @@ internal class WalletController(
      * all wiped, and a wallet that locked mid-signing returns `null` rather than a signature that outlived its
      * authorisation.
      */
+    /**
+     * The terms one stake is signed over: the node's nonce, the node's fee schedule, and the node's clock.
+     *
+     * The clock is the point of this method. A transfer's timestamp and deadline decide whether the node will
+     * accept it later, so they are read from the node's own answer (the `Date` header of the account call this
+     * makes anyway) rather than from the phone. A phone whose clock is wrong cannot spend a signature on a
+     * transfer nobody will take, and the caller gets null instead of a plausible-looking timestamp.
+     *
+     * Null means "no terms": the wallet is missing, the node did not answer, or the node sent no clock.
+     */
+    suspend fun stakeTerms(payee: String): PvpStakeTerms? {
+        val payer = state.storedWallet?.address ?: return null
+        return try {
+            withContext(Dispatchers.IO) {
+                // The account call refreshes the node clock as a side effect of its own answer.
+                val snapshot = api.account(payer)
+                val estimate = api.estimate(payee, GameEventSigner.STAKE_UNITS)
+                stakeTermsOf(
+                    snapshot = snapshot,
+                    estimate = estimate,
+                    serverNowSeconds = api.serverTimeSeconds(),
+                    lifetimeSeconds = STAKE_LIFETIME_SECONDS,
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // A node that cannot say what the terms are has not said the stake may be signed.
+            state = state.copy(error = error.message ?: "Unable to read the node's terms for a stake.")
+            null
+        }
+    }
+
     suspend fun signMatchStake(request: MatchStakeRequest): MatchStakePayload? {
         state = state.copy(isBusy = true, error = null)
         return try {
@@ -985,6 +1018,9 @@ internal class WalletController(
     }
 
     companion object {
+        /** An hour is long enough to play a game and well inside the service's 24-hour ceiling. */
+        const val STAKE_LIFETIME_SECONDS = 3_600L
+
         private val ADDRESS_PATTERN = Regex("^[0-9a-f]{64}$")
     }
 }

@@ -6,11 +6,11 @@ import cc.ultranet.ultraverse.data.UltraNetGamesApi.StakeReport
 import cc.ultranet.ultraverse.ui.chess.CHESS_REGISTRY_ID
 import cc.ultranet.ultraverse.ui.chess.PvpStakeFlow
 import cc.ultranet.ultraverse.ui.chess.PvpStakeOutcome
-import cc.ultranet.ultraverse.ui.chess.PvpStakeTerms
 import cc.ultranet.ultraverse.ui.chess.stakeBody
 import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.wallet.MatchStakePayload
 import cc.ultranet.ultraverse.wallet.MatchStakeRequest
+import cc.ultranet.ultraverse.wallet.PvpStakeTerms
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -36,7 +36,14 @@ class PvpStakeFlowTest {
     private val code = "a1b2c3d4e5f60718"
     private val nonce = "0123456789abcdef"
     private val now = 1_798_000_000L
-    private val schedule = PvpStakeTerms(accountNonce = 7, fee = 10, gasLimit = 21_000, gasPrice = 1)
+    private val schedule = PvpStakeTerms(
+        accountNonce = 7,
+        fee = 10,
+        gasLimit = 21_000,
+        gasPrice = 1,
+        serverNowSeconds = now,
+        lifetimeSeconds = 3_600,
+    )
 
     private class Recorder {
         var match: MatchReport = report(state = "active", white = ME, black = OPPONENT)
@@ -57,7 +64,7 @@ class PvpStakeFlowTest {
         wallet: String? = me,
         signable: Boolean = true,
         nodeAnswered: Boolean = true,
-        lifetime: Long = 3_600,
+        terms: PvpStakeTerms? = null,
     ): PvpStakeFlow = PvpStakeFlow(
         address = { wallet },
         read = { _, _ ->
@@ -65,7 +72,7 @@ class PvpStakeFlowTest {
             // The first read is the match before staking; the second is the match after it landed.
             if (recorder.reads == 1) GamesResult.Ok(recorder.match) else GamesResult.Ok(recorder.refreshed ?: recorder.match)
         },
-        terms = { if (nodeAnswered) schedule else null },
+        terms = { _, _ -> if (nodeAnswered) (terms ?: schedule) else null },
         sign = { request ->
             recorder.requests += request
             if (signable) {
@@ -94,8 +101,6 @@ class PvpStakeFlowTest {
             // value, so a resent body with the same nonce proves the payload was reused and not rebuilt.
             "f${recorder.requests.size}0".padEnd(16, '0')
         },
-        nowSeconds = { now },
-        lifetimeSeconds = lifetime,
     )
 
     @Test
@@ -109,7 +114,8 @@ class PvpStakeFlowTest {
         assertEquals(me, request.payer)
         assertEquals(opponent, request.payee)
         assertEquals(GameEventSigner.STAKE_UNITS, request.amountUnits)
-        assertEquals("the deadline is one lifetime from now", now + 3_600, request.expiresAt)
+        assertEquals("the deadline is the server's clock plus the server's lifetime", now + 3_600, request.expiresAt)
+        assertEquals("the transfer is stamped with the server's clock, not the phone's", now, request.transferTimestamp)
         assertEquals("the transfer nonce is the node's", 7, request.transferNonce)
 
         val body = recorder.bodies.single()
@@ -206,8 +212,10 @@ class PvpStakeFlowTest {
     @Test
     fun termsThisPhoneWillNotSignAreRefusedAsTermsAndNotAsALockedWallet() = runBlocking {
         val recorder = Recorder()
-        // A deadline that is already past is a clock this phone refuses to spend a signature on.
-        val outcome = flow(recorder, lifetime = 0).stake(code)
+        // A deadline that is already past is a term this phone refuses to spend a signature on. The node said so,
+        // and the phone only repeats it.
+        val stale = schedule.copy(lifetimeSeconds = 0)
+        val outcome = flow(recorder, terms = stale).stake(code)
 
         val refused = outcome as PvpStakeOutcome.Refused
         assertEquals("bad_terms", refused.code)
@@ -312,14 +320,14 @@ class PvpStakeFlowTest {
                 signatureHex = "cd".repeat(16),
             ),
         )
-        val keys = body.keys().asSequence().toSet()
+        val keys = keysOf(body)
         assertEquals(
             "StakeHoldRequest, exactly",
             setOf("payer", "payee", "amount_units", "nonce", "expires_at", "envelope_hash", "envelope", "proof"),
             keys,
         )
         val proof = body.getJSONObject("proof")
-        assertEquals(setOf("public_key", "signature"), proof.keys().asSequence().toSet())
+        assertEquals(setOf("public_key", "signature"), keysOf(proof))
         assertNull("the match id travels in the path, not the body", body.opt("match_id").takeIf { it != null })
         assertEquals(
             "the game id travels in the path too",
@@ -328,6 +336,13 @@ class PvpStakeFlowTest {
         )
         assertEquals(CHESS_REGISTRY_ID.length, 32)
     }
+}
+
+private fun keysOf(json: JSONObject): Set<String> {
+    val keys = mutableSetOf<String>()
+    val iterator = json.keys()
+    while (iterator.hasNext()) keys += iterator.next()
+    return keys
 }
 
 private fun report(
