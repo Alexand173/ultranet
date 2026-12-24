@@ -221,6 +221,9 @@ pub enum GamesError {
     /// A ply the transcript already has, with a different move. One ply is one move.
     #[error("that ply already has a different move")]
     MoveRefused,
+    /// A result that is not the game this match recorded. The message names the first ply that disagrees.
+    #[error("the result is not this match's game: {0}")]
+    TranscriptMismatch(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -273,6 +276,7 @@ impl GamesError {
             GamesError::PlyMismatch { .. } => "wrong_ply",
             GamesError::NotYourTurn(_) => "not_your_turn",
             GamesError::MoveRefused => "move_refused",
+            GamesError::TranscriptMismatch(_) => "transcript_mismatch",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -298,6 +302,7 @@ impl GamesError {
             | GamesError::PlyMismatch { .. }
             | GamesError::NotYourTurn(_)
             | GamesError::MoveRefused
+            | GamesError::TranscriptMismatch(_)
             | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -555,6 +560,10 @@ pub struct SignedEventResponse {
     pub evidence_id: Option<u64>,
     /// The units this result credited, if any. Zero whenever nothing was judged.
     pub reward_units: u64,
+    /// The name of the transcript this result was played on, for a PvP match. `None` for a match against a machine,
+    /// which has no transcript, and for a resignation or an agreement, which record no game.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_digest: Option<String>,
     pub recorded_at: u64,
 }
 
@@ -1046,6 +1055,9 @@ pub struct GamesService {
     /// One verifier per game, kept so its replay window survives between requests. Bounded by the catalog:
     /// an entry is created only for a game that actually signs in.
     announce_verifiers: Mutex<HashMap<String, Arc<PeerVerifier>>>,
+    /// What the referee said about recent transcripts, keyed by the exact bytes. Never a source of truth: a miss or a
+    /// cleared entry costs one replay and never a different answer. See `games::verdict`.
+    verdicts: super::verdict::VerdictCache,
 }
 
 pub fn date_of(timestamp: u64) -> String {
@@ -1182,6 +1194,42 @@ fn chess_payload_plies(payload: &[u8], version: u8) -> Result<u32, GamesError> {
         .get(offset..offset + 2)
         .ok_or_else(|| GamesError::Invalid("the payload is shorter than its header".into()))?;
     Ok(u32::from(u16::from_le_bytes([count[0], count[1]])))
+}
+
+/// The plies a result payload carries, as the referee's three bytes each, in order.
+///
+/// Read from the same offsets `chess_payload_identity` uses, so the two cannot disagree about where the moves begin.
+/// A count that does not match the bytes actually present is refused rather than truncated: comparing a transcript
+/// against a list shorter than the payload holds would be comparing against nothing.
+fn chess_payload_moves(payload: &[u8], version: u8) -> Result<Vec<[u8; 3]>, GamesError> {
+    /// Bit 0 of the flags field: the payload carries its starting position.
+    const FLAG_FEN_START: u8 = 1;
+    let (header, flags, _) = chess_layout(version)?;
+    if payload.len() < header {
+        return Err(GamesError::Invalid("the payload is shorter than its header".into()));
+    }
+    let count = usize::from(chess_payload_plies(payload, version)? as u16);
+    let mut cursor = header;
+    if payload[flags] & FLAG_FEN_START != 0 {
+        let length = usize::from(
+            *payload
+                .get(cursor)
+                .ok_or_else(|| GamesError::Invalid("the payload's FEN length is missing".into()))?,
+        );
+        cursor += 1 + length;
+    }
+    let end = cursor
+        .checked_add(count * 3)
+        .ok_or_else(|| GamesError::Invalid("the payload's move count is not a length".into()))?;
+    if end != payload.len() {
+        return Err(GamesError::Invalid(
+            "the payload's move count does not match the bytes it carries".into(),
+        ));
+    }
+    Ok(payload[cursor..end]
+        .chunks_exact(3)
+        .map(|ply| [ply[0], ply[1], ply[2]])
+        .collect())
 }
 
 /// The referee's reading of a position, in the one word the answer uses.
@@ -1344,6 +1392,7 @@ impl GamesService {
             prober: None,
             probe_key: None,
             announce_verifiers: Mutex::new(HashMap::new()),
+            verdicts: super::verdict::VerdictCache::new(),
         }
     }
 
@@ -3108,6 +3157,65 @@ impl GamesService {
         })
     }
 
+    /// Whether a PvP result was played on the transcript this match holds, and what that transcript is called.
+    ///
+    /// `None` for a match with a machine on either side: such a match can never be `playing`, no ply can be sent for
+    /// it, and it has no transcript — so there is nothing to require of its result. `Some(digest)` when the payload's
+    /// plies are exactly the plies the match recorded, in order and byte for byte.
+    ///
+    /// The comparison is over **plies, not hashes**. A finished result's payload carries the claimed result, and a
+    /// transcript that has been read carries `unfinished`, so the two payloads differ by a byte and their hashes could
+    /// never be equal. The digest is computed here from the transcript and reported, never taken from the client.
+    fn transcript_binds_result(
+        &self,
+        row: &super::store::MatchRow,
+        payload_moves: &[[u8; 3]],
+    ) -> Result<Option<String>, GamesError> {
+        use super::matches::NO_WALLET;
+        use super::transcript;
+        if row.white == NO_WALLET || row.black == NO_WALLET {
+            return Ok(None);
+        }
+        let taken = self
+            .store
+            .moves_of(&row.game, &row.match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        if taken.is_empty() {
+            return Err(GamesError::TranscriptMismatch(
+                "this match has no recorded moves, so a result cannot be about it".into(),
+            ));
+        }
+        if taken.len() != payload_moves.len() {
+            return Err(GamesError::TranscriptMismatch(format!(
+                "the result reports {} plies and this match recorded {}",
+                payload_moves.len(),
+                taken.len()
+            )));
+        }
+        for (index, (recorded, reported)) in taken.iter().zip(payload_moves).enumerate() {
+            let ply = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let encoded = transcript::uci_bytes(&recorded.mv).ok_or_else(|| {
+                GamesError::Internal(format!("the ply this match recorded as {ply} is not UCI"))
+            })?;
+            if &encoded != reported {
+                return Err(GamesError::TranscriptMismatch(format!(
+                    "the result's ply {ply} is not the ply this match recorded"
+                )));
+            }
+        }
+        let played: Vec<String> = taken.iter().map(|ply| ply.mv.clone()).collect();
+        let digest = transcript::transcript_digest(row.chain_id, &played).map_err(|error| {
+            GamesError::Internal(format!("the transcript this match holds cannot be named: {error}"))
+        })?;
+        Ok(Some(hex::encode(digest)))
+    }
+
+    /// How many transcript verdicts this process remembers. For an operator asking whether the cache is bounded,
+    /// and for the test that proves a second read does not grow it.
+    pub fn cached_transcript_verdicts(&self) -> usize {
+        self.verdicts.len()
+    }
+
     /// One match's transcript, and whether the referee has confirmed it.
     ///
     /// The transcript is replayed in full on every read. Two things are checked, in this order, because they answer
@@ -3167,6 +3275,36 @@ impl GamesService {
                 return Ok(answer);
             }
         };
+        // The transcript's own name, from the one function that defines it, so a read and a settlement cannot
+        // disagree. It is cheap (bytes plus a hash) and it is the cache key, so it is computed whether or not the
+        // verdict is already known.
+        let digest = match transcript::transcript_digest(row.chain_id, &answer.moves) {
+            Ok(digest) => digest,
+            Err(error) => {
+                answer.reason = Some(format!("the transcript cannot be named: {error}"));
+                return Ok(answer);
+            }
+        };
+        let key = super::verdict::VerdictKey {
+            game: game_id.to_string(),
+            match_id: match_id.to_string(),
+            plies: answer.moves.len(),
+            digest,
+        };
+        if let Some(known) = self.verdicts.get(&key) {
+            answer.verified = known.verified;
+            answer.turn = known.turn;
+            answer.outcome = known.outcome;
+            answer.reason = known.reason;
+            answer.transcript_digest = known.verified.then(|| hex::encode(digest));
+            return Ok(answer);
+        }
+        let mut verdict = super::verdict::TranscriptVerdict {
+            verified: false,
+            outcome: None,
+            turn: None,
+            reason: None,
+        };
         let player = player_bytes(&row.white)?;
         let next = u32::try_from(taken.len())
             .ok()
@@ -3177,13 +3315,13 @@ impl GamesService {
                 // The referee read the game and refused it: an illegal ply, or a game that cannot be. Either way the
                 // transcript is not a board, and nothing about it is reported as one.
                 super::adapter::Outcome::Invalid => {
-                    answer.reason = Some("the referee refused this transcript".to_string())
+                    verdict.reason = Some("the referee refused this transcript".to_string())
                 }
                 outcome => {
-                    answer.verified = true;
-                    answer.turn = Some(transcript::mover_of(next).name().to_string());
+                    verdict.verified = true;
+                    verdict.turn = Some(transcript::mover_of(next).name().to_string());
                     // The referee answers about the player it was given, which here is White.
-                    answer.outcome = Some(
+                    verdict.outcome = Some(
                         match outcome {
                             super::adapter::Outcome::Win => "white_wins",
                             super::adapter::Outcome::Loss => "black_wins",
@@ -3193,15 +3331,18 @@ impl GamesService {
                         }
                         .to_string(),
                     );
-                    // A name for exactly the bytes the referee read, so a result can claim this transcript.
-                    answer.transcript_digest = Some(hex::encode({
-                        use sha3::Digest;
-                        sha3::Sha3_256::digest(&payload)
-                    }));
                 }
             },
-            Err(error) => answer.reason = Some(format!("the referee could not run: {error}")),
+            Err(error) => verdict.reason = Some(format!("the referee could not run: {error}")),
         }
+        self.verdicts.put(key, verdict.clone());
+        answer.verified = verdict.verified;
+        answer.turn = verdict.turn;
+        answer.outcome = verdict.outcome;
+        answer.reason = verdict.reason;
+        // A name for exactly the bytes the referee read, so a result can claim this transcript — and only when the
+        // referee confirmed them.
+        answer.transcript_digest = verdict.verified.then(|| hex::encode(digest));
         Ok(answer)
     }
 
@@ -3308,6 +3449,14 @@ impl GamesService {
                 side_name(request.side),
             )));
         }
+        // A PvP result must have been played on the transcript this match holds. Checked here — after the
+        // payload's own header, before a signature is verified or the referee is run — so a game that is not this
+        // game costs nothing, and is refused with the ply that disagrees.
+        let mut transcript_digest: Option<String> = None;
+        if matches!(kind, event::EventKind::Result) {
+            let payload_moves = chess_payload_moves(&payload, identity.version)?;
+            transcript_digest = self.transcript_binds_result(&registered, &payload_moves)?;
+        }
         let fields = event::EventFields {
             kind,
             game_id: &request.game_id,
@@ -3413,6 +3562,7 @@ impl GamesService {
                         "board": outcome.as_str(),
                         "reported_by": reporter,
                         "payload_sha3": hex::encode(super::verifier::sha3(&payload)),
+                        "transcript_digest": transcript_digest,
                     })
                     .to_string(),
                     verified: judged_by_approved,
@@ -3518,6 +3668,7 @@ impl GamesService {
             signers: verified.signers,
             authenticated: true,
             board: board_word(board.output.outcome),
+            transcript_digest,
             verified: receipt.as_ref().is_some_and(|receipt| receipt.verified),
             evidence_id: receipt.as_ref().map(|receipt| receipt.evidence_id),
             reward_units: receipt.map(|receipt| receipt.reward_units).unwrap_or(0),

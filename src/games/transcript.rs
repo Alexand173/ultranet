@@ -66,6 +66,17 @@ pub const TRANSCRIPT_DAY: u32 = 1;
 /// from White's side, which is also the side that plays the first ply.
 pub const READING_SIDE: u8 = 0;
 
+/// The name of a transcript: SHA3-256 over the exact `result/v1` the referee reads for it.
+///
+/// One definition, called by the read that reports it and by the settlement that records it, so the two can never
+/// disagree about what a transcript is called. It is *not* the hash of a finished result's payload — that payload
+/// carries the claimed result and therefore different bytes — which is why the binding compares plies and lets this
+/// be a reported name rather than a claimed one.
+pub fn transcript_digest(chain_id: u32, moves: &[String]) -> Result<[u8; 32], MoveError> {
+    use sha3::Digest;
+    Ok(Sha3_256::digest(replay_payload(chain_id, moves)?).into())
+}
+
 /// One UCI move as the referee's three bytes: origin, destination, and a promotion code (`q`0 `r`1 `b`2 `n`3).
 ///
 /// A move that promotes nothing carries **0**, not 255: in a payload the byte is read only when a pawn reaches the

@@ -9301,6 +9301,30 @@ mod reward_pools {
             signature: hex::encode(keys.sign(&digest)),
         };
 
+        // The match must have been played for a result to be about it: the plies the payload reports, recorded.
+        let played_at = h.service.now();
+        for (index, mv) in super::payload_plies(&payload).into_iter().enumerate() {
+            let ply = index as u32 + 1;
+            let signer = if ply % 2 == 1 { &white } else { &black };
+            h.service
+                .store()
+                .move_append(
+                    &crate::games::store::MoveInput {
+                        game: crate::games::identity::CHESS_REGISTRY_ID,
+                        match_id: &match_id,
+                        ply,
+                        by_address: &signer.address(),
+                        mv: &mv,
+                        nonce: "0123456789abcdef",
+                        timestamp: played_at,
+                        signature: "00",
+                        public_key: "00",
+                    },
+                    played_at,
+                )
+                .expect("the ply the result reports is recorded");
+        }
+
         let day = h.service.today();
         let before = h.service.wallet(&white_address).unwrap();
         let response = h
@@ -11533,6 +11557,200 @@ mod reward_pools {
             play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)),
             Err(GamesError::MatchNotActive(state)) if state == "active"
         ));
+    }
+
+    // --- the result must be the game the match recorded ---------------------------------------------
+
+    /// A PvP result is checked against the transcript, not only against the payload it carries: a player could
+    /// otherwise play one game through the service and report a different, winning one.
+    #[tokio::test]
+    async fn a_pvp_result_that_is_not_the_recorded_game_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        // The match recorded a quiet opening; the report is a mate in seven. Both are legal games, and only one of
+        // them is this match's.
+        declare_played_match(&h, "match-00000000res1", &white, &black, &unfinished_board(0)).await;
+        let now = h.service.now();
+        let request = signed_event(
+            crate::games::event::EventKind::Result,
+            0,
+            "match-00000000res1",
+            &scholar_mate_board(),
+            &white,
+            &black,
+            "0123456789abcdef",
+            now,
+        );
+        match h.service.submit_signed_event(request).await {
+            Err(GamesError::TranscriptMismatch(reason)) => {
+                assert!(reason.contains("2") || reason.contains("ply"), "the refusal names the ply: {reason}")
+            }
+            other => panic!("a result that is not the recorded game must be refused, got {other:?}"),
+        }
+        assert!(
+            h.service.store().wins_for_day(crate::games::rules::GAME_CHESS, DAY).unwrap().is_empty(),
+            "a refused result writes no receipt"
+        );
+    }
+
+    /// A PvP match nobody has moved in has no game to report, however well the result is signed.
+    #[tokio::test]
+    async fn a_pvp_match_with_no_recorded_moves_refuses_a_result() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        declare_match(&h, "match-00000000res2", &white, &black).await;
+        let now = h.service.now();
+        let request = signed_event(
+            crate::games::event::EventKind::Result,
+            0,
+            "match-00000000res2",
+            &scholar_mate_board(),
+            &white,
+            &black,
+            "0123456789abcdef",
+            now,
+        );
+        match h.service.submit_signed_event(request).await {
+            Err(GamesError::TranscriptMismatch(reason)) => {
+                assert!(reason.contains("no recorded moves"), "{reason}")
+            }
+            other => panic!("an unplayed match has no result, got {other:?}"),
+        }
+    }
+
+    /// The happy path, and the thing an auditor needs: the receipt and the answer name the transcript the game was
+    /// played on, and that name is the same one `GET /moves` reports for the same match.
+    #[tokio::test]
+    async fn a_pvp_result_names_the_transcript_it_was_played_on() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        declare_played_match(&h, "match-00000000res3", &white, &black, &scholar_mate_board()).await;
+        let now = h.service.now();
+        let request = signed_event(
+            crate::games::event::EventKind::Result,
+            0,
+            "match-00000000res3",
+            &scholar_mate_board(),
+            &white,
+            &black,
+            "0123456789abcdef",
+            now,
+        );
+        let response = h.service.submit_signed_event(request).await.expect("the recorded game, reported");
+        let named = response.transcript_digest.expect("a PvP result names its transcript");
+
+        let read = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, "match-00000000res3")
+            .expect("the transcript is still readable");
+        assert_eq!(
+            read.transcript_digest.as_deref(),
+            Some(named.as_str()),
+            "the read and the settlement name the same bytes"
+        );
+        let wins = h.service.store().wins_for_day(crate::games::rules::GAME_CHESS, DAY).unwrap();
+        assert_eq!(wins.len(), 1);
+        assert!(
+            wins[0].detail.contains(&named),
+            "the receipt carries the name beside its payload hash: {}",
+            wins[0].detail
+        );
+    }
+
+    /// A match against a machine has no transcript — no ply can be sent for one — so its result is asked for none.
+    #[tokio::test]
+    async fn a_machine_match_reports_a_result_without_a_transcript() {
+        use crate::games::event::{event_digest, state_commitment, EventFields, EventKind, EventProof};
+        use crate::games::matches::NO_WALLET;
+        let h = harness(Options::default());
+        let player = QuantumKeyPair::generate();
+        declare_solo_match(&h, "match-00000000res4", &player).await;
+
+        // Built by hand because the machine side is an address no key hashes to, which a key-pair helper cannot say.
+        let payload = scholar_mate_board();
+        let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+        let commitment = state_commitment(game_id, CHESS_CHAIN, "match-00000000res4", &payload);
+        let address = player.address();
+        let fields = EventFields {
+            kind: EventKind::Result,
+            game_id,
+            chain_id: CHESS_CHAIN,
+            match_id: "match-00000000res4",
+            state_commitment: commitment,
+            white: &address,
+            black: NO_WALLET,
+            side: 0,
+            nonce: "0123456789abcdef",
+            timestamp: h.service.now(),
+        };
+        let proof = EventProof {
+            public_key: hex::encode(&player.public_key),
+            signature: hex::encode(player.sign(&event_digest(&fields))),
+        };
+        let request = crate::games::service::SignedEventRequest {
+            game_id: game_id.to_string(),
+            chain_id: CHESS_CHAIN,
+            match_id: "match-00000000res4".to_string(),
+            kind: "result".to_string(),
+            side: 0,
+            payload: hex::encode(&payload),
+            state_commitment: hex::encode(commitment),
+            white: address.clone(),
+            black: NO_WALLET.to_string(),
+            nonce: "0123456789abcdef".to_string(),
+            timestamp: fields.timestamp,
+            proofs: vec![crate::games::service::EventProofBody {
+                public_key: proof.public_key,
+                signature: proof.signature,
+            }],
+        };
+        let response = h.service.submit_signed_event(request).await.expect("a machine match settles as before");
+        assert_eq!(response.outcome, "white_wins");
+        assert_eq!(response.transcript_digest, None, "there is no transcript to name");
+    }
+
+    /// The verdict cache is keyed by the exact transcript: the same game answers identically without being replayed,
+    /// and a ply that arrives is a new question with a new answer.
+    #[tokio::test]
+    async fn a_second_read_of_the_same_transcript_is_a_cached_answer() {
+        let h = harness(Options::default());
+        let (match_id, white, black) = playing_match(&h).await;
+        let now = h.service.now();
+        play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)).expect("e4");
+
+        assert_eq!(h.service.cached_transcript_verdicts(), 0, "nothing has been asked yet");
+        let first = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert_eq!(h.service.cached_transcript_verdicts(), 1, "one replay, one remembered answer");
+
+        let second = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert_eq!(first, second, "an unchanged transcript answers identically");
+        assert_eq!(
+            h.service.cached_transcript_verdicts(),
+            1,
+            "and the second read did not add a second entry, so it was the cache that answered"
+        );
+
+        play(&h, &match_id, move_for(&match_id, 2, "e7e5", &black, "fedcba9876543210", now)).expect("e5");
+        let grown = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert_eq!(grown.plies, 2);
+        assert_ne!(
+            grown.transcript_digest, first.transcript_digest,
+            "a different game has a different name"
+        );
+        assert_eq!(
+            h.service.cached_transcript_verdicts(),
+            2,
+            "a grown transcript is a new question, not a stale answer"
+        );
     }
 
     /// `playing` is not a dead end: an event settles a match that has begun, and the side that lost pays.
@@ -16219,6 +16437,62 @@ async fn declare_match(h: &Harness, match_id: &str, white: &QuantumKeyPair, blac
         .expect("Black may accept it");
 }
 
+
+/// The plies a test payload carries, as UCI — what a PvP match must have recorded before its result is accepted.
+fn payload_plies(payload: &[u8]) -> Vec<String> {
+    let count = usize::from(u16::from_le_bytes([payload[13], payload[14]]));
+    let name = |square: u8| format!("{}{}", (b'a' + square % 8) as char, (b'1' + square / 8) as char);
+    (0..count)
+        .map(|index| {
+            let at = 15 + index * 3;
+            let (from, to, promo) = (payload[at], payload[at + 1], payload[at + 2]);
+            let mut text = format!("{}{}", name(from), name(to));
+            // A payload's promotion byte is read only when a pawn reaches the last rank. These boards have none, so
+            // the letter is added only for a move that could be one.
+            if promo <= 3 && (to / 8 == 7 || to / 8 == 0) && (from / 8 == 6 || from / 8 == 1) {
+                text.push(['q', 'r', 'b', 'n'][usize::from(promo)]);
+            }
+            text
+        })
+        .collect()
+}
+
+/// A PvP match that was actually played: declared, and then the plies its payload reports, recorded in order.
+///
+/// The service refuses a PvP result that is not the game the match recorded, so a test that reports a result has to
+/// have played one. Building the transcript from the payload keeps the two identical by construction.
+async fn declare_played_match(
+    h: &Harness,
+    match_id: &str,
+    white: &QuantumKeyPair,
+    black: &QuantumKeyPair,
+    payload: &[u8],
+) {
+    declare_match(h, match_id, white, black).await;
+    let now = h.service.now();
+    for (index, mv) in payload_plies(payload).into_iter().enumerate() {
+        let ply = index as u32 + 1;
+        let signer = if ply % 2 == 1 { white } else { black };
+        h.service
+            .store()
+            .move_append(
+                &crate::games::store::MoveInput {
+                    game: crate::games::identity::CHESS_REGISTRY_ID,
+                    match_id,
+                    ply,
+                    by_address: &address_of(signer),
+                    mv: &mv,
+                    nonce: "0123456789abcdef",
+                    timestamp: now,
+                    signature: "00",
+                    public_key: "00",
+                },
+                now,
+            )
+            .expect("the ply the result reports is recorded");
+    }
+}
+
 /// A match against no wallet at all: the shape of a game against a local computer. One signature.
 async fn declare_solo_match(h: &Harness, match_id: &str, player: &QuantumKeyPair) {
     use crate::games::matches::NO_WALLET;
@@ -16438,7 +16712,7 @@ async fn a_result_is_recorded_for_the_side_the_board_decided_for_and_bound_to_it
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
     // The judge is not enough: the money has to exist and what it pays has to be approved before a reservation
     // can succeed. Funded first, then approved by the same wallet that funded it.
@@ -16503,8 +16777,8 @@ async fn a_result_cannot_be_moved_to_another_match_and_two_matches_get_two_recei
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
-    declare_match(&h, OTHER_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
+    declare_played_match(&h, OTHER_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let payload = scholar_mate_board();
     let now = h.service.now();
@@ -16539,7 +16813,7 @@ async fn a_result_naming_another_appchain_is_refused() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let mut request =
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
@@ -16559,7 +16833,7 @@ async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -16602,7 +16876,7 @@ async fn a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_no
     let h = harness(Options::default());
     assert!(h.service.policy().chess.pays, "the harness must be the paying one");
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
     let response = h.service.submit_signed_event(request).await.expect("the result is still recorded");
 
@@ -16682,7 +16956,7 @@ async fn a_result_rolls_back_when_the_evidence_binding_cannot_be_written() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let request = |now| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
@@ -16700,7 +16974,7 @@ async fn a_result_rolls_back_when_the_lifecycle_row_cannot_be_written() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let request = |now| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
@@ -16718,7 +16992,7 @@ async fn a_result_rolls_back_when_the_reward_cannot_be_credited() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -16740,7 +17014,7 @@ async fn a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_ju
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -16799,7 +17073,7 @@ async fn a_result_can_be_resubmitted_after_a_failed_attempt() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -16830,7 +17104,7 @@ async fn concurrent_results_for_one_match_produce_one_receipt() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;

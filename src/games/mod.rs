@@ -45,6 +45,7 @@ pub mod service;
 pub mod shadow;
 pub mod store;
 pub mod transcript;
+pub mod verdict;
 pub mod usage;
 pub mod verifier;
 
