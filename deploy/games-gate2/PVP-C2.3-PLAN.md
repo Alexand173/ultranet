@@ -1,0 +1,124 @@
+# C2.3 — the board and the start of a PvP game
+
+Status: planned, nothing implemented. Written 2026-12-24, after C2.2 went green on two devices.
+Scope note: this plan does **not** touch the referee's rules, the pool accounting, production, or the payout flags.
+It adds one state transition and one transport, and it reuses the referee that already validates replays.
+
+## 1. What exists, and what is genuinely missing
+
+```
+  wallet A ── declare ──┐
+                        ├─▶ matches (pending) ── join ──▶ active ── stake ──▶ active + both stakes held
+  wallet B ── join ─────┘                                                          │
+                                                                                   │  ??? ← nothing here
+                                                                                   ▼
+                                                        signed result/v1|v2 ──▶ settled ──▶ payout worker
+```
+
+Everything up to "both stakes held" is real and proven: schema 27, the declaration and join, the stake hold, the
+payout worker, and a two-device E2E that ends with the service reporting both stakes held.
+
+What is missing is the middle: a match has **no `playing` state**, there is **no way to send a move**, and the
+Android board has no mode in which the opponent is a person. A result can only be submitted as a whole signed
+replay, which is fine at the end of a game and useless during one.
+
+## 2. The one design decision that shapes everything
+
+A live game needs the other side's moves. Two ways:
+
+| option | what it costs | what it buys |
+| --- | --- | --- |
+| **A. Service-mediated transcript** — each move is a small signed record appended to the match; the board reads the transcript | one route, one table, one signature per move, a poll | live play, resumable games, a transcript the result must match, and something to time out on |
+| **B. Play-out, submit at the end** — devices exchange moves out of band, the result is the replay | nothing new on the server | nothing during the game: no turn order, no resume, no way to notice a player who vanished |
+
+**Recommendation: A, with the referee validating the transcript, not every move.** Per-move validation means
+replaying from the initial position for every ply (measure it: the referee's own fuel figures are in the H8 record);
+validating on read is one replay of a game that is at most a few hundred plies, and it is enough because a move
+that is illegal makes the *transcript* invalid, which is a result the service can refuse outright.
+
+## 3. Server work
+
+### 3.1 The `playing` state
+
+`MatchState` gains `playing` between `active` and `settled`. It is entered **only** by
+`POST /api/games/matches/{game}/{match}/start`, which:
+
+* requires both stakes `held` (`stakes.white == "held" && stakes.black == "held"`) — no other route to `playing`;
+* is signed by one player (the same one-signature discipline as a declaration; the other has already consented by
+  staking), idempotent, and answers the match as it stands;
+* records `started_at` and `started_by`, so a reconnected phone learns the truth from the service;
+* refuses `start` on a match that is `settled` or already past `playing` (idempotent answer, not an error).
+
+Schema 28: `matches.started_at INTEGER`, `matches.started_by TEXT`, and `playing` added to the state check.
+Migration 27 → 28 is additive; a rehearsal against a copy of the production database, like the 22 → 25 one.
+
+### 3.2 The transcript
+
+Schema 28 also adds `match_moves(match_id, ply, by_address, move, signature, received_at)` with `(match_id, ply)`
+primary key, so a duplicate ply is a no-op and two different moves for one ply is a refusal.
+
+Routes:
+
+* `POST /api/games/matches/{game}/{match}/move` — body `{ply, move, nonce, timestamp, proof}`; the move is UCI
+  (`e2e4`, `e7e8q`); refused unless the match is `playing`, the signer is the player whose turn it is, and the ply
+  is the next one;
+* `GET /api/games/matches/{game}/{match}/moves?from=N` — public, like the match itself.
+
+Turn order and legality are checked by replaying the transcript through the referee, and the answer carries
+`state`, `turn` (white/black), and the last ply — the board's only source of truth about whose move it is.
+
+### 3.3 How the staked money is settled
+
+Unchanged: the existing signed `result/v1|v2` event with the full replay, verified by the referee, then the payout
+worker. C2.3 adds one rule: **a submitted result must match the transcript**, or the transcript wins and the result
+is refused. That is a `matches.rs` check, not a new mechanism.
+
+## 4. Client work (Android)
+
+The board already exists and is tested (`ChessScreen`, `ChessRules`, the accessibility-complete board). PvP reuses
+it in a fourth mode, and the differences are exactly four:
+
+1. **the opponent is the transcript**, not the local engine: no `ChessAi`, no thinking state;
+2. **moves are sent**, and the board is only enabled when `turn == my colour` and the match is `playing`;
+3. **a `Start the game` button**, which is what C2.2 deliberately left out — enabled only when the service answers
+   `playing`, never by a local flag;
+4. **resignation is a signed event** (already implemented), and the result is the existing signed replay.
+
+Polling: the transcript route every 2 s while it is my opponent's turn, and every 10 s otherwise. A move is sent
+with a fresh signature over `(match, ply, move)` — the same discipline as a declaration, no session.
+
+## 5. Tests
+
+* **Rust, `games::`**: `start` refuses a match with one stake, twice, and after `settled`; `playing` is not reachable
+  any other way; a move out of turn, a move for a ply that exists, an illegal move by replay, a move by a stranger,
+  and a move on a non-`playing` match are each refused with their own code; a result that disagrees with the
+  transcript is refused. Schema 28 rehearsal on a copy of production.
+* **Android, JVM**: the PvP board's turn gate (my move / their move), and that no move is sent when the service says
+  it is not my turn. **Instrumented, one device**: transcript read, a move posted, the board following it.
+* **Two devices, end to end** — the gate for C2.3: the existing `run-pvp-stake-e2e.sh` extended past both stakes
+  held: A starts, the service answers `playing`, both boards enable on their own turn, a short game (four plies
+  each) is played through the transcript, A resigns, the service settles, and `pool-audit` reports the charge.
+
+## 6. Decisions this needs before coding
+
+1. **Move transport**: A (transcript) as above, or B. Recommendation: A.
+2. **Referee on every move or on read**: recommendation on read, one replay per `GET`, with the measured cost
+   recorded before it ships.
+3. **What happens when a player stops moving**: C2.3 recommends *nothing* — a stalled match stays `playing` and the
+   money stays staked, because any timeout is a rule about who wins and that is an owner decision, not a UI one. A
+   `pool-audit` line for matches `playing` longer than a day would show the size of the problem.
+4. **Time control**: none in C2.3. A clock is a per-move rule the referee would have to enforce; it belongs with the
+   timeout decision above.
+
+## 7. Order of work
+
+1. Schema 28 + `start` + tests (smallest slice that makes `playing` real and observable).
+2. Move route + transcript + turn/legality by replay + tests.
+3. Android board in PvP mode, reading the transcript, sending signed moves.
+4. `Start the game` on the C2.2 card, enabled only on `playing`.
+5. Two-device E2E extended to a played game and a settled result.
+6. Runbook update, then the gate decision.
+
+Definition of done: a `playing` state that only both stakes can reach; two devices playing each other through the
+service with the referee refusing any illegal transcript; a result that must agree with the transcript; and the
+money moving exactly once, on the existing payout path.
