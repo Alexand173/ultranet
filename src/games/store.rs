@@ -36,7 +36,7 @@ use thiserror::Error;
 /// identity link that binds Ultra Chess's catalog listing to the built-in runtime it is played on; 25 adds
 /// the Random start the service issued to a wallet for one UTC day — the position a Random game is played
 /// from, so that the client can no longer choose it.
-pub(crate) const SCHEMA_VERSION: i64 = 27;
+pub(crate) const SCHEMA_VERSION: i64 = 28;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -79,6 +79,10 @@ pub enum StoreError {
     /// The match exists but is not open: still waiting for the opponent's signature, or already settled.
     #[error("that match is {0} and cannot take that write")]
     MatchNotOpen(String),
+    /// A staked match cannot begin until both sides have staked. The two holds are checked in the same statement
+    /// that writes `playing`, so there is no instant in which a match is playing with one stake.
+    #[error("both sides must stake before the match can begin")]
+    MatchStakesNotHeld,
     #[error("the balance {available} is below the withdrawal minimum {minimum}")]
     BelowMinimum { available: u64, minimum: u64 },
     #[error("today's withdrawal ceiling has been reached")]
@@ -1844,6 +1848,9 @@ impl GamesStore {
                 digest: input.digest,
                 created_at: now,
                 activated_at: (input.state == super::matches::MatchState::Active).then_some(now),
+                // A declaration never begins a game: `playing` needs two held stakes, which cannot exist yet.
+                started_at: None,
+                started_by: None,
                 settled_at: None,
                 nonce: Some(input.nonce.clone()),
                 declared_at: Some(input.declared_at),
@@ -1863,7 +1870,8 @@ impl GamesStore {
         let row = connection
             .query_row(
                 "SELECT chain_id, white, black, creator, state, outcome, digest, created_at, \
-                 activated_at, settled_at, nonce, declared_at FROM matches WHERE game = ?1 AND match_id = ?2",
+                 activated_at, started_at, started_by, settled_at, nonce, declared_at \
+                 FROM matches WHERE game = ?1 AND match_id = ?2",
                 params![game, match_id],
                 |row| {
                     Ok((
@@ -1879,6 +1887,8 @@ impl GamesStore {
                         row.get::<_, Option<i64>>(9)?,
                         row.get::<_, Option<String>>(10)?,
                         row.get::<_, Option<i64>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, Option<i64>>(13)?,
                     ))
                 },
             )
@@ -1893,6 +1903,8 @@ impl GamesStore {
             digest,
             created_at,
             activated_at,
+            started_at,
+            started_by,
             settled_at,
             nonce,
             declared_at,
@@ -1916,6 +1928,8 @@ impl GamesStore {
                 .map_err(|_| StoreError::Malformed("a stored match digest is not 32 bytes".into()))?,
             created_at: to_u64(created_at)?,
             activated_at: activated_at.map(to_u64).transpose()?,
+            started_at: started_at.map(to_u64).transpose()?,
+            started_by,
             settled_at: settled_at.map(to_u64).transpose()?,
             nonce,
             declared_at: declared_at.map(to_u64).transpose()?,
@@ -2196,9 +2210,47 @@ impl GamesStore {
         if changed == 1 {
             return Ok(());
         }
+        // The guard has to be given up before reading the row back: `match_row` takes the same lock, and a std
+        // mutex does not care that it is the same thread. Without this line the refusal path deadlocks the
+        // request rather than answering it.
+        drop(connection);
         match self.match_row(game, match_id)? {
             None => Err(StoreError::MatchMissing),
             Some(row) => Err(StoreError::MatchNotOpen(row.state.code().into())),
+        }
+    }
+
+    /// Begin a staked match: `active` becomes `playing`, and only when **both** stakes are held.
+    ///
+    /// The two holds are counted in the same statement that writes the state, so there is no instant in which a
+    /// match is `playing` with one stake — and no second write that could disagree with the first. The payers are
+    /// required to be the two players of the match, which is what makes "two rows" mean "both sides" rather than
+    /// "somebody staked twice" (the primary key already forbids the latter, and this makes it legible).
+    ///
+    /// A match that is already `playing` is not an error: each player presses the button on their own phone, so the
+    /// second start is an answer, not a repetition to refuse.
+    pub fn start_match(&self, game: &str, match_id: &str, by: &str, now: u64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE matches SET state = 'playing', started_at = ?3, started_by = ?4 \
+             WHERE game = ?1 AND match_id = ?2 AND state = 'active' \
+               AND (SELECT COUNT(*) FROM match_stakes s \
+                     WHERE s.match_id = ?2 AND s.state = 'held' \
+                       AND s.payer IN (matches.white, matches.black)) = 2",
+            params![game, match_id, to_i64(now)?, by],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        drop(connection);
+        match self.match_row(game, match_id)? {
+            None => Err(StoreError::MatchMissing),
+            Some(row) if row.state == super::matches::MatchState::Playing => Ok(()),
+            Some(row) if row.state != super::matches::MatchState::Active => {
+                Err(StoreError::MatchNotOpen(row.state.code().into()))
+            }
+            // Still active, so the statement's own reason is the answer: the stakes are not both in.
+            Some(_) => Err(StoreError::MatchStakesNotHeld),
         }
     }
 
@@ -2267,11 +2319,15 @@ impl GamesStore {
         match written {
             Ok(_) => {
                 // The match is settled by the same transaction that stores the evidence for settling it. A
-                // match that is not `active` — unknown, still `pending`, or already `settled` — rolls the
+                // match that cannot take an event — unknown, still `pending`, or already `settled` — rolls the
                 // insert back, so an event can never exist without a match to belong to.
+                //
+                // `active` as well as `playing`, on purpose: a match against a machine is active from its
+                // declaration and never stakes, so requiring `playing` would make a single-player resignation
+                // impossible to record. A `pending` match is refused either way — nobody has agreed to it yet.
                 let settled = tx.execute(
                     "UPDATE matches SET state = 'settled', outcome = ?3, settled_at = ?4 \
-                     WHERE game = ?1 AND match_id = ?2 AND state = 'active'",
+                     WHERE game = ?1 AND match_id = ?2 AND state IN ('active','playing')",
                     params![input.game, input.match_id, input.outcome, to_i64(now)?],
                 )?;
                 if settled != 1 {
@@ -2612,6 +2668,10 @@ pub struct MatchRow {
     pub digest: [u8; 32],
     pub created_at: u64,
     pub activated_at: Option<u64>,
+    /// When a player began the game, and which one. `None` until the match is `playing`, and `None` for every
+    /// match that existed before schema 28.
+    pub started_at: Option<u64>,
+    pub started_by: Option<String>,
     pub settled_at: Option<u64>,
     /// The declaration's own terms, `None` for a match registered before schema 27.
     pub nonce: Option<String>,
@@ -2910,7 +2970,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 26] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 27] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -2937,6 +2997,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (25, upgrade_to_chess_start),
         (26, upgrade_to_match_stakes),
         (27, upgrade_to_match_declaration_fields),
+        (28, upgrade_to_match_playing),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -3284,6 +3345,76 @@ fn upgrade_to_match_declaration_fields(connection: &Connection) -> Result<(), St
         add_column_if_missing(connection, "matches", "nonce", "TEXT")?;
         add_column_if_missing(connection, "matches", "declared_at", "INTEGER")?;
         Ok(())
+    })
+}
+
+/// The matches table with `playing` among its states, and the two columns that say who began the game.
+///
+/// The copy names every column explicitly, including `nonce` and `declared_at` (added at 27) so a database that
+/// has them keeps them, and writes NULL into the two new ones: no match that exists at this moment has begun.
+const MATCHES_PLAYING_SCHEMA: &str = "
+    CREATE TABLE matches_v28 (
+        game TEXT NOT NULL,
+        match_id TEXT NOT NULL,
+        chain_id INTEGER NOT NULL CHECK (chain_id > 0),
+        white TEXT NOT NULL,
+        black TEXT NOT NULL,
+        creator TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','active','playing','settled')),
+        outcome TEXT,
+        digest BLOB NOT NULL CHECK (length(digest) = 32),
+        created_at INTEGER NOT NULL,
+        activated_at INTEGER,
+        started_at INTEGER,
+        started_by TEXT,
+        settled_at INTEGER,
+        nonce TEXT,
+        declared_at INTEGER,
+        PRIMARY KEY (game, match_id),
+        CHECK (white <> black)
+    );
+    INSERT INTO matches_v28
+        (game, match_id, chain_id, white, black, creator, state, outcome, digest, created_at,
+         activated_at, started_at, started_by, settled_at, nonce, declared_at)
+        SELECT game, match_id, chain_id, white, black, creator, state, outcome, digest, created_at,
+               activated_at, NULL, NULL, settled_at, nonce, declared_at
+          FROM matches;
+    DROP TABLE matches;
+    ALTER TABLE matches_v28 RENAME TO matches;
+    CREATE INDEX IF NOT EXISTS matches_by_player ON matches (white, game, state);
+    CREATE INDEX IF NOT EXISTS matches_by_opponent ON matches (black, game, state);
+";
+
+/// Schema 27 to 28: a staked match can be `playing`, and the row records who began it and when.
+///
+/// SQLite cannot widen a `CHECK`, so the table is rebuilt the way [`widen_signed_event_kinds`] rebuilds
+/// `signed_events`: every row is copied explicitly, the old table is dropped, the new one takes its name, and the
+/// two player indexes are recreated. `started_at` and `started_by` ride along in the rebuild rather than as
+/// `ALTER TABLE` steps, because a rebuild is already the only way to change the check.
+///
+/// **No historical row changes meaning.** A `pending`, `active` or `settled` match keeps its state, and every match
+/// that exists at this moment reads `started_at` NULL — "no game has begun", which is exactly what was true of it.
+fn upgrade_to_match_playing(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step_with(connection, 28, |connection| {
+        // Re-runnable like every other step: a table that already allows `playing` is not rebuilt again. The
+        // skip lives *inside* the step on purpose — returning before `upgrade_step_with` would leave the version
+        // at 27, and a database that was already correct would then be reopened as an older one for ever.
+        let existing: Option<String> = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'matches'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(existing) = existing else {
+            return Ok(());
+        };
+        if existing.contains("'playing'") {
+            return Ok(());
+        }
+        connection
+            .execute_batch(MATCHES_PLAYING_SCHEMA)
+            .map_err(StoreError::from)
     })
 }
 
@@ -4637,6 +4768,108 @@ mod tests {
             GamesStore::open(&path),
             Err(StoreError::Malformed(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Schema 27 to 28 rebuilds `matches` to admit `playing`. Every existing row keeps its meaning, and the two new
+    /// columns are NULL on all of them: no match that existed before this step could have begun.
+    #[test]
+    fn the_playing_step_preserves_every_existing_match() {
+        let dir = std::env::temp_dir().join(format!("games-playing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("games.db");
+        {
+            // A database at 27, with the table as it was then: three states, no `started_at`, no check that
+            // admits `playing`.
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     INSERT INTO meta (key, value) VALUES ('schema_version', '27');
+                     CREATE TABLE service_state (
+                         id INTEGER PRIMARY KEY CHECK (id = 1),
+                         accepting INTEGER NOT NULL,
+                         paying INTEGER NOT NULL,
+                         reason TEXT,
+                         updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO service_state (id, accepting, paying, reason, updated_at) VALUES (1, 1, 1, NULL, 0);
+                     CREATE TABLE matches (
+                         game TEXT NOT NULL,
+                         match_id TEXT NOT NULL,
+                         chain_id INTEGER NOT NULL CHECK (chain_id > 0),
+                         white TEXT NOT NULL,
+                         black TEXT NOT NULL,
+                         creator TEXT NOT NULL,
+                         state TEXT NOT NULL CHECK (state IN ('pending','active','settled')),
+                         outcome TEXT,
+                         digest BLOB NOT NULL CHECK (length(digest) = 32),
+                         created_at INTEGER NOT NULL,
+                         activated_at INTEGER,
+                         settled_at INTEGER,
+                         nonce TEXT,
+                         declared_at INTEGER,
+                         PRIMARY KEY (game, match_id),
+                         CHECK (white <> black)
+                     );
+                     CREATE INDEX matches_by_player ON matches (white, game, state);
+                     CREATE INDEX matches_by_opponent ON matches (black, game, state);
+                     INSERT INTO matches VALUES
+                         ('g','m1',3,'aa','bb','aa','pending',NULL,zeroblob(32),5,NULL,NULL,'n1',5);
+                     INSERT INTO matches VALUES
+                         ('g','m2',3,'aa','bb','aa','active',NULL,zeroblob(32),6,6,NULL,'n1',6);
+                     INSERT INTO matches VALUES
+                         ('g','m3',3,'aa','bb','aa','settled','white_wins',zeroblob(32),7,7,8,'n1',7);",
+                )
+                .unwrap();
+        }
+
+        let store = GamesStore::open(&path).expect("a schema 27 database upgrades to 28");
+        let pending = store.match_row("g", "m1").unwrap().expect("the pending match");
+        assert_eq!(pending.state, super::super::matches::MatchState::Pending);
+        assert_eq!(pending.nonce.as_deref(), Some("n1"), "the declaration's terms survive the rebuild");
+        let active = store.match_row("g", "m2").unwrap().expect("the active match");
+        assert_eq!(active.state, super::super::matches::MatchState::Active);
+        assert_eq!(active.activated_at, Some(6));
+        let settled = store.match_row("g", "m3").unwrap().expect("the settled match");
+        assert_eq!(settled.state, super::super::matches::MatchState::Settled);
+        assert_eq!(settled.outcome.as_deref(), Some("white_wins"));
+        assert_eq!(settled.settled_at, Some(8));
+        assert_eq!(settled.started_at, None, "no match that existed then could have begun");
+        assert_eq!(settled.started_by, None);
+
+        // The widened check is real, the player indexes came back, and a `playing` row can now be written.
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute("UPDATE matches SET state = 'playing', started_at = 9, started_by = 'aa' WHERE match_id = 'm2'", [])
+                .expect("playing is a state the table now admits");
+            let indexes: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('matches_by_player','matches_by_opponent')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(indexes, 2, "both player indexes were recreated with the table");
+        }
+        assert_eq!(
+            store.match_row("g", "m2").unwrap().unwrap().state,
+            super::super::matches::MatchState::Playing
+        );
+
+        // The step is re-runnable: a second pass sees `playing` in the table and does nothing.
+        {
+            let connection = store.lock().unwrap();
+            super::upgrade_to_match_playing(&connection).expect("the step runs again");
+            super::upgrade_to_match_playing(&connection).expect("and again");
+        }
+        assert_eq!(
+            store.match_row("g", "m3").unwrap().unwrap().settled_at,
+            Some(8),
+            "re-running the step changed no row"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

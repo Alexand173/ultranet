@@ -11144,6 +11144,272 @@ mod reward_pools {
         assert!(both.stakes.both_held(), "both sides held is the only startable state");
     }
 
+    // --- beginning a staked match: the one way into `playing` ---------------------------------------
+
+    /// One player's signed start, over the chain the game plays on.
+    fn start_for(
+        match_id: &str,
+        signer: &QuantumKeyPair,
+        nonce: &str,
+        timestamp: u64,
+    ) -> crate::games::service::MatchStartRequest {
+        use crate::games::matches::{start_digest, StartFields};
+        let fields = StartFields {
+            game_id: crate::games::identity::CHESS_REGISTRY_ID,
+            chain_id: CHESS_CHAIN,
+            match_id,
+            nonce,
+            timestamp,
+        };
+        crate::games::service::MatchStartRequest {
+            chain_id: CHESS_CHAIN,
+            nonce: nonce.to_string(),
+            timestamp,
+            proof: crate::games::service::EventProofBody {
+                public_key: hex::encode(&signer.public_key),
+                signature: hex::encode(signer.sign(&start_digest(&fields))),
+            },
+        }
+    }
+
+    fn begin(
+        h: &Harness,
+        match_id: &str,
+        request: crate::games::service::MatchStartRequest,
+    ) -> Result<crate::games::service::MatchResponse, GamesError> {
+        h.service
+            .start_match(crate::games::identity::CHESS_REGISTRY_ID, match_id, request)
+    }
+
+    /// Both sides stake, which is the precondition a start has to find already true.
+    fn stake_both(h: &Harness, match_id: &str, white: &QuantumKeyPair, black: &QuantumKeyPair, now: u64) {
+        let (w, b) = (address_of(white), address_of(black));
+        hold(
+            h,
+            match_id,
+            stake_for(match_id, &w, &b, white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+        hold(
+            h,
+            match_id,
+            stake_for(match_id, &b, &w, black, "fedcba9876543210", now + 3_600, transfer_envelope(&b, &w, 100, 12)),
+        )
+        .expect("Black's stake is held");
+    }
+
+    /// The rule the whole state exists for: one stake is not a game, and the refusal leaves the match exactly
+    /// where it was rather than half-begun.
+    #[tokio::test]
+    async fn a_match_with_one_stake_cannot_begin() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+
+        assert!(
+            matches!(begin(&h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)), Err(GamesError::StakesNotHeld)),
+            "a start on one stake must be refused, not recorded"
+        );
+        let after = h
+            .service
+            .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("still readable");
+        assert_eq!(after.state, "active", "a refused start changes nothing");
+        assert_eq!(after.started_at, None);
+        assert_eq!(after.started_by, None);
+    }
+
+    /// The store is the last line: even a caller that skipped the service cannot write `playing` on one stake.
+    #[tokio::test]
+    async fn the_store_refuses_to_begin_a_match_on_one_stake() {
+        use crate::games::store::StoreError;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+
+        assert!(
+            matches!(
+                h.service.store().start_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id, &w, now),
+                Err(StoreError::MatchStakesNotHeld)
+            ),
+            "the two holds are counted in the same statement that writes the state"
+        );
+        assert_eq!(
+            h.service.store().match_row(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap().unwrap().state,
+            crate::games::matches::MatchState::Active,
+        );
+    }
+
+    /// The happy path, and the fact that two phones each press the button: the second start is an answer, and it
+    /// does not overwrite who began the game.
+    #[tokio::test]
+    async fn both_stakes_let_a_player_begin_the_match_and_the_second_start_is_an_answer() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+
+        let begun = begin(&h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)).expect("White begins");
+        assert_eq!(begun.state, "playing");
+        assert_eq!(begun.started_at, Some(now));
+        assert_eq!(begun.started_by.as_deref(), Some(address_of(&white).as_str()));
+        assert!(begun.stakes.both_held(), "a playing match still reports both stakes");
+
+        let again = begin(&h, &match_id, start_for(&match_id, &black, "1111222233334444", now))
+            .expect("Black's press is answered with the match, not refused");
+        assert_eq!(again.state, "playing");
+        assert_eq!(
+            again.started_by.as_deref(),
+            Some(address_of(&white).as_str()),
+            "the first start is the one the row keeps"
+        );
+    }
+
+    /// A wallet that is not one of the two players cannot begin their match, however well it signs.
+    #[tokio::test]
+    async fn a_stranger_cannot_begin_a_match() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let stranger = QuantumKeyPair::generate();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+
+        assert!(
+            matches!(begin(&h, &match_id, start_for(&match_id, &stranger, "aaaabbbbccccdddd", now)), Err(GamesError::Forbidden(_))),
+            "the message names no players, so the row is what decides who may say go"
+        );
+        let after = h.service.registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap();
+        assert_eq!(after.state, "active");
+    }
+
+    /// `playing` is not a dead end: an event settles a match that has begun, and the side that lost pays.
+    #[tokio::test]
+    async fn a_playing_match_takes_its_event_and_charges_the_loser() {
+        use crate::games::event::EventKind;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+        begin(&h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)).expect("White begins");
+
+        // Black resigns on an undecided board: the board decides nothing, the resignation does.
+        let payload = unfinished_board(1);
+        let response = h
+            .service
+            .submit_signed_event(signed_event(
+                EventKind::Resign,
+                1,
+                &match_id,
+                &payload,
+                &white,
+                &black,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("a playing match takes its event");
+
+        let after = h
+            .service
+            .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("still readable");
+        assert_eq!(after.state, "settled", "playing is settled by an event, not stuck in it");
+        assert_eq!(after.outcome.as_deref(), Some(response.outcome.as_str()));
+
+        let charge = h.service.store().match_charge(&match_id).unwrap().expect("the loser's stake is charged");
+        // The outcome names the winner, so the payer is the other side: `white_wins` means Black resigned here.
+        let loser = match response.outcome.as_str() {
+            "white_wins" => &b,
+            "black_wins" => &w,
+            other => panic!("a resignation decides a side, not {other}"),
+        };
+        assert_eq!(&charge.loser, loser, "the side that resigned pays the stake");
+        assert_eq!(charge.amount_units, 100);
+        assert_eq!(
+            h.service.store().stake_of(&match_id, &charge.loser).unwrap().unwrap().state,
+            "charged"
+        );
+    }
+
+    /// A match nobody has accepted has no opponent to play, and one that is over cannot be begun again.
+    #[tokio::test]
+    async fn a_match_that_is_not_active_cannot_begin() {
+        use crate::games::matches::MatchState;
+        use crate::games::store::MatchInput;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let now = h.service.now();
+
+        // Declared by one player and not yet accepted: `pending`, so there is no opponent to play.
+        h.service
+            .register_match(match_declaration(
+                "create",
+                "match-0000000000p1",
+                &address_of(&white),
+                &address_of(&black),
+                &white,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("declared");
+        assert!(
+            matches!(
+                begin(&h, "match-0000000000p1", start_for("match-0000000000p1", &white, "aaaabbbbccccdddd", now)),
+                Err(GamesError::MatchNotActive(state)) if state == "pending"
+            ),
+            "a match nobody accepted has no game to begin"
+        );
+
+        // A match that already has a result is written directly here: producing one needs a played board, and this
+        // test is about the state a start finds, not about the game that produced it.
+        h.service
+            .store()
+            .insert_match(
+                &MatchInput {
+                    game: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                    match_id: "match-0000000000s1".to_string(),
+                    chain_id: CHESS_CHAIN,
+                    white: address_of(&white),
+                    black: address_of(&black),
+                    creator: address_of(&white),
+                    state: MatchState::Settled,
+                    digest: [0x11; 32],
+                    nonce: "0123456789abcdef".to_string(),
+                    declared_at: now,
+                },
+                now,
+            )
+            .expect("a settled row");
+        assert!(
+            matches!(
+                begin(&h, "match-0000000000s1", start_for("match-0000000000s1", &white, "aaaabbbbccccdddd", now)),
+                Err(GamesError::MatchNotActive(state)) if state == "settled"
+            ),
+            "a finished match is not a match that may begin"
+        );
+    }
+
     /// A stake whose deadline passed is dead: nothing is charged, and the row says so.
     #[tokio::test]
     async fn an_expired_stake_charges_nothing_and_is_released() {

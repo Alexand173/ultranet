@@ -60,6 +60,10 @@ pub enum MatchState {
     Pending,
     /// Both participants have signed (or one, against a machine). Events may be submitted.
     Active,
+    /// Both stakes are held and a player has begun the game. The only state a staked match is played in, and the
+    /// only way into it is [`start_digest`]'s signature plus two held stakes. A match against a machine never
+    /// reaches it: there is nobody to stake against, and nothing to charge when the game ends.
+    Playing,
     /// An event decided it. Nothing else may be recorded for it.
     Settled,
 }
@@ -69,6 +73,7 @@ impl MatchState {
         match self {
             MatchState::Pending => "pending",
             MatchState::Active => "active",
+            MatchState::Playing => "playing",
             MatchState::Settled => "settled",
         }
     }
@@ -77,9 +82,18 @@ impl MatchState {
         match value {
             "pending" => Some(MatchState::Pending),
             "active" => Some(MatchState::Active),
+            "playing" => Some(MatchState::Playing),
             "settled" => Some(MatchState::Settled),
             _ => None,
         }
+    }
+
+    /// Whether an event may still be recorded for a match in this state.
+    ///
+    /// `Active` is included on purpose: a match against a machine is active from its declaration and never has a
+    /// stake, so requiring `Playing` here would make a single-player resignation impossible to settle.
+    pub fn may_settle(self) -> bool {
+        matches!(self, MatchState::Active | MatchState::Playing)
     }
 }
 
@@ -396,6 +410,141 @@ pub fn verify(
     Ok(VerifiedMatch { digest, signer, state })
 }
 
+/// The domain separator for beginning a staked game.
+///
+/// It is its own message for the same reason every other UltraNet signature has one: a signature that *starts* a
+/// game must not be readable as one that *declares* it. The two cover different facts — a declaration names the
+/// players, a start names the moment both stakes are in — and a shared domain would let whichever is shorter be
+/// replayed as the other.
+pub const START_DOMAIN: &str = "UltraNet/game-start/v1";
+
+/// The fields a start signature covers, in the canonical order documented here.
+///
+/// ```text
+/// digest = SHA3-256(
+///     "UltraNet/game-start/v1"
+///   || u32le(len) || game_id
+///   || u32le(chain_id)
+///   || u32le(len) || match_id
+///   || u32le(len) || nonce
+///   || u64le(timestamp)
+/// )
+/// ```
+///
+/// **No players are named, and that is deliberate.** Which wallets may start a given match is a fact about the
+/// match row, not about the message: a message that carried the players could be signed by a stranger claiming a
+/// participation it does not have, and the service would have to disagree with the message it just verified.
+#[derive(Clone, Debug)]
+pub struct StartFields<'a> {
+    pub game_id: &'a str,
+    pub chain_id: u32,
+    pub match_id: &'a str,
+    pub nonce: &'a str,
+    pub timestamp: u64,
+}
+
+/// A start that verified: the digest it covered, and the address it proved.
+///
+/// The address is derived from the key, never claimed — and it is still the caller's business to check that it is
+/// one of the match's two players.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedStart {
+    pub digest: [u8; 32],
+    pub signer: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum StartError {
+    #[error("the start is not well formed: {0}")]
+    Invalid(&'static str),
+    #[error("the start's timestamp is outside the accepted window")]
+    StaleTimestamp,
+    #[error("a start carries exactly one signature, and this one has {0}")]
+    WrongSignatureCount(usize),
+    #[error("the signature does not verify against the key it names")]
+    BadProof,
+}
+
+/// The bytes a participant signs to begin a match, before hashing.
+pub fn start_preimage(fields: &StartFields<'_>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend_from_slice(START_DOMAIN.as_bytes());
+    // Length-prefixed, in the same shape as a declaration, so the id and the nonce cannot be re-split at a seam.
+    // Written out rather than looped: a loop that inserts the chain after "the game id" would insert it twice if
+    // the match id ever happened to be the game id, and the bytes are the contract.
+    bytes.extend_from_slice(&(fields.game_id.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(fields.game_id.as_bytes());
+    bytes.extend_from_slice(&fields.chain_id.to_le_bytes());
+    bytes.extend_from_slice(&(fields.match_id.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(fields.match_id.as_bytes());
+    bytes.extend_from_slice(&(fields.nonce.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(fields.nonce.as_bytes());
+    bytes.extend_from_slice(&fields.timestamp.to_le_bytes());
+    bytes
+}
+
+/// The digest a wallet signs to begin a match.
+pub fn start_digest(fields: &StartFields<'_>) -> [u8; 32] {
+    Sha3_256::digest(start_preimage(fields)).into()
+}
+
+/// Everything about a start that can be refused without touching a signature.
+pub fn check_start_shape(fields: &StartFields<'_>) -> Result<(), StartError> {
+    if !super::identity::is_registry_game_id(fields.game_id) {
+        return Err(StartError::Invalid("game_id is not a registry game id"));
+    }
+    if fields.chain_id == 0 {
+        return Err(StartError::Invalid("chain_id is zero"));
+    }
+    if !event::valid_match_id(fields.match_id) {
+        return Err(StartError::Invalid("match_id is not 16..64 of [a-z0-9_-]"));
+    }
+    if !(16..=64).contains(&fields.nonce.len())
+        || !fields
+            .nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(StartError::Invalid("the nonce is not 16..64 lowercase hex characters"));
+    }
+    Ok(())
+}
+
+/// Authenticate one participant's start. Pure: the clock is an argument.
+///
+/// Proving *who* signed is all this answers. Whether that wallet is allowed to start *this* match — that it is one
+/// of the two players, that both stakes are held — is decided against the match row by the service, in one
+/// transaction, because it is a fact that no message can carry.
+pub fn verify_start(
+    fields: &StartFields<'_>,
+    proofs: &[EventProof],
+    now: u64,
+) -> Result<VerifiedStart, StartError> {
+    check_start_shape(fields)?;
+    if fields.timestamp.abs_diff(now) > event::PROOF_WINDOW_SECONDS {
+        return Err(StartError::StaleTimestamp);
+    }
+    if proofs.len() != 1 {
+        return Err(StartError::WrongSignatureCount(proofs.len()));
+    }
+    let proof = &proofs[0];
+    if proof.public_key.is_empty()
+        || proof.public_key.len() > MAX_HEX_CHARS
+        || proof.signature.is_empty()
+        || proof.signature.len() > MAX_HEX_CHARS
+    {
+        return Err(StartError::BadProof);
+    }
+    let digest = start_digest(fields);
+    let public_key = hex::decode(&proof.public_key).map_err(|_| StartError::BadProof)?;
+    let signature = hex::decode(&proof.signature).map_err(|_| StartError::BadProof)?;
+    if !QuantumKeyPair::verify(&public_key, &digest, &signature) {
+        return Err(StartError::BadProof);
+    }
+    let signer = QuantumKeyPair::address_from_public_key(&public_key);
+    Ok(VerifiedStart { digest, signer })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +841,109 @@ mod tests {
         assert_eq!(
             hex::encode(match_digest(&fields)),
             "2d27831ccd70c076d28e1afc3258389e4cb37f325a9eef2dd21ab6fcc99fd0f3",
+        );
+    }
+
+    // --- beginning a staked match -------------------------------------------------------------------------
+
+    fn start() -> StartFields<'static> {
+        StartFields {
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: MATCH,
+            nonce: NONCE,
+            timestamp: NOW,
+        }
+    }
+
+    fn start_proof(key: &QuantumKeyPair, fields: &StartFields<'_>) -> EventProof {
+        EventProof {
+            public_key: hex::encode(&key.public_key),
+            signature: hex::encode(key.sign(&start_digest(fields))),
+        }
+    }
+
+    #[test]
+    fn a_start_that_verifies_names_the_wallet_that_signed_it() {
+        let pair = pair();
+        let fields = start();
+        let verified = verify_start(&fields, &[start_proof(&pair.white, &fields)], NOW).expect("signed");
+        assert_eq!(
+            pair.white_address, verified.signer,
+            "the signer is derived from the key, never claimed"
+        );
+        assert_eq!(start_digest(&fields), verified.digest);
+        // Either player may begin it: the message does not choose who is allowed, the match row does.
+        let by_black = verify_start(&fields, &[start_proof(&pair.black, &fields)], NOW).expect("signed");
+        assert_eq!(pair.black_address, by_black.signer);
+    }
+
+    #[test]
+    fn a_start_carries_exactly_one_signature() {
+        let pair = pair();
+        let fields = start();
+        let both = [start_proof(&pair.white, &fields), start_proof(&pair.black, &fields)];
+        assert_eq!(verify_start(&fields, &both, NOW), Err(StartError::WrongSignatureCount(2)));
+        assert_eq!(verify_start(&fields, &[], NOW), Err(StartError::WrongSignatureCount(0)));
+    }
+
+    /// The two messages cover different facts, so a signature over one is worth nothing over the other. This is
+    /// the property a shared domain would quietly destroy.
+    #[test]
+    fn a_start_signature_is_not_a_declaration_signature() {
+        let pair = pair();
+        let begins = start();
+        let declares = fields(&pair, &pair.black_address);
+        let declared = match_digest(&declares);
+        // Sign the start, present it as a declaration: refused.
+        let borrowed = EventProof {
+            public_key: hex::encode(&pair.white.public_key),
+            signature: hex::encode(pair.white.sign(&start_digest(&begins))),
+        };
+        assert_ne!(start_digest(&begins), declared, "the digests differ by domain alone");
+        assert_eq!(verify(&declares, &[borrowed], NOW), Err(MatchError::BadProof));
+        // And the other way round.
+        let quote = proof(&pair.white, &declares);
+        assert_eq!(verify_start(&begins, &[quote], NOW), Err(StartError::BadProof));
+    }
+
+    #[test]
+    fn a_start_outside_the_window_is_stale() {
+        let pair = pair();
+        let fields = start();
+        let signed = start_proof(&pair.white, &fields);
+        assert_eq!(
+            verify_start(&fields, &[signed], NOW + event::PROOF_WINDOW_SECONDS + 1),
+            Err(StartError::StaleTimestamp)
+        );
+    }
+
+    #[test]
+    fn a_start_over_a_different_match_does_not_transfer() {
+        let pair = pair();
+        let fields = start();
+        let signed = start_proof(&pair.white, &fields);
+        let other = StartFields { match_id: "0000000000000000", ..fields.clone() };
+        assert_eq!(verify_start(&other, &[signed], NOW), Err(StartError::BadProof));
+    }
+
+    #[test]
+    fn the_start_bytes_are_pinned_for_the_clients() {
+        let fields = StartFields {
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: "abcdef0123456789",
+            nonce: "abcdef0123456789",
+            timestamp: 1_800_000_000,
+        };
+        let preimage = start_preimage(&fields);
+        // 22 (domain) + 4+32 (game) + 4 (chain) + 4+16 (match) + 4+16 (nonce) + 8.
+        assert_eq!(preimage.len(), 22 + 36 + 4 + 20 + 20 + 8);
+        assert_eq!(hex::encode(&preimage[..22]), hex::encode(START_DOMAIN.as_bytes()));
+        // Recomputed by an independent implementation (Python), not by this code.
+        assert_eq!(
+            hex::encode(start_digest(&fields)),
+            "c3fd3fe9092fe0027aaecee660c3f0497b13d5ecfdfdae0d7bcef7cddb701501",
         );
     }
 }

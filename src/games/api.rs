@@ -47,7 +47,7 @@
 use super::service::{
     AdminProof,
     date_start, shift_date, ChessResultRequest, ChessStartRequest, GamesError, GamesService,
-    GridAnswerRequest, MatchRequest, SignedEventRequest, StakeHoldRequest,
+    GridAnswerRequest, MatchRequest, MatchStartRequest, SignedEventRequest, StakeHoldRequest,
 };
 use super::cors;
 use super::operator::OperatorIdentity;
@@ -580,6 +580,10 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
             "/api/games/matches/{game_id}/{match_id}/stake",
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/start",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
         .route("/api/games/withdraw", web::method(Method::OPTIONS).to(cors::preflight_session))
         // A verifier submission is written by an owner-signed page, not by an operator: the body carries the
         // owner's proof and the service stores it pending approval, which a browser cannot perform. It is a POST
@@ -650,6 +654,11 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route(
             "/api/games/matches/{game_id}/{match_id}/stake",
             web::post().to(match_stake),
+        )
+        // Both stakes held and one player says go: the only way into a playable PvP match.
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/start",
+            web::post().to(match_start),
         )
         .route("/api/games/wallet/{address}", web::get().to(wallet))
         .route("/api/games/withdraw", web::post().to(withdraw))
@@ -994,6 +1003,25 @@ async fn match_stake(
             Err(error) => return cors::apply(&request, error_response(&error)),
         };
     cors::apply(&request, respond(service.hold_stake(&game_id, &match_id, body)))
+}
+
+/// Begin a staked match.
+///
+/// No session, like every write on this surface: the signature over the start is what proves who is asking, and
+/// the body is small — a chain id, a nonce, a timestamp and one proof — so the shared JSON limit is right for it.
+async fn match_start(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    let body =
+        match read_limited_json::<MatchStartRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(error) => return cors::apply(&request, error_response(&error)),
+        };
+    cors::apply(&request, respond(service.start_match(&game_id, &match_id, body)))
 }
 
 /// One registered match. A declaration is public: a client needs to know whether its opponent has accepted.

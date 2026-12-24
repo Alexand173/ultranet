@@ -208,6 +208,10 @@ pub enum GamesError {
     /// unreferenced, so the first is kept and the second refused.
     #[error("this wallet already holds a stake for that match")]
     StakeAlreadyHeld,
+    /// A staked match cannot begin until both sides have staked. A refusal to start, not a refusal to play: the
+    /// match is open and the missing stake can still arrive.
+    #[error("both players must stake before the match can begin")]
+    StakesNotHeld,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -256,6 +260,7 @@ impl GamesError {
             GamesError::MatchMismatch(_) => "match_mismatch",
             GamesError::StakeRefused(_) => "stake_refused",
             GamesError::StakeAlreadyHeld => "stake_already_held",
+            GamesError::StakesNotHeld => "stakes_not_held",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -277,6 +282,7 @@ impl GamesError {
             | GamesError::MatchNotActive(_)
             | GamesError::MatchMismatch(_)
             | GamesError::StakeAlreadyHeld
+            | GamesError::StakesNotHeld
             | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -579,6 +585,10 @@ pub struct MatchResponse {
     pub timestamp: Option<u64>,
     /// What each side's stake is, as the service holds it. `None` means that wallet has not staked.
     pub stakes: MatchStakes,
+    /// When a player began the game, and which one — the transition that makes the match `playing`. `None` means
+    /// no game has begun, and a client reads that as "the board is not available yet" rather than as a zero.
+    pub started_at: Option<u64>,
+    pub started_by: Option<String>,
 }
 
 /// One side's stake, or the absence of one. The value is the store's own word: `held`, `charged` or `released`.
@@ -636,6 +646,20 @@ pub struct StakeResponse {
     pub state: &'static str,
     pub expires_at: u64,
     pub held_at: u64,
+}
+
+/// One player's signature that the game may begin.
+///
+/// The game and the match travel in the path, and everything else is the message `matches::verify_start` reads.
+/// Nothing about the other side is here: whether **both** stakes are held is the service's fact, checked in the
+/// same statement that writes `playing`, not a claim a client can make about its opponent.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchStartRequest {
+    pub chain_id: u32,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub proof: EventProofBody,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -1008,6 +1032,8 @@ fn match_view(row: &super::store::MatchRow, signer: &str, stakes: MatchStakes) -
         nonce: row.nonce.clone(),
         timestamp: row.declared_at,
         stakes,
+        started_at: row.started_at,
+        started_by: row.started_by.clone(),
     }
 }
 
@@ -2832,6 +2858,77 @@ impl GamesService {
         Ok(match_view(&row, &row.creator, stakes))
     }
 
+    /// Begin a staked match: the one transition into `playing`.
+    ///
+    /// The order is the rule. The match must exist, be on the chain the request names, and be `active` — a `pending`
+    /// match has no agreed opponent, and a `settled` one has already derived whoever owes whom. The signature must
+    /// prove one of the two players, which the message itself cannot say: it names no players, so that a stranger
+    /// cannot sign a start for a match it is not in. And the last rule is not checked here at all — both stakes
+    /// held is a condition of the write, in the same statement, so a match cannot walk into `playing` on one stake.
+    ///
+    /// A match that is already `playing` is answered with itself: each player presses start on their own phone, and
+    /// the second press is a question ("has the game begun?"), not a repetition to refuse.
+    ///
+    /// Nothing here moves money. What it does is make the game playable, which is what a result worth settling on
+    /// is about.
+    pub fn start_match(
+        &self,
+        game_id: &str,
+        match_id: &str,
+        request: MatchStartRequest,
+    ) -> Result<MatchResponse, GamesError> {
+        use super::{event, matches};
+        self.require_accepting()?;
+        let chain = self.game_chain(game_id)?;
+        if request.chain_id != chain {
+            return Err(GamesError::Invalid("the start names a chain this game does not play on".into()));
+        }
+        let row = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        if row.chain_id != request.chain_id {
+            return Err(GamesError::MatchMismatch("the chain is not the registered one".into()));
+        }
+        match row.state {
+            matches::MatchState::Playing => return self.registered_match(game_id, match_id),
+            matches::MatchState::Settled | matches::MatchState::Pending => {
+                return Err(GamesError::MatchNotActive(row.state.code().into()))
+            }
+            matches::MatchState::Active => {}
+        }
+        let fields = matches::StartFields {
+            game_id,
+            chain_id: request.chain_id,
+            match_id,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+        };
+        let proof = event::EventProof {
+            public_key: request.proof.public_key,
+            signature: request.proof.signature,
+        };
+        let now = self.now();
+        let verified = matches::verify_start(&fields, &[proof], now)
+            .map_err(|error| GamesError::EventProofInvalid(error.to_string()))?;
+        if verified.signer != row.white && verified.signer != row.black {
+            return Err(GamesError::Forbidden(
+                "a match is begun by one of its two players, and this signature is neither".into(),
+            ));
+        }
+        match self.store.start_match(game_id, match_id, &verified.signer, now) {
+            Ok(()) => {}
+            Err(super::store::StoreError::MatchStakesNotHeld) => return Err(GamesError::StakesNotHeld),
+            Err(super::store::StoreError::MatchMissing) => return Err(GamesError::UnknownMatch),
+            Err(super::store::StoreError::MatchNotOpen(state)) => {
+                return Err(GamesError::MatchNotActive(state))
+            }
+            Err(error) => return Err(GamesError::Internal(error.to_string())),
+        }
+        self.registered_match(game_id, match_id)
+    }
+
     // --- Ultra Chess -----------------------------------------------------------------------
 
     /// Record a chess win the phone reports. The server cannot replay it: the opponent runs on the phone.
@@ -2886,7 +2983,9 @@ impl GamesService {
         {
             return Err(GamesError::EventAlreadyRecorded);
         }
-        if registered.state != super::matches::MatchState::Active {
+        // `active` or `playing`: a machine opponent never stakes, so a match of that kind is played and settled
+        // while still `active`, and a staked match is settled from `playing`.
+        if !registered.state.may_settle() {
             return Err(GamesError::MatchNotActive(registered.state.code().into()));
         }
         let limit = super::adapter::RuntimeLimits::default().max_payload_bytes;
