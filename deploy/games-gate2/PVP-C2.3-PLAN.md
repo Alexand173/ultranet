@@ -31,10 +31,19 @@ A live game needs the other side's moves. Two ways:
 | **A. Service-mediated transcript** — each move is a small signed record appended to the match; the board reads the transcript | one route, one table, one signature per move, a poll | live play, resumable games, a transcript the result must match, and something to time out on |
 | **B. Play-out, submit at the end** — devices exchange moves out of band, the result is the replay | nothing new on the server | nothing during the game: no turn order, no resume, no way to notice a player who vanished |
 
-**Recommendation: A, with the referee validating the transcript, not every move.** Per-move validation means
-replaying from the initial position for every ply (measure it: the referee's own fuel figures are in the H8 record);
-validating on read is one replay of a game that is at most a few hundred plies, and it is enough because a move
-that is illegal makes the *transcript* invalid, which is a result the service can refuse outright.
+**Decided 2026-12-24: A, with the referee validating on read.** The transcript is stored as each move arrives;
+legality is proved by replaying the whole transcript, and a transcript that does not verify never produces a state
+a client may act on. The condition attached to that decision is the important half of it:
+
+* a read that cannot verify the transcript answers *unverified*, with no `state`, no `turn` and no last ply — never
+  a best guess;
+* the referee replay-confirms the entire transcript before the state is used for a result or for settlement;
+* an invalid transcript can never authorise a payout. The settlement path already replays through
+  `chess::verify`, and C2.3 adds the binding: the result must name the transcript digest it was played on.
+
+Consequence for cost, which the original wording of this section understated: a read is a full replay, and the board
+polls. The verdict is therefore cached by `(match, ply_count, transcript_digest)`, and the measured cost of one
+200-ply replay is recorded before this ships.
 
 ## 3. Server work
 
@@ -99,11 +108,11 @@ with a fresh signature over `(match, ply, move)` — the same discipline as a de
   held: A starts, the service answers `playing`, both boards enable on their own turn, a short game (four plies
   each) is played through the transcript, A resigns, the service settles, and `pool-audit` reports the charge.
 
-## 6. Decisions this needs before coding
+## 6. Decisions, as taken on 2026-12-24
 
-1. **Move transport**: A (transcript) as above, or B. Recommendation: A.
-2. **Referee on every move or on read**: recommendation on read, one replay per `GET`, with the measured cost
-   recorded before it ships.
+1. **Move transport: A**, the service-mediated transcript.
+2. **Referee timing: on read**, with the three conditions in §2 — an unverified transcript has no state, settlement
+   replays the whole thing, and no payout from a transcript the referee has not confirmed.
 3. **What happens when a player stops moving**: C2.3 recommends *nothing* — a stalled match stays `playing` and the
    money stays staked, because any timeout is a rule about who wins and that is an owner decision, not a UI one. A
    `pool-audit` line for matches `playing` longer than a day would show the size of the problem.
@@ -112,7 +121,10 @@ with a fresh signature over `(match, ply, move)` — the same discipline as a de
 
 ## 7. Order of work
 
-1. Schema 28 + `start` + tests (smallest slice that makes `playing` real and observable).
+1. ~~Schema 28 + `start` + tests~~ — **done, `5b77ad6`**: `playing` in the state ladder, `started_at`/`started_by`,
+   `POST /matches/{game}/{match}/start` signed over `UltraNet/game-start/v1`, both stakes held as a condition of the
+   write rather than a check before it, a 27 → 28 rehearsal that keeps every row, and the settle path widened so a
+   machine match (which never stakes) still settles from `active`.
 2. Move route + transcript + turn/legality by replay + tests.
 3. Android board in PvP mode, reading the transcript, sending signed moves.
 4. `Start the game` on the C2.2 card, enabled only on `playing`.
