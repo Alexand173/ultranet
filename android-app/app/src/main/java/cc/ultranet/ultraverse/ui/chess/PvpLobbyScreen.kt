@@ -48,6 +48,7 @@ import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.wallet.WalletController
+import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.testTag
@@ -728,7 +729,16 @@ private fun StakeSection(
                     enabled = !busy && myAddress != null,
                     modifier = Modifier.fillMaxWidth().height(44.dp).testTag("pvp-sign-stake"),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text(if (busy) "Signing…" else "Sign the stake", fontSize = 13.sp) }
+                ) {
+                    Text(
+                        text = when {
+                            busy -> "Signing…"
+                            error != null -> "Try again"
+                            else -> "Sign the stake"
+                        },
+                        fontSize = 13.sp,
+                    )
+                }
                 Text(
                     text = "Signing now means your wallet pays if you lose. Nothing is sent until the game ends.",
                     color = UltraVerseColors.dim,
@@ -743,7 +753,8 @@ private fun StakeSection(
 
 /** The stake as both a number of base units and the unit a player thinks in. */
 private fun stakeAmount(): String =
-    "${GameEventSigner.STAKE_UNITS} base units = " + "%.6f".format(GameEventSigner.STAKE_UNITS / 1_000_000.0) + " ULTRA"
+    "${GameEventSigner.STAKE_UNITS} base units = " +
+        String.format(Locale.US, "%.6f", GameEventSigner.STAKE_UNITS / 1_000_000.0) + " ULTRA"
 
 /** An address, short enough to fit on one line when it is only naming who is being waited on. */
 private fun shortAddress(address: String): String =

@@ -107,14 +107,27 @@ emulator_alive() {
     [ "$(timeout 20 adb -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]
 }
 
+# A device that still holds a release-signed build refuses the debug one with INSTALL_FAILED_UPDATE_INCOMPATIBLE,
+# which is not a build failure: the installed package is simply a different signing key. Removing it and trying
+# once more is the whole fix, and it keeps a rehearsal's release install from blocking every later run.
+install_one() {
+    local apk="$1" pkg="$2"
+    timeout 300 adb -s "$SERIAL" install -r -t "$apk" >> "$OUT/install.log" 2>&1 && return 0
+    grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE" "$OUT/install.log" || return 1
+    log "the device holds a differently signed $pkg; removing it and installing again"
+    timeout 120 adb -s "$SERIAL" uninstall "$pkg" >> "$OUT/install.log" 2>&1 || true
+    timeout 300 adb -s "$SERIAL" install -r -t "$apk" >> "$OUT/install.log" 2>&1
+}
+
 install_apks() {
     [ -f "$APK" ] || die "missing $APK"
     [ -f "$TEST_APK" ] || die "missing $TEST_APK"
-    timeout 300 adb -s "$SERIAL" install -r -t "$APK" > "$OUT/install.log" 2>&1 || {
+    : > "$OUT/install.log"
+    install_one "$APK" cc.ultranet.ultraverse || {
         tail -n 5 "$OUT/install.log" >&2
         return 1
     }
-    timeout 300 adb -s "$SERIAL" install -r -t "$TEST_APK" >> "$OUT/install.log" 2>&1 || {
+    install_one "$TEST_APK" cc.ultranet.ultraverse.test || {
         tail -n 5 "$OUT/install.log" >&2
         return 1
     }
