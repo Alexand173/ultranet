@@ -151,9 +151,16 @@ class PvpLobbyScreenTest {
         runBlocking { accept(opponentSeed, code) }
         compose.waitUntil(20_000) { present("Both wallets bound") }
         // The stakes line is the service's own words, and the next step is stated rather than implied.
-        // The stakes are a player's words now, and the form is gone: the handshake is finished.
-        compose.onNodeWithTag("pvp-stake-white").assertExists()
-        compose.onNodeWithText("A game starts only when both stakes are held", substring = true).assertExists()
+        // The stakes are a section of their own now, in a player's words, and the form is gone.
+        compose.onNodeWithTag("pvp-stake-section").assertExists()
+        compose.onNodeWithText("Your stake is not up yet").assertExists()
+        compose.onNodeWithTag("pvp-stake-amount").assertExists()
+        compose.onNodeWithTag("pvp-sign-stake").assertExists()
+        // No Start button until C2.3: nothing here may offer to begin a game.
+        assertTrue(
+            "a Start button appeared before the board exists",
+            compose.onAllNodesWithText("Start", substring = true).fetchSemanticsNodes().isEmpty(),
+        )
         compose.onNodeWithTag("pvp-create").assertDoesNotExist()
         compose.onNodeWithTag("pvp-accept").assertDoesNotExist()
         compose.onNodeWithTag("pvp-pane-host").assertDoesNotExist()

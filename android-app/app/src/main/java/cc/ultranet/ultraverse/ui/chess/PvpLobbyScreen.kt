@@ -44,6 +44,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.MatchCode
+import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.wallet.WalletController
@@ -109,6 +110,18 @@ internal fun PvpLobbyScreen(
         )
     }
 
+    // The staking half. Its clock and its fee come from the node, so the terms callback is the only place this
+    // screen touches anything but its own state.
+    val stakeFlow = remember(controller, gamesApi) {
+        PvpStakeFlow(
+            address = { controller.state.storedWallet?.address },
+            read = { gameId, matchId -> gamesApi.registeredMatch(gameId, matchId) },
+            terms = { _, payee -> controller.stakeTerms(payee) },
+            sign = { request -> controller.signMatchStake(request) },
+            declare = { gameId, matchId, body -> gamesApi.declareStake(gameId, matchId, body) },
+        )
+    }
+
     // Which side of the handshake this phone is on. The protocol has no third role.
     var hosting by remember { mutableStateOf(true) }
     var hostAddress by remember { mutableStateOf("") }
@@ -120,6 +133,8 @@ internal fun PvpLobbyScreen(
     var hostError by remember { mutableStateOf<String?>(null) }
     var guestError by remember { mutableStateOf<String?>(null) }
     var copied by remember { mutableStateOf<String?>(null) }
+    var staking by remember { mutableStateOf(false) }
+    var stakeError by remember { mutableStateOf<String?>(null) }
 
     val bound = report?.state == "active" || report?.state == "settled"
 
@@ -153,6 +168,43 @@ internal fun PvpLobbyScreen(
             is PvpLobbyOutcome.Refused -> hostError = outcome.message
             PvpLobbyOutcome.WalletLocked -> hostError = "Unlock your wallet to play a person."
             is PvpLobbyOutcome.Unavailable -> hostError = outcome.message
+        }
+    }
+
+    /** One stake. Every answer here is the service's, and a refusal is shown beside the button that earned it. */
+    fun sayStake(outcome: PvpStakeOutcome) {
+        when (outcome) {
+            is PvpStakeOutcome.Held -> {
+                report = outcome.report
+                stakeError = null
+            }
+            is PvpStakeOutcome.Waiting -> {
+                report = outcome.report
+                stakeError = null
+            }
+            is PvpStakeOutcome.Refused -> stakeError = outcome.message
+            PvpStakeOutcome.WalletLocked -> stakeError = "Unlock your wallet to stake."
+            is PvpStakeOutcome.Unavailable -> stakeError = outcome.message
+        }
+    }
+
+    // While the card is open and the stakes are not both in, the service is read rather than remembered: the other
+    // side's stake can land at any moment, and only the service knows when.
+    LaunchedEffect(report?.matchId, report?.state, report?.bothStakesHeld) {
+        val standing = report ?: return@LaunchedEffect
+        if (standing.state != "active" || standing.bothStakesHeld) return@LaunchedEffect
+        while (true) {
+            when (val outcome = stakeFlow.status(standing.matchId)) {
+                is PvpStakeOutcome.Waiting -> {
+                    report = outcome.report
+                    if (outcome.report.bothStakesHeld || outcome.report.state != "active") {
+                        return@LaunchedEffect
+                    }
+                }
+                is PvpStakeOutcome.Refused, is PvpStakeOutcome.Unavailable -> Unit
+                else -> return@LaunchedEffect
+            }
+            delay(3_000)
         }
     }
 
@@ -284,6 +336,25 @@ internal fun PvpLobbyScreen(
                 match = match,
                 myAddress = myAddress,
                 onCopy = { value -> copy(value, "match") },
+            )
+        }
+
+        // A match is `active` but not playable until both stakes are held, so the stake is the next thing on the
+        // card — and it is the service's answer that moves it, never this phone's signature.
+        report?.takeIf { it.state == "active" }?.let { match ->
+            StakeSection(
+                match = match,
+                myAddress = myAddress,
+                busy = staking,
+                error = stakeError,
+                onStake = {
+                    staking = true
+                    stakeError = null
+                    scope.launch {
+                        sayStake(stakeFlow.stake(match.matchId))
+                        staking = false
+                    }
+                },
             )
         }
     }
@@ -516,18 +587,6 @@ private fun MatchCard(
         ParticipantLine("White", match.white, myAddress, onCopy)
         ParticipantLine("Black", match.black, myAddress, onCopy)
 
-        Spacer(Modifier.height(2.dp))
-        StakeLine("White", match.whiteStake)
-        StakeLine("Black", match.blackStake)
-        if (!match.bothStakesHeld) {
-            Text(
-                text = "A game starts only when both stakes are held.",
-                color = UltraVerseColors.dim,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-                modifier = Modifier.testTag("pvp-stake-note"),
-            )
-        }
     }
 }
 
@@ -559,27 +618,6 @@ private fun ParticipantLine(side: String, address: String, myAddress: String?, o
     }
 }
 
-/** One side's stake, in a player's words rather than the service's. */
-@Composable
-private fun StakeLine(side: String, stake: String?) {
-    Column(modifier = Modifier.testTag("pvp-stake-${side.lowercase()}")) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = side,
-                color = UltraVerseColors.dim,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = stakeWord(stake),
-                color = if (stake == "held") UltraVerseColors.supported else UltraVerseColors.dim,
-                fontSize = 11.sp,
-            )
-        }
-    }
-}
-
 /** The address as a person reads it: eight groups of eight, monospace, and selectable without the copy button. */
 @Composable
 private fun AddressValue(address: String) {
@@ -594,6 +632,122 @@ private fun AddressValue(address: String) {
         )
     }
 }
+
+/**
+ * Each side puts up the same stake before anybody plays, so a card with one stake is a blocked match, not a
+ * half-agreement. Three states, and no fourth: not staked, this side held, both held.
+ *
+ * There is deliberately **no Start button**. The playable board and the transition into it are C2.3; a button here
+ * would either do nothing or, worse, change the screen locally and let a player believe a game had begun when the
+ * service had said nothing.
+ */
+@Composable
+private fun StakeSection(
+    match: UltraNetGamesApi.MatchReport,
+    myAddress: String?,
+    busy: Boolean,
+    error: String?,
+    onStake: () -> Unit,
+) {
+    val mine = when (myAddress) {
+        match.white -> match.whiteStake
+        match.black -> match.blackStake
+        else -> null
+    }
+    val opponent = if (myAddress == match.white) match.black else match.white
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(UltraVerseColors.surface, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("pvp-stake-section"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(
+                        if (match.bothStakesHeld) UltraVerseColors.supported else UltraVerseColors.gold,
+                        CircleShape,
+                    ),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = when {
+                    match.bothStakesHeld -> "Both stakes confirmed"
+                    mine == "held" -> "Your stake is held"
+                    else -> "Your stake is not up yet"
+                },
+                color = UltraVerseColors.ink,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f).testTag("pvp-stake-state"),
+            )
+            Text(
+                text = stakeAmount(),
+                color = UltraVerseColors.dim,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.testTag("pvp-stake-amount"),
+            )
+        }
+
+        when {
+            match.bothStakesHeld -> {
+                Text(
+                    text = "Ready to play",
+                    color = UltraVerseColors.supported,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("pvp-ready"),
+                )
+                Text(
+                    text = "The match is financially ready. The board is not available in this build yet.",
+                    color = UltraVerseColors.dim,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            mine == "held" -> Text(
+                text = "Waiting for ${shortAddress(opponent)} to stake.",
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+            else -> {
+                Text(
+                    text = "You pay ${groupAddress(opponent)} if you lose.",
+                    color = UltraVerseColors.muted,
+                    fontSize = 10.sp,
+                    lineHeight = 15.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Button(
+                    onClick = onStake,
+                    enabled = !busy && myAddress != null,
+                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag("pvp-sign-stake"),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (busy) "Signing…" else "Sign the stake", fontSize = 13.sp) }
+                Text(
+                    text = "Signing now means your wallet pays if you lose. Nothing is sent until the game ends.",
+                    color = UltraVerseColors.dim,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                )
+            }
+        }
+        if (error != null) Refusal(error, "pvp-stake-error")
+    }
+}
+
+/** The stake as both a number of base units and the unit a player thinks in. */
+private fun stakeAmount(): String =
+    "${GameEventSigner.STAKE_UNITS} base units = " + "%.6f".format(GameEventSigner.STAKE_UNITS / 1_000_000.0) + " ULTRA"
+
+/** An address, short enough to fit on one line when it is only naming who is being waited on. */
+private fun shortAddress(address: String): String =
+    if (address.length == 64) "${address.take(8)}…${address.takeLast(4)}" else address
 
 @Composable
 private fun SectionLabel(text: String) {
@@ -619,20 +773,6 @@ private fun Refusal(message: String, tag: String) {
 
 /** The address, in groups of eight, so it can be read, compared and pasted. */
 internal fun groupAddress(address: String): String = address.chunked(8).joinToString(" ")
-
-/**
- * A stake, as a person says it. A side that has not staked is waiting for a payment, not "not held": the only
- * thing a player can do about it is stake.
- */
-internal fun stakeWord(stake: String?): String = when (stake) {
-    "held" -> "Stake held"
-    "charged" -> "Stake paid out"
-    "released" -> "Stake returned"
-    // The service answers `none` for a side that has not staked, and a service that answers nothing at all is
-    // the same state to a player. Anything else is a word this build does not know, and is shown as it came.
-    null, "", "none", "unheld" -> "Waiting for the stake"
-    else -> stake
-}
 
 /**
  * What the field keeps as a person types: digits and hex letters, plus the separators they add. It is deliberately

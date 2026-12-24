@@ -28,8 +28,9 @@ replaces those two lines with a block that has an action.
   │ active, my side held                 │ "Your stake is held"  (green dot)     │ none                     │
   │                                      │ + "Waiting for <opponent> to stake."  │                          │
   ├──────────────────────────────────────┼───────────────────────────────────────┼──────────────────────────┤
-  │ active, both held                    │ "Both stakes held"                    │ [ Start the game ]       │
-  │                                      │                                       │ enabled                  │
+  │ active, both held                    │ "Both stakes confirmed"               │ none — C2.3              │
+  │                                      │ "Ready to play"; financially ready,    │                          │
+  │                                      │ board not in this build                │                          │
   ├──────────────────────────────────────┼───────────────────────────────────────┼──────────────────────────┤
   │ signing in flight                    │ "Signing…"                            │ button disabled          │
   ├──────────────────────────────────────┼───────────────────────────────────────┼──────────────────────────┤
