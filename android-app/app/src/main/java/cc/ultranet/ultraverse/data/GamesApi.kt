@@ -388,6 +388,76 @@ internal class UltraNetGamesApi(
         body: JSONObject,
     ): GamesResult<StakeReport> = call("POST", "/matches/$gameId/$matchId/stake", body, ::parseStake)
 
+    /**
+     * Begin a staked match: `POST /matches/{game}/{match}/start`.
+     *
+     * Signed over `UltraNet/game-start/v1`, which names no players — the service knows who they are, and a message
+     * that claimed a colour could be signed by the wrong side of the board. The request is only meaningful once both
+     * stakes are held; the service refuses it otherwise and the answer says so with `stakes_not_held`. A match that is
+     * already `playing` is answered with itself, so pressing the button twice is not an error.
+     */
+    suspend fun startMatch(
+        gameId: String,
+        matchId: String,
+        chainId: Int,
+        nonce: String,
+        timestamp: Long,
+        publicKeyHex: String,
+        signatureHex: String,
+    ): GamesResult<MatchReport> {
+        val body = JSONObject()
+            .put("chain_id", chainId)
+            .put("nonce", nonce)
+            .put("timestamp", timestamp)
+            .put(
+                "proof",
+                JSONObject().put("public_key", publicKeyHex).put("signature", signatureHex),
+            )
+        return call("POST", "/matches/$gameId/$matchId/start", body, ::parseMatch)
+    }
+
+    /**
+     * One signed ply: `POST /matches/{game}/{match}/move`.
+     *
+     * The answer is a receipt for a stored claim, not a board: the service decides whether the game is legal when the
+     * transcript is read. A resend of the same ply is accepted and changes nothing, so a lost answer can be retried
+     * with the same bytes.
+     */
+    suspend fun submitMove(
+        gameId: String,
+        matchId: String,
+        chainId: Int,
+        ply: Int,
+        move: String,
+        nonce: String,
+        timestamp: Long,
+        publicKeyHex: String,
+        signatureHex: String,
+    ): GamesResult<MoveReport> {
+        val body = JSONObject()
+            .put("chain_id", chainId)
+            .put("ply", ply)
+            .put("move", move)
+            .put("nonce", nonce)
+            .put("timestamp", timestamp)
+            .put(
+                "proof",
+                JSONObject().put("public_key", publicKeyHex).put("signature", signatureHex),
+            )
+        return call("POST", "/matches/$gameId/$matchId/move", body, ::parseMove)
+    }
+
+    /**
+     * A match's transcript: `GET /matches/{game}/{match}/moves`.
+     *
+     * [MovesReport.verified] is the whole point of this answer. When it is false the service has **not** confirmed the
+     * game — an illegal ply, a ply signed by the wrong side, or a transcript it could not name — and none of `turn`,
+     * `outcome` or `transcriptDigest` are present. A board must treat that as no state at all, never as a board it
+     * happens to disagree with.
+     */
+    suspend fun matchMoves(gameId: String, matchId: String): GamesResult<MovesReport> =
+        call("GET", "/matches/$gameId/$matchId/moves", null, ::parseMoves)
+
     suspend fun wallet(address: String): GamesResult<WalletReport> =
         call("GET", "/wallet/$address", null, ::parseWallet)
 
@@ -487,6 +557,68 @@ internal class UltraNetGamesApi(
     ) {
         /** Both players have staked and neither stake has been used: the only state a PvP game may start in. */
         val bothStakesHeld: Boolean get() = whiteStake == "held" && blackStake == "held"
+    }
+
+    /** A ply the service accepted, and how long the transcript is now. */
+    data class MoveReport(
+        val matchId: String,
+        val ply: Int,
+        val by: String,
+        val plies: Int,
+    )
+
+    /**
+     * A transcript as the service answers it.
+     *
+     * The board fields are optional because "unverified" is not a state with empty values: it is the absence of a
+     * state, and the service omits them rather than sending something a client could read as a position.
+     */
+    data class MovesReport(
+        val matchId: String,
+        val plies: Int,
+        val matchState: String,
+        val moves: List<String>,
+        val verified: Boolean,
+        val reason: String? = null,
+        val turn: String? = null,
+        val outcome: String? = null,
+        val transcriptDigest: String? = null,
+    ) {
+        /** The game is over, and the service's referee said so. */
+        val finished: Boolean get() = verified && outcome != null && outcome != "ongoing"
+
+        /** Somebody won, or it was a draw. `null` while the game runs, or when it is not verified. */
+        val winner: String?
+            get() = when (outcome) {
+                "white_wins" -> "white"
+                "black_wins" -> "black"
+                "draw" -> "draw"
+                else -> null
+            }
+    }
+
+    internal fun parseMove(json: JSONObject): MoveReport = MoveReport(
+        matchId = json.getString("match_id"),
+        ply = json.getInt("ply"),
+        by = json.optString("by"),
+        plies = json.optInt("plies"),
+    )
+
+    internal fun parseMoves(json: JSONObject): MovesReport {
+        val moves = json.optJSONArray("moves")
+        return MovesReport(
+            matchId = json.getString("match_id"),
+            plies = json.optInt("plies"),
+            matchState = json.optString("match_state"),
+            moves = buildList {
+                if (moves != null) for (index in 0 until moves.length()) add(moves.getString(index))
+            },
+            verified = json.optBoolean("verified"),
+            reason = json.optString("reason").takeIf { it.isNotEmpty() },
+            turn = json.optString("turn").takeIf { it.isNotEmpty() },
+            outcome = json.optString("outcome").takeIf { it.isNotEmpty() },
+            transcriptDigest = json.optString("transcript_digest").takeIf { it.isNotEmpty() },
+        )
     }
 
     internal fun parseChallenge(json: JSONObject): ChallengeReport = ChallengeReport(

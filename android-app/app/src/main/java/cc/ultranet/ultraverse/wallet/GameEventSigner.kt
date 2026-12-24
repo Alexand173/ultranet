@@ -21,6 +21,8 @@ internal object GameEventSigner {
     const val STATE_DOMAIN = "UltraNet/game-state/v1"
     const val MATCH_DOMAIN = "UltraNet/game-match/v1"
     const val STAKE_DOMAIN = "UltraNet/match-stake/v1"
+    const val START_DOMAIN = "UltraNet/game-start/v1"
+    const val MOVE_DOMAIN = "UltraNet/game-move/v1"
 
     /** What a PvP win is worth: the same 100 base units every chess win is worth, in every mode. */
     const val STAKE_UNITS = 100L
@@ -39,6 +41,8 @@ internal object GameEventSigner {
     private val GAME_ID = Regex("^[0-9a-f]{32}$")
     private val NONCE = Regex("^[0-9a-f]{16,64}$")
     private val MATCH = Regex("^[a-z0-9_-]{16,64}$")
+    /** A ply as the service reads it: two squares, and a promotion piece only when there is one. */
+    private val UCI = Regex("^[a-h][1-8][a-h][1-8][qrbn]?$")
 
     /** One signature: the public key it belongs to, and the signature itself, both as the wire wants them. */
     data class SignedEvent(val publicKeyHex: String, val signatureHex: String)
@@ -255,6 +259,100 @@ internal object GameEventSigner {
         out.write(payload)
         return out.toByteArray()
     }
+
+    /**
+     * The bytes a player signs to begin a staked game — `src/games/matches.rs`, `start_preimage`.
+     *
+     * ```text
+     * "UltraNet/game-start/v1"
+     *   || u32le(len) || gameId
+     *   || u32le(chainId)
+     *   || u32le(len) || matchId
+     *   || u32le(len) || nonce
+     *   || u64le(timestamp)
+     * ```
+     *
+     * No players: which wallets may begin a match is a fact about the match the service holds, not something a
+     * message can claim. Pure, so a JVM test pins the digest against the server's own vector.
+     */
+    fun startPreimage(gameId: String, chainId: Int, matchId: String, nonce: String, timestamp: Long): ByteArray {
+        require(GAME_ID.matches(gameId)) { "a game id is 32 lowercase hex characters" }
+        require(MATCH.matches(matchId)) { "a match id is 16..64 of [a-z0-9_-]" }
+        require(NONCE.matches(nonce)) { "a nonce is 16..64 lowercase hex characters" }
+        val out = ByteArrayOutputStream()
+        out.write(START_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(gameId.length))
+        out.write(gameId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(chainId))
+        out.write(u32(matchId.length))
+        out.write(matchId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(nonce.length))
+        out.write(nonce.toByteArray(StandardCharsets.UTF_8))
+        out.write(u64(timestamp))
+        return out.toByteArray()
+    }
+
+    /** The digest a wallet signs to begin a game: SHA3-256 over [startPreimage]. */
+    fun startDigest(gameId: String, chainId: Int, matchId: String, nonce: String, timestamp: Long): ByteArray =
+        NativeDilithium.sha3_256(startPreimage(gameId, chainId, matchId, nonce, timestamp))
+
+    /**
+     * The bytes a player signs for one ply — `src/games/transcript.rs`, `move_preimage`.
+     *
+     * ```text
+     * "UltraNet/game-move/v1"
+     *   || u32le(len) || gameId
+     *   || u32le(chainId)
+     *   || u32le(len) || matchId
+     *   || u32le(ply)               white moves on the odd plies
+     *   || u32le(len) || move       UCI: e2e4, or e7e8q
+     *   || u32le(len) || nonce
+     *   || u64le(timestamp)
+     * ```
+     *
+     * The ply is inside the signature, so the same move at another ply is another signature and a recorded ply
+     * cannot be re-pointed at a different moment in the game.
+     */
+    fun movePreimage(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        ply: Int,
+        move: String,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray {
+        require(GAME_ID.matches(gameId)) { "a game id is 32 lowercase hex characters" }
+        require(MATCH.matches(matchId)) { "a match id is 16..64 of [a-z0-9_-]" }
+        require(ply in 1..512) { "a ply is between 1 and 512" }
+        require(UCI.matches(move)) { "a move is UCI: e2e4, or e7e8q" }
+        require(NONCE.matches(nonce)) { "a nonce is 16..64 lowercase hex characters" }
+        val out = ByteArrayOutputStream()
+        out.write(MOVE_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(gameId.length))
+        out.write(gameId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(chainId))
+        out.write(u32(matchId.length))
+        out.write(matchId.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(ply))
+        out.write(u32(move.length))
+        out.write(move.toByteArray(StandardCharsets.UTF_8))
+        out.write(u32(nonce.length))
+        out.write(nonce.toByteArray(StandardCharsets.UTF_8))
+        out.write(u64(timestamp))
+        return out.toByteArray()
+    }
+
+    /** The digest a wallet signs for one ply: SHA3-256 over [movePreimage]. */
+    fun moveDigest(
+        gameId: String,
+        chainId: Int,
+        matchId: String,
+        ply: Int,
+        move: String,
+        nonce: String,
+        timestamp: Long,
+    ): ByteArray = NativeDilithium.sha3_256(movePreimage(gameId, chainId, matchId, ply, move, nonce, timestamp))
 
     /** The commitment the players sign: SHA3-256 over [stateCommitmentPreimage]. */
     fun stateCommitment(gameId: String, chainId: Int, matchId: String, payload: ByteArray): ByteArray =
