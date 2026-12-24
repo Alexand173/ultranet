@@ -83,6 +83,8 @@ internal fun PvpLobbyScreen(
      * sheet, a test — should not have to scrape it back out of the tree.
      */
     onCodeIssued: (String) -> Unit = {},
+    /** Open the board for a match the service reports as `playing`, with the colour this wallet plays. */
+    onOpenBoard: (matchId: String, colour: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -113,6 +115,20 @@ internal fun PvpLobbyScreen(
 
     // The staking half. Its clock and its fee come from the node, so the terms callback is the only place this
     // screen touches anything but its own state.
+    val boardFlow = remember(controller, gamesApi) {
+        PvpBoardFlow(
+            address = { controller.state.storedWallet?.address },
+            read = { gameId, match -> gamesApi.matchMoves(gameId, match) },
+            startRequest = { gameId, match, chain, nonce, timestamp, publicKey, signature ->
+                gamesApi.startMatch(gameId, match, chain, nonce, timestamp, publicKey, signature)
+            },
+            moveRequest = { gameId, match, chain, ply, move, nonce, timestamp, publicKey, signature ->
+                gamesApi.submitMove(gameId, match, chain, ply, move, nonce, timestamp, publicKey, signature)
+            },
+            sign = { preimage -> controller.signGameMessage(preimage) },
+        )
+    }
+
     val stakeFlow = remember(controller, gamesApi) {
         PvpStakeFlow(
             address = { controller.state.storedWallet?.address },
@@ -136,8 +152,16 @@ internal fun PvpLobbyScreen(
     var copied by remember { mutableStateOf<String?>(null) }
     var staking by remember { mutableStateOf(false) }
     var stakeError by remember { mutableStateOf<String?>(null) }
+    var starting by remember { mutableStateOf(false) }
+    var startError by remember { mutableStateOf<String?>(null) }
 
-    val bound = report?.state == "active" || report?.state == "settled"
+    // `playing` is a match that has begun: it is bound, and it is no longer something to stake at.
+    val bound = report?.state in setOf("active", "playing", "settled")
+    val myColour = when (myAddress) {
+        report?.white -> "white"
+        report?.black -> "black"
+        else -> null
+    }
 
     fun sayGuest(outcome: PvpLobbyOutcome) {
         when (outcome) {
@@ -341,13 +365,16 @@ internal fun PvpLobbyScreen(
         }
 
         // A match is `active` but not playable until both stakes are held, so the stake is the next thing on the
-        // card — and it is the service's answer that moves it, never this phone's signature.
-        report?.takeIf { it.state == "active" }?.let { match ->
+        // card — and it is the service's answer that moves it, never this phone's signature. A `playing` match keeps
+        // the same card: it still shows the two stakes that are in, and it is where the game is entered from.
+        report?.takeIf { it.state == "active" || it.state == "playing" }?.let { match ->
             StakeSection(
                 match = match,
                 myAddress = myAddress,
                 busy = staking,
                 error = stakeError,
+                starting = starting,
+                startError = startError,
                 onStake = {
                     staking = true
                     stakeError = null
@@ -356,6 +383,22 @@ internal fun PvpLobbyScreen(
                         staking = false
                     }
                 },
+                onStart = {
+                    starting = true
+                    startError = null
+                    scope.launch {
+                        when (val answer = boardFlow.begin(match.matchId)) {
+                            is PvpBoardOutcome.Playing -> {
+                                myColour?.let { colour -> onOpenBoard(match.matchId, colour) }
+                            }
+                            is PvpBoardOutcome.Refused -> startError = answer.message
+                            PvpBoardOutcome.WalletLocked -> startError = "Unlock your wallet to begin."
+                            is PvpBoardOutcome.Unavailable -> startError = answer.message
+                        }
+                        starting = false
+                    }
+                },
+                onOpenBoard = { myColour?.let { colour -> onOpenBoard(match.matchId, colour) } },
             )
         }
     }
@@ -559,6 +602,7 @@ private fun MatchCard(
             Spacer(Modifier.width(8.dp))
             Text(
                 text = when (match.state) {
+                    "playing" -> "Game in progress"
                     "active" -> "Both wallets bound"
                     "settled" -> "This match has a result"
                     else -> "Waiting for the other wallet"
@@ -648,7 +692,11 @@ private fun StakeSection(
     myAddress: String?,
     busy: Boolean,
     error: String?,
+    starting: Boolean = false,
+    startError: String? = null,
     onStake: () -> Unit,
+    onStart: () -> Unit = {},
+    onOpenBoard: () -> Unit = {},
 ) {
     val mine = when (myAddress) {
         match.white -> match.whiteStake
@@ -697,18 +745,39 @@ private fun StakeSection(
         when {
             match.bothStakesHeld -> {
                 Text(
-                    text = "Ready to play",
+                    text = if (match.state == "playing") "Game in progress" else "Ready to play",
                     color = UltraVerseColors.supported,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.testTag("pvp-ready"),
                 )
                 Text(
-                    text = "The match is financially ready. The board is not available in this build yet.",
+                    text = if (match.state == "playing") {
+                        "Both stakes are in and the game has begun."
+                    } else {
+                        "Both stakes are in. Starting the game opens the board; the money moves when the game ends."
+                    },
                     color = UltraVerseColors.dim,
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
                 )
+                // One button, and which one depends on the service: `Start` only while the match is still `active`,
+                // the board itself once it is `playing`. Neither is ever enabled by a local flag.
+                if (match.state == "playing") {
+                    Button(
+                        onClick = onOpenBoard,
+                        modifier = Modifier.fillMaxWidth().height(44.dp).testTag("pvp-open-board"),
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text("Open the board", fontSize = 13.sp) }
+                } else if (match.state == "active") {
+                    Button(
+                        onClick = onStart,
+                        enabled = !starting,
+                        modifier = Modifier.fillMaxWidth().height(44.dp).testTag("pvp-start-game"),
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text(if (starting) "Starting…" else "Start the game", fontSize = 13.sp) }
+                }
+                startError?.let { Refusal(it, "pvp-start-error") }
             }
             mine == "held" -> Text(
                 text = "Waiting for ${shortAddress(opponent)} to stake.",

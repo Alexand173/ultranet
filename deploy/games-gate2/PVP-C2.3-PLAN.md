@@ -129,8 +129,14 @@ with a fresh signature over `(match, ply, move)` — the same discipline as a de
    appends a signed ply (schema 29, one ply one move), `GET /matches/{game}/{match}/moves` answers `verified: true`
    with `turn`/`outcome`/`transcript_digest` only when the referee has replayed the whole transcript, and
    `verified: false` with a reason otherwise. See §8 for the measured price of that read.
-3. Android board in PvP mode, reading the transcript, sending signed moves.
-4. `Start the game` on the C2.2 card, enabled only on `playing`.
+3. ~~Android board in PvP mode, reading the transcript, sending signed moves~~ — **done**: `ChessUci` (the only
+   conversion between two square numberings), `PvpBoardFlow`, `PvpBoardScreen`, and the shared `ChessBoard`. The board
+   accepts a tap only when the service says it is this wallet's move and the transcript is verified; an unverified
+   transcript freezes it with the reason. Not done in this step: the one-device instrumented test, and reporting a
+   finished game as a result (resignation already settles through the existing event path).
+4. ~~`Start the game` on the C2.2 card, enabled only on `playing`~~ — **done**: the button appears while the match is
+   `active` and both stakes are held, and becomes `Open the board` once the service answers `playing`. The lobby learned
+   the state it had never seen: `playing` is bound, keeps its stake card, and reads "Game in progress".
 5. Two-device E2E extended to a played game and a settled result.
 6. Runbook update, then the gate decision.
 

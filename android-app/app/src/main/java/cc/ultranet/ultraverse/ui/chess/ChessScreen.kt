@@ -610,7 +610,7 @@ private fun ModeStrip(mode: ChessMode, enabled: Boolean, onSelect: (ChessMode) -
  * never needs a legend.
  */
 @Composable
-private fun ChessBoard(
+internal fun ChessBoard(
     position: ChessPosition,
     legalMoves: List<Move>,
     selected: Int?,

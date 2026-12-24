@@ -54,11 +54,24 @@ internal object ChessUci {
      * board with an invented move in it.
      */
     fun position(moves: List<String>, mode: ChessMode = ChessMode.Classic): ChessPosition? {
+        val played = movesOf(moves, mode) ?: return null
+        return played.fold(ChessPosition.standard()) { at, move -> ChessRules.apply(at, move) }
+    }
+
+    /**
+     * The transcript as moves, or `null` at the first ply that is not legal where it arrives.
+     *
+     * The resignation payload needs the moves themselves, and the board needs the position they reach: both come from
+     * this one replay, so the two can never describe different games.
+     */
+    fun movesOf(moves: List<String>, mode: ChessMode = ChessMode.Classic): List<Move>? {
         var position = ChessPosition.standard()
+        val played = ArrayList<Move>(moves.size)
         for (ply in moves) {
             val legal = ChessRules.legalMoves(position, mode).firstOrNull { of(it) == ply } ?: return null
+            played += legal
             position = ChessRules.apply(position, legal)
         }
-        return position
+        return played
     }
 }

@@ -55,6 +55,7 @@ import cc.ultranet.ultraverse.data.ServiceCatalog
 import cc.ultranet.ultraverse.data.ServiceEntry
 import cc.ultranet.ultraverse.ui.appchains.AppChainsScreen
 import cc.ultranet.ultraverse.ui.chess.ChessScreen
+import cc.ultranet.ultraverse.ui.chess.PvpBoardScreen
 import cc.ultranet.ultraverse.ui.chess.PvpLobbyScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
@@ -125,6 +126,9 @@ internal fun UltraVerseApp(
     var contactsReturn by remember { mutableStateOf(HomeSection.Apps) }
     var validatorReturn by remember { mutableStateOf(HomeSection.Apps) }
     var section by remember { mutableStateOf(HomeSection.Apps) }
+    // A PvP match entered from the lobby: the code and the colour this wallet plays. Not a `HomeSection` of its own,
+    // because the board is where the lobby leads and Back returns to it, not to the games list.
+    var pvpBoard by remember { mutableStateOf<Pair<String, String>?>(null) }
     // The faucet offer. The amount comes from the faucet status, so a policy change does not need an
     // app release; until it loads the copy falls back to the documented amount.
     var faucetStatus by remember { mutableStateOf<FaucetStatus?>(null) }
@@ -457,12 +461,27 @@ internal fun UltraVerseApp(
 
             // The lobby is a destination of its own: declarations and stakes are not a game mode of a game
             // someone is already playing.
-            HomeSection.ChessPvp -> PvpLobbyScreen(
-                controller = controller,
-                gamesApi = gamesApi,
-                onBack = { section = HomeSection.Games },
-                modifier = Modifier.padding(scaffoldPadding),
-            )
+            HomeSection.ChessPvp -> {
+                val open = pvpBoard
+                if (open == null) {
+                    PvpLobbyScreen(
+                        controller = controller,
+                        gamesApi = gamesApi,
+                        onBack = { section = HomeSection.Games },
+                        onOpenBoard = { matchId, colour -> pvpBoard = matchId to colour },
+                        modifier = Modifier.padding(scaffoldPadding),
+                    )
+                } else {
+                    PvpBoardScreen(
+                        controller = controller,
+                        gamesApi = gamesApi,
+                        matchId = open.first,
+                        myColour = open.second,
+                        onBack = { pvpBoard = null },
+                        modifier = Modifier.padding(scaffoldPadding),
+                    )
+                }
+            }
 
             HomeSection.Grid -> GridScreen(
                 onBack = { section = HomeSection.Games },
