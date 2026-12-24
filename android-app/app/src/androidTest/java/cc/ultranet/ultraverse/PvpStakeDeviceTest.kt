@@ -215,8 +215,10 @@ class PvpStakeDeviceTest {
     fun aSkewedServerClockIsRefused() {
         assumeTrue(role() == "skewed")
         val code = argument("pvpCode") ?: error("pvpCode is required")
-        // The skew arrives as a word, not a number: a leading `-` reads as an option to `am`.
-        val skew = if (argument("pvpSkew") == "dead") -7_200L else -7_200L
+        // Two hours behind the phone's clock, so the deadline the terms carry is already past. The value is fixed
+        // rather than read from `-e pvpSkew`: a leading `-` reaches `am` as an option, which is why the script
+        // passes that argument as a word instead, and why this role does not depend on it.
+        val skew = -7_200L
         runBlocking {
             val controller = unlocked()
             val outcome = stakeFlow(controller, offsetSeconds = skew).stake(code)
@@ -283,14 +285,19 @@ class PvpStakeDeviceTest {
         return controller
     }
 
+    /**
+     * Poll `probe` until it answers, for a minute, then fail with what was being waited for.
+     *
+     * The probes answer `null` until the state they are watching for arrives, so there is no "last thing the
+     * service said" to quote here — the old message pretended there was. What is worth saying is what was waited
+     * for and for how long.
+     */
     private suspend fun await(what: String, probe: suspend () -> String?): String? {
-        var last: String? = null
         repeat(20) {
             probe()?.let { return it }
-            last = "still waiting"
             delay(3_000)
         }
-        throw AssertionError("the service never reported $what ($last)")
+        throw AssertionError("the service never reported $what within 60 s")
     }
 
     private fun chainId(): Int {

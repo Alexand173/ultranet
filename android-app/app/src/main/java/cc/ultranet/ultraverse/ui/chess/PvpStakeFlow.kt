@@ -45,7 +45,13 @@ internal sealed interface PvpStakeOutcome {
     /** The match as the service reports it, including each side's stake. Reads nothing else, signs nothing. */
     data class Waiting(val report: UltraNetGamesApi.MatchReport) : PvpStakeOutcome
 
-    /** This side's stake is stored, and the match is reported as it stands after it landed. */
+    /**
+     * This side's stake is stored, and the match is reported **as it stands after it landed**.
+     *
+     * A stake that is stored but whose match could not be read back is [Unavailable], never this: the report here
+     * is what the screen draws its state from, so handing it a report from before the stake would show
+     * "not staked" beside a live Sign button for a payment that has already happened.
+     */
     data class Held(val stake: UltraNetGamesApi.StakeReport, val report: UltraNetGamesApi.MatchReport) : PvpStakeOutcome
 
     data class Refused(val code: String, val message: String) : PvpStakeOutcome
@@ -140,12 +146,19 @@ internal class PvpStakeFlow(
                     )
                 }
                 // The stake is stored; the agreement is the service's to report, so the match is read again.
-                pending = null
                 val after = when (val refreshed = read(gameId, code)) {
                     is GamesResult.Ok -> refreshed.value
-                    is GamesResult.Refused -> return PvpStakeOutcome.Refused(refreshed.code, refreshed.message)
-                    is GamesResult.Unavailable -> report
+                    is GamesResult.Refused -> {
+                        pending = null
+                        return PvpStakeOutcome.Refused(refreshed.code, refreshed.message)
+                    }
+                    // The stake landed but the match could not be read back. The old report is *before* this
+                    // stake, and its card would say "not up yet" beside a live Sign button — so this answers
+                    // "unconfirmed" instead of claiming anything. The bytes stay: a retry is the same payment
+                    // (and the next read, which sees this side held, answers `Waiting` without resending).
+                    is GamesResult.Unavailable -> return PvpStakeOutcome.Unavailable(refreshed.message)
                 }
+                pending = null
                 PvpStakeOutcome.Held(answer.value, after)
             }
             is GamesResult.Refused -> {

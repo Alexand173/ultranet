@@ -52,6 +52,8 @@ class PvpStakeFlowTest {
         var requests = mutableListOf<MatchStakeRequest>()
         var bodies = mutableListOf<JSONObject>()
         var reads = 0
+        /** The read *after* the stake landing is the one that can fail, and that is the case worth testing. */
+        var failRefresh = false
 
         companion object {
             val ME = "1".repeat(64)
@@ -71,7 +73,11 @@ class PvpStakeFlowTest {
         read = { _, _ ->
             recorder.reads += 1
             // The first read is the match before staking; the second is the match after it landed.
-            if (recorder.reads == 1) GamesResult.Ok(recorder.match) else GamesResult.Ok(recorder.refreshed ?: recorder.match)
+            when {
+                recorder.reads == 1 -> GamesResult.Ok(recorder.match)
+                recorder.failRefresh -> GamesResult.Unavailable("the match did not answer")
+                else -> GamesResult.Ok(recorder.refreshed ?: recorder.match)
+            }
         },
         terms = { _, _ -> if (nodeAnswered) (terms ?: schedule) else null },
         sign = { request ->
@@ -251,6 +257,35 @@ class PvpStakeFlowTest {
         assertEquals("the third reader is the anomaly, so the next attempt is a resend", 1, recorder.requests.size)
         assertEquals(2, recorder.bodies.size)
         assertEquals(recorder.bodies[0].getString("nonce"), recorder.bodies[1].getString("nonce"))
+    }
+
+    /**
+     * The narrow case that used to lie about money: the stake is stored, and then the match cannot be read back.
+     * The old code answered `Held` with the report from *before* the stake, which the card draws as "not up yet"
+     * beside a live Sign button. It now answers "unconfirmed", and the next read — which sees this side held —
+     * answers `Waiting` without a second signature and without resending anything.
+     */
+    @Test
+    fun aStakeThatLandedButWhoseMatchCouldNotBeReadIsUnconfirmedRatherThanUnstaked() = runBlocking {
+        val recorder = Recorder()
+        recorder.failRefresh = true
+        val flow = flow(recorder)
+
+        val first = flow.stake(code)
+        assertTrue("a stake that landed is not reported as refused: $first", first is PvpStakeOutcome.Unavailable)
+        assertEquals("one signature, one send", 1, recorder.requests.size)
+        assertEquals(1, recorder.bodies.size)
+
+        // The next attempt reads the match, which now says this side is held: nothing to sign, nothing to resend.
+        recorder.failRefresh = false
+        recorder.reads = 0
+        recorder.match = report(state = "active", white = me, black = opponent, whiteStake = "held")
+        val second = flow.stake(code)
+
+        assertTrue("$second", second is PvpStakeOutcome.Waiting)
+        assertEquals("held", (second as PvpStakeOutcome.Waiting).report.whiteStake)
+        assertEquals("still one signature", 1, recorder.requests.size)
+        assertEquals("still one send", 1, recorder.bodies.size)
     }
 
     @Test
