@@ -125,7 +125,10 @@ with a fresh signature over `(match, ply, move)` — the same discipline as a de
    `POST /matches/{game}/{match}/start` signed over `UltraNet/game-start/v1`, both stakes held as a condition of the
    write rather than a check before it, a 27 → 28 rehearsal that keeps every row, and the settle path widened so a
    machine match (which never stakes) still settles from `active`.
-2. Move route + transcript + turn/legality by replay + tests.
+2. ~~Move route + transcript + turn/legality by replay + tests~~ — **done**: `POST /matches/{game}/{match}/move`
+   appends a signed ply (schema 29, one ply one move), `GET /matches/{game}/{match}/moves` answers `verified: true`
+   with `turn`/`outcome`/`transcript_digest` only when the referee has replayed the whole transcript, and
+   `verified: false` with a reason otherwise. See §8 for the measured price of that read.
 3. Android board in PvP mode, reading the transcript, sending signed moves.
 4. `Start the game` on the C2.2 card, enabled only on `playing`.
 5. Two-device E2E extended to a played game and a settled result.
@@ -134,3 +137,21 @@ with a fresh signature over `(match, ply, move)` — the same discipline as a de
 Definition of done: a `playing` state that only both stakes can reach; two devices playing each other through the
 service with the referee refusing any illegal transcript; a result that must agree with the transcript; and the
 money moving exactly once, on the existing payout path.
+
+## 8. What one read costs, measured
+
+The service owns no native referee — `src/chess` is compiled for tests and for a build that asks for it — so a read
+compiles the shipped `chess-referee` module and runs it over the whole transcript. That is the price of validating on
+read, so it was measured before anything was cached:
+
+```
+MEASURED one 200-ply transcript read: 146.404645 ms     (cargo test --lib, debug profile, workstation)
+```
+
+146 ms of server CPU per read, on a debug build. The board polls every 2 s while it is the opponent's turn, so one
+match in view costs about 7% of a core continuously, and the cost is linear in plies *and* paid again identically for
+a transcript that has not changed.
+
+That is what the verdict cache is for: keyed by `(match, ply_count, transcript_digest)`, so a poll that changes
+nothing costs a hash lookup and a move costs one replay. It is deliberately **not** in this step — the number came
+first, exactly as the decision asked.

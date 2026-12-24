@@ -36,7 +36,7 @@ use thiserror::Error;
 /// identity link that binds Ultra Chess's catalog listing to the built-in runtime it is played on; 25 adds
 /// the Random start the service issued to a wallet for one UTC day — the position a Random game is played
 /// from, so that the client can no longer choose it.
-pub(crate) const SCHEMA_VERSION: i64 = 28;
+pub(crate) const SCHEMA_VERSION: i64 = 29;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -83,6 +83,10 @@ pub enum StoreError {
     /// that writes `playing`, so there is no instant in which a match is playing with one stake.
     #[error("both sides must stake before the match can begin")]
     MatchStakesNotHeld,
+    /// A ply is already in the transcript. One ply is one move: a second one for the same number would either
+    /// replace what a player signed or split the game in two, and the primary key refuses both.
+    #[error("ply {0} is already in the transcript")]
+    MoveConflict(u32),
     #[error("the balance {available} is below the withdrawal minimum {minimum}")]
     BelowMinimum { available: u64, minimum: u64 },
     #[error("today's withdrawal ceiling has been reached")]
@@ -2254,6 +2258,87 @@ impl GamesStore {
         }
     }
 
+    /// Append one signed ply to a match's transcript.
+    ///
+    /// The primary key does the work: a resend of the same ply with the same move is a no-op (a lost answer must not
+    /// cost a player the move), and a *different* move for a ply that already has one is refused, because the row
+    /// already in the table is one both players are building a game on.
+    pub fn move_append(&self, input: &MoveInput<'_>, now: u64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let written = connection.execute(
+            "INSERT INTO match_moves (game, match_id, ply, by_address, move, nonce, timestamp, signature, \
+             public_key, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                input.game,
+                input.match_id,
+                i64::from(input.ply),
+                input.by_address,
+                input.mv,
+                input.nonce,
+                to_i64(input.timestamp)?,
+                input.signature,
+                input.public_key,
+                to_i64(now)?,
+            ],
+        );
+        match written {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                let existing: Option<String> = connection
+                    .query_row(
+                        "SELECT move FROM match_moves WHERE game = ?1 AND match_id = ?2 AND ply = ?3",
+                        params![input.game, input.match_id, i64::from(input.ply)],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match existing {
+                    Some(mv) if mv == input.mv => Ok(()),
+                    _ => Err(StoreError::MoveConflict(input.ply)),
+                }
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// One match's transcript, in ply order.
+    pub fn moves_of(&self, game: &str, match_id: &str) -> Result<Vec<MoveRow>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT ply, by_address, move, nonce, timestamp, signature, public_key, received_at \
+             FROM match_moves WHERE game = ?1 AND match_id = ?2 ORDER BY ply",
+        )?;
+        let rows = statement.query_map(params![game, match_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut moves = Vec::new();
+        for row in rows {
+            let (ply, by_address, mv, nonce, timestamp, signature, public_key, received_at) = row?;
+            moves.push(MoveRow {
+                ply: u32::try_from(ply)
+                    .map_err(|_| StoreError::Malformed("a stored ply is not a u32".into()))?,
+                by_address,
+                mv,
+                nonce,
+                timestamp: to_u64(timestamp)?,
+                signature,
+                public_key,
+                received_at: to_u64(received_at)?,
+            });
+        }
+        Ok(moves)
+    }
+
     /// Record one authenticated event. The two unique constraints are the replay lock: see
     /// [`SIGNED_EVENTS_SCHEMA`].
     ///
@@ -2678,6 +2763,34 @@ pub struct MatchRow {
     pub declared_at: Option<u64>,
 }
 
+/// One ply of a PvP game, as the player who moved signed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveRow {
+    pub ply: u32,
+    pub by_address: String,
+    /// UCI: `e2e4`, or `e7e8q`.
+    pub mv: String,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub signature: String,
+    pub public_key: String,
+    pub received_at: u64,
+}
+
+/// A ply about to be appended: everything the signature covered, plus the proof over it.
+#[derive(Clone, Debug)]
+pub struct MoveInput<'a> {
+    pub game: &'a str,
+    pub match_id: &'a str,
+    pub ply: u32,
+    pub by_address: &'a str,
+    pub mv: &'a str,
+    pub nonce: &'a str,
+    pub timestamp: u64,
+    pub signature: &'a str,
+    pub public_key: &'a str,
+}
+
 /// One wallet's stake for one match: the transfer it signed, and what that transfer is allowed to be used for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StakeRow {
@@ -2970,7 +3083,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 27] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 28] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -2998,6 +3111,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (26, upgrade_to_match_stakes),
         (27, upgrade_to_match_declaration_fields),
         (28, upgrade_to_match_playing),
+        (29, upgrade_to_match_moves),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -3416,6 +3530,38 @@ fn upgrade_to_match_playing(connection: &Connection) -> Result<(), StoreError> {
             .execute_batch(MATCHES_PLAYING_SCHEMA)
             .map_err(StoreError::from)
     })
+}
+
+/// The plies of a PvP game, each as the player who moved signed it.
+///
+/// No foreign key, like the stakes: the match row is read before a ply is written, and a cascade would let deleting
+/// a match rewrite a game. The primary key is the rule that matters — **one ply, one move** — so a resend is
+/// idempotent and a *different* move for a ply that already has one is a refusal rather than a fork of the game.
+///
+/// `by_address` and `move` are the facts the signature covered; `nonce`, `timestamp`, `public_key` and `signature`
+/// are kept so the transcript can be re-checked later without trusting this service's memory of who signed what.
+/// Nothing here is validated as chess: under the C2.3 decision a stored ply is a claim, and the referee is what
+/// turns the transcript into a board.
+const MATCH_MOVES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS match_moves (
+        game TEXT NOT NULL,
+        match_id TEXT NOT NULL,
+        ply INTEGER NOT NULL CHECK (ply > 0),
+        by_address TEXT NOT NULL,
+        move TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        signature TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY (game, match_id, ply)
+    );
+";
+
+/// Schema 28 to 29: where a PvP game's plies are kept. A new table only, so an older database keeps every row it
+/// had and a newer one fails on the version check rather than writing a game nothing can read back.
+fn upgrade_to_match_moves(connection: &Connection) -> Result<(), StoreError> {
+    upgrade_step(connection, MATCH_MOVES_SCHEMA, 29)
 }
 
 /// Schema 15 to 16: one Grid board per address, and the day columns that name the derivation.

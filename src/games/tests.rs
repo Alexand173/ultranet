@@ -11300,6 +11300,241 @@ mod reward_pools {
         assert_eq!(after.state, "active");
     }
 
+    /// One signed ply, as the player whose turn it is sends it.
+    fn move_for(
+        match_id: &str,
+        ply: u32,
+        mv: &str,
+        signer: &QuantumKeyPair,
+        nonce: &str,
+        timestamp: u64,
+    ) -> crate::games::service::MoveRequest {
+        use crate::games::transcript::{move_digest, MoveFields};
+        let fields = MoveFields {
+            game_id: crate::games::identity::CHESS_REGISTRY_ID,
+            chain_id: CHESS_CHAIN,
+            match_id,
+            ply,
+            mv,
+            nonce,
+            timestamp,
+        };
+        crate::games::service::MoveRequest {
+            chain_id: CHESS_CHAIN,
+            ply,
+            mv: mv.to_string(),
+            nonce: nonce.to_string(),
+            timestamp,
+            proof: crate::games::service::EventProofBody {
+                public_key: hex::encode(&signer.public_key),
+                signature: hex::encode(signer.sign(&move_digest(&fields))),
+            },
+        }
+    }
+
+    fn play(
+        h: &Harness,
+        match_id: &str,
+        request: crate::games::service::MoveRequest,
+    ) -> Result<crate::games::service::MoveAccepted, GamesError> {
+        h.service
+            .record_move(crate::games::identity::CHESS_REGISTRY_ID, match_id, request)
+    }
+
+    /// A match that is playing, with both stakes in: the state a move needs.
+    async fn playing_match(h: &Harness) -> (String, QuantumKeyPair, QuantumKeyPair) {
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(h, &match_id, &white, &black, now);
+        begin(h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)).expect("begun");
+        (match_id, white, black)
+    }
+
+    /// What one read of a two-hundred-ply transcript costs, measured before any cache exists.
+    ///
+    /// The service owns no native replay, so a read compiles the shipped referee module and runs it over the whole
+    /// transcript. That is the price of the accepted "validate on read" decision, and this test exists to record it
+    /// rather than to guess: the board polls, so a number here decides whether a verdict cache is needed at all.
+    /// The ceiling is deliberately loose — it catches a collapse, not a slow afternoon on a busy build machine.
+    #[tokio::test]
+    async fn the_cost_of_reading_a_two_hundred_ply_transcript() {
+        let h = harness(Options::default());
+        let (match_id, white, _black) = playing_match(&h).await;
+        let now = h.service.now();
+        // A knight shuffle, fifty times: every ply is legal, the board returns to the start, and the game never ends.
+        let shuffle = ["g1f3", "g8f6", "f3g1", "f6g8"];
+        let mut plies = 0u32;
+        for _ in 0..50 {
+            for mv in shuffle {
+                plies += 1;
+                let mover = if plies % 2 == 1 { &white } else { &_black };
+                h.service
+                    .store()
+                    .move_append(
+                        &crate::games::store::MoveInput {
+                            game: crate::games::identity::CHESS_REGISTRY_ID,
+                            match_id: &match_id,
+                            ply: plies,
+                            by_address: &address_of(mover),
+                            mv,
+                            nonce: "aaaabbbbccccdddd",
+                            timestamp: now,
+                            signature: "00",
+                            public_key: "00",
+                        },
+                        now,
+                    )
+                    .expect("a ply is stored");
+            }
+        }
+        assert_eq!(plies, 200);
+
+        // Once to warm the module, then five timed reads: the number a polling client pays.
+        let warm = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert!(warm.verified, "two hundred legal plies are a game: {:?}", warm.reason);
+        // A knight shuffle is a draw by repetition, and the referee saying so is the proof that it read the game
+        // rather than the first few plies of it.
+        assert_eq!(warm.outcome.as_deref(), Some("draw"));
+        let runs = 5;
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            let read = h
+                .service
+                .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+                .expect("readable");
+            assert!(read.verified);
+        }
+        let each = started.elapsed() / runs;
+        println!("MEASURED one 200-ply transcript read: {each:?}");
+        assert!(
+            each < std::time::Duration::from_millis(2_000),
+            "one transcript read took {each:?}, which is past the point a poll can pay for it"
+        );
+    }
+
+    /// The turn is the transcript's, not the client's: a ply out of order, or signed by the wrong side, is refused
+    /// before anything is written.
+    #[tokio::test]
+    async fn a_ply_must_be_the_next_one_and_signed_by_the_side_to_move() {
+        let h = harness(Options::default());
+        let (match_id, white, black) = playing_match(&h).await;
+        let now = h.service.now();
+
+        play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)).expect("White's first ply");
+
+        // Out of order: the transcript is waiting for ply 2.
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 3, "d2d4", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::PlyMismatch { expected: 2, found: 3 })
+        ));
+        // Right ply, wrong wallet: Black moves on the even plies.
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 2, "e7e5", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::NotYourTurn(_))
+        ));
+        // And a wallet that is not playing at all.
+        let stranger = QuantumKeyPair::generate();
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 2, "e7e5", &stranger, "aaaabbbbccccdddd", now)),
+            Err(GamesError::Forbidden(_))
+        ));
+
+        play(&h, &match_id, move_for(&match_id, 2, "e7e5", &black, "fedcba9876543210", now)).expect("Black's ply");
+        assert_eq!(h.service.store().moves_of(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap().len(), 2);
+    }
+
+    /// The referee, not the writer, decides whether the transcript is a board. A legal pair of plies is `verified`
+    /// with White to move; a stored ply that is not legal makes the whole transcript unverified, and the answer then
+    /// carries no turn, no outcome and no digest.
+    #[tokio::test]
+    async fn the_transcript_is_verified_by_the_referee_or_it_is_nothing() {
+        let h = harness(Options::default());
+        let (match_id, white, black) = playing_match(&h).await;
+        let now = h.service.now();
+
+        play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)).expect("e4");
+        play(&h, &match_id, move_for(&match_id, 2, "e7e5", &black, "fedcba9876543210", now)).expect("e5");
+
+        let read = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert!(read.verified, "two legal plies are a game: {:?}", read.reason);
+        assert_eq!(read.plies, 2);
+        assert_eq!(read.moves, vec!["e2e4".to_string(), "e7e5".to_string()]);
+        assert_eq!(read.turn.as_deref(), Some("white"), "after two plies it is White's move");
+        assert_eq!(read.outcome.as_deref(), Some("ongoing"));
+        assert!(read.transcript_digest.is_some());
+        assert!(read.reason.is_none());
+
+        // A ply that is not legal, written straight to the store so the route's authorship checks are not what is
+        // being tested here: a pawn cannot go to a square it already left for one that is occupied.
+        h.service
+            .store()
+            .move_append(
+                &crate::games::store::MoveInput {
+                    game: crate::games::identity::CHESS_REGISTRY_ID,
+                    match_id: &match_id,
+                    ply: 3,
+                    by_address: &address_of(&white),
+                    mv: "e2e4",
+                    nonce: "aaaabbbbccccdddd",
+                    timestamp: now,
+                    signature: "00",
+                    public_key: "00",
+                },
+                now,
+            )
+            .expect("stored: the store does not judge chess");
+
+        let refused = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert!(!refused.verified, "an illegal ply is not a board");
+        assert_eq!(refused.plies, 3, "the transcript is still what the service holds");
+        assert!(refused.reason.is_some());
+        assert_eq!(refused.turn, None, "no turn may be reported for an unverified transcript");
+        assert_eq!(refused.outcome, None);
+        assert_eq!(refused.transcript_digest, None);
+    }
+
+    /// A lost answer must not cost a player their move, and a second, different move must not fork the game.
+    #[tokio::test]
+    async fn a_resubmitted_ply_is_the_same_move_and_a_different_one_is_refused() {
+        let h = harness(Options::default());
+        let (match_id, white, _black) = playing_match(&h).await;
+        let now = h.service.now();
+        let first = move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now);
+
+        play(&h, &match_id, first.clone()).expect("e4");
+        play(&h, &match_id, first).expect("the same ply again is the same move, not a second one");
+        assert_eq!(h.service.store().moves_of(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap().len(), 1);
+
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 1, "d2d4", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::MoveRefused)
+        ));
+    }
+
+    /// A move on a match that has not begun is refused: the transcript is only open while the game is `playing`.
+    #[tokio::test]
+    async fn a_move_on_a_match_that_has_not_begun_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::MatchNotActive(state)) if state == "active"
+        ));
+    }
+
     /// `playing` is not a dead end: an event settles a match that has begun, and the side that lost pays.
     #[tokio::test]
     async fn a_playing_match_takes_its_event_and_charges_the_loser() {

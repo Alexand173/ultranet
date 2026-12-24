@@ -212,6 +212,15 @@ pub enum GamesError {
     /// match is open and the missing stake can still arrive.
     #[error("both players must stake before the match can begin")]
     StakesNotHeld,
+    /// A ply numbered for a transcript the service does not hold. The next ply is the only one that can be added.
+    #[error("this move is ply {found}, and the transcript is waiting for ply {expected}")]
+    PlyMismatch { expected: u32, found: u32 },
+    /// A ply signed by the player who is not to move.
+    #[error("{0}")]
+    NotYourTurn(String),
+    /// A ply the transcript already has, with a different move. One ply is one move.
+    #[error("that ply already has a different move")]
+    MoveRefused,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -261,6 +270,9 @@ impl GamesError {
             GamesError::StakeRefused(_) => "stake_refused",
             GamesError::StakeAlreadyHeld => "stake_already_held",
             GamesError::StakesNotHeld => "stakes_not_held",
+            GamesError::PlyMismatch { .. } => "wrong_ply",
+            GamesError::NotYourTurn(_) => "not_your_turn",
+            GamesError::MoveRefused => "move_refused",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -283,6 +295,9 @@ impl GamesError {
             | GamesError::MatchMismatch(_)
             | GamesError::StakeAlreadyHeld
             | GamesError::StakesNotHeld
+            | GamesError::PlyMismatch { .. }
+            | GamesError::NotYourTurn(_)
+            | GamesError::MoveRefused
             | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -646,6 +661,62 @@ pub struct StakeResponse {
     pub state: &'static str,
     pub expires_at: u64,
     pub held_at: u64,
+}
+
+/// One ply of a PvP game, signed by the player whose turn it is.
+///
+/// The game and the match travel in the path. `ply` is the number this move claims to be, and the service refuses it
+/// unless it is the next one after the transcript it holds — a move numbered from the client's memory would let two
+/// devices disagree about the same game.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveRequest {
+    pub chain_id: u32,
+    pub ply: u32,
+    /// UCI: `e2e4`, or `e7e8q`.
+    #[serde(rename = "move")]
+    pub mv: String,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub proof: EventProofBody,
+}
+
+/// A ply that was appended to the transcript.
+///
+/// It says nothing about whether the move is legal: under the accepted decision the transcript is proved by replay
+/// when it is read, so this is a receipt for a stored claim, not a board.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct MoveAccepted {
+    pub match_id: String,
+    pub ply: u32,
+    pub by: String,
+    /// How many plies the transcript holds now.
+    pub plies: u32,
+}
+
+/// A transcript, and whether the referee has confirmed it.
+///
+/// `verified` is the whole point of this answer. When it is true the board is described — whose turn it is, the
+/// position, the outcome and the digest that names the transcript. When it is false **none of those fields are
+/// sent**: an unverified transcript has no state a client may act on, and a partial answer would be read as one.
+/// `moves` and `match_state` always travel, because they are what the service holds rather than what the referee
+/// concluded.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct MovesResponse {
+    pub match_id: String,
+    pub plies: usize,
+    pub match_state: String,
+    pub moves: Vec<String>,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// `moves_root` over the whole transcript: what a result must name to claim it was played on this game.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_digest: Option<String>,
 }
 
 /// One player's signature that the game may begin.
@@ -2927,6 +2998,211 @@ impl GamesService {
             Err(error) => return Err(GamesError::Internal(error.to_string())),
         }
         self.registered_match(game_id, match_id)
+    }
+
+    /// Append one signed ply to a `playing` match's transcript.
+    ///
+    /// Everything checked here is about *authorship*, not about chess: that the match is playing, that this ply is the
+    /// next one, and that the wallet that signed it is the side whose move it is. Whether the move is legal in the
+    /// position is the referee's question, answered when the transcript is read — the accepted C2.3 decision, and the
+    /// reason a stored ply is a claim rather than a board.
+    ///
+    /// A resend of the same ply with the same move is accepted and changes nothing: a lost answer must not cost a
+    /// player their move.
+    pub fn record_move(
+        &self,
+        game_id: &str,
+        match_id: &str,
+        request: MoveRequest,
+    ) -> Result<MoveAccepted, GamesError> {
+        use super::{event, matches, transcript};
+        self.require_accepting()?;
+        let chain = self.game_chain(game_id)?;
+        if request.chain_id != chain {
+            return Err(GamesError::Invalid("the move names a chain this game does not play on".into()));
+        }
+        let row = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        if row.chain_id != request.chain_id {
+            return Err(GamesError::MatchMismatch("the chain is not the registered one".into()));
+        }
+        if row.state != matches::MatchState::Playing {
+            return Err(GamesError::MatchNotActive(row.state.code().into()));
+        }
+        let taken = self
+            .store
+            .moves_of(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        let next = u32::try_from(taken.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| GamesError::Internal("a transcript is longer than a game".into()))?;
+        // The ply the transcript already holds may be sent again: a lost answer must not cost a player their move.
+        // Whether it is the *same* move is the store's question, and a different one is a refusal there.
+        let is_resend = request.ply.checked_add(1) == Some(next);
+        if request.ply != next && !is_resend {
+            return Err(GamesError::PlyMismatch {
+                expected: next,
+                found: request.ply,
+            });
+        }
+        let fields = transcript::MoveFields {
+            game_id,
+            chain_id: request.chain_id,
+            match_id,
+            ply: request.ply,
+            mv: &request.mv,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+        };
+        // Cloned, not moved: the same proof is stored with the row, so the transcript can be re-checked later
+        // without this service's memory of who signed it.
+        let proof = event::EventProof {
+            public_key: request.proof.public_key.clone(),
+            signature: request.proof.signature.clone(),
+        };
+        let now = self.now();
+        let verified = transcript::verify_move(&fields, &[proof], now)
+            .map_err(|error| GamesError::EventProofInvalid(error.to_string()))?;
+        if verified.signer != row.white && verified.signer != row.black {
+            return Err(GamesError::Forbidden(
+                "this match is between two wallets, and this signature is neither".into(),
+            ));
+        }
+        // White plays the odd plies. The colour is decided by the transcript, never by the request.
+        let expected_signature = match transcript::mover_of(request.ply) {
+            transcript::Mover::White => &row.white,
+            transcript::Mover::Black => &row.black,
+        };
+        if &verified.signer != expected_signature {
+            return Err(GamesError::NotYourTurn(format!(
+                "ply {} is not this wallet's move",
+                request.ply
+            )));
+        }
+        let input = super::store::MoveInput {
+            game: game_id,
+            match_id,
+            ply: request.ply,
+            by_address: &verified.signer,
+            mv: &request.mv,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+            signature: &request.proof.signature,
+            public_key: &request.proof.public_key,
+        };
+        match self.store.move_append(&input, now) {
+            Ok(()) => {}
+            Err(super::store::StoreError::MoveConflict(_)) => return Err(GamesError::MoveRefused),
+            Err(error) => return Err(GamesError::Internal(error.to_string())),
+        }
+        Ok(MoveAccepted {
+            match_id: match_id.to_string(),
+            ply: request.ply,
+            by: verified.signer,
+            // A resend does not make the transcript longer, and the answer says how long it is.
+            plies: if is_resend { next - 1 } else { next },
+        })
+    }
+
+    /// One match's transcript, and whether the referee has confirmed it.
+    ///
+    /// The transcript is replayed in full on every read. Two things are checked, in this order, because they answer
+    /// different questions — *who* played it, and *whether it is a game*:
+    ///
+    /// 1. each row's signer is the side that moves at that ply, so a legal game written by the wrong wallets is not
+    ///    the game the players agreed to;
+    /// 2. the referee replays the plies from the standard position, so an illegal move makes the transcript
+    ///    unverified rather than making it a state somebody could act on.
+    ///
+    /// When either fails, the answer carries `verified: false` and a reason, and **no** `turn`, `final_fen`,
+    /// `outcome` or digest. A client cannot read a half-answer as a board.
+    pub fn match_moves(&self, game_id: &str, match_id: &str) -> Result<MovesResponse, GamesError> {
+        use super::transcript;
+        let row = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        if row.chain_id == 0 {
+            return Err(GamesError::Internal("a registered match has no chain".into()));
+        }
+        let taken = self
+            .store
+            .moves_of(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        let mut answer = MovesResponse {
+            match_id: match_id.to_string(),
+            plies: taken.len(),
+            match_state: row.state.code().to_string(),
+            moves: taken.iter().map(|play| play.mv.clone()).collect(),
+            verified: false,
+            reason: None,
+            turn: None,
+            outcome: None,
+            transcript_digest: None,
+        };
+        // Authorship first: it is cheap, and it is the reason a transcript can be a legal game and still not this
+        // match's game.
+        for (index, play) in taken.iter().enumerate() {
+            let ply = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let should_be = match transcript::mover_of(ply) {
+                transcript::Mover::White => &row.white,
+                transcript::Mover::Black => &row.black,
+            };
+            if &play.by_address != should_be {
+                answer.reason = Some(format!("wrong_mover_at_ply_{ply}"));
+                return Ok(answer);
+            }
+        }
+        // Then the referee. The service ships no native replay: a game is judged by the module, and the only way to
+        // ask it "what is this game so far" is a `result/v1` payload that claims nothing.
+        let payload = match transcript::replay_payload(row.chain_id, &answer.moves) {
+            Ok(payload) => payload,
+            Err(error) => {
+                answer.reason = Some(format!("the transcript cannot be put to the referee: {error}"));
+                return Ok(answer);
+            }
+        };
+        let player = player_bytes(&row.white)?;
+        let next = u32::try_from(taken.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .unwrap_or(u32::MAX);
+        match self.board_record(crate::games::identity::CHESS_REGISTRY_ID, &payload, &player) {
+            Ok(record) => match record.output.outcome {
+                // The referee read the game and refused it: an illegal ply, or a game that cannot be. Either way the
+                // transcript is not a board, and nothing about it is reported as one.
+                super::adapter::Outcome::Invalid => {
+                    answer.reason = Some("the referee refused this transcript".to_string())
+                }
+                outcome => {
+                    answer.verified = true;
+                    answer.turn = Some(transcript::mover_of(next).name().to_string());
+                    // The referee answers about the player it was given, which here is White.
+                    answer.outcome = Some(
+                        match outcome {
+                            super::adapter::Outcome::Win => "white_wins",
+                            super::adapter::Outcome::Loss => "black_wins",
+                            super::adapter::Outcome::Tie => "draw",
+                            super::adapter::Outcome::Cancelled => "ongoing",
+                            super::adapter::Outcome::Invalid => "refused",
+                        }
+                        .to_string(),
+                    );
+                    // A name for exactly the bytes the referee read, so a result can claim this transcript.
+                    answer.transcript_digest = Some(hex::encode({
+                        use sha3::Digest;
+                        sha3::Sha3_256::digest(&payload)
+                    }));
+                }
+            },
+            Err(error) => answer.reason = Some(format!("the referee could not run: {error}")),
+        }
+        Ok(answer)
     }
 
     // --- Ultra Chess -----------------------------------------------------------------------
