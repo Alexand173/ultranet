@@ -481,6 +481,9 @@ internal class UltraNetGamesApi(
         val timestamp: Long? = null,
         val whiteStake: String? = null,
         val blackStake: String? = null,
+        // Who plays which colour, from the declaration. Empty only for an answer this app cannot read.
+        val white: String = "",
+        val black: String = "",
     ) {
         /** Both players have staked and neither stake has been used: the only state a PvP game may start in. */
         val bothStakesHeld: Boolean get() = whiteStake == "held" && blackStake == "held"
@@ -513,6 +516,8 @@ internal class UltraNetGamesApi(
             timestamp = if (json.has("timestamp") && !json.isNull("timestamp")) json.getLong("timestamp") else null,
             whiteStake = stakes?.optString("white")?.takeIf { it.isNotEmpty() },
             blackStake = stakes?.optString("black")?.takeIf { it.isNotEmpty() },
+            white = json.optString("white"),
+            black = json.optString("black"),
         )
     }
 

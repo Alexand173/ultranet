@@ -83,6 +83,12 @@ internal object NativeGameScreens {
     const val GRID = "ultragrid"
 
     /**
+     * This build's PvP lobby. Not a catalog id and never in [published]: no game is published for it, because a PvP
+     * match is Ultra Chess played between two wallets, and its entry belongs to the app rather than to a listing.
+     */
+    const val PVP = "ultra-chess-pvp"
+
+    /**
      * The catalog id UltraGrid is published under, copied from the website's built-in game table.
      *
      * A listing, not an identity: the game's registry identity is derived by the games service and never
@@ -131,6 +137,8 @@ private sealed interface CatalogState {
 internal fun GamesScreen(
     onBack: () -> Unit,
     onOpen: (gameId: String) -> Unit,
+    /** The PvP lobby, which is this app's own screen rather than a published game. */
+    onOpenPvp: () -> Unit = {},
     modifier: Modifier = Modifier,
     /** The address rewards are credited to; null when the phone has no wallet. */
     walletAddress: String? = null,
@@ -168,6 +176,8 @@ internal fun GamesScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(Modifier.height(14.dp))
+            PvpEntryCard(onOpenPvp)
+            Spacer(Modifier.height(14.dp))
             CatalogCard(
                 state = catalog,
                 nativeScreens = nativeScreens,
@@ -185,6 +195,42 @@ internal fun GamesScreen(
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+/**
+ * The way into PvP, shown whether or not anything is published.
+ *
+ * It is not a catalog row and must not look like one: a match is Ultra Chess between two wallets, so the entry is
+ * this app's, and the card says what it is for rather than borrowing a marketplace's authority.
+ */
+@Composable
+private fun PvpEntryCard(onOpen: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .background(UltraVerseColors.surface, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Ultra Chess PvP",
+                color = UltraVerseColors.ink,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Two wallets, one match. Each side stakes 0.000100 ULTRA before the first move.",
+                color = UltraVerseColors.muted,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onOpen) { Text("Open", color = UltraVerseColors.cyan, fontSize = 13.sp) }
     }
 }
 

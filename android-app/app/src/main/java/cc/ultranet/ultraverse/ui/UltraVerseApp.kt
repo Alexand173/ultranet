@@ -55,6 +55,7 @@ import cc.ultranet.ultraverse.data.ServiceCatalog
 import cc.ultranet.ultraverse.data.ServiceEntry
 import cc.ultranet.ultraverse.ui.appchains.AppChainsScreen
 import cc.ultranet.ultraverse.ui.chess.ChessScreen
+import cc.ultranet.ultraverse.ui.chess.PvpLobbyScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
 import cc.ultranet.ultraverse.ui.games.GamesSigner
@@ -96,7 +97,7 @@ import cc.ultranet.ultraverse.wallet.faucetAmountLabel
 import kotlinx.coroutines.launch
 
 /** Top-level native destinations. Every supported catalog entry maps to one of these. */
-private enum class HomeSection { Apps, Wallet, Pay, Contacts, Profile, AppChains, Registry, Validator, Mining, Games, Chess, Grid }
+private enum class HomeSection { Apps, Wallet, Pay, Contacts, Profile, AppChains, Registry, Validator, Mining, Games, Chess, ChessPvp, Grid }
 
 /** How often the unlocked-session timer is checked. Cheap next to the socket work around it. */
 private const val IDLE_LOCK_POLL_MILLIS = 30_000L
@@ -408,9 +409,11 @@ internal fun UltraVerseApp(
                 walletAddress = controller.state.storedWallet?.address,
                 gamesApi = gamesApi,
                 onBack = { section = HomeSection.Apps },
+                onOpenPvp = { section = HomeSection.ChessPvp },
                 onOpen = { gameId ->
                     when (gameId) {
                         NativeGameScreens.CHESS -> section = HomeSection.Chess
+                        NativeGameScreens.PVP -> section = HomeSection.ChessPvp
                         NativeGameScreens.GRID -> section = HomeSection.Grid
                     }
                 },
@@ -450,6 +453,15 @@ internal fun UltraVerseApp(
                         },
                     )
                 },
+            )
+
+            // The lobby is a destination of its own: declarations and stakes are not a game mode of a game
+            // someone is already playing.
+            HomeSection.ChessPvp -> PvpLobbyScreen(
+                controller = controller,
+                gamesApi = gamesApi,
+                onBack = { section = HomeSection.Games },
+                modifier = Modifier.padding(scaffoldPadding),
             )
 
             HomeSection.Grid -> GridScreen(
