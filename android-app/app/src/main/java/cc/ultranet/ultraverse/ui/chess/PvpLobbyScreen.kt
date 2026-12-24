@@ -1,6 +1,8 @@
 package cc.ultranet.ultraverse.ui.chess
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -8,11 +10,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -24,37 +30,57 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.MatchCode
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
+import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.wallet.WalletController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.platform.testTag
 
 /**
  * The PvP lobby, in the order the protocol forced: address first, code second.
  *
  * A declaration is signed over **both** wallets, so the player who declares must already know the opponent's
  * address. Whoever wants to be found shows an address; the other declares the match and answers with a code; the
- * first enters the code and accepts. Two panes, two messages, no assumption anywhere:
+ * first enters the code and accepts. Two panes, two messages, and nothing shown as ready until the service says so.
  *
- * * nothing is shown as ready until the service says the match is `active`;
- * * the code is the match id, grouped 4-4-4-4, and a code this build did not issue is refused before a request;
- * * the waiting pane reads the match every few seconds, so a reconnected phone learns the truth from the service
- *   rather than from what it remembers doing.
+ * Three rules this screen follows, because getting any of them wrong makes it lie:
+ *
+ * * **The service is the only source of state.** A match is `active` because `GET /matches/…` says `active`, not
+ *   because this phone remembers signing.
+ * * **Once bound, the form is gone.** An active match is a finished handshake, so the panes and their buttons are
+ *   replaced by the match itself. There is no second declaration from this screen while one is standing.
+ * * **A refusal belongs where it happened.** Each pane carries its own error, next to the button that caused it,
+ *   so a rejected code is never a line below the fold.
  *
  * Staking is the next step and is not on this screen: a match is `active` here, and nothing starts a game until
- * both sides' stakes are `held` — which the service now answers for.
+ * both sides' stakes are `held` — which the service answers for.
  */
 @Composable
 internal fun PvpLobbyScreen(
     controller: WalletController,
     gamesApi: UltraNetGamesApi = remember { UltraNetGamesApi() },
     onBack: () -> Unit = {},
+    /**
+     * The code this phone issued, for the host app to share. It is a callback rather than a read of the screen
+     * because the code only exists inside this composable's state, and a caller that needs to send it — a share
+     * sheet, a test — should not have to scrape it back out of the tree.
+     */
+    onCodeIssued: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -64,9 +90,7 @@ internal fun PvpLobbyScreen(
     val flow = remember(controller, gamesApi) {
         PvpLobbyFlow(
             address = { controller.state.storedWallet?.address },
-            sign = { preimage ->
-                controller.signGameMessage(preimage)
-            },
+            sign = { preimage -> controller.signGameMessage(preimage) },
             declare = { declaration ->
                 gamesApi.registerMatch(
                     action = declaration.action,
@@ -91,31 +115,44 @@ internal fun PvpLobbyScreen(
     var codeTyped by remember { mutableStateOf("") }
     var code by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<UltraNetGamesApi.MatchReport?>(null) }
-    var note by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    // One error per pane, so a refusal sits beside the action that earned it.
+    var hostError by remember { mutableStateOf<String?>(null) }
+    var guestError by remember { mutableStateOf<String?>(null) }
+    var copied by remember { mutableStateOf<String?>(null) }
 
-    fun say(outcome: PvpLobbyOutcome) {
+    val bound = report?.state == "active" || report?.state == "settled"
+
+    fun sayGuest(outcome: PvpLobbyOutcome) {
         when (outcome) {
             is PvpLobbyOutcome.Created -> {
                 code = outcome.code
                 report = outcome.report
-                note = "Code ready. Send it to your opponent."
+                guestError = null
+                onCodeIssued(outcome.code)
             }
+            is PvpLobbyOutcome.Refused -> guestError = outcome.message
+            PvpLobbyOutcome.WalletLocked -> guestError = "Unlock your wallet to play a person."
+            is PvpLobbyOutcome.Unavailable -> guestError = outcome.message
+            else -> guestError = "The service answered something this screen cannot read."
+        }
+    }
+
+    fun sayHost(outcome: PvpLobbyOutcome) {
+        when (outcome) {
             is PvpLobbyOutcome.Joined -> {
                 report = outcome.report
-                note = "Both wallets are bound. The match is ready for the stakes."
+                hostError = null
             }
             is PvpLobbyOutcome.Waiting -> {
                 report = outcome.report
-                note = if (outcome.report.state == "active") {
-                    "Both wallets are bound."
-                } else {
-                    "Waiting for the other wallet."
-                }
+                hostError = null
             }
-            is PvpLobbyOutcome.Refused -> note = outcome.message
-            PvpLobbyOutcome.WalletLocked -> note = "Unlock your wallet to play a person."
-            is PvpLobbyOutcome.Unavailable -> note = outcome.message
+            // A host cannot create a match, so a code is not something this pane can produce.
+            is PvpLobbyOutcome.Created -> hostError = null
+            is PvpLobbyOutcome.Refused -> hostError = outcome.message
+            PvpLobbyOutcome.WalletLocked -> hostError = "Unlock your wallet to play a person."
+            is PvpLobbyOutcome.Unavailable -> hostError = outcome.message
         }
     }
 
@@ -126,10 +163,12 @@ internal fun PvpLobbyScreen(
             when (val outcome = flow.status(waiting)) {
                 is PvpLobbyOutcome.Waiting -> {
                     report = outcome.report
-                    if (outcome.report.state == "active") return@LaunchedEffect
+                    if (outcome.report.state == "active" || outcome.report.state == "settled") {
+                        return@LaunchedEffect
+                    }
                 }
                 is PvpLobbyOutcome.Refused -> {
-                    note = outcome.message
+                    guestError = outcome.message
                     return@LaunchedEffect
                 }
                 is PvpLobbyOutcome.Unavailable -> Unit
@@ -139,6 +178,18 @@ internal fun PvpLobbyScreen(
         }
     }
 
+    fun copy(value: String, tag: String) {
+        clipboard.setText(AnnotatedString(value))
+        copied = tag
+    }
+
+    // "Copied" is a claim, and a claim that never expires is a lie the second time it is read.
+    LaunchedEffect(copied) {
+        if (copied == null) return@LaunchedEffect
+        delay(2_000)
+        copied = null
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -146,107 +197,441 @@ internal fun PvpLobbyScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("Back") }
-            Spacer(Modifier.fillMaxWidth(0.02f))
-            Text("Play a person", style = MaterialTheme.typography.titleMedium)
-        }
-        Text(
-            "Both wallets sign one declaration, so one of you shares an address and the other answers with a code.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { hosting = true; note = null }, enabled = !busy) {
-                Text(if (hosting) "• Host" else "Host")
-            }
-            OutlinedButton(onClick = { hosting = false; note = null }, enabled = !busy) {
-                Text(if (!hosting) "• Join" else "Join")
-            }
-        }
-
-        if (hosting) {
-            Text("Your address", style = MaterialTheme.typography.labelLarge)
-            Text(myAddress ?: "Unlock your wallet to see it.", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { myAddress?.let { clipboard.setText(AnnotatedString(it)) } },
-                    enabled = myAddress != null,
-                ) { Text("Copy address") }
-            }
-            Spacer(Modifier.height(4.dp))
-            OutlinedTextField(
-                value = codeTyped,
-                onValueChange = { typed -> codeTyped = typo(typed) },
-                label = { Text("Code from your opponent") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None),
-                modifier = Modifier.fillMaxWidth(),
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Play a person",
+                color = UltraVerseColors.ink,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
             )
-            Button(
-                onClick = {
+        }
+
+        if (!bound) {
+            Text(
+                text = if (hosting) {
+                    "Share your address. Your opponent declares the match and sends you a code."
+                } else {
+                    "Enter your opponent's address. You declare the match and send the code back."
+                },
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+            PaneToggle(
+                hosting = hosting,
+                enabled = !busy,
+                onHosting = {
+                    hosting = true
+                    guestError = null
+                },
+                onJoining = {
+                    hosting = false
+                    hostError = null
+                },
+            )
+        }
+
+        if (!bound && hosting) {
+            HostPane(
+                myAddress = myAddress,
+                codeTyped = codeTyped,
+                busy = busy,
+                error = hostError,
+                copiedAddress = copied == "address",
+                onAddressCopy = { myAddress?.let { copy(it, "address") } },
+                onCodeChange = { typed -> codeTyped = typo(typed) },
+                onAccept = {
                     busy = true
                     scope.launch {
-                        say(flow.join(codeTyped))
+                        sayHost(flow.join(codeTyped))
                         busy = false
                     }
                 },
-                enabled = !busy && MatchCode.normalize(codeTyped) != null,
-            ) { Text("Accept the match") }
-        } else {
-            OutlinedTextField(
-                value = hostAddress,
-                onValueChange = { hostAddress = it.trim() },
-                label = { Text("Opponent's wallet address") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
             )
-            Button(
-                onClick = {
+        }
+
+        if (!bound && !hosting) {
+            JoinPane(
+                hostAddress = hostAddress,
+                busy = busy,
+                error = guestError,
+                onAddressChange = { typed ->
+                    hostAddress = typed.trim()
+                    guestError = null
+                },
+                onCreate = {
                     busy = true
                     scope.launch {
-                        say(flow.create(hostAddress))
+                        sayGuest(flow.create(hostAddress))
                         busy = false
                     }
                 },
-                enabled = !busy && hostAddress.length == 64,
-            ) { Text("Create the match") }
+            )
         }
 
         code?.let { created ->
-            Spacer(Modifier.height(4.dp))
-            Text("Match code", style = MaterialTheme.typography.labelLarge)
-            Text(MatchCode.format(created), style = MaterialTheme.typography.headlineSmall)
-            OutlinedButton(onClick = { clipboard.setText(AnnotatedString(created)) }) {
-                Text("Copy code")
-            }
+            CodeBlock(
+                code = created,
+                copied = copied == "code",
+                onCopy = { copy(created, "code") },
+            )
         }
 
         report?.let { match ->
-            Spacer(Modifier.height(4.dp))
-            Text("Match ${MatchCode.format(match.matchId)}", style = MaterialTheme.typography.bodySmall)
-            Text(
-                when (match.state) {
-                    "active" -> "Both wallets bound: the match is active."
-                    "settled" -> "This match already has a result."
-                    else -> "Waiting for the other wallet to accept."
-                },
-                style = MaterialTheme.typography.bodyMedium,
+            MatchCard(
+                match = match,
+                myAddress = myAddress,
+                onCopy = { value -> copy(value, "match") },
             )
+        }
+    }
+}
+
+/**
+ * The two roles, said out loud. A bullet in front of the chosen word is invisible to a screen reader, so the
+ * choice is carried by [selected] and [Role.Tab] as well as by the filled button.
+ */
+@Composable
+private fun PaneToggle(
+    hosting: Boolean,
+    enabled: Boolean,
+    onHosting: () -> Unit,
+    onJoining: () -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PaneButton("Host", hosting, enabled, onHosting, "pvp-pane-host")
+        PaneButton("Join", !hosting, enabled, onJoining, "pvp-pane-join")
+    }
+}
+
+@Composable
+private fun PaneButton(
+    label: String,
+    chosen: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    tag: String,
+) {
+    val modifier = Modifier
+        .height(40.dp)
+        .semantics {
+            selected = chosen
+            role = Role.Tab
+        }
+        .testTag(tag)
+    if (chosen) {
+        Button(onClick = onClick, enabled = enabled, modifier = modifier, shape = RoundedCornerShape(10.dp)) {
+            Text(label, fontSize = 12.sp)
+        }
+    } else {
+        OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier, shape = RoundedCornerShape(10.dp)) {
+            Text(label, fontSize = 12.sp)
+        }
+    }
+}
+
+/** The side that was found: its address, and the code the opponent sent back. */
+@Composable
+private fun HostPane(
+    myAddress: String?,
+    codeTyped: String,
+    busy: Boolean,
+    error: String?,
+    copiedAddress: Boolean,
+    onAddressCopy: () -> Unit,
+    onCodeChange: (String) -> Unit,
+    onAccept: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel("Your address")
+        if (myAddress == null) {
             Text(
-                "Stakes: white ${match.whiteStake ?: "not held"}, black ${match.blackStake ?: "not held"}",
-                style = MaterialTheme.typography.bodySmall,
+                text = "Unlock your wallet to see it.",
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
             )
-            if (!match.bothStakesHeld) {
-                Text(
-                    "A game starts only when both stakes are held. Staking comes next.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+        } else {
+            AddressValue(myAddress)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = onAddressCopy,
+                    modifier = Modifier.height(38.dp).testTag("pvp-copy-address"),
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text(if (copiedAddress) "Copied" else "Copy address", fontSize = 12.sp) }
             }
         }
 
-        note?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        Spacer(Modifier.height(2.dp))
+        SectionLabel("Code from your opponent")
+        OutlinedTextField(
+            value = codeTyped,
+            onValueChange = onCodeChange,
+            placeholder = { Text("#### #### #### ####", fontSize = 13.sp, fontFamily = FontFamily.Monospace) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None),
+            modifier = Modifier.fillMaxWidth().testTag("pvp-code-field"),
+        )
+        Button(
+            onClick = onAccept,
+            enabled = !busy && MatchCode.normalize(codeTyped) != null,
+            modifier = Modifier.fillMaxWidth().height(46.dp).testTag("pvp-accept"),
+            shape = RoundedCornerShape(12.dp),
+        ) { Text("Accept the match", fontSize = 13.sp) }
+        if (error != null) Refusal(error, "pvp-host-error")
     }
+}
+
+/** The side that declares: the opponent's address in, the code out. */
+@Composable
+private fun JoinPane(
+    hostAddress: String,
+    busy: Boolean,
+    error: String?,
+    onAddressChange: (String) -> Unit,
+    onCreate: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel("Opponent's wallet address")
+        OutlinedTextField(
+            value = hostAddress,
+            onValueChange = onAddressChange,
+            placeholder = { Text("64 hexadecimal characters", fontSize = 12.sp) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None),
+            modifier = Modifier.fillMaxWidth().testTag("pvp-address-field"),
+        )
+        Text(
+            text = "${hostAddress.length} of 64",
+            color = if (hostAddress.length == 64) UltraVerseColors.supported else UltraVerseColors.dim,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+        Button(
+            onClick = onCreate,
+            enabled = !busy && hostAddress.length == 64,
+            modifier = Modifier.fillMaxWidth().height(46.dp).testTag("pvp-create"),
+            shape = RoundedCornerShape(12.dp),
+        ) { Text("Create the match", fontSize = 13.sp) }
+        if (error != null) Refusal(error, "pvp-guest-error")
+    }
+}
+
+/** The code this phone issued: grouped so it can be read aloud, and copyable as one string. */
+@Composable
+private fun CodeBlock(code: String, copied: Boolean, onCopy: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(UltraVerseColors.surface, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SectionLabel("Match code")
+        SelectionContainer {
+            Text(
+                text = MatchCode.format(code),
+                color = UltraVerseColors.ink,
+                fontSize = 20.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.testTag("pvp-code"),
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(
+                onClick = onCopy,
+                modifier = Modifier.height(38.dp).testTag("pvp-copy-code"),
+                shape = RoundedCornerShape(10.dp),
+            ) { Text(if (copied) "Copied" else "Copy code", fontSize = 12.sp) }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "Send it to your opponent.",
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+            )
+        }
+    }
+}
+
+/**
+ * The handshake, once it is standing. This replaces the panes: there is nothing left to type.
+ *
+ * Every line here is the service's answer — the two wallets, the state, and each side's stake in words a player
+ * uses. `held` is a service word and does not appear on screen.
+ */
+@Composable
+private fun MatchCard(
+    match: UltraNetGamesApi.MatchReport,
+    myAddress: String?,
+    onCopy: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(UltraVerseColors.surface, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("pvp-match"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(
+                        if (match.state == "active") UltraVerseColors.supported else UltraVerseColors.gold,
+                        CircleShape,
+                    ),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = when (match.state) {
+                    "active" -> "Both wallets bound"
+                    "settled" -> "This match has a result"
+                    else -> "Waiting for the other wallet"
+                },
+                color = UltraVerseColors.ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f).testTag("pvp-match-state"),
+            )
+            Text(
+                text = MatchCode.format(match.matchId),
+                color = UltraVerseColors.dim,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+
+        if (match.state == "active") {
+            Text(
+                text = "The match is active. Staking comes next.",
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+            )
+        }
+
+        Spacer(Modifier.height(2.dp))
+        ParticipantLine("White", match.white, myAddress, onCopy)
+        ParticipantLine("Black", match.black, myAddress, onCopy)
+
+        Spacer(Modifier.height(2.dp))
+        StakeLine("White", match.whiteStake)
+        StakeLine("Black", match.blackStake)
+        if (!match.bothStakesHeld) {
+            Text(
+                text = "A game starts only when both stakes are held.",
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.testTag("pvp-stake-note"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ParticipantLine(side: String, address: String, myAddress: String?, onCopy: (String) -> Unit) {
+    if (address.isEmpty()) return
+    val mine = address == myAddress
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = if (mine) "$side · you" else side,
+                color = if (mine) UltraVerseColors.cyan else UltraVerseColors.dim,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { onCopy(address) }, modifier = Modifier.height(28.dp)) {
+                Text("Copy", fontSize = 11.sp)
+            }
+        }
+        SelectionContainer {
+            Text(
+                text = groupAddress(address),
+                color = UltraVerseColors.muted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
+}
+
+/** One side's stake, in a player's words rather than the service's. */
+@Composable
+private fun StakeLine(side: String, stake: String?) {
+    Column(modifier = Modifier.testTag("pvp-stake-${side.lowercase()}")) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = side,
+                color = UltraVerseColors.dim,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = stakeWord(stake),
+                color = if (stake == "held") UltraVerseColors.supported else UltraVerseColors.dim,
+                fontSize = 11.sp,
+            )
+        }
+    }
+}
+
+/** The address as a person reads it: eight groups of eight, monospace, and selectable without the copy button. */
+@Composable
+private fun AddressValue(address: String) {
+    SelectionContainer {
+        Text(
+            text = groupAddress(address),
+            color = UltraVerseColors.muted,
+            fontSize = 11.sp,
+            lineHeight = 17.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.fillMaxWidth().testTag("pvp-address"),
+        )
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        color = UltraVerseColors.dim,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+    )
+}
+
+/** A refusal, where it happened. */
+@Composable
+private fun Refusal(message: String, tag: String) {
+    Text(
+        text = message,
+        color = UltraVerseColors.unavailableStrong,
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
+        modifier = Modifier.fillMaxWidth().testTag(tag),
+    )
+}
+
+/** The address, in groups of eight, so it can be read, compared and pasted. */
+internal fun groupAddress(address: String): String = address.chunked(8).joinToString(" ")
+
+/**
+ * A stake, as a person says it. A side that has not staked is waiting for a payment, not "not held": the only
+ * thing a player can do about it is stake.
+ */
+internal fun stakeWord(stake: String?): String = when (stake) {
+    "held" -> "Stake held"
+    "charged" -> "Stake paid out"
+    "released" -> "Stake returned"
+    // The service answers `none` for a side that has not staked, and a service that answers nothing at all is
+    // the same state to a player. Anything else is a word this build does not know, and is shown as it came.
+    null, "", "none", "unheld" -> "Waiting for the stake"
+    else -> stake
 }
 
 /**

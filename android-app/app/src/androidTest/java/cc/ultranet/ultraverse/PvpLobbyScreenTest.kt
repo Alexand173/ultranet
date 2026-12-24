@@ -2,15 +2,15 @@ package cc.ultranet.ultraverse
 
 import android.util.Base64
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.compose.ui.semantics.SemanticsProperties
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.chess.CHESS_REGISTRY_ID
@@ -109,9 +109,15 @@ class PvpLobbyScreenTest {
             controller.unlock(password.toCharArray())
         }
 
+        var issued: String? = null
         compose.setContent {
             UltraVerseTheme(darkTheme = true) {
-                PvpLobbyScreen(controller = controller, gamesApi = api, onBack = {})
+                PvpLobbyScreen(
+                    controller = controller,
+                    gamesApi = api,
+                    onBack = {},
+                    onCodeIssued = { issued = it },
+                )
             }
         }
 
@@ -119,6 +125,8 @@ class PvpLobbyScreenTest {
         compose.waitUntil(15_000) { present("Your address") }
         compose.onNodeWithText("Your address").assertExists()
         compose.onNodeWithText("Play a person").assertExists()
+        // The chosen pane is a state a screen reader can read, not a bullet.
+        compose.onNodeWithTag("pvp-pane-host").assertIsSelected()
         compose.onNodeWithText("Copy address").assertExists()
         compose.onNodeWithText("Code from your opponent").assertExists()
         // Nothing can be accepted before a code is complete.
@@ -126,23 +134,29 @@ class PvpLobbyScreenTest {
 
         // 2. The join pane: the address field, and the code field with it.
         compose.onNodeWithText("Join").performClick()
+        compose.onNodeWithTag("pvp-pane-join").assertIsSelected()
+        compose.onNodeWithText("0 of 64").assertExists()
         compose.waitUntil(5_000) { present("Opponent's wallet address") }
         compose.onNodeWithText("Opponent's wallet address").assertExists()
         compose.onNodeWithText("Create the match").assertIsNotEnabled()
 
         // 3. Declare: the phone signs over both wallets and the service answers with the code.
-        compose.onNodeWithText("Opponent's wallet address").performTextInput(opponentAddress)
+        compose.onNodeWithTag("pvp-address-field").performTextInput(opponentAddress)
         compose.onNodeWithText("Create the match").performClick()
         compose.waitUntil(20_000) { present("Match code") }
-        compose.onNodeWithText("Code ready. Send it to your opponent.").assertExists()
+        compose.onNodeWithText("Send it to your opponent.").assertExists()
 
         // 4. The other wallet accepts, and the pane follows the service rather than its own memory.
-        val code = readCode()
+        val code = requireNotNull(issued) { "the screen issued no code" }
         runBlocking { accept(opponentSeed, code) }
-        compose.waitUntil(20_000) { present("Both wallets bound: the match is active.") }
+        compose.waitUntil(20_000) { present("Both wallets bound") }
         // The stakes line is the service's own words, and the next step is stated rather than implied.
-        compose.onNodeWithText("Stakes: white", substring = true).assertExists()
+        // The stakes are a player's words now, and the form is gone: the handshake is finished.
+        compose.onNodeWithTag("pvp-stake-white").assertExists()
         compose.onNodeWithText("A game starts only when both stakes are held", substring = true).assertExists()
+        compose.onNodeWithTag("pvp-create").assertDoesNotExist()
+        compose.onNodeWithTag("pvp-accept").assertDoesNotExist()
+        compose.onNodeWithTag("pvp-pane-host").assertDoesNotExist()
         assertTrue("the code is on screen: $code", code.length == 16)
     }
 
@@ -150,19 +164,6 @@ class PvpLobbyScreenTest {
 
     private fun present(text: String): Boolean =
         compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
-
-    /** The code as it is drawn, read back from the screen's own match line. */
-    private fun readCode(): String {
-        val nodes = compose.onAllNodes(hasText("Match ", substring = true)).fetchSemanticsNodes()
-        for (node in nodes) {
-            val text = runCatching {
-                node.config[SemanticsProperties.Text].joinToString("") { it.text }
-            }.getOrNull() ?: continue
-            val groups = Regex("[a-z0-9]{4}").findAll(text.substringAfter("Match ")).map { it.value }.toList()
-            if (groups.size == 4) return groups.joinToString("")
-        }
-        throw AssertionError("the screen shows no match code")
-    }
 
     private suspend fun accept(seed: ByteArray, code: String) {
         val report = when (val answer = api.registeredMatch(CHESS_REGISTRY_ID, code)) {
