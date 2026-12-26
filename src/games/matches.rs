@@ -766,6 +766,11 @@ mod tests {
     /// The stake digest and the envelope's own bytes, pinned so `website/src/lib/match-stake.ts` can be compared
     /// rather than trusted.
     ///
+    /// The transfer's fee is 10 — ten times what the node answers for 100 units, `max(1, amount / 100)` — and that
+    /// is deliberate: a payer may choose any fee at or above the floor, and this vector's job is to fix bytes across
+    /// three implementations, not to describe a node. What the node actually answers lives in the device fakes,
+    /// which use 1.
+    ///
     /// Both values were recomputed by an independent implementation (Python) from the layout documented above
     /// and from the field order `serde_json` writes, and this test is what makes them the server's answer: if the
     /// layout here changed, the Web client would build a stake the service refuses, and this fails first.

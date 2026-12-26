@@ -183,3 +183,63 @@ ponašanje. Promena na 1 oborila bi pin preko tri implementacije, pa je ostalo k
   je prikazuje kako jeste; ako treba ljudskija rečenica, to je izmena u `PvpStakeFlow`, ne u pravilu.
 - `stakeTermsOf` i dalje samo preslikava estimate; provera je u `problem()`. Time jedan ulaz ima dva mesta koja
   znaju isto pravilo — namerno, jer `stakeTermsOf` mora da ostane test od preslikavanja (`StakeTermsTest`).
+
+---
+
+## 10. Odluka o `fee = 10`: pinovi ostaju, fiksturi koji glume node prelaze na 1 — 2026-12-26, 08:36–08:42 UTC
+
+### 10.1 Pravilo
+
+```text
+src/async_validator.rs:103   tx.amount <= 1_000_000 && tx.fee >= tx.amount / 100
+src/lib.rs:1618              fee = max(1, amount / 100)
+src/games/matches.rs:283     a PvP stake is exactly 100 base units
+```
+
+Za 100 jedinica floor je **1**, pa je `fee = 10` legalan — deset puta floor. Ništa nije bilo pokvareno: fikstura je
+tvrdila o node-u ono što node ne kaže, i tu razliku je finansirani prolaz platio (110 umesto 101).
+
+### 10.2 Šta je promenjeno
+
+Pet fikstura koje glume `/api/transaction/estimate` sada odgovaraju **1**:
+
+| fajl | mesto |
+| --- | --- |
+| `PvpStakeFlowTest.kt` | `schedule` terms |
+| `PvpStakeDeviceTest.kt` | `stakeFlow` terms — ovaj je potrošio 110 |
+| `PvpStakeDeviceTest.kt` | `SilentNode.estimate`: `feeBaseUnits` 1, `totalBaseUnits` `amount + 1` |
+| `PvpBoardDeviceTest.kt` | `blackStakes` terms |
+| `PvpLiveResultTest.kt` | `stakes` terms |
+
+Pet pinova ostaje **bajt-identično** na 10, i svaki dobija rečenicu zašto — vektor fiksira bajtove, ne odgovor node-a:
+`src/games/matches.rs` (doc komentar testa), `website/src/lib/match-stake.test.ts` (`PINNED_ENVELOPE`),
+`MatchStakeTest.kt` (zaglavlje klase), `WalletControllerSignMatchStakeTest.kt` (nepromenjen, poziva se na vektore),
+`deploy/games-gate2/PVP-STAKE-VERIFICATION.md` (red tabele).
+
+### 10.3 Rezultat
+
+| provera | rezultat |
+| --- | --- |
+| `:app:testDebugUnitTest --rerun` | **221, 0 padova** |
+| `npx vitest run src/lib/match-stake.test.ts` | **12/12** — pinovi netaknuti |
+| `cargo test --lib -j 1 the_canonical_stake` | `the_canonical_stake_and_envelope_bytes_are_pinned_for_the_clients ... ok` |
+| `:app:assembleDebug :app:assembleDebugAndroidTest` | zeleno |
+| `EXPECT_CHARGE=off ./run-pvp-game-e2e.sh` | **PASS**, meč `92062327f6c4e396`, naplata `failed` |
+
+### 10.4 Šta ovo tvrdi, a šta ne
+
+Tvrdi: telefon potpisuje i prijavljuje stake sa fee 1, pinovi su nepromenjeni, i cena finansiranog prolaza je sada
+**101** (100 + 1) umesto 110.
+
+**Ne tvrdi** da je node prihvatio fee 1 u praksi. Dust prolaz (`EXPECT_CHARGE=off`) nikad ne stigne do lanca, jer
+novčanik nema novca — naplata se završi kao `failed` pre nego što transfer uopšte ode node-u. Prihvatanje sledi iz
+`src/async_validator.rs:103` (1 ≥ 100/100), a **taj floor nema nijedan Rust test**. To je praznina koju ovaj korak
+nije popunio, i tako je zapisana.
+
+`PVP-C2.3-STEP7-PLAN.md` §9 ostaje kako je napisan: on beleži šta je taj prolaz zaista platio.
+
+### 10.5 Otvoreno
+
+- Rust test za floor (envelope sa `fee < amount/100` se odbija) ne postoji; predlog je jedinični test u
+  `src/games/tests.rs`.
+- `src/games/tests.rs:10893` ima `unused variable: b` upozorenje koje postoji pre ovog koraka.

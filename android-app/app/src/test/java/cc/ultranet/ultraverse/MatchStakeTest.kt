@@ -23,6 +23,10 @@ import org.junit.Test
  * - the preimage, 247 bytes;
  * - the digest over it, `d5d9c6c3…`.
  *
+ * The transfer's fee is 10 — ten times the node's floor of `max(1, amount / 100)` — on purpose: any fee at or above
+ * that floor is legal, and these vectors fix bytes rather than describe a node. The device fakes, which do stand in
+ * for the node, use 1.
+ *
  * All three are computed by an independent implementation and asserted here through [Sha3Reference], because a JVM
  * unit test cannot load `libdilithium`. So the phone, the server and the website agree on the bytes, and a change
  * to any of the three encodings fails on the side that changed.

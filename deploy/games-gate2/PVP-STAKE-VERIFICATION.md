@@ -18,7 +18,7 @@ runs on a device and asserts what only a device can:
 | Test | What it establishes |
 | --- | --- |
 | `anUnlockedWalletSignsTheTransferAndTheStake` | An unlocked wallet signs the transfer and the binding in one pass; the envelope names this wallet and the opponent for 100 base units; `envelope_hash` is SHA3-256 of exactly those bytes, computed by the device's own library; `NativeDilithium.verify` accepts the proof against the wallet's public key; the signature is 4,627 bytes; no unresolved transfer is left behind. |
-| `theDeviceHashesThePinnedStakeVector` | The device's SHA3-256 over the 247-byte preimage equals `d5d9c6c3…`, the digest `src/games/matches.rs`, `match-stake.test.ts` and the JVM test all pin. |
+| `theDeviceHashesThePinnedStakeVector` | The device's SHA3-256 over the 247-byte preimage equals `d5d9c6c3…`, the digest `src/games/matches.rs`, `match-stake.test.ts` and the JVM test all pin. The vector carries a fee of 10, above the node's floor of 1, by design: it fixes bytes, and the device fakes use the node's own `max(1, amount / 100)`. |
 | `aLockedWalletSignsNoStake` | A locked wallet returns `null` and records why. |
 | `theTransientFieldsAreZeroedByAWipe` | `SignedTransfer.wipeTransient()` zeroes the nullifier and the signature rather than dropping the reference. |
 | `theServiceAcceptsTheStakeThisDeviceSigned` | The live QA service accepts the body through `verify_stake` and answers `held`, with the same envelope hash the device computed. |

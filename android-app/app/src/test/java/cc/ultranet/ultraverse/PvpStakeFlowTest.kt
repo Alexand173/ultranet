@@ -38,7 +38,9 @@ class PvpStakeFlowTest {
     private val now = 1_798_000_000L
     private val schedule = PvpStakeTerms(
         accountNonce = 7,
-        fee = 10,
+        // The node's answer for 100 base units, `max(1, amount / 100)`. A fee above that floor is legal, but a
+        // fake that invents one spends money a funded run did not mean to spend.
+        fee = 1,
         // The terms the node actually supplies. 21 000 was here until a funded run showed the ledger refuses an
         // envelope signed with it, and that the field is inside the signature.
         gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,

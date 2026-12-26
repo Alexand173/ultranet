@@ -242,7 +242,8 @@ class PvpBoardDeviceTest {
         terms = { _, _ ->
             PvpStakeTerms(
                 accountNonce = 0,
-                fee = 10,
+                // `max(1, amount / 100)`: what the node answers for 100 base units, and the floor the guard checks.
+                fee = 1,
                 gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
                 gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
                 serverNowSeconds = System.currentTimeMillis() / 1_000L,

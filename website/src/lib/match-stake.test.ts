@@ -35,6 +35,10 @@ const EXPIRES_AT = 1_800_000_000;
 /**
  * The envelope as `src/games/matches.rs` pins it, so the two implementations are compared rather than trusted:
  * `{"sender":"1…","sender_public_key":[17,17,17],…}`, whose SHA3-256 the Rust test asserts separately.
+ *
+ * Its fee is 10 — ten times the node's floor of `max(1, amount / 100)` for 100 units — on purpose: any fee at or
+ * above the floor is legal, and this vector fixes bytes rather than describing a node. The device fakes, which do
+ * stand in for the node, use 1.
  */
 const PINNED_ENVELOPE =
   '{"sender":"1111111111111111111111111111111111111111111111111111111111111111","sender_public_key":[17,17,17],"recipient":"2222222222222222222222222222222222222222222222222222222222222222","amount":100,"fee":10,"nonce":7,"timestamp":1800000000,"nullifier":[34,34],"gas_limit":100000,"gas_price":1,"signature":[51,51,51,51],"chain_id":0,"version":1}';

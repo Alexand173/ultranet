@@ -310,7 +310,9 @@ class PvpStakeDeviceTest {
                 // estimate returns `ULTRA_GAS_LIMIT` for exactly this reason.
                 PvpStakeTerms(
                     accountNonce = 0,
-                    fee = 10,
+                    // The node's answer for 100 base units, `max(1, amount / 100)`. The funded run that moved 110
+                    // instead of 101 moved the difference here.
+                    fee = 1,
                     gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
                     gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
                     serverNowSeconds = System.currentTimeMillis() / 1_000L + offsetSeconds,
@@ -706,12 +708,13 @@ private object SilentNode : cc.ultranet.ultraverse.wallet.WalletApi {
     override fun estimate(recipient: String, amount: Long) = cc.ultranet.ultraverse.wallet.FeeEstimate(
         recipient = recipient,
         amountBaseUnits = amount,
-        feeBaseUnits = 10,
+        // `max(1, amount / 100)`, the node's own answer, and the total it quotes beside it.
+        feeBaseUnits = 1,
         // What the node answers for a transfer the wallet will sign: the same constant the app uses, so this fake
         // models the network instead of a number that happens to look like a transfer.
         gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
         gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
-        totalBaseUnits = amount + 10,
+        totalBaseUnits = amount + 1,
     )
 
     override fun submit(transfer: cc.ultranet.ultraverse.wallet.SignedTransfer) =

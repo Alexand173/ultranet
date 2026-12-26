@@ -225,7 +225,8 @@ class PvpLiveResultTest {
             terms = { _, _ ->
                 PvpStakeTerms(
                     accountNonce = 0,
-                    fee = 10,
+                    // `max(1, amount / 100)`: what the node answers for 100 base units, and the floor the guard checks.
+                    fee = 1,
                     // The limit travels inside the signature, so a fake that invents one models a transfer the
                     // chain would never mine. This is what the node answers for a Dilithium transfer.
                     gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
