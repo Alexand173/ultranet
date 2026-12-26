@@ -393,15 +393,25 @@ esac
 [ -x "$GAMES_BIN" ] || die "no service binary at $GAMES_BIN; build it with: cargo build --bin ultranet-games"
 mkdir -p build/e2e-audit
 AUDIT_COPY="build/e2e-audit/games-$CODE.db"
-rm -f "$AUDIT_COPY" "$AUDIT_COPY-wal" "$AUDIT_COPY-shm"
-python3 - "$GAMES_DB_ABS" "$AUDIT_COPY" <<'PY' || die "could not copy $GAMES_DB_ABS"
+# How long a funded run gives the worker to relay the transfer and watch it mined. `settled` cannot exist the
+# instant the report returns: the row is written `queued` by the settling transaction, and the worker submits the
+# loser's own pre-signed envelope afterwards.
+CHARGE_WAIT=${CHARGE_WAIT:-300}
+
+# A consistent copy of the store, re-taken on every look: the worker keeps writing while it is being watched.
+audit_copy() {
+    rm -f "$AUDIT_COPY" "$AUDIT_COPY-wal" "$AUDIT_COPY-shm"
+    python3 - "$GAMES_DB_ABS" "$AUDIT_COPY" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as live, sqlite3.connect(sys.argv[2]) as copy:
     live.backup(copy)
 PY
+}
 
-# One row per match, written by the transaction that settled it: the loser's stake, and what became of it.
-CHARGE=$(python3 - "$AUDIT_COPY" "$CODE" <<'PY'
+# state|detail|attempts|tx_hash|amount_units for this match, empty while the row does not exist yet.
+read_charge() {
+    audit_copy || return 1
+    python3 - "$AUDIT_COPY" "$CODE" <<'PY'
 import sqlite3, sys
 rows = sqlite3.connect(sys.argv[1]).execute(
     "SELECT state, detail, attempts, tx_hash, amount_units FROM match_charges WHERE match_id = ?",
@@ -409,16 +419,38 @@ rows = sqlite3.connect(sys.argv[1]).execute(
 ).fetchall()
 print("|".join("" if value is None else str(value) for value in rows[0]) if rows else "")
 PY
-)
+}
+
+# One row per match, written by the transaction that settled it: the loser's stake, and what became of it.
+CHARGE=$(read_charge) || die "could not read $GAMES_DB_ABS"
 [ -n "$CHARGE" ] || die "the match settled with no match_charges row: nothing was claimed from the loser's stake"
 IFS='|' read -r CHARGE_STATE CHARGE_DETAIL CHARGE_ATTEMPTS CHARGE_TX CHARGE_UNITS <<<"$CHARGE"
 case "$CHARGE_STATE" in
     queued|submitted|settled|failed) ;;
     *) die "match_charges holds an unknown state '$CHARGE_STATE' for $CODE" ;;
 esac
+
+if [ "$EXPECT_CHARGE" = "on" ]; then
+    # Waiting is part of the claim. A funded run that asserted at this instant would fail while the worker was
+    # doing exactly what it should, and the faucet's per-address cooldown means a retry costs a day.
+    started=$(date -u +%s)
+    deadline=$((started + CHARGE_WAIT))
+    while [ "$CHARGE_STATE" != "settled" ]; do
+        [ "$CHARGE_STATE" = "failed" ] && die "the worker failed the charge: ${CHARGE_DETAIL:-no reason recorded}"
+        [ "$(date -u +%s)" -ge "$deadline" ] \
+            && die "the charge is still $CHARGE_STATE after ${CHARGE_WAIT}s; check the transfer against the chain"
+        sleep 5
+        CHARGE=$(read_charge) || die "could not read $GAMES_DB_ABS while waiting"
+        IFS='|' read -r CHARGE_STATE CHARGE_DETAIL CHARGE_ATTEMPTS CHARGE_TX CHARGE_UNITS <<<"$CHARGE"
+    done
+    log "the worker settled the charge after $(( $(date -u +%s) - started ))s"
+fi
+
 log "match_charges: $CODE $CHARGE_STATE, $CHARGE_UNITS unit(s), ${CHARGE_ATTEMPTS:-0} attempt(s)${CHARGE_DETAIL:+, reason: $CHARGE_DETAIL}"
 
-# The operator's own view has to agree, or the row is not the row the audit reads.
+# The operator's own view has to agree, or the row is not the row the audit reads. Re-taken, because a funded run
+# may have waited minutes for the worker.
+audit_copy || die "could not copy $GAMES_DB_ABS for pool-audit"
 GAMES_DB_PATH="$AUDIT_COPY" "$GAMES_BIN" pool-audit > build/e2e-audit/pool-audit.txt 2>&1 \
     || log "note: pool-audit exited non-zero; its PROBLEM lines are in build/e2e-audit/pool-audit.txt"
 if [ "$CHARGE_STATE" = "settled" ]; then
@@ -433,7 +465,6 @@ else
 fi
 
 if [ "$EXPECT_CHARGE" = "on" ]; then
-    [ "$CHARGE_STATE" = "settled" ] || die "EXPECT_CHARGE=on but the charge is $CHARGE_STATE, not settled"
     [ -n "$CHARGE_TX" ] || die "EXPECT_CHARGE=on but the settled charge carries no transaction hash"
     log "the charge settled: $CHARGE_TX"
 else
