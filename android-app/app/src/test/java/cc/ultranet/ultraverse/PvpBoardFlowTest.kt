@@ -4,6 +4,7 @@ import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.chess.CHESS_REGISTRY_ID
 import cc.ultranet.ultraverse.ui.chess.PvpBoardFlow
+import cc.ultranet.ultraverse.ui.chess.pvpWallet
 import cc.ultranet.ultraverse.ui.chess.PvpBoardOutcome
 import cc.ultranet.ultraverse.ui.chess.PvpPlyOutcome
 import cc.ultranet.ultraverse.ui.chess.PvpTranscriptOutcome
@@ -67,7 +68,6 @@ class PvpBoardFlowTest {
 
     private fun flow(recorder: Recorder, wallet: String? = me, signable: Boolean = true): PvpBoardFlow =
         PvpBoardFlow(
-            address = { wallet },
             read = { _, _ -> GamesResult.Ok(recorder.moves) },
             startRequest = { _, _, _, nonce, timestamp, publicKey, signature ->
                 recorder.starts += listOf(nonce, timestamp, publicKey, signature)
@@ -80,9 +80,16 @@ class PvpBoardFlowTest {
                         UltraNetGamesApi.MoveReport(code, ply, "1".repeat(64), ply),
                     )
             },
-            sign = { preimage ->
-                recorder.preimages += preimage
-                if (signable) SignedGameMessage(me, "ab".repeat(16), "cd".repeat(16)) else null
+            wallet = pvpWallet { preimage ->
+                // A locked wallet produces nothing: no proof, and none of the bytes that were meant for it. The
+                // address inside the proof is the one this fake key hashes to, never a string beside it.
+                val signer = wallet
+                if (signable && signer != null) {
+                    recorder.preimages += preimage
+                    SignedGameMessage(signer, "ab".repeat(16), "cd".repeat(16))
+                } else {
+                    null
+                }
             },
             newNonce = { "f${recorder.preimages.size}0".padEnd(16, '0') },
             now = { now },

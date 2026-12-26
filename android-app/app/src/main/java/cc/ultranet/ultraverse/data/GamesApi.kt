@@ -702,6 +702,13 @@ internal class UltraNetGamesApi(
         val board: String,
         /** No approved verifier judges chess, so nothing about this is payable. False, and it stays false. */
         val verified: Boolean,
+        /**
+         * The digest of the transcript this event was recorded for, when the service bound one.
+         *
+         * Not [digest]: that one covers the event's own bytes. Holding these two against each other compares a
+         * receipt to a game, which is why the app names both rather than one "digest".
+         */
+        val transcriptDigest: String? = null,
     )
 
     private fun parseEvent(json: JSONObject): EventReport = EventReport(
@@ -716,6 +723,7 @@ internal class UltraNetGamesApi(
         authenticated = json.optBoolean("authenticated", false),
         board = json.optString("board"),
         verified = json.optBoolean("verified", false),
+        transcriptDigest = json.optStringOrNull("transcript_digest"),
     )
 
     private fun JSONObject.optLongOrNull(name: String): Long? = if (has(name) && !isNull(name)) optLong(name) else null

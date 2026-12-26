@@ -58,13 +58,15 @@ class ChessResultBodyTest {
         moves: List<Move>,
         mode: ChessMode = ChessMode.Classic,
         onDay: Int = day,
-    ): String? = ChessPayload.forWin(
-        mode = mode,
-        chainId = CHESS_CHAIN_ID,
-        day = onDay,
-        startFen = fen,
-        moves = moves,
-    )?.let(GameEventSigner::toHex)
+    ): String? = runCatching {
+        ChessPayload.forWin(
+            mode = mode,
+            chainId = CHESS_CHAIN_ID,
+            day = onDay,
+            startFen = fen,
+            moves = moves,
+        )
+    }.getOrNull()?.let(GameEventSigner::toHex)
 
     @Test
     fun theBodyCarriesTheUnchangedFieldsAndThePayloadAsHex() {

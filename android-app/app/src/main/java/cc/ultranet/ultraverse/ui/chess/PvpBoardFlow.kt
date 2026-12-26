@@ -5,6 +5,7 @@ import cc.ultranet.ultraverse.data.MatchCode
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.wallet.SignedGameMessage
+import cc.ultranet.ultraverse.wallet.WalletController
 import java.security.SecureRandom
 
 /**
@@ -32,6 +33,33 @@ import java.security.SecureRandom
  * Every dependency is injected, so a JVM test can check every byte this class would send and every refusal it makes
  * before touching a key.
  */
+/**
+ * A PvP game this phone may enter: which match, which colour it plays, and who is on the other side.
+ *
+ * The opponent is carried rather than looked up again because the ending event names both players, and the lobby
+ * already read that row. Inventing it — or falling back to `NO_WALLET` — would describe a different game under the
+ * same match id.
+ */
+internal data class PvpBoardTarget(
+    val matchId: String,
+    val colour: String,
+    val opponent: String,
+) {
+    companion object {
+        /** The target for [match] as [address] plays it, or null when that wallet is not one of its players. */
+        fun of(match: UltraNetGamesApi.MatchReport, address: String?): PvpBoardTarget? = when {
+            address == null -> null
+            // An answer whose players this app cannot read is not a match it may open: every event would have to
+            // name an opponent, and an empty one is a refusal the service would only deliver later.
+            address == match.white && match.black.isNotBlank() ->
+                PvpBoardTarget(match.matchId, "white", match.black)
+            address == match.black && match.white.isNotBlank() ->
+                PvpBoardTarget(match.matchId, "black", match.white)
+            else -> null
+        }
+    }
+}
+
 internal sealed interface PvpBoardOutcome {
     /**
      * The service reports the match as `playing`.
@@ -45,6 +73,14 @@ internal sealed interface PvpBoardOutcome {
     data class Refused(val code: String, val message: String) : PvpBoardOutcome
     data object WalletLocked : PvpBoardOutcome
     data class Unavailable(val message: String) : PvpBoardOutcome
+}
+
+internal sealed interface PvpMatchOutcome {
+    /** The match as the service holds it: its players, its state, and the stakes on each side. */
+    data class Read(val match: UltraNetGamesApi.MatchReport) : PvpMatchOutcome
+
+    data class Refused(val code: String, val message: String) : PvpMatchOutcome
+    data class Unavailable(val message: String) : PvpMatchOutcome
 }
 
 internal sealed interface PvpTranscriptOutcome {
@@ -73,11 +109,45 @@ internal sealed interface PvpPlyOutcome {
     data class Unavailable(val message: String) : PvpPlyOutcome
 }
 
+/**
+ * The one wallet a board acts for: the same object the lobby holds, so the key that signs a ply is the key
+ * that signed the declaration.
+ *
+ * There is deliberately no `address` member. A stored address and an open key are two answers to the same
+ * question, and a board that trusted the first while the second signed is what the service answered with
+ * `not_your_turn` for a ply that looked like ours. The identity of a message is the address inside the
+ * signature that made it ([SignedGameMessage.address]) — a value that belongs to one call, never to the
+ * wallet, so two overlapping signatures cannot swap an identity.
+ */
+internal interface PvpWallet {
+
+    /** Sign one message's bytes with this wallet's key, or null while it is locked. */
+    suspend fun sign(preimage: ByteArray): SignedGameMessage?
+
+    companion object {
+        /** The wallet [controller] already is: one key, one signer. */
+        fun of(controller: WalletController): PvpWallet = object : PvpWallet {
+            override suspend fun sign(preimage: ByteArray): SignedGameMessage? =
+                controller.signGameMessage(preimage)
+        }
+    }
+}
+
+/** A wallet whose signer a test supplies, for the cases where the key is the test's rather than the device's. */
+internal fun pvpWallet(sign: suspend (preimage: ByteArray) -> SignedGameMessage?): PvpWallet =
+    object : PvpWallet {
+        override suspend fun sign(preimage: ByteArray): SignedGameMessage? = sign(preimage)
+    }
+
 internal class PvpBoardFlow(
-    /** This wallet's address, or null while it is locked. */
-    private val address: () -> String?,
+    /** This board's wallet, and the only signer it has. */
+    private val wallet: PvpWallet,
     /** The transcript, as the service answers it. */
     private val read: suspend (gameId: String, matchId: String) -> GamesResult<UltraNetGamesApi.MovesReport>,
+    /** The match row, as the service answers it. */
+    private val readMatch: suspend (gameId: String, matchId: String) -> GamesResult<UltraNetGamesApi.MatchReport> = { _, _ ->
+        GamesResult.Unavailable("This board cannot read the match.")
+    },
     /** `POST /matches/{game}/{match}/start`, already bound to the API. */
     private val startRequest: suspend (
         gameId: String,
@@ -100,8 +170,6 @@ internal class PvpBoardFlow(
         publicKeyHex: String,
         signatureHex: String,
     ) -> GamesResult<UltraNetGamesApi.MoveReport>,
-    /** Sign the bytes of one message. Hashes once, with the wallet's own key. */
-    private val sign: suspend (preimage: ByteArray) -> SignedGameMessage?,
     private val newNonce: () -> String = {
         ByteArray(16).also(SecureRandom()::nextBytes).joinToString("") { byte -> "%02x".format(byte) }
     },
@@ -129,7 +197,6 @@ internal class PvpBoardFlow(
 
     /** Begin the match, or answer that it has already begun. */
     suspend fun begin(matchId: String): PvpBoardOutcome {
-        val me = address() ?: return PvpBoardOutcome.WalletLocked
         val code = MatchCode.normalize(matchId)
             ?: return PvpBoardOutcome.Refused("invalid_match", "That is not a match code.")
         val nonce = newNonce()
@@ -139,10 +206,7 @@ internal class PvpBoardFlow(
         } catch (broken: IllegalArgumentException) {
             return PvpBoardOutcome.Refused("invalid_match", broken.message ?: "That match cannot be started.")
         }
-        val signed = sign(preimage) ?: return PvpBoardOutcome.WalletLocked
-        if (!signed.address.equals(me, ignoreCase = true)) {
-            return PvpBoardOutcome.Refused("signer_changed", "The wallet that signed is not the one that is open.")
-        }
+        val signed = wallet.sign(preimage) ?: return PvpBoardOutcome.WalletLocked
         return when (
             val answer = startRequest(gameId, code, chainId, nonce, timestamp, signed.publicKeyHex, signed.signatureHex)
         ) {
@@ -157,6 +221,22 @@ internal class PvpBoardFlow(
             }
             is GamesResult.Refused -> PvpBoardOutcome.Refused(answer.code, answer.message)
             is GamesResult.Unavailable -> PvpBoardOutcome.Unavailable(answer.message)
+        }
+    }
+
+    /**
+     * One read of the match row: who is playing, which state it is in, and what each side's stake is.
+     *
+     * The board never decides any of that for itself; it is the same row the lobby shows, asked again because the
+     * board may have been entered from a notification or restored after a restart.
+     */
+    suspend fun match(matchId: String): PvpMatchOutcome {
+        val code = MatchCode.normalize(matchId)
+            ?: return PvpMatchOutcome.Refused("invalid_match", "That is not a match code.")
+        return when (val answer = readMatch(gameId, code)) {
+            is GamesResult.Ok -> PvpMatchOutcome.Read(answer.value)
+            is GamesResult.Refused -> PvpMatchOutcome.Refused(answer.code, answer.message)
+            is GamesResult.Unavailable -> PvpMatchOutcome.Unavailable(answer.message)
         }
     }
 
@@ -183,9 +263,11 @@ internal class PvpBoardFlow(
      * but a tap that could only be refused is not worth a signature.
      */
     suspend fun send(matchId: String, ply: Int, move: String, myColour: String): PvpPlyOutcome {
-        val me = address() ?: return PvpPlyOutcome.WalletLocked
         val code = MatchCode.normalize(matchId)
             ?: return PvpPlyOutcome.Refused("invalid_match", "That is not a match code.")
+        // Parity is arithmetic, not identity: the colour the caller names is the one the match row gave it, and a
+        // ply out of turn can be refused before a signature is spent. Who *signed* is checked after, from the
+        // signature itself.
         val expected = if (ply % 2 == 1) "white" else "black"
         if (expected != myColour) {
             return PvpPlyOutcome.NotYourTurn("Ply $ply is not this wallet's move.")
@@ -209,10 +291,25 @@ internal class PvpBoardFlow(
             } catch (broken: IllegalArgumentException) {
                 return PvpPlyOutcome.Refused("invalid_move", broken.message ?: "That move cannot be sent.")
             }
-            signed = sign(preimage) ?: return PvpPlyOutcome.WalletLocked
+            signed = wallet.sign(preimage) ?: return PvpPlyOutcome.WalletLocked
         }
-        if (!signed.address.equals(me, ignoreCase = true)) {
-            return PvpPlyOutcome.Refused("signer_changed", "The wallet that signed is not the one that is open.")
+        // The signer's own address is the identity: the match row says which colour it plays, and the flow
+        // refuses a key that belongs to neither player. The alternative — a stored address compared with a
+        // signature — is how a ply got signed by the wrong wallet and refused as somebody else's move.
+        val declared = (readMatch(gameId, code) as? GamesResult.Ok)?.value
+        val mine = when {
+            declared == null -> null
+            signed.address.equals(declared.white, ignoreCase = true) -> "white"
+            signed.address.equals(declared.black, ignoreCase = true) -> "black"
+            else -> return PvpPlyOutcome.Refused(
+                "not_a_player",
+                "The key that signed this ply is neither player of the match.",
+            )
+        }
+        // The row's answer, when it could be read, is the better of the two: a signature that belongs to the other
+        // colour of this match is refused here rather than by the service.
+        if (mine != null && expected != mine) {
+            return PvpPlyOutcome.NotYourTurn("Ply $ply is not this wallet's move.")
         }
         pending = Pending(code, ply, move, nonce, timestamp, signed)
         return when (

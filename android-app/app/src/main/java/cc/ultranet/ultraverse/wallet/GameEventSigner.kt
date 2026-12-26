@@ -30,6 +30,14 @@ internal object GameEventSigner {
     /** The longest a stake may stay claimable. An authority to take money that survives for a year is not one. */
     const val STAKE_MAX_LIFETIME_SECONDS = 24 * 3_600L
 
+    /**
+     * The event that ends a game at the point the board reached.
+     *
+     * A resignation gives up a game that is still running; a result reports one the referee already finished, and the
+     * service refuses a result that was not played on the transcript it holds. One signature either way.
+     */
+    const val RESULT = "result"
+
     const val RESIGN = "resign"
     const val DRAW_AGREED = "draw_agreed"
 
@@ -76,7 +84,9 @@ internal object GameEventSigner {
         nonce: String,
         timestamp: Long,
     ): ByteArray {
-        require(kind == RESIGN || kind == DRAW_AGREED) { "That is not a game event this app can sign." }
+        require(kind == RESULT || kind == RESIGN || kind == DRAW_AGREED) {
+            "That is not a game event this app can sign."
+        }
         require(GAME_ID.matches(gameId)) { "The game id must be 32 lowercase hexadecimal characters." }
         require(chainId > 0) { "The chain id must be positive." }
         require(MATCH.matches(matchId)) { "The match id must be 16 to 64 of a-z, 0-9, - and _." }
@@ -104,7 +114,10 @@ internal object GameEventSigner {
             out.write(u32(part.length))
             out.write(part.toByteArray(StandardCharsets.UTF_8))
         }
-        if (kind == RESIGN) out.write(side)
+        // The side byte is in every message that names an acting side — a resignation and a result alike. It was
+        // written for a resignation only, so a `result` message was one byte shorter than the service's and its
+        // signature could never verify: the canonical pin missed it because its pin is a resignation.
+        if (kind != DRAW_AGREED) out.write(side)
         out.write(u32(nonce.length))
         out.write(nonce.toByteArray(StandardCharsets.UTF_8))
         out.write(u64(timestamp))

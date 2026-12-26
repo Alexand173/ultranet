@@ -39,6 +39,15 @@ internal class PvpSilentWalletApi : WalletApi {
 
     override fun transactionStatus(hash: String): TransactionRecord =
         throw AssertionError("a declaration or a stake does not poll the node")
+
+    /**
+     * The node's clock, standing in for the `Date` header.
+     *
+     * Returning null here — the interface's default, meaning "the node sent no date" — made a stake's deadline
+     * `1970 + an hour`, and the service refused it as expired. A double still has to answer the questions the real
+     * node answers, and the time is one of them.
+     */
+    override fun serverTimeSeconds(): Long = System.currentTimeMillis() / 1_000L
 }
 
 internal object PvpUnusedGateway : AppChainGateway {

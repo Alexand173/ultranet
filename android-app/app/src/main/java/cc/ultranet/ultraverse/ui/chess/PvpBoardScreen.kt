@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
+import cc.ultranet.ultraverse.ui.games.reportChessResult
 import cc.ultranet.ultraverse.ui.games.resignChessGame
 import cc.ultranet.ultraverse.wallet.WalletController
 import kotlinx.coroutines.delay
@@ -64,25 +65,26 @@ import kotlinx.coroutines.launch
 internal fun PvpBoardScreen(
     controller: WalletController,
     gamesApi: UltraNetGamesApi,
-    matchId: String,
-    myColour: String,
+    target: PvpBoardTarget,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
+    val matchId = target.matchId
+    val myColour = target.colour
     val address = controller.state.storedWallet?.address
 
     val flow = remember(address, matchId) {
         PvpBoardFlow(
-            address = { controller.state.storedWallet?.address },
+            wallet = PvpWallet.of(controller),
             read = { gameId, match -> gamesApi.matchMoves(gameId, match) },
+            readMatch = { gameId, match -> gamesApi.registeredMatch(gameId, match) },
             startRequest = { gameId, match, chain, nonce, timestamp, publicKey, signature ->
                 gamesApi.startMatch(gameId, match, chain, nonce, timestamp, publicKey, signature)
             },
             moveRequest = { gameId, match, chain, ply, move, nonce, timestamp, publicKey, signature ->
                 gamesApi.submitMove(gameId, match, chain, ply, move, nonce, timestamp, publicKey, signature)
             },
-            sign = { preimage -> controller.signGameMessage(preimage) },
         )
     }
 
@@ -92,6 +94,10 @@ internal fun PvpBoardScreen(
     var busy by remember(matchId) { mutableStateOf(false) }
     var confirmingResign by remember(matchId) { mutableStateOf(false) }
     var resigned by remember(matchId) { mutableStateOf(false) }
+    var selected by remember(matchId) { mutableStateOf<Int?>(null) }
+    var reporting by remember(matchId) { mutableStateOf(false) }
+    var reportNote by remember(matchId) { mutableStateOf<String?>(null) }
+    var reported by remember(matchId) { mutableStateOf(false) }
 
     // The same transcript, read twice: as a position to draw, and as the moves a resignation has to carry so the
     // payload says which game it ends.
@@ -100,8 +106,21 @@ internal fun PvpBoardScreen(
     val legalMoves = remember(position) {
         if (position == null) emptyList() else ChessRules.legalMoves(position, ChessMode.Classic)
     }
-    val myTurn = report?.verified == true && report?.turn == myColour && !resigned
+    val myTurn = report?.verified == true && report?.turn == myColour && !resigned && !reported
     val finished = report?.finished == true
+    // Both endings describe this match: the lobby declared it, and the opponent is a wallet that signed it.
+    val offer = if (reported) null else pvpReportOffer(report, myColour)
+
+    /** This match as an ending has to describe it: the transcript's own plies, and who is on the other side. */
+    fun snapshot() = ChessGameSnapshot(
+        matchId = matchId,
+        startFen = null,
+        moves = played ?: emptyList(),
+        side = if (myColour == "white") Side.White else Side.Black,
+        mode = ChessMode.Classic,
+        opponent = target.opponent,
+        declared = true,
+    )
 
     /** One read, and the only thing that ever sets the board. */
     suspend fun refresh() {
@@ -129,12 +148,30 @@ internal fun PvpBoardScreen(
         }
     }
 
+    /**
+     * A tap picks a piece, and the second tap picks where it goes.
+     *
+     * The first version of this sent the first legal move from the touched square, which is fine for a bishop and
+     * wrong for every pawn: `e2` has two destinations, and the board played `e2e3`. The two taps a player already
+     * makes on the single-player board are the interface here too — one square is not a move.
+     */
     fun play(square: Int) {
         val current = position ?: return
-        val mine = ChessRules.legalMoves(current, ChessMode.Classic).filter { it.from == square }
-        if (mine.isEmpty() || !myTurn || busy) return
+        if (!myTurn || busy) return
+        val legal = ChessRules.legalMoves(current, ChessMode.Classic)
+        val from = selected
+        val chosen = if (from != null && from != square) {
+            legal.firstOrNull { it.from == from && it.to == square }
+        } else {
+            null
+        }
+        if (chosen == null) {
+            // Nothing to move to: a tap either picks one of this side's pieces or clears the selection.
+            selected = square.takeIf { target -> legal.any { it.from == target } }
+            return
+        }
         val ply = (report?.plies ?: 0) + 1
-        val chosen = mine.first()
+        selected = null
         busy = true
         scope.launch {
             when (val answer = flow.send(matchId, ply, ChessUci.of(chosen), myColour)) {
@@ -142,12 +179,47 @@ internal fun PvpBoardScreen(
                     note = null
                     refresh()
                 }
-                is PvpPlyOutcome.NotYourTurn -> refusal = answer.message
-                is PvpPlyOutcome.Refused -> refusal = answer.message
+                // A refused move is not a broken game: the board re-reads it, so the player sees the position the
+                // service actually holds instead of the one this phone believed when it signed.
+                is PvpPlyOutcome.NotYourTurn -> {
+                    note = answer.message
+                    refresh()
+                }
+                is PvpPlyOutcome.Refused -> {
+                    note = answer.message
+                    refresh()
+                }
                 is PvpPlyOutcome.WalletLocked -> note = "Unlock your wallet to move."
                 is PvpPlyOutcome.Unavailable -> note = answer.message
             }
             busy = false
+        }
+    }
+
+    fun reportGame(action: PvpReportOffer) {
+        if (reporting || busy) return
+        reporting = true
+        reportNote = null
+        scope.launch {
+            when (val answer = reportChessResult(controller, gamesApi, snapshot(), action.claim)) {
+                is ChessResignOutcome.Recorded -> {
+                    reported = true
+                    reportNote = null
+                    refresh()
+                }
+                is ChessResignOutcome.Refused -> {
+                    if (answer.code == "event_already_recorded" || answer.code == "match_not_playing") {
+                        reportNote = "Somebody already reported this game."
+                        reported = true
+                        refresh()
+                    } else {
+                        reportNote = answer.message
+                    }
+                }
+                ChessResignOutcome.WalletLocked -> reportNote = "Unlock your wallet to report."
+                is ChessResignOutcome.Unavailable -> reportNote = answer.message
+            }
+            reporting = false
         }
     }
 
@@ -186,9 +258,10 @@ internal fun PvpBoardScreen(
             ChessBoard(
                 position = position,
                 legalMoves = legalMoves,
-                selected = null,
-                lastFrom = null,
-                lastTo = null,
+                selected = selected,
+                // The opponent's ply is the last thing that happened here; showing it is how a player follows the game.
+                lastFrom = played?.lastOrNull()?.from,
+                lastTo = played?.lastOrNull()?.to,
                 mode = ChessMode.Classic,
                 forcedCapture = false,
                 enabled = myTurn && !busy,
@@ -241,6 +314,7 @@ internal fun PvpBoardScreen(
                     color = UltraVerseColors.dim,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.testTag("pvp-board-plies"),
                 )
             }
             Text(
@@ -253,7 +327,31 @@ internal fun PvpBoardScreen(
             note?.let {
                 Text(text = it, color = UltraVerseColors.dim, fontSize = 10.sp, lineHeight = 14.sp)
             }
-            if (!finished && !resigned) {
+            offer?.let { action ->
+                // The outcome is the referee's, not a choice: the button says what it will report and does it.
+                Text(
+                    text = action.detail,
+                    color = UltraVerseColors.dim,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                )
+                Button(
+                    onClick = { reportGame(action) },
+                    enabled = !reporting && !busy && report?.matchState != "settled",
+                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag("pvp-report"),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (reporting) "Reporting…" else action.label, fontSize = 13.sp) }
+            }
+            reportNote?.let {
+                Text(
+                    text = it,
+                    color = UltraVerseColors.unavailableStrong,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                    modifier = Modifier.testTag("pvp-report-note"),
+                )
+            }
+            if (!finished && !resigned && !reported) {
                 TextButton(
                     onClick = { confirmingResign = true },
                     enabled = !busy,
@@ -279,16 +377,9 @@ internal fun PvpBoardScreen(
                 TextButton(
                     onClick = {
                         confirmingResign = false
-                        val snapshot = ChessGameSnapshot(
-                            matchId = matchId,
-                            startFen = ChessPosition.standard().toFen(),
-                            moves = played ?: emptyList(),
-                            side = if (myColour == "white") Side.White else Side.Black,
-                            mode = ChessMode.Classic,
-                        )
                         busy = true
                         scope.launch {
-                            when (val answer = resignChessGame(controller, gamesApi, snapshot)) {
+                            when (val answer = resignChessGame(controller, gamesApi, snapshot())) {
                                 is ChessResignOutcome.Recorded -> {
                                     resigned = true
                                     refresh()

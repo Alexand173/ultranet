@@ -27,7 +27,7 @@ import java.security.SecureRandom
  * Everything here is a refusal or the service's own answer — never an assumption. A match is `active` because the
  * service said so; a wallet that cannot sign gets [PvpLobbyOutcome.WalletLocked] and nothing is sent.
  *
- * Injected dependencies, like `ChessResignationFlow`: the signing step needs the native library, so a JVM test
+ * Injected dependencies, like `ChessEndingFlow`: the signing step needs the native library, so a JVM test
  * passes a stub and checks every byte this class would send.
  */
 internal sealed interface PvpLobbyOutcome {

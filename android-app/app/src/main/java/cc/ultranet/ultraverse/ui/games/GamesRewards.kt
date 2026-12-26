@@ -41,7 +41,7 @@ import cc.ultranet.ultraverse.data.WalletReport
 import cc.ultranet.ultraverse.data.WinReport
 import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
 import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
-import cc.ultranet.ultraverse.ui.chess.ChessResignationFlow
+import cc.ultranet.ultraverse.ui.chess.ChessEndingFlow
 import cc.ultranet.ultraverse.ui.chess.ChessStartOutcome
 import cc.ultranet.ultraverse.ui.chess.ChessWin
 import cc.ultranet.ultraverse.ui.chess.EventSubmission
@@ -72,8 +72,25 @@ internal suspend fun resignChessGame(
     controller: WalletController,
     gamesApi: UltraNetGamesApi,
     snapshot: ChessGameSnapshot,
-): ChessResignOutcome {
-    val flow = ChessResignationFlow(
+): ChessResignOutcome = chessEndingFlow(controller, gamesApi).resign(snapshot)
+
+/**
+ * Report a finished game: the same event machinery as a resignation, with kind `result` and this side's claim.
+ *
+ * The payload carries the plies the game was played with, so the service can check the result against the transcript
+ * it holds (§3.3) and settle the stakes on the game that actually happened. Only the service's word settles anything;
+ * this function returns what it answered and nothing more.
+ */
+internal suspend fun reportChessResult(
+    controller: WalletController,
+    gamesApi: UltraNetGamesApi,
+    snapshot: ChessGameSnapshot,
+    claim: Int,
+): ChessResignOutcome = chessEndingFlow(controller, gamesApi).report(snapshot, claim)
+
+/** The ending flow, wired to the live wallet and the service. One wiring for both endings. */
+private fun chessEndingFlow(controller: WalletController, gamesApi: UltraNetGamesApi): ChessEndingFlow {
+    return ChessEndingFlow(
         address = { controller.state.storedWallet?.address?.takeIf { controller.state.unlocked } },
         sign = { preimage -> controller.signGameMessage(preimage) },
         stateCommitment = { game, chain, match, payload ->
@@ -110,7 +127,6 @@ internal suspend fun resignChessGame(
             )
         },
     )
-    return flow.resign(snapshot)
 }
 
 /** Mirrors the server's rule: a chess game shorter than this is not reported for a reward. */

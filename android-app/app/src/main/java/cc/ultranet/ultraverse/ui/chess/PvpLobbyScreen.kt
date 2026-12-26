@@ -84,7 +84,15 @@ internal fun PvpLobbyScreen(
      */
     onCodeIssued: (String) -> Unit = {},
     /** Open the board for a match the service reports as `playing`, with the colour this wallet plays. */
-    onOpenBoard: (matchId: String, colour: String) -> Unit = { _, _ -> },
+    onOpenBoard: (PvpBoardTarget) -> Unit = {},
+    /**
+     * The match this lobby was last looking at, so returning from the board resumes it instead of forgetting it.
+     *
+     * Without this the lobby was a screen with no memory: Back from the board showed the empty panes, and the code a
+     * player had just been given was gone. It is the code and not the report because the service is the state — the
+     * lobby re-reads it on entry.
+     */
+    resuming: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -117,7 +125,7 @@ internal fun PvpLobbyScreen(
     // screen touches anything but its own state.
     val boardFlow = remember(controller, gamesApi) {
         PvpBoardFlow(
-            address = { controller.state.storedWallet?.address },
+            wallet = PvpWallet.of(controller),
             read = { gameId, match -> gamesApi.matchMoves(gameId, match) },
             startRequest = { gameId, match, chain, nonce, timestamp, publicKey, signature ->
                 gamesApi.startMatch(gameId, match, chain, nonce, timestamp, publicKey, signature)
@@ -125,7 +133,6 @@ internal fun PvpLobbyScreen(
             moveRequest = { gameId, match, chain, ply, move, nonce, timestamp, publicKey, signature ->
                 gamesApi.submitMove(gameId, match, chain, ply, move, nonce, timestamp, publicKey, signature)
             },
-            sign = { preimage -> controller.signGameMessage(preimage) },
         )
     }
 
@@ -143,7 +150,7 @@ internal fun PvpLobbyScreen(
     var hosting by remember { mutableStateOf(true) }
     var hostAddress by remember { mutableStateOf("") }
     var codeTyped by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf<String?>(null) }
+    var code by remember { mutableStateOf<String?>(MatchCode.normalize(resuming.orEmpty())) }
     var report by remember { mutableStateOf<UltraNetGamesApi.MatchReport?>(null) }
     var busy by remember { mutableStateOf(false) }
     // One error per pane, so a refusal sits beside the action that earned it.
@@ -157,11 +164,6 @@ internal fun PvpLobbyScreen(
 
     // `playing` is a match that has begun: it is bound, and it is no longer something to stake at.
     val bound = report?.state in setOf("active", "playing", "settled")
-    val myColour = when (myAddress) {
-        report?.white -> "white"
-        report?.black -> "black"
-        else -> null
-    }
 
     fun sayGuest(outcome: PvpLobbyOutcome) {
         when (outcome) {
@@ -240,7 +242,8 @@ internal fun PvpLobbyScreen(
             when (val outcome = flow.status(waiting)) {
                 is PvpLobbyOutcome.Waiting -> {
                     report = outcome.report
-                    if (outcome.report.state == "active" || outcome.report.state == "settled") {
+                    // `playing` and `settled` no longer move on their own: only the board changes a game in progress.
+                    if (outcome.report.state != "pending") {
                         return@LaunchedEffect
                     }
                 }
@@ -389,7 +392,7 @@ internal fun PvpLobbyScreen(
                     scope.launch {
                         when (val answer = boardFlow.begin(match.matchId)) {
                             is PvpBoardOutcome.Playing -> {
-                                myColour?.let { colour -> onOpenBoard(match.matchId, colour) }
+                                PvpBoardTarget.of(match, myAddress)?.let(onOpenBoard)
                             }
                             is PvpBoardOutcome.Refused -> startError = answer.message
                             PvpBoardOutcome.WalletLocked -> startError = "Unlock your wallet to begin."
@@ -398,7 +401,7 @@ internal fun PvpLobbyScreen(
                         starting = false
                     }
                 },
-                onOpenBoard = { myColour?.let { colour -> onOpenBoard(match.matchId, colour) } },
+                onOpenBoard = { PvpBoardTarget.of(match, myAddress)?.let(onOpenBoard) },
             )
         }
     }

@@ -5,10 +5,22 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import cc.ultranet.ultraverse.data.GamesResult
+import cc.ultranet.ultraverse.data.MatchCode
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.chess.CHESS_REGISTRY_ID
 import cc.ultranet.ultraverse.ui.chess.MatchDeclaration
+import cc.ultranet.ultraverse.ui.chess.PvpBoardFlow
+import cc.ultranet.ultraverse.ui.chess.PvpWallet
+import cc.ultranet.ultraverse.ui.chess.PvpBoardOutcome
 import cc.ultranet.ultraverse.ui.chess.PvpLobbyFlow
+import cc.ultranet.ultraverse.ui.chess.PvpPlyOutcome
+import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
+import cc.ultranet.ultraverse.ui.chess.ChessMode
+import cc.ultranet.ultraverse.ui.chess.ChessPayload
+import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
+import cc.ultranet.ultraverse.ui.chess.ChessUci
+import cc.ultranet.ultraverse.ui.chess.Side
+import cc.ultranet.ultraverse.ui.games.reportChessResult
 import cc.ultranet.ultraverse.ui.chess.PvpLobbyOutcome
 import cc.ultranet.ultraverse.ui.chess.PvpStakeFlow
 import cc.ultranet.ultraverse.ui.chess.PvpStakeOutcome
@@ -16,6 +28,9 @@ import cc.ultranet.ultraverse.wallet.EncryptedWalletStore
 import cc.ultranet.ultraverse.wallet.PvpStakeTerms
 import cc.ultranet.ultraverse.wallet.StoredWallet
 import cc.ultranet.ultraverse.wallet.WALLET_VERSION
+import cc.ultranet.ultraverse.wallet.NativeDilithium
+import cc.ultranet.ultraverse.wallet.GameEventSigner
+import cc.ultranet.ultraverse.ui.chess.pvpWallet
 import cc.ultranet.ultraverse.wallet.WalletController
 import cc.ultranet.ultraverse.wallet.WalletCrypto
 import kotlinx.coroutines.delay
@@ -59,6 +74,10 @@ class PvpStakeDeviceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val arguments = InstrumentationRegistry.getArguments()
     private val password = "correct horse battery"
+
+    /** The two devices' wallets. Not secrets: a test AVD on a laptop, and the same phrases the runbook names. */
+    private val PHRASE_A = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+    private val PHRASE_B = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
     private val store by lazy { EncryptedWalletStore(context) }
     private val api by lazy { UltraNetGamesApi(baseUrl = BASE_URL) }
 
@@ -67,22 +86,33 @@ class PvpStakeDeviceTest {
     private fun role(): String? = argument("pvpRole")
 
     /**
-     * Each device is a different wallet, because a phrase is the identity.
+     * Each **device** is a different wallet, because a phrase is the identity — and the phrase is chosen by the
+     * device, never by the role.
      *
-     * The phrase is chosen by role rather than passed in: `adb shell` re-splits its arguments on the device, so a
-     * twelve-word phrase would arrive as twelve arguments and `am` would refuse the command line.
+     * This used to be chosen by role, which gave the declaring device one wallet and every other role another: the
+     * declaration was signed by a key the same phone never used again, and a run that looked like a wrong wallet
+     * was really a harness that swapped identities between processes. The marker is passed by the script, because a
+     * twelve-word phrase would arrive as twelve arguments and `am` re-splits its command line on the device.
      */
-    private fun phrase(): String = when (role()) {
-        "declare" -> "legal winner thank year wave sausage worth useful legal winner thank yellow"
-        else -> "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
-    }
+    private fun phrase(): String = if (argument("pvpWalletA") != null) PHRASE_A else PHRASE_B
+
+    /**
+     * A fixed creation time for the seeded record.
+     *
+     * `deriveIdentity(seed)` stamps "now", and this harness deletes the record after every role, so each process
+     * wrote a record whose `createdAtMillis` had moved while its address and public key had not. The run compares
+     * the stored record across roles, and a field the harness itself regenerates cannot be evidence about the
+     * wallet — it only looks like a replaced one. Pinned here, the record is the same record in every role, and a
+     * difference in the comparison is then a real difference.
+     */
+    private val seededCreatedAtMillis = 1_798_000_000_000L
 
     @Before
     fun seedWallet() {
         assumeTrue("this device is not taking part", role() != null)
         val seed = WalletCrypto.deriveSeed(context, phrase())
         try {
-            val identity = WalletCrypto.deriveIdentity(seed)
+            val identity = WalletCrypto.deriveIdentity(seed, seededCreatedAtMillis)
             val encrypted = WalletCrypto.encryptSeed(seed, password.toCharArray(), identity.address)
             try {
                 store.save(
@@ -277,11 +307,39 @@ class PvpStakeDeviceTest {
         chainId = chainId(),
     )
 
+    /**
+     * The device's wallet, opened for this role.
+     *
+     * Each role runs in its own process, so "the same wallet" can only mean the same stored record: the key this
+     * logs is the one every proof of this device has to carry, and the run script compares it across roles before
+     * it believes a refusal is about the move.
+     */
+    /** One line per process is enough: the first proof is the only one whose address has to agree with the record. */
+    private val signedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private suspend fun unlocked(): WalletController {
         val controller = WalletController(context, api = SilentNode, appChainApi = PvpUnusedGateway)
         controller.initialize()
         controller.unlock(password.toCharArray())
         check(controller.state.unlocked) { "the wallet did not unlock" }
+        val stored = controller.state.storedWallet
+        check(stored != null) { "this device prepared no wallet for role ${argument("pvpRole")}" }
+        // The identity depends on the seed *and* on when the wallet was created, so both are logged: a changed
+        // createdAtMillis re-derives a different address, and that looks like a foreign key. The phrase itself —
+        // and anything derived from it — stays out of the logs.
+        //
+        // The key is Dilithium-5: 2 592 bytes, 5 184 hex characters. `logcat` cuts a line at 4 000, so a line
+        // carrying the whole key loses whatever follows it — the address and createdAt of the first version of
+        // this line never reached the buffer, and a comparison that found nothing compared nothing. What is
+        // logged is a fingerprint, and the address and createdAt come first so no truncation can hide them.
+        val fingerprint = stored?.publicKeyHex?.let {
+            WalletCrypto.toHex(NativeDilithium.sha3_256(it.toByteArray())).take(32)
+        }
+        Log.i(
+            TAG,
+            "WALLET role=${argument("pvpRole")} address=${stored?.address} createdAt=${stored?.createdAtMillis} " +
+                "keyHash=$fingerprint keyLength=${stored?.publicKeyHex?.length}",
+        )
         return controller
     }
 
@@ -321,6 +379,152 @@ class PvpStakeDeviceTest {
     private companion object {
         const val TAG = "PVP"
         const val BASE_URL = "http://10.0.2.2:8095/api/games"
+    }
+    // ---------------------------------------------------------------- korak 5: igra i settlement
+
+    /** The board flow for this device's own wallet: sign with its key, read the service's transcript. */
+    private fun boardFlow(controller: WalletController, chain: Int) = PvpBoardFlow(
+        // The address inside the proof, once per process: this is the key that signs, not the record's claim.
+        wallet = pvpWallet { preimage ->
+            controller.signGameMessage(preimage)?.also { proof ->
+                if (signedOnce.compareAndSet(false, true)) {
+                    Log.i(TAG, "SIGNED role=${argument("pvpRole")} address=${proof.address}")
+                }
+            }
+        },
+        read = { gameId, matchId -> api.matchMoves(gameId, matchId) },
+        readMatch = { gameId, matchId -> api.registeredMatch(gameId, matchId) },
+        startRequest = { gameId, matchId, chainId, nonce, timestamp, publicKeyHex, signatureHex ->
+            api.startMatch(gameId, matchId, chainId, nonce, timestamp, publicKeyHex, signatureHex)
+        },
+        moveRequest = { gameId, matchId, chainId, ply, move, nonce, timestamp, publicKeyHex, signatureHex ->
+            api.submitMove(gameId, matchId, chainId, ply, move, nonce, timestamp, publicKeyHex, signatureHex)
+        },
+        chainId = chain,
+    )
+
+    /** Scholar's mate, ply by ply: the same line on both devices, so the game ends where the script knows it will. */
+    private val scripted: List<Pair<Int, String>> = listOf(
+        1 to "e2e4",
+        2 to "e7e5",
+        3 to "d1h5",
+        4 to "b8c6",
+        5 to "f1c4",
+        6 to "g8f6",
+        7 to "h5f7",
+    )
+
+    @Test
+    fun startGame() {
+        assumeTrue(role() == "start")
+        val code = MatchCode.normalize(argument("pvpCode") ?: error("pvpCode is required"))
+            ?: error("pvpCode is not a match code")
+        runBlocking {
+            val controller = unlocked()
+            val outcome = boardFlow(controller, chainId()).begin(code)
+            assertTrue("the match did not begin: $outcome", outcome is PvpBoardOutcome.Playing)
+            Log.i(TAG, "PLAYING=$code")
+        }
+    }
+
+    /**
+     * Play this side's plies, waiting for the opponent's between them.
+     *
+     * The device never counts plies for itself beyond the script: it waits until the service says it is on move at
+     * the next ply in the line, and then sends that ply. A device that played on a stale transcript would be refused,
+     * and that is the property this watches.
+     */
+    @Test
+    fun playMyPlies() {
+        assumeTrue(role() == "play")
+        val code = MatchCode.normalize(argument("pvpCode") ?: error("pvpCode is required"))
+            ?: error("pvpCode is not a match code")
+        val side = argument("pvpSide") ?: error("pvpSide is required")
+        runBlocking {
+            val controller = unlocked()
+            val flow = boardFlow(controller, chainId())
+            val me = controller.state.storedWallet?.address
+            val match = (api.registeredMatch(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)?.value
+            Log.i(TAG, "ME=$me WHITE=${match?.white} BLACK=${match?.black} STATE=${match?.state}")
+            check(me == match?.white || me == match?.black) {
+                "this device's wallet is neither player of $code: me=$me white=${match?.white} black=${match?.black}"
+            }
+            for ((ply, move) in scripted) {
+                val mine = if (ply % 2 == 1) "white" else "black"
+                if (mine != side) continue
+                val ready = await("ply $ply") {
+                    val report = when (val answer = api.matchMoves(CHESS_REGISTRY_ID, code)) {
+                        is GamesResult.Ok -> answer.value
+                        else -> null
+                    }
+                    report?.takeIf { it.verified && it.plies == ply - 1 && it.turn == side }?.let { "turn" }
+                }
+                requireNotNull(ready)
+                val answer = flow.send(code, ply, move, side)
+                assertTrue("ply $ply ($move) was refused: $answer", answer is PvpPlyOutcome.Sent)
+                Log.i(TAG, "PLY=$ply")
+            }
+            Log.i(TAG, "PLAYED=$code")
+        }
+    }
+
+    /**
+     * Wait for the game to be over, then report it if this side is asked to.
+     *
+     * The loser is given the same order on purpose: the report is refused because the match is already settled, and
+     * that refusal has to be an answer the app shows, not a crash.
+     */
+    @Test
+    fun reportGame() {
+        assumeTrue(role() == "report")
+        val code = MatchCode.normalize(argument("pvpCode") ?: error("pvpCode is required"))
+            ?: error("pvpCode is not a match code")
+        val side = argument("pvpSide") ?: error("pvpSide is required")
+        val opponent = argument("pvpOpponent") ?: error("pvpOpponent is required")
+        runBlocking {
+            val controller = unlocked()
+            val finished = await("a finished game") {
+                val report = when (val answer = api.matchMoves(CHESS_REGISTRY_ID, code)) {
+                    is GamesResult.Ok -> answer.value
+                    else -> null
+                }
+                report?.takeIf { it.verified && it.finished }?.outcome
+            } ?: error("the transcript never finished")
+            val plies = (api.matchMoves(CHESS_REGISTRY_ID, code) as GamesResult.Ok).value.moves
+            val moves = ChessUci.movesOf(plies) ?: error("the transcript is not a game this app can read")
+            val outcome = reportChessResult(
+                controller = controller,
+                gamesApi = api,
+                snapshot = ChessGameSnapshot(
+                    matchId = code,
+                    startFen = null,
+                    moves = moves,
+                    side = if (side == "white") Side.White else Side.Black,
+                    mode = ChessMode.Classic,
+                    opponent = opponent,
+                    declared = true,
+                ),
+                claim = ChessPayload.claimFor(finished, side),
+            )
+            Log.i(TAG, "REPORT=$outcome")
+            when (outcome) {
+                // The digest the receipt carries, so the run can hold it against the transcript's own: a report
+                // that was recorded for a game the service then describes differently is a contradiction, and
+                // the digest is the only thing both sides name.
+                is ChessResignOutcome.Recorded -> {
+                    Log.i(TAG, "DIGEST=${outcome.digest}")
+                    Log.i(TAG, "TRANSCRIPT=${outcome.transcriptDigest ?: "none"}")
+                    Log.i(TAG, "SETTLED=$code")
+                }
+                is ChessResignOutcome.Refused -> Log.i(TAG, "ALREADY_SETTLED=${outcome.code}")
+                else -> throw AssertionError("the report was neither recorded nor refused: $outcome")
+            }
+            val state = await("the settled match") {
+                (api.registeredMatch(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)?.value?.state
+                    ?.takeIf { it == "settled" }
+            }
+            assertEquals("settled", state)
+        }
     }
 }
 
