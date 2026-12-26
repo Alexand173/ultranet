@@ -241,5 +241,59 @@ nije popunio, i tako je zapisana.
 ### 10.5 Otvoreno
 
 - Rust test za floor (envelope sa `fee < amount/100` se odbija) ne postoji; predlog je jedinični test u
-  `src/games/tests.rs`.
+  `src/games/tests.rs`. **Zatvoreno u §11.**
 - `src/games/tests.rs:10893` ima `unused variable: b` upozorenje koje postoji pre ovog koraka.
+
+---
+
+## 11. Fee floor na strani servisa — 2026-12-26, 09:09–09:11 UTC
+
+Grana `test/games-stake-fee-floor`, izvedena iz `143a46c` (vrh PR-a #58), jer fiksturi `stake_for` /
+`transfer_envelope` / `hold` postoje samo tamo.
+
+### 11.1 Praznina je bila veća od „nema testa"
+
+`hold_stake` (`src/games/service.rs`) odbija stake zbog neaktivnog meča, tuđih novčanika, hash-a koji ne odgovara
+bajtovima, pogrešnog primaoca, pogrešnog iznosa, lošeg potpisa i već držanog stake-a — a **`transfer.fee` nikad ne
+čita**. Polje se parsira i odbacuje. Ispravna formulacija §10.5 zato nije „nema Rust testa" nego „**nema Rust
+pravila**": klijenti su odbijali pre potpisa, node posle naseljene partije, a servis u sredini nije imao šta da
+proveri.
+
+### 11.2 Pravilo
+
+```rust
+// src/games/service.rs, u hold_stake, posle provere iznosa:
+let floor = (transfer.amount / 100).max(1);
+if transfer.fee < floor {
+    return Err(GamesError::StakeRefused(format!(
+        "the envelope's fee is {}, and the ledger asks for at least {floor}",
+        transfer.fee
+    )));
+}
+```
+
+Formula, ne literal `1`: `PVP_STAKE_UNITS` je danas 100 pa je floor 1, ali ako se veličina stake-a promeni ovo prati
+ledger umesto da se od njega odvoji — ista klasa greške koju je gas limit već platio. `GamesError::StakeRefused` doc
+komentar je dopunjen, jer je do sada nabrajao razloge bez ovog.
+
+### 11.3 Testovi i dokaz da imaju zube
+
+| test | tvrdi |
+| --- | --- |
+| `a_stake_whose_envelope_underpays_the_ledgers_fee_floor_is_refused` | `fee = 0` → `StakeRefused`, poruka imenuje oba broja, i **nijedan red ne ostaje** u `match_stakes` |
+| `a_stake_whose_envelope_pays_exactly_the_fee_floor_is_held` | `fee = 1` → `held`; bez ovoga test odbijanja ne razlikuje floor od zabrane (`fee < 10` bi ga prošao) |
+
+**Mutaciona provera:** kada se floor privremeno postavi na `0`, test odbijanja pada sa
+`an envelope the ledger would refuse must not be held: Ok(StakeResponse { … "state": "held" })` — dakle pre pravila
+servis zaista **primi** stake sa fee 0. Pravilo je vraćeno i sve je ponovo zeleno.
+
+| provera | rezultat |
+| --- | --- |
+| `cargo test --lib -j 1 games::tests::reward_pools::a_stake` | **8/8** (happy path, tuđi novčanik, pogrešan iznos, neaktivan meč, tuđi potpis, naplata, dva nova) |
+| `cargo test --lib -j 1 the_canonical` | **5/5** — pinovi netaknuti |
+| `cargo test --lib -j 1 a_stake_whose_envelope` | **2/2** |
+
+### 11.4 Šta ostaje
+
+- Gas floor (`81 475`) nije dodat u istu proveru: menja šta device fiksturi vežbaju i traži novi dust prolaz.
+- Odbijanje je novi ugovor prema klijentima: `400`, kod `stake_refused`, poruka imenuje brojeve.

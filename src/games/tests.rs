@@ -10840,6 +10840,62 @@ mod reward_pools {
         );
     }
 
+    /// The ledger's fee floor, refused at the door instead of after the game.
+    ///
+    /// `src/async_validator.rs:103` accepts a transfer only when `fee >= amount / 100`, which is 1 for a 100-unit
+    /// stake, and it applies that rule when the transfer is submitted — long after the game was played and the
+    /// match settled. An envelope that cannot clear the floor must not be held: it would leave the payer with a
+    /// stake they can never spend and the winner with a charge nobody can collect.
+    #[tokio::test]
+    async fn a_stake_whose_envelope_underpays_the_ledgers_fee_floor_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        // 100 base units with a fee of 0: the floor is `max(1, 100 / 100)` = 1.
+        let envelope = transfer_envelope(&w, &b, 100, 0);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope),
+        ) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(
+                    reason.contains("fee is 0") && reason.contains("at least 1"),
+                    "the refusal names what it got and what the ledger asks: {reason}"
+                )
+            }
+            other => panic!("an envelope the ledger would refuse must not be held: {other:?}"),
+        }
+        assert!(
+            h.service.store().stake_of(&match_id, &w).unwrap().is_none(),
+            "a refused stake leaves no row behind"
+        );
+    }
+
+    /// The floor is inclusive: the node accepts a fee equal to `amount / 100`, so the service must too.
+    ///
+    /// Without this, the test above cannot tell a floor from a ban — `fee < 10` would satisfy it just as well, and
+    /// that is the wrong rule. The vector the clients pin carries 10 for the same reason: anything at or above the
+    /// floor is a fee a payer may choose.
+    #[tokio::test]
+    async fn a_stake_whose_envelope_pays_exactly_the_fee_floor_is_held() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 1);
+        let held = hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope),
+        )
+        .expect("a fee at the floor is what the node itself answers for 100 units");
+        assert_eq!(held.state, "held");
+    }
+
     /// A stake carries the payer's own signature. A bystander — or the opponent — signing these terms
     /// authorises nothing, even though the terms are the ones White would sign.
     #[tokio::test]

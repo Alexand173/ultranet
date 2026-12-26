@@ -201,7 +201,7 @@ pub enum GamesError {
     #[error("this does not match the registered match: {0}")]
     MatchMismatch(String),
     /// A stake the service will not hold: the wrong signer, an envelope other than the one signed over, the
-    /// wrong amount, or a deadline that has passed.
+    /// wrong amount, a fee below the ledger's `max(1, amount / 100)`, or a deadline that has passed.
     #[error("the stake was refused: {0}")]
     StakeRefused(String),
     /// This wallet already holds a stake for this match. Holding a second would leave the first alive and
@@ -2920,6 +2920,17 @@ impl GamesService {
             return Err(GamesError::StakeRefused(
                 "the envelope is not for the staked amount".into(),
             ));
+        }
+        // The ledger asks for `fee >= amount / 100` (src/async_validator.rs:103), and asks it at submission
+        // time — after the game is played and the match settled. An envelope that cannot clear that floor is
+        // refused while it is still only bytes, so no wallet holds a stake it could never spend and no winner
+        // holds a charge that could never be collected.
+        let floor = (transfer.amount / 100).max(1);
+        if transfer.fee < floor {
+            return Err(GamesError::StakeRefused(format!(
+                "the envelope's fee is {}, and the ledger asks for at least {floor}",
+                transfer.fee
+            )));
         }
         let binding = StakeBinding {
             match_id,
