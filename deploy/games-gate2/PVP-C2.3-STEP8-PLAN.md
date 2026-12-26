@@ -295,5 +295,10 @@ servis zaista **primi** stake sa fee 0. Pravilo je vraćeno i sve je ponovo zele
 
 ### 11.4 Šta ostaje
 
+- **Stacked PR ne pokreće CI.** Sva tri `pull_request` trigera (`windows-tests`, `version-consistency`,
+  `adapter-reproducibility`) traže `branches: [main]`, a PR #59 je otvoren prema `fix/chess-verified-per-result`, pa
+  GitHub ne prijavljuje nijedan check. Dokaz za ovaj commit je zato samo lokalni, serijski (`8/8` + `5/5`). CI se
+  pokreće tek kada se PR preusmeri na `main` posle #58, ili ručno preko `gh workflow run windows-tests.yml --ref
+  test/games-stake-fee-floor` — dispatch radi na grani i ne dira #58.
 - Gas floor (`81 475`) nije dodat u istu proveru: menja šta device fiksturi vežbaju i traži novi dust prolaz.
 - Odbijanje je novi ugovor prema klijentima: `400`, kod `stake_refused`, poruka imenuje brojeve.
