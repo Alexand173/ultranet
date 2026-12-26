@@ -414,6 +414,9 @@ class PvpStakeDeviceTest {
         7 to "h5f7",
     )
 
+    /** How much of the transcript a deliberately short report carries: fewer plies than the game was played in. */
+    private val SHORT_PLIES = 3
+
     @Test
     fun startGame() {
         assumeTrue(role() == "start")
@@ -465,6 +468,128 @@ class PvpStakeDeviceTest {
                 Log.i(TAG, "PLY=$ply")
             }
             Log.i(TAG, "PLAYED=$code")
+        }
+    }
+
+    // ---------------------------------------------------------------- korak 6: tri negativne provere
+
+    /**
+     * A ply this wallet may not play, signed with its own key and posted anyway.
+     *
+     * [PvpBoardFlow.send] refuses a ply out of turn before it spends a signature, so asking the flow would prove the
+     * client's arithmetic and not the service's rule. This posts the same message the flow would have posted, so the
+     * answer has to come from the service — and it must be a refusal, never a stored ply.
+     */
+    @Test
+    fun playOutOfTurn() {
+        assumeTrue(role() == "outOfTurn")
+        val code = MatchCode.normalize(argument("pvpCode") ?: error("pvpCode is required"))
+            ?: error("pvpCode is not a match code")
+        runBlocking {
+            val controller = unlocked()
+            val match = (api.registeredMatch(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)?.value
+                ?: error("the match $code cannot be read")
+            val address = controller.state.storedWallet?.address
+            val mine = when (address) {
+                match.white -> "white"
+                match.black -> "black"
+                else -> error("this device's wallet is neither player of $code")
+            }
+            // The ply the transcript waits for, and the colour the service says plays it — never assumed.
+            val next = (api.matchMoves(CHESS_REGISTRY_ID, code) as GamesResult.Ok).value.plies + 1
+            val mover = if (next % 2 == 1) "white" else "black"
+            check(mine != mover) {
+                "this device is on move at ply $next, so it cannot play out of turn; the run picks the other side"
+            }
+            val move = if (mover == "white") "e2e4" else "e7e5"
+            val nonce = java.util.UUID.randomUUID().toString().replace("-", "")
+            val timestamp = System.currentTimeMillis() / 1_000L
+            val preimage = GameEventSigner.movePreimage(
+                CHESS_REGISTRY_ID, chainId(), code, next, move, nonce, timestamp,
+            )
+            val signed = controller.signGameMessage(preimage) ?: error("the wallet did not sign the ply")
+            val answer = api.submitMove(
+                CHESS_REGISTRY_ID, code, chainId(), next, move, nonce, timestamp,
+                signed.publicKeyHex, signed.signatureHex,
+            )
+            when (answer) {
+                is GamesResult.Refused -> Log.i(TAG, "OUT_OF_TURN=${answer.code}")
+                is GamesResult.Ok -> throw AssertionError("the service stored a ply this wallet may not play")
+                is GamesResult.Unavailable -> throw AssertionError("the service could not be asked: $answer")
+            }
+        }
+    }
+
+    /**
+     * The same game reported with three plies instead of the seven the service holds.
+     *
+     * The payload is signed and posted exactly like a real result — nothing local decides this — and the service is
+     * the one that has to notice it does not describe the transcript it settled. A three-ply prefix is a legal game,
+     * so a refusal can only be about the transcript.
+     */
+    @Test
+    fun reportShort() {
+        assumeTrue(role() == "shortReport")
+        val code = MatchCode.normalize(argument("pvpCode") ?: error("pvpCode is required"))
+            ?: error("pvpCode is not a match code")
+        val side = argument("pvpSide") ?: error("pvpSide is required")
+        val opponent = argument("pvpOpponent") ?: error("pvpOpponent is required")
+        runBlocking {
+            val controller = unlocked()
+            val transcript = (api.matchMoves(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)?.value
+                ?: error("the transcript of $code cannot be read")
+            val moves = ChessUci.movesOf(transcript.moves) ?: error("the transcript is not a game this app can read")
+            check(moves.size > SHORT_PLIES) { "the transcript is already shorter than $SHORT_PLIES plies" }
+            val outcome = reportChessResult(
+                controller = controller,
+                gamesApi = api,
+                snapshot = ChessGameSnapshot(
+                    matchId = code,
+                    startFen = null,
+                    moves = moves.take(SHORT_PLIES),
+                    side = if (side == "white") Side.White else Side.Black,
+                    mode = ChessMode.Classic,
+                    opponent = opponent,
+                    declared = true,
+                ),
+                claim = ChessPayload.claimFor(transcript.outcome, side),
+            )
+            when (outcome) {
+                is ChessResignOutcome.Refused -> Log.i(TAG, "SHORT_REPORT=${outcome.code}")
+                is ChessResignOutcome.Recorded -> throw AssertionError("a ${SHORT_PLIES}-ply report settled the game")
+                else -> throw AssertionError("the short report was neither recorded nor refused: $outcome")
+            }
+        }
+    }
+
+    /**
+     * The match read back by a fresh process, at whatever length the run expects.
+     *
+     * Each role already runs in its own process, so there is no board in memory here: everything this reports came
+     * from the service. Run twice by the script — at zero plies after the start, and at the finished length — because
+     * an empty board and a played one are rebuilt from the same place and only the second proves the moves travel.
+     */
+    @Test
+    fun reconnect() {
+        assumeTrue(role() == "reconnect")
+        val code = MatchCode.normalize(argument("pvpCode") ?: error("pvpCode is required"))
+            ?: error("pvpCode is not a match code")
+        val expected = argument("pvpExpectPlies")?.toIntOrNull()
+            ?: error("pvpExpectPlies is required")
+        runBlocking {
+            val controller = unlocked()
+            check(controller.state.unlocked) { "the wallet did not stay unlocked for the reconnect" }
+            await("a transcript of $expected plies") {
+                val report = (api.matchMoves(CHESS_REGISTRY_ID, code) as? GamesResult.Ok)?.value
+                report?.takeIf { it.plies == expected }?.let { "read" }
+            }
+            val transcript = (api.matchMoves(CHESS_REGISTRY_ID, code) as GamesResult.Ok).value
+            val moves = ChessUci.movesOf(transcript.moves) ?: error("the transcript is not a game this app can read")
+            Log.i(
+                TAG,
+                "RECONNECTED=${transcript.plies} state=${transcript.matchState} turn=${transcript.turn} " +
+                    "finished=${transcript.finished} moves=${moves.size}",
+            )
         }
     }
 

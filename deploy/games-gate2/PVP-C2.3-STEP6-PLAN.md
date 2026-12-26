@@ -146,3 +146,72 @@ slučaj da se ploča „vraća" iz pogrešnog mesta.
 | N2 payload nije potpisan pravim ključem | odbijanje stiže sa drugim kodom | tvrdi se `transcript_mismatch`; drugi kod je nalaz, ne prolaz |
 | `reconnect` na 7 plijeva pre nego što je partija gotova | `finished=false` u markeru | N3b ide tek posle oba `playMyPlies` |
 | servis odbije plij zbog potpisa, ne reda | `OUT_OF_TURN` nosi drugi kod | N1 potpisuje svojim ključem za svoju stranu |
+
+---
+
+## 7. Rezultat: 2026-12-26, 07:30–07:31 UTC
+
+Isti QA servis na `127.0.0.1:8095`, sveža baza `.kombai/tmp/qa-pvp/step5-20261226/games-step6.db`,
+`EXPECT_CHARGE=off`. Meč **`f44ce39b6d66138a`**, A (5554) crni `55f7cc89…`, B (5556) beli `225f3c24…` — strane je
+opet dodelio servis, ne skript.
+
+### Tri provere, sa odgovorima servisa
+
+```text
+[07:31:20] a fresh process on B reads the match back from the service
+[07:31:22] the black device plays a ply that is not its own
+[07:31:25] the refused ply left the transcript at 0 plies, same digest
+[07:31:36] seven plies played by the two devices themselves
+[07:31:36] a fresh process on B rebuilds the finished game from the transcript alone
+[07:31:39] the loser reports the same game with three plies instead of seven
+[07:31:41] the short report was refused, and the match is still playing
+```
+
+Markeri iz logcat-a:
+
+```text
+RECONNECTED=0 state=playing turn=white finished=false moves=0
+RECONNECTED=7 state=playing turn=black finished=true  moves=7
+OUT_OF_TURN=not_your_turn
+SHORT_REPORT=transcript_mismatch
+```
+
+### Šta baza kaže o odbijenim zahtevima
+
+```
+signed_events  tačno jedan red za meč: ('f44ce39b6d66138a', 'result', 'white_wins')
+matches        settled / white_wins          ← a posle odbijene prijave bio je još `playing`
+match_stakes   winner charged, loser held
+match_charges  failed, 100 units             ← worker je pokušao posle prolaza
+```
+
+Jedan red u `signed_events` je ono što korak 5 nije mogao da dokaže: kratka prijava nije upisala ni događaj, a meč je
+posle nje bio `playing` i tek ju je prava prijava proglasila `settled`.
+
+### Sve tvrdnje koraka 5 i dalje prolaze u istom prolazu
+
+`one key per device across every role: A 55f7cc89…, B 225f3c24…` · `transcript_digest=49dcd2e7…` koji se poklapa sa
+`/moves` · `match_charges: f44ce39b6d66138a queued, 100 unit(s)` · `pool-audit lists f44ce39b6d66138a as queued`.
+`PASS`, exit 0. JVM: 219 testova, 0 padova (isti broj — nijedan JVM izvor nije menjan).
+
+### Dva defekta koja je ovaj prolaz našao u skriptu, ne u servisu
+
+1. **Ime role nije isto što i ime metode.** `same_wallet` gradi ime fajla od *metode* (`build/e2e-$serial-$role.logcat`),
+   a prvi put je dobio ime markera (`outOfTurn`), pa je tražio fajl koji ne postoji. Sada se prosleđuju imena metoda
+   (`playOutOfTurn`, `reportShort`, `reconnect`).
+2. **`role=[a-z]*` ne čita camelCase.** Kada je fajl bio pravi, linija `WALLET role=outOfTurn …` nije matchovala,
+   jer je `[a-z]*` stao na velikom `O` — pa je provera prijavila da linije nema. Obrazac je sada `[A-Za-z]*`, u
+   `same_wallet` i u `signed_matches`.
+
+Oba su padala kao *lažni nalaz o novčaniku*, što je i bio cilj stroge provere: bolje da padne na svom imenu nego da
+prođe bez gledanja.
+
+### Izmene ovog koraka
+
+```
+android-app/app/src/androidTest/.../PvpStakeDeviceTest.kt   playOutOfTurn, reportShort, reconnect, SHORT_PLIES
+android-app/run-pvp-game-e2e.sh                            N1/N2/N3a/N3b blokovi, moves_field, imena rola, regex
+deploy/games-gate2/PVP-C2.3-STEP6-PLAN.md                  ovaj zapis
+```
+
+Nijedan Rust fajl i nijedan produkcijski Kotlin fajl. Bez commit-a — rezultat se prvo pregleda.

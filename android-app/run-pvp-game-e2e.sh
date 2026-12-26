@@ -39,6 +39,8 @@ PIDS=()
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { printf '[%s] cannot run: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; exit 2; }
 marker() { adb -s "$1" logcat -d -s PVP:I 2>/dev/null | grep -o "$2=[^ ]*" | tail -1 | cut -d= -f2; }
+# One field of the service's transcript answer, so a before/after comparison needs no other tool.
+moves_field() { curl -fsS --noproxy '*' "$1/moves" | python3 -c "import json,sys; print(json.load(sys.stdin).get('$2',''))"; }
 
 cleanup() {
     for serial in emulator-5554 emulator-5556; do
@@ -168,6 +170,29 @@ PLAYING=$(marker "$B" "PLAYING")
 [ "$PLAYING" = "$CODE" ] || die "B did not report the match playing"
 log "the match is playing"
 
+# N3a: a fresh process reads the match back before anyone moves. The empty board has to come from the service as
+# much as the played one does — a board that is only right once moves exist was never rebuilt.
+log "a fresh process on B reads the match back from the service"
+run_for "$B" reconnect -e pvpRole reconnect -e pvpCode "$CODE" -e pvpExpectPlies 0 \
+    || die "B could not read the match back"
+grep -q "RECONNECTED=0 .*state=playing" "build/e2e-$B-reconnect.logcat" \
+    || die "the reconnect did not see the match playing at zero plies; see build/e2e-$B-reconnect.logcat"
+cp "build/e2e-$B-reconnect.logcat" build/e2e-reconnect-0.logcat
+
+# N1: a ply the black device may not play, signed with its own key and posted anyway. The board flow refuses this
+# locally, so the role posts the message itself — the refusal has to be the service's, and nothing may be stored.
+OUT_OF_TURN=$([ "$A_SIDE" = black ] && printf '%s' "$A" || printf '%s' "$B")
+BEFORE_PLIES=$(moves_field "$MATCH_URL" plies)
+BEFORE_DIGEST=$(moves_field "$MATCH_URL" transcript_digest)
+log "the black device plays a ply that is not its own"
+run_for "$OUT_OF_TURN" playOutOfTurn -e pvpRole outOfTurn -e pvpCode "$CODE" \
+    || log "note: the out-of-turn role exited non-zero; the refusal line decides"
+grep -q "OUT_OF_TURN=not_your_turn" "build/e2e-$OUT_OF_TURN-playOutOfTurn.logcat" \
+    || die "the service did not refuse the ply out of turn; see build/e2e-$OUT_OF_TURN-playOutOfTurn.logcat"
+[ "$(moves_field "$MATCH_URL" plies)" = "$BEFORE_PLIES" ] || die "a refused ply was stored"
+[ "$(moves_field "$MATCH_URL" transcript_digest)" = "$BEFORE_DIGEST" ] || die "a refused ply moved the transcript"
+log "the refused ply left the transcript at $BEFORE_PLIES plies, same digest"
+
 run_for "$A" playMyPlies -e pvpRole play -e pvpCode "$CODE" -e pvpSide "$A_SIDE" &
 APLAY=$!
 run_for "$B" playMyPlies -e pvpRole play -e pvpCode "$CODE" -e pvpSide "$B_SIDE" || die "B did not finish its plies"
@@ -177,6 +202,14 @@ log "seven plies played by the two devices themselves"
 FINISHED=$(curl -fsS --noproxy '*' "$SERVICE_URL/matches/530bc94d06453de7d659cf0c5ca53487/$CODE/moves")
 printf '%s' "$FINISHED" | grep -q '"outcome":"white_wins"' || die "the transcript is not the mate: $FINISHED"
 printf '%s' "$FINISHED" | grep -q '"plies":7' || die "the transcript is not seven plies: $FINISHED"
+
+# N3b: the same fresh process, now that the moves exist. The played board has to be rebuilt out of the transcript.
+log "a fresh process on B rebuilds the finished game from the transcript alone"
+run_for "$B" reconnect -e pvpRole reconnect -e pvpCode "$CODE" -e pvpExpectPlies 7 \
+    || die "B could not rebuild the finished game"
+grep -q "RECONNECTED=7 .*finished=true" "build/e2e-$B-reconnect.logcat" \
+    || die "the reconnect did not see a finished seven-ply game; see build/e2e-$B-reconnect.logcat"
+cp "build/e2e-$B-reconnect.logcat" build/e2e-reconnect-7.logcat
 
 log "the winner reports the finished game"
 WINNER=$A; WINNER_SIDE=$A_SIDE; LOSER=$B; LOSER_SIDE=$B_SIDE
@@ -193,6 +226,19 @@ else
 fi
 [ -n "$WINNER_ADDRESS" ] && [ -n "$LOSER_ADDRESS" ] || die "the match report named no players: $MATCH"
 WINNER_OPPONENT=$LOSER_ADDRESS
+
+# N2: the same game reported with three plies instead of seven. Signed and posted like a real result, so the
+# refusal has to be the service's; that the real report afterwards settles is what proves nothing was written.
+BEFORE_SHORT=$(moves_field "$MATCH_URL" transcript_digest)
+log "the loser reports the same game with three plies instead of seven"
+run_for "$LOSER" reportShort -e pvpRole shortReport -e pvpCode "$CODE" -e pvpSide "$LOSER_SIDE" \
+    -e pvpOpponent "$WINNER_ADDRESS" \
+    || log "note: the short-report role exited non-zero; the refusal line decides"
+grep -q "SHORT_REPORT=transcript_mismatch" "build/e2e-$LOSER-reportShort.logcat" \
+    || die "a three-ply report was not refused for the transcript; see build/e2e-$LOSER-reportShort.logcat"
+[ "$(moves_field "$MATCH_URL" match_state)" = "playing" ] || die "a refused report changed the match's state"
+[ "$(moves_field "$MATCH_URL" transcript_digest)" = "$BEFORE_SHORT" ] || die "a refused report moved the transcript"
+log "the short report was refused, and the match is still playing"
 
 run_for "$WINNER" reportGame -e pvpRole report -e pvpCode "$CODE" -e pvpSide "$WINNER_SIDE" -e pvpOpponent "$WINNER_OPPONENT" \
     || die "the winner could not report the game"
@@ -213,8 +259,10 @@ same_wallet() {
     local serial="$1"; shift
     local first="" role line
     for role in "$@"; do
-        line=$(grep -o "WALLET role=[a-z]* address=[0-9a-f]* createdAt=[0-9]* keyHash=[0-9a-f]* keyLength=[0-9]*" \
-            "build/e2e-$serial-$role.logcat" 2>/dev/null | head -1 | sed 's/role=[a-z]* //')
+        # The role name is camelCase for the newer checks, so the class is both cases: `[a-z]*` stopped at the
+        # capital and reported a line that was there as missing.
+        line=$(grep -o "WALLET role=[A-Za-z]* address=[0-9a-f]* createdAt=[0-9]* keyHash=[0-9a-f]* keyLength=[0-9]*" \
+            "build/e2e-$serial-$role.logcat" 2>/dev/null | head -1 | sed 's/role=[A-Za-z]* //')
         [ -n "$line" ] || { printf 'no WALLET line in the %s role on %s\n' "$role" "$serial" >&2; return 1; }
         if [ -z "$first" ]; then
             first="$line"
@@ -232,7 +280,7 @@ signed_matches() {
     local serial="$1" stored="$2"; shift 2
     local role signed
     for role in "$@"; do
-        signed=$(grep -o "SIGNED role=[a-z]* address=[0-9a-f]*" "build/e2e-$serial-$role.logcat" 2>/dev/null \
+        signed=$(grep -o "SIGNED role=[A-Za-z]* address=[0-9a-f]*" "build/e2e-$serial-$role.logcat" 2>/dev/null \
             | head -1 | cut -d= -f3)
         [ -n "$signed" ] || continue
         if [ "$signed" != "$stored" ]; then
@@ -243,10 +291,14 @@ signed_matches() {
     done
 }
 
-A_WALLET=$(same_wallet "$A" announce acceptAndStake playMyPlies reportGame) \
-    || die "A opened a different wallet in different roles"
-B_WALLET=$(same_wallet "$B" declareAndStake startGame playMyPlies reportGame) \
-    || die "B opened a different wallet in different roles"
+# The roles differ per device: the negative checks run on whichever side the service made white or black. The names
+# are the *methods*, because the log file is named after the method and not after the `pvpRole` marker it carries.
+A_ROLES="announce acceptAndStake playMyPlies reportGame"
+B_ROLES="declareAndStake startGame reconnect playMyPlies reportGame"
+if [ "$OUT_OF_TURN" = "$A" ]; then A_ROLES="$A_ROLES playOutOfTurn"; else B_ROLES="$B_ROLES playOutOfTurn"; fi
+if [ "$LOSER" = "$A" ]; then A_ROLES="$A_ROLES reportShort"; else B_ROLES="$B_ROLES reportShort"; fi
+A_WALLET=$(same_wallet "$A" $A_ROLES) || die "A opened a different wallet in different roles"
+B_WALLET=$(same_wallet "$B" $B_ROLES) || die "B opened a different wallet in different roles"
 A_ADDRESS=$(printf '%s' "$A_WALLET" | sed -n 's/.*address=\([0-9a-f]*\).*/\1/p')
 B_ADDRESS=$(printf '%s' "$B_WALLET" | sed -n 's/.*address=\([0-9a-f]*\).*/\1/p')
 signed_matches "$A" "$A_ADDRESS" announce acceptAndStake playMyPlies reportGame \
