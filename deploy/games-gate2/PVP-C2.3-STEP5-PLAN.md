@@ -88,6 +88,13 @@ run-pvp-game-e2e.sh
 - [ ] Pobednik prijavi i meč je `settled`; gubitnikova prijava je odbijena i prikazana.
 - [ ] `EXPECT_CHARGE=off` prolazi lokalno; `on` je dokumentovan kao LIVE korak sa finansiranim novčanicima.
 - [ ] Nijedan Rust test, sudijino pravilo, pool računovodstvo ni payout flag nije menjan.
+- [ ] Nijedna rola ne pravi novčanik sama: `unlock()` otvara postojeći zapis i odbija ga ako se izvedeni identitet ne
+      poklapa sa zapisom. Jedini pisac zapisa u prolazu je `seedWallet` (`@Before`), a `@After` ga briše — to je
+      izolacija rola, ne kreiranje novčanika od strane aplikacije.
+- [ ] Zapis je isti zapis u svakoj roli na istom uređaju: adresa, `keyHash` i `createdAt` se poklapaju
+      (`same_wallet`), a svaka rola koja potpisuje potpisuje tim istim novčanikom (`signed_matches`).
+- [ ] `createdAt` je fiksiran u fixture-u (`seededCreatedAtMillis`), pa razlika u njemu znači stvarnu razliku, a ne
+      ponovno kreiranje zapisa.
 
 ---
 

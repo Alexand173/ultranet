@@ -10,6 +10,9 @@
 #
 # Usage: ./run-pvp-game-e2e.sh            (requirement: the games service on 127.0.0.1:8095, schema 29)
 #   AVD_A, AVD_B, SERVICE_URL, BOOT_TIMEOUT, EXPECT_CHARGE, GAMES_DB_PATH override.
+#   ADDRESSES_ONLY=on boots, installs, prints each device's wallet address and stops — the step before a funded run.
+#   PVP_PHRASE_A_FILE / PVP_PHRASE_B_FILE give each device its own phrase; without them the test's public phrases
+#   apply, which is fine for dust and wrong for anything funded.
 #
 # GAMES_DB_PATH is required, not optional: the settled match is charged into `match_charges` in that database and
 # the last step reads the row back. Without it the run could only rewrite the sentence "the charge row exists" —
@@ -34,13 +37,19 @@ AVD_B=${AVD_B:-UltraVerse_E2E_B}
 SERVICE_URL=${SERVICE_URL:-http://127.0.0.1:8095/api/games}
 BOOT_TIMEOUT=${BOOT_TIMEOUT:-420}
 EXPECT_CHARGE=${EXPECT_CHARGE:-off}
+# The phrase each device derives its wallet from, when a run is going to be funded. Hex is not involved: these are
+# the 12 words, in a file outside the repository, pushed to the device and deleted from no place else.
+PVP_PHRASE_A_FILE=${PVP_PHRASE_A_FILE:-}
+PVP_PHRASE_B_FILE=${PVP_PHRASE_B_FILE:-}
+# Print what each device's wallet is and stop, so a funded run can be told which addresses to pay into.
+ADDRESSES_ONLY=${ADDRESSES_ONLY:-off}
 PIDS=()
 
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { printf '[%s] cannot run: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; exit 2; }
 marker() { adb -s "$1" logcat -d -s PVP:I 2>/dev/null | grep -o "$2=[^ ]*" | tail -1 | cut -d= -f2; }
 # One field of the service's transcript answer, so a before/after comparison needs no other tool.
-moves_field() { curl -fsS --noproxy '*' "$1/moves" | python3 -c "import json,sys; print(json.load(sys.stdin).get('$2',''))"; }
+moves_field() { curl -fsS -m 10 --noproxy '*' "$1/moves" | python3 -c "import json,sys; print(json.load(sys.stdin).get('$2',''))"; }
 
 cleanup() {
     for serial in emulator-5554 emulator-5556; do
@@ -96,6 +105,22 @@ install_on() {
     timeout 300 adb -s "$serial" install -r -t "$APK" >> "$log" 2>&1 || { tail -n 3 "$log" >&2; return 1; }
     timeout 300 adb -s "$serial" install -r -t "$TEST_APK" >> "$log" 2>&1 || { tail -n 3 "$log" >&2; return 1; }
     timeout 30 adb -s "$serial" shell pm clear "$PKG" >/dev/null 2>&1
+    # The phrase is pushed after the app data is cleared, so a funded run's wallet is the one the file names. With no
+    # file the test's own phrases apply — and a stale file from an earlier funded run is removed, so a run cannot
+    # silently inherit a wallet somebody paid into.
+    phrase_file=""
+    case "$serial" in
+        emulator-5554) phrase_file=$PVP_PHRASE_A_FILE ;;
+        emulator-5556) phrase_file=$PVP_PHRASE_B_FILE ;;
+    esac
+    if [ -n "$phrase_file" ]; then
+        [ -f "$phrase_file" ] || die "no phrase file at $phrase_file for $serial"
+        timeout 30 adb -s "$serial" push "$phrase_file" /data/local/tmp/pvp-phrase >/dev/null 2>&1 \
+            || die "could not push the phrase file to $serial"
+        log "$serial carries its own phrase"
+    else
+        timeout 20 adb -s "$serial" shell rm -f /data/local/tmp/pvp-phrase >/dev/null 2>&1
+    fi
     adb -s "$serial" logcat -c
 }
 
@@ -131,6 +156,20 @@ start_device "$AVD_A" 5554 || die "$AVD_A did not boot"
 start_device "$AVD_B" 5556 || die "$AVD_B did not boot"
 install_on "$A" || die "the APK did not install on A"
 install_on "$B" || die "the APK did not install on B"
+
+# A funded run starts here: the phrase decides the wallet, so the addresses have to be read off the devices before
+# anyone is asked to pay into them. Nothing is signed and no match is declared in this mode.
+if [ "$ADDRESSES_ONLY" = "on" ]; then
+    run_for "$A" whoami -e pvpRole whoami || die "A did not say which wallet it holds"
+    ADDRESS_A=$(marker "$A" "ADDRESS")
+    run_for "$B" whoami -e pvpRole whoami || die "B did not say which wallet it holds"
+    ADDRESS_B=$(marker "$B" "ADDRESS")
+    [ -n "$ADDRESS_A" ] && [ -n "$ADDRESS_B" ] || die "a device did not report an address"
+    echo
+    echo "ADDRESSES A=$ADDRESS_A B=$ADDRESS_B"
+    log "nothing was signed; fund these two addresses before a funded run"
+    exit 0
+fi
 
 log "A announces its address; the two devices are different wallets by phrase, not by chance"
 run_for "$A" announce -e pvpRole announce || die "A did not announce"

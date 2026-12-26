@@ -94,7 +94,22 @@ class PvpStakeDeviceTest {
      * was really a harness that swapped identities between processes. The marker is passed by the script, because a
      * twelve-word phrase would arrive as twelve arguments and `am` re-splits its command line on the device.
      */
-    private fun phrase(): String = if (argument("pvpWalletA") != null) PHRASE_A else PHRASE_B
+    /**
+     * The phrase this device's wallet is derived from.
+     *
+     * A run that funds its wallets must not use the two constants below: they are BIP39 test vectors, they sit in a
+     * public repository, and anything paid into them is spendable by a stranger who reads it. The script can push
+     * one file per device to [PHRASE_FILE]; when it is there it wins, and the phrase appears in this source neither
+     * on disk here nor in any log.
+     */
+    private fun phrase(): String {
+        val pushed = java.io.File(PHRASE_FILE)
+        if (pushed.isFile) {
+            val words = pushed.readText().trim()
+            if (words.isNotEmpty()) return words
+        }
+        return if (argument("pvpWalletA") != null) PHRASE_A else PHRASE_B
+    }
 
     /**
      * A fixed creation time for the seeded record.
@@ -142,6 +157,21 @@ class PvpStakeDeviceTest {
     @After
     fun removeTheSeededWallet() {
         if (role() != null) store.delete()
+    }
+
+    /**
+     * What wallet this device holds, and nothing else.
+     *
+     * A funded run cannot be prepared by guessing addresses: the phrase file decides the wallet, so the address has
+     * to be read off the device before anybody is asked to pay into it.
+     */
+    @Test
+    fun whoami() {
+        assumeTrue(role() == "whoami")
+        runBlocking {
+            val controller = unlocked()
+            Log.i(TAG, "ADDRESS=${controller.state.storedWallet?.address}")
+        }
     }
 
     @Test
@@ -332,13 +362,13 @@ class PvpStakeDeviceTest {
         // carrying the whole key loses whatever follows it — the address and createdAt of the first version of
         // this line never reached the buffer, and a comparison that found nothing compared nothing. What is
         // logged is a fingerprint, and the address and createdAt come first so no truncation can hide them.
-        val fingerprint = stored?.publicKeyHex?.let {
+        val fingerprint = stored.publicKeyHex.let {
             WalletCrypto.toHex(NativeDilithium.sha3_256(it.toByteArray())).take(32)
         }
         Log.i(
             TAG,
-            "WALLET role=${argument("pvpRole")} address=${stored?.address} createdAt=${stored?.createdAtMillis} " +
-                "keyHash=$fingerprint keyLength=${stored?.publicKeyHex?.length}",
+            "WALLET role=${argument("pvpRole")} address=${stored.address} createdAt=${stored.createdAtMillis} " +
+                "keyHash=$fingerprint keyLength=${stored.publicKeyHex.length}",
         )
         return controller
     }
@@ -379,6 +409,9 @@ class PvpStakeDeviceTest {
     private companion object {
         const val TAG = "PVP"
         const val BASE_URL = "http://10.0.2.2:8095/api/games"
+
+        /** Where a funded run leaves this device's phrase: pushed by the script, read here, never logged. */
+        const val PHRASE_FILE = "/data/local/tmp/pvp-phrase"
     }
     // ---------------------------------------------------------------- korak 5: igra i settlement
 
