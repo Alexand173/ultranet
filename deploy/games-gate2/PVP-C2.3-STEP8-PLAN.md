@@ -319,8 +319,13 @@ servis zaista **primi** stake sa fee 0. Pravilo je vraćeno i sve je ponovo zele
 
 - **Stacked PR ne pokreće CI.** Sva tri `pull_request` trigera (`windows-tests`, `version-consistency`,
   `adapter-reproducibility`) traže `branches: [main]`, a PR #59 je otvoren prema `fix/chess-verified-per-result`, pa
-  GitHub ne prijavljuje nijedan check. Dokaz za ovaj commit je zato samo lokalni, serijski (`8/8` + `5/5`). CI se
-  pokreće tek kada se PR preusmeri na `main` posle #58, ili ručno preko `gh workflow run windows-tests.yml --ref
-  test/games-stake-fee-floor` — dispatch radi na grani i ne dira #58.
+  GitHub ne prijavljuje nijedan check. Dokaz za ovaj commit je zato samo lokalni, serijski (`8/8` + `5/5`). Ručni
+  `gh workflow run windows-tests.yml --ref test/games-stake-fee-floor` radi na grani i ne dira #58.
+- **Preusmeravanje PR-a na `main` ne pokreće workflow.** `pull_request` se podrazumevano pokreće na `opened`,
+  `synchronize` i `reopened` — `edited` nije među njima, pa je posle `gh pr edit 59 --base main` PR #59 i dalje
+  prijavljivao „no checks reported". Checkovi se pojavljuju tek na sledeći push na granu. Zato ovaj commit i postoji:
+  da pokrene pravi check suite na već preusmerenom PR-u.
+- `gh pr edit --base` ume da padne na GraphQL grešci o `Projects (classic)` i da **ne primeni** izmenu; `gh api -X
+  PATCH repos/<owner>/<repo>/pulls/<n> -f base=main` je radio iz prve.
 - Gas floor (`81 475`) nije dodat u istu proveru: menja šta device fiksturi vežbaju i traži novi dust prolaz.
 - Odbijanje je novi ugovor prema klijentima: `400`, kod `stake_refused`, poruka imenuje brojeve.
