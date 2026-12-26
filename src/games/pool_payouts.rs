@@ -152,7 +152,11 @@ fn payout_in(tx: &Transaction<'_>, id: &str) -> Result<PoolPayout, PoolError> {
 
 /// Queue the payout for a reserved credit, holding its network fee from the same pool. Idempotent: a credit has
 /// one payout, and asking again returns it.
-fn enqueue_reward_in(tx: &Transaction<'_>, credit_id: &str, now: u64) -> Result<PoolPayout, PoolError> {
+///
+/// `pub(super)` because the result path reserves and queues in one transaction (`store::bind_and_settle`): a
+/// reservation whose payout is created later by a sweep is a promise with a gap in it, and the fee that gap
+/// leaves unheld can be refused after the reward was already promised.
+pub(super) fn enqueue_reward_in(tx: &Transaction<'_>, credit_id: &str, now: u64) -> Result<PoolPayout, PoolError> {
     if let Some(existing) = tx
         .query_row(&format!("SELECT {PAYOUT_COLUMNS} FROM game_pool_payouts WHERE kind = 'reward' AND ref_id = ?1"), params![credit_id], read_payout)
         .optional()?

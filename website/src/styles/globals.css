@@ -13,6 +13,10 @@
      5.00:1 on a bg-platinum/5 row and 5.15:1 over the cyan hover wash. */
   --color-platinum-muted: #82878C;
   --color-cyan-glow: #0FFFFF;
+  /* The two tones of the chess board. Light squares carry ink text, dark squares platinum: the pair is a
+     neutral sand/graphite so the board sits inside this theme instead of importing a second palette. */
+  --color-chess-light: #D8D1C2;
+  --color-chess-dark: #232B33;
   --color-learn-canvas: #F8F8F7;
   --color-learn-ink: #101114;
   --color-learn-muted: #52606D;

@@ -7,6 +7,7 @@ import cc.ultranet.ultraverse.ui.chess.ChessPosition
 import cc.ultranet.ultraverse.ui.chess.ChessRules
 import cc.ultranet.ultraverse.ui.chess.PieceType
 import cc.ultranet.ultraverse.ui.chess.Side
+import cc.ultranet.ultraverse.ui.chess.WinReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -112,15 +113,23 @@ class ChessRulesTest {
 
         // White has nothing left on the board, so white has won.
         val whiteWipedOut = ChessPosition.fromFen("4k3/8/8/8/8/8/8/8 w - - 0 1")
-        assertEquals(ChessOutcome.Win(Side.White), ChessRules.outcome(whiteWipedOut, ChessMode.AntiChess))
+        assertEquals(
+            ChessOutcome.Win(Side.White, WinReason.AllPiecesLost),
+            ChessRules.outcome(whiteWipedOut, ChessMode.AntiChess),
+        )
 
         // And the mirror image: black has nothing left, so black has won.
         val blackWipedOut = ChessPosition.fromFen("8/8/8/8/8/8/8/4K3 w - - 0 1")
-        assertEquals(ChessOutcome.Win(Side.Black), ChessRules.outcome(blackWipedOut, ChessMode.AntiChess))
+        assertEquals(
+            ChessOutcome.Win(Side.Black, WinReason.AllPiecesLost),
+            ChessRules.outcome(blackWipedOut, ChessMode.AntiChess),
+        )
 
-        // Two bare kings can never capture anything: a draw, not an endless game.
+        // Two kings are NOT a draw: they walk into contact, the capture is compulsory, and taking the last enemy
+        // piece wins for the side that lost it. Counting material cannot decide an anti endgame (§5.2).
         val bareKings = ChessPosition.fromFen("4k3/8/8/8/8/8/8/4K3 w - - 0 1")
-        assertEquals(ChessOutcome.Draw, ChessRules.outcome(bareKings, ChessMode.AntiChess))
+        assertEquals(ChessOutcome.Ongoing, ChessRules.outcome(bareKings, ChessMode.AntiChess))
+        assertTrue(ChessRules.legalMoves(bareKings, ChessMode.AntiChess).isNotEmpty())
     }
 
     @Test

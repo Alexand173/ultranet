@@ -6,7 +6,7 @@ import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
 import cc.ultranet.ultraverse.ui.chess.ChessMode
 import cc.ultranet.ultraverse.ui.chess.ChessPayload
 import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
-import cc.ultranet.ultraverse.ui.chess.ChessResignationFlow
+import cc.ultranet.ultraverse.ui.chess.ChessEndingFlow
 import cc.ultranet.ultraverse.ui.chess.EventSubmission
 import cc.ultranet.ultraverse.ui.chess.MatchDeclaration
 import cc.ultranet.ultraverse.ui.chess.Move
@@ -16,6 +16,7 @@ import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.wallet.SignedGameMessage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -39,25 +40,36 @@ class ChessResignationTest {
         signatureHex = "b".repeat(128),
     )
 
-    private fun snapshot(moves: List<Move> = emptyList(), startFen: String? = null, side: Side = Side.White) =
-        ChessGameSnapshot(
-            matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
-            startFen = startFen,
-            moves = moves,
-            side = side,
-        )
+    private fun snapshot(
+        moves: List<Move> = emptyList(),
+        startFen: String? = null,
+        side: Side = Side.White,
+        mode: ChessMode = ChessMode.Classic,
+        opponent: String? = null,
+        declared: Boolean = false,
+    ) = ChessGameSnapshot(
+        matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+        startFen = startFen,
+        moves = moves,
+        side = side,
+        mode = mode,
+        opponent = opponent,
+        declared = declared,
+    )
 
     private fun flow(
         address: String? = wallet,
+        sign: suspend (ByteArray) -> SignedGameMessage? = { preimage -> signer(address ?: wallet) },
         declare: suspend (MatchDeclaration) -> GamesResult<UltraNetGamesApi.MatchReport> = { active() },
         submit: suspend (EventSubmission) -> GamesResult<UltraNetGamesApi.EventReport> = { recorded() },
         seen: MutableList<EventSubmission> = mutableListOf(),
-    ) = ChessResignationFlow(
+        stateCommitment: (String, Int, String, ByteArray) -> ByteArray = { _, _, _, _ -> ByteArray(32) { 0x5a } },
+    ) = ChessEndingFlow(
         address = { address },
-        sign = { signer(address ?: wallet) },
+        sign = sign,
         declare = declare,
         submit = { event -> seen += event; submit(event) },
-        stateCommitment = { _, _, _, _ -> ByteArray(32) { 0x5a } },
+        stateCommitment = stateCommitment,
         nowMillis = { 1_800_000_000_000L },
         newNonce = { "0123456789abcdef" },
     )
@@ -162,17 +174,23 @@ class ChessResignationTest {
         assertEquals(
             "010203000000" + "dc500000" + "00" + "00" + "01" + "0700" + "0c1c00" + "342400" +
                 "032700" + "392a00" + "051a00" + "3e2d00" + "273500",
-            GameEventSigner.toHex(encoded!!),
+            GameEventSigner.toHex(encoded),
         )
     }
 
     @Test
-    fun a_win_the_format_cannot_describe_is_reported_without_a_payload() {
-        // `result/v1` has no variant byte, so a referee reading an Anti-Chess game would apply the standard
-        // rules and refuse a win that really happened. Nothing is invented to fill the gap: the win is still
-        // reported, and its receipt says no board proved it.
-        assertNull(ChessPayload.forWin(ChessMode.AntiChess, 3, 20_700, null, listOf(Move(from = 52, to = 36))))
-        // Random is ordinary chess from a shuffled start, which is exactly what the FEN field is for.
+    fun a_win_is_described_by_the_version_that_knows_its_ruleset() {
+        // Anti-Chess is `result/v2` with variant 2: the referee now knows which rules judged the game, so the win is
+        // proved rather than merely reported. The variant sits where v1 keeps its flags, which is the whole reason
+        // the two offsets cannot be confused.
+        val anti = ChessPayload.forWin(ChessMode.AntiChess, 3, 20_700, null, listOf(Move(from = 52, to = 36)))
+        val antiHex = GameEventSigner.toHex(anti)
+        assertEquals(16 + 3, anti.size)
+        assertEquals("02", antiHex.substring(0, 2)) // version
+        assertEquals("02", antiHex.substring(22, 24)) // variant, at offset 11
+        assertEquals("01", antiHex.substring(26, 28)) // claimed: a win, at offset 13
+
+        // Random is ordinary chess from a shuffled start, and names variant 1 with the FEN flag set.
         val random = ChessPayload.forWin(
             ChessMode.Random,
             3,
@@ -180,7 +198,97 @@ class ChessResignationTest {
             "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
             emptyList(),
         )
-        assertEquals("FEN_START", "01", GameEventSigner.toHex(random!!).substring(22, 24))
+        val randomHex = GameEventSigner.toHex(random)
+        assertEquals("01", randomHex.substring(22, 24)) // variant 1
+        assertEquals("01", randomHex.substring(24, 26)) // FEN_START, at offset 12
+
+        // Classic stays on v1: it is the ruleset that version was written for.
+        val classic = ChessPayload.forWin(ChessMode.Classic, 3, 20_700, null, emptyList())
+        assertEquals("01", GameEventSigner.toHex(classic).substring(0, 2))
+    }
+
+    @Test
+    fun an_anti_promotion_names_a_king_and_only_there() {
+        // a7-a8, promoted. Anti-Chess has the fifth code; the other two rulesets have no such promotion to name.
+        val moves = listOf(Move(from = 48, to = 56, promotion = PieceType.King))
+        val anti = ChessPayload.encode(3, 20_000, Side.White, null, moves, variant = ChessPayload.VARIANT_ANTI)
+        assertEquals("05", GameEventSigner.toHex(anti).takeLast(2))
+        val classic = ChessPayload.encode(3, 20_000, Side.White, null, moves)
+        assertEquals("00", GameEventSigner.toHex(classic).takeLast(2))
+    }
+
+    @Test
+    fun v2_refuses_what_it_has_no_way_to_say() {
+        try {
+            // The referee refuses a start in an anti payload, so one is never built.
+            ChessPayload.encode(
+                3,
+                20_000,
+                Side.White,
+                "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+                emptyList(),
+                variant = ChessPayload.VARIANT_ANTI,
+            )
+            fail("an anti payload may not carry a starting position")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("starting position"))
+        }
+        try {
+            // v2 removed the agreement flag; there is no bit to set.
+            ChessPayload.encode(
+                3,
+                20_000,
+                Side.White,
+                null,
+                emptyList(),
+                flags = ChessPayload.FLAG_DRAW_AGREED,
+                variant = ChessPayload.VARIANT_RANDOM,
+            )
+            fail("result/v2 has no draw-agreement flag")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("draw-agreement"))
+        }
+    }
+
+    @Test
+    fun the_same_anti_game_is_the_same_bytes_on_both_clients() {
+        // 1. e4 d5 2. exd5, chain 3, day 20000, White, a claimed win, Anti-Chess. Written out from the v2 layout
+        // rather than from this encoder; the web suite pins the same 50 characters (`chess-result.test.ts`), so the
+        // two clients agree against a third source instead of against each other.
+        val moves = listOf(
+            Move(from = 52, to = 36), // e2-e4
+            Move(from = 11, to = 27), // d7-d5
+            Move(from = 36, to = 27), // e4xd5
+        )
+        val payload = ChessPayload.encode(
+            3,
+            20_000,
+            Side.White,
+            null,
+            moves,
+            claimed = ChessPayload.CLAIM_WIN,
+            variant = ChessPayload.VARIANT_ANTI,
+        )
+        assertEquals("020203000000204e00000002000103000c1c003323001c2300", GameEventSigner.toHex(payload))
+    }
+
+    @Test
+    fun an_anti_resignation_cannot_travel_as_result_v1() {
+        // The flow is where the quiet bug was: the snapshot had no ruleset, so an anti resignation was written as v1
+        // and would have been judged by standard rules. It now carries the mode, and the payload says so.
+        val seen = mutableListOf<EventSubmission>()
+        val answer = kotlinx.coroutines.runBlocking {
+            flow(seen = seen).resign(
+                snapshot(
+                    moves = listOf(Move(from = 52, to = 36), Move(from = 11, to = 27), Move(from = 36, to = 27)),
+                    mode = ChessMode.AntiChess,
+                ),
+            )
+        }
+        assertTrue("the resignation is recorded", answer is ChessResignOutcome.Recorded)
+        val payload = seen.single().payloadHex
+        assertEquals("a v2 payload", "02", payload.substring(0, 2))
+        assertEquals("variant 2, where v1 keeps its flags", "02", payload.substring(22, 24))
     }
 
     @Test
@@ -320,5 +428,316 @@ class ChessResignationTest {
         assertEquals(1, event.side)
         assertEquals(wallet, event.black)
         assertEquals(GameEventSigner.NO_WALLET, event.white)
+    }
+
+    // --- the claim a finished game is reported with --------------------------------------------
+
+    @Test
+    fun a_report_says_what_this_side_believes_and_differs_only_in_that_byte() {
+        val moves = listOf(Move(from = 52, to = 36))
+        fun report(claim: Int) =
+            GameEventSigner.toHex(
+                ChessPayload.forReport(ChessMode.Classic, Side.White, claim, 3, 20_700, null, moves),
+            )
+
+        // result/v1: version, game, chain, day, side, flags, claim, count — so the claim is the 25th byte.
+        val win = report(ChessPayload.CLAIM_WIN)
+        val loss = report(ChessPayload.CLAIM_LOSS)
+        val draw = report(ChessPayload.CLAIM_DRAW)
+        assertEquals("01", win.substring(24, 26))
+        assertEquals("02", loss.substring(24, 26))
+        assertEquals("03", draw.substring(24, 26))
+        assertEquals("the claim is the only byte that changes", win.replaceRange(24, 26, "02"), loss)
+        assertEquals("the claim is the only byte that changes", win.replaceRange(24, 26, "03"), draw)
+    }
+
+    @Test
+    fun a_report_names_the_side_that_signed_it() {
+        val moves = listOf(Move(from = 52, to = 36))
+        fun report(side: Side) =
+            GameEventSigner.toHex(
+                ChessPayload.forReport(ChessMode.Classic, side, ChessPayload.CLAIM_WIN, 3, 20_700, null, moves),
+            )
+        // The payload's side byte is the service's own check (`player_bytes(&row.white)`): White is 0, Black is 1.
+        assertEquals("00", report(Side.White).substring(20, 22))
+        assertEquals("01", report(Side.Black).substring(20, 22))
+    }
+
+    @Test
+    fun a_reported_win_is_the_same_bytes_as_a_report_of_a_win() {
+        val moves = listOf(Move(from = 52, to = 36), Move(from = 11, to = 27))
+        assertEquals(
+            "one encoder, so a single-player win and a PvP report cannot drift apart",
+            GameEventSigner.toHex(ChessPayload.forWin(ChessMode.Classic, 3, 20_700, null, moves)),
+            GameEventSigner.toHex(
+                ChessPayload.forReport(ChessMode.Classic, Side.White, ChessPayload.CLAIM_WIN, 3, 20_700, null, moves),
+            ),
+        )
+    }
+
+    @Test
+    fun a_claim_the_spec_does_not_define_cannot_be_written() {
+        try {
+            ChessPayload.forReport(ChessMode.Classic, Side.White, 4, 3, 20_700, null, emptyList())
+            fail("4 is not a claim")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("claim"))
+        }
+    }
+
+    @Test
+    fun a_result_event_signs_the_kind_the_service_parses() {
+        // The service's `EventKind::parse` reads exactly three kinds; a client that spelled one differently would
+        // sign bytes nobody accepts, and the signature would look perfectly valid.
+        val preimage = GameEventSigner.preimage(
+            kind = GameEventSigner.RESULT,
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "abcdef0123456789",
+            stateCommitment = ByteArray(32) { 7 },
+            white = "1".repeat(64),
+            black = "2".repeat(64),
+            side = 0,
+            nonce = "abcdef0123456789",
+            timestamp = 1_800_000_000L,
+        )
+        val hex = GameEventSigner.toHex(preimage)
+        assertEquals("result", GameEventSigner.RESULT)
+        assertTrue("the kind is in the signed bytes", hex.contains(GameEventSigner.toHex("result".toByteArray())))
+        // A different kind is a different message, or one signature would end a game two ways.
+        val resign = GameEventSigner.preimage(
+            kind = GameEventSigner.RESIGN,
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "abcdef0123456789",
+            stateCommitment = ByteArray(32) { 7 },
+            white = "1".repeat(64),
+            black = "2".repeat(64),
+            side = 0,
+            nonce = "abcdef0123456789",
+            timestamp = 1_800_000_000L,
+        )
+        assertNotEquals(hex, GameEventSigner.toHex(resign))
+    }
+
+    // --- reporting a finished game ---------------------------------------------------------------
+
+    /** The opponent of a PvP match: a wallet, so the two players are named rather than invented. */
+    private val opponent = "2".repeat(64)
+
+    @Test
+    fun a_finished_game_is_reported_with_the_transcript_and_this_sides_claim() = runBlocking {
+        val sent = mutableListOf<EventSubmission>()
+        var declarations = 0
+        val outcome = flow(
+            declare = { declarations += 1; active() },
+            seen = sent,
+            stateCommitment = { game, chain, match, payload ->
+                sha3(GameEventSigner.stateCommitmentPreimage(game, chain, match, payload))
+            },
+        ).report(
+            snapshot(moves = listOf(Move(from = 52, to = 36)), opponent = opponent, declared = true),
+            ChessPayload.claimFor(winner = "white", myColour = "white"),
+        )
+        assertTrue(outcome is ChessResignOutcome.Recorded)
+        assertEquals("the lobby declared this match; there is nothing left to declare", 0, declarations)
+        val event = sent.single()
+        assertEquals("result", event.kind)
+        assertEquals("the human plays White and reports as White", 0, event.side)
+        assertEquals(wallet, event.white)
+        assertEquals(opponent, event.black)
+        // result/v1: side at byte 10 (hex 20..22), claim at byte 12 (hex 24..26).
+        assertEquals("00", event.payloadHex.substring(20, 22))
+        assertEquals("01", event.payloadHex.substring(24, 26))
+        assertEquals(
+            "the moves are the transcript's own, which is what the service checks the result against",
+            GameEventSigner.toHex(
+                ChessPayload.encode(
+                    chainId = 3,
+                    day = ChessPayload.dayOf(1_800_000_000_000L),
+                    side = Side.White,
+                    startFen = null,
+                    moves = listOf(Move(from = 52, to = 36)),
+                    claimed = 1,
+                ),
+            ),
+            event.payloadHex,
+        )
+    }
+
+    @Test
+    fun a_loser_reports_a_loss_and_the_players_swap_sides() = runBlocking {
+        val sent = mutableListOf<EventSubmission>()
+        flow(seen = sent).report(
+            snapshot(side = Side.Black, opponent = opponent, declared = true),
+            ChessPayload.claimFor(winner = "white", myColour = "black"),
+        )
+        val event = sent.single()
+        assertEquals("Black reports, so the event says 1", 1, event.side)
+        assertEquals("white won, and this side says so", "02", event.payloadHex.substring(24, 26))
+        assertEquals(opponent, event.white)
+        assertEquals(wallet, event.black)
+    }
+
+    @Test
+    fun the_claim_follows_the_verdict_rather_than_this_sides_hope() {
+        assertEquals(ChessPayload.CLAIM_WIN, ChessPayload.claimFor("white", "white"))
+        assertEquals(ChessPayload.CLAIM_LOSS, ChessPayload.claimFor("white", "black"))
+        assertEquals(ChessPayload.CLAIM_DRAW, ChessPayload.claimFor("draw", "white"))
+        assertEquals(ChessPayload.CLAIM_NONE, ChessPayload.claimFor(null, "white"))
+    }
+
+    @Test
+    fun a_machine_game_still_declares_itself_before_ending() = runBlocking {
+        var declarations = 0
+        flow(declare = { declarations += 1; active() }).resign(snapshot(listOf(Move(from = 52, to = 36))))
+        assertEquals("a game against the computer has no earlier declaration", 1, declarations)
+    }
+
+    @Test
+    fun the_event_message_is_the_bytes_the_service_pins() {
+        // Copied from `src/games/event.rs`'s canonical vector, which is the service's own contract with every
+        // client. This is the check that the two encodings are the same message rather than merely similar: the
+        // service refused a signed result with `BadProof` while moves sailed through, and moves are a different
+        // message — this is the untested half.
+        val preimage = GameEventSigner.preimage(
+            kind = GameEventSigner.RESIGN,
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+            stateCommitment = ByteArray(32) { 0x11 },
+            white = "aa".repeat(32),
+            black = "bb".repeat(32),
+            side = 1,
+            nonce = "0123456789abcdef",
+            timestamp = 1_800_000_000L,
+        )
+        val expected =
+            "556c7472614e65742f67616d652d6576656e742f76310600000072657369676e200000003533306263393464303634353364653764363539636630633563613533343837030000002400000033663262366331652d386134642d346331652d396637612d30643565326236633161343411111111111111111111111111111111111111111111111111111111111111114000000061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161400000006262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626201100000003031323334353637383961626364656600d2496b00000000"
+        assertEquals(expected.replace("\n", ""), GameEventSigner.toHex(preimage))
+    }
+
+    // --- the bytes a finished game is reported with ---------------------------------------------
+
+    /** Hex as bytes, for rebuilding what was sent. The signer writes hex; only a test reads it back. */
+    private fun unhex(text: String): ByteArray =
+        ByteArray(text.length / 2) { index -> text.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
+
+    /**
+     * SHA3-256 from the JDK, standing in for `NativeDilithium.sha3_256`.
+     *
+     * The unit tests have no native library, so the one step that needs it is done here — the same arrangement the
+     * rest of this file uses: the flow is exercised with the commitment injected, and what is pinned is the bytes.
+     */
+    private fun sha3(bytes: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA3-256").digest(bytes)
+
+    @Test
+    fun the_state_commitment_is_the_bytes_the_service_publishes() {
+        // `result/v1`: chain 3, day 20700, White, no flags, a claimed win, one ply e2e4. The expected value was
+        // computed by a separate implementation (Python's hashlib.sha3_256 over the documented layout), because a
+        // value this code produced could only prove that the code agrees with itself.
+        val payload = unhex("010203000000dc50000000000101000c1c00")
+        val commitment = sha3(
+            GameEventSigner.stateCommitmentPreimage(
+                gameId = "530bc94d06453de7d659cf0c5ca53487",
+                chainId = 3,
+                matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+                payload = payload,
+            ),
+        )
+        assertEquals(
+            "the state commitment is not the one the service computes over the same payload",
+            "074f6c4a224efe08e4c3f360fbfb526369651cea314f191c806070be54812b69",
+            GameEventSigner.toHex(commitment),
+        )
+    }
+
+    @Test
+    fun the_flow_signs_exactly_the_bytes_it_sends() = runBlocking {
+        // The service rebuilds the message from the request and verifies the signature over that. So the flow has to
+        // hand the signer the same bytes it then puts in the request — and this is where a `BadProof` comes from
+        // when it does not: the signature is valid, over something else.
+        val signed = mutableListOf<ByteArray>()
+        val sent = mutableListOf<EventSubmission>()
+        flow(
+            // Copied **before** the wallet sees it: `signGameMessage` zeroes the caller's array, and a test that
+            // compared afterwards would be comparing zeros with zeros and passing.
+            sign = { preimage ->
+                signed += preimage.copyOf()
+                signer(wallet)
+            },
+            seen = sent,
+            stateCommitment = { game, chain, match, payload ->
+                sha3(GameEventSigner.stateCommitmentPreimage(game, chain, match, payload))
+            },
+        ).report(
+            snapshot(moves = listOf(Move(from = 52, to = 36)), opponent = "2".repeat(64), declared = true),
+            ChessPayload.claimFor(winner = "white", myColour = "white"),
+        )
+
+        val event = sent.single()
+        // The commitment covers the payload that was sent, not one this test rebuilt from a different day.
+        val commitment = sha3(
+            GameEventSigner.stateCommitmentPreimage(
+                event.gameId,
+                event.chainId,
+                event.matchId,
+                unhex(event.payloadHex),
+            ),
+        )
+        assertEquals(
+            "the commitment sent is not over the payload sent",
+            GameEventSigner.toHex(commitment),
+            event.stateCommitmentHex,
+        )
+        val rebuilt = GameEventSigner.preimage(
+            kind = event.kind,
+            gameId = event.gameId,
+            chainId = event.chainId,
+            matchId = event.matchId,
+            stateCommitment = unhex(event.stateCommitmentHex),
+            white = event.white,
+            black = event.black,
+            side = event.side,
+            nonce = event.nonce,
+            timestamp = event.timestamp,
+        )
+        assertEquals(
+            "the bytes handed to the signer are not the bytes the service will rebuild",
+            GameEventSigner.toHex(signed.single()),
+            GameEventSigner.toHex(rebuilt),
+        )
+    }
+
+    @Test
+    fun a_result_message_carries_its_side_exactly_like_a_resignation() {
+        // The bug this pins: the side byte was written for `resign` only, so a `result` preimage was one byte short
+        // and the service refused every report with `BadProof` while moves — a different message — sailed through.
+        // The two kinds are both six characters, so everything except the kind itself must be identical.
+        fun message(kind: String) = GameEventSigner.preimage(
+            kind = kind,
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44",
+            stateCommitment = ByteArray(32) { 0x11 },
+            white = "aa".repeat(32),
+            black = "bb".repeat(32),
+            side = 1,
+            nonce = "0123456789abcdef",
+            timestamp = 1_800_000_000L,
+        )
+        val resign = message(GameEventSigner.RESIGN)
+        val result = message(GameEventSigner.RESULT)
+        assertEquals(
+            "a result message is a different length from a resignation, so a field is missing",
+            resign.size,
+            result.size,
+        )
+        assertEquals(
+            "a result and a resignation differ in something other than the kind",
+            GameEventSigner.toHex(resign),
+            GameEventSigner.toHex(result).replaceFirst("726573756c74", "72657369676e"),
+        )
     }
 }

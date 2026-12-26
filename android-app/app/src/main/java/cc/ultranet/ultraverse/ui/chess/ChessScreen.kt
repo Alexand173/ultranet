@@ -53,6 +53,21 @@ import kotlin.random.Random
 private const val AI_BUDGET_MILLIS = 700L
 
 /**
+ * What came of asking the service for this wallet's Random start.
+ *
+ * [Issued] is the only outcome a board may be placed from. The two failures carry the service's own sentence, or a
+ * sentence naming the step that failed, and are shown as they are: a player who is told "sign in" can act on it,
+ * and a player told "something went wrong" cannot.
+ */
+internal sealed interface ChessStartOutcome {
+    data class Issued(val fen: String, val day: String, val reused: Boolean) : ChessStartOutcome
+
+    data class Refused(val message: String) : ChessStartOutcome
+
+    data class Unavailable(val message: String) : ChessStartOutcome
+}
+
+/**
  * Ultra Chess — one board, three rulesets, the computer as the opponent.
  *
  * The whole game lives here: the chain never sees a move (see `docs/CHESS_APPCHAIN_PLAN.md`). The
@@ -74,9 +89,16 @@ internal fun ChessScreen(
      * action — the screen never signs anything itself, and it never decides that a resignation happened.
      */
     onResign: (suspend (ChessGameSnapshot) -> ChessResignOutcome)? = null,
+    /**
+     * Ask the service for this wallet's Random start, once per day.
+     *
+     * The screen never shuffles a start of its own: a position the client chose is a position the player chose. Null
+     * means this build has no games service to ask, and Random is then not started at all.
+     */
+    onRequestRandomStart: (suspend () -> ChessStartOutcome)? = null,
 ) {
     var mode by remember { mutableStateOf(ChessMode.Classic) }
-    var position by remember { mutableStateOf(startPosition ?: newPosition(ChessMode.Classic)) }
+    var position by remember { mutableStateOf(startPosition ?: ChessPosition.standard()) }
     // One id per game, so a win can be rewarded once however many times it is reported.
     var gameId by remember { mutableStateOf(newChessGameId()) }
     var history by remember { mutableStateOf(listOf<ChessPosition>()) }
@@ -97,19 +119,45 @@ internal fun ChessScreen(
     var thinking by remember { mutableStateOf(false) }
     var pendingPromotion by remember { mutableStateOf<Move?>(null) }
     var pendingMode by remember { mutableStateOf<ChessMode?>(null) }
+    var requestingStart by remember { mutableStateOf(false) }
+    // What the last attempt to start Random came to, shown under the mode chips. Null says nothing happened.
+    var startNote by remember { mutableStateOf<String?>(null) }
+    val startScope = rememberCoroutineScope()
 
-    // A resignation the service has recorded is a finished game, whatever the board says — and the board
-    // stays exactly where it was, because that position is what was resigned.
-    val outcome = if (resigned) ChessOutcome.Win(Side.Black) else ChessRules.outcome(position, mode)
+    // Repetition is counted from the positions this game has played through, because it is a fact about the game
+    // rather than about the board: the same board in a different game has not repeated anything.
+    val repetitions = remember(position, history) {
+        1 + history.count { it.repetitionKey() == position.repetitionKey() }
+    }
+    // A resignation the service has recorded is a finished game, whatever the board says — and the board stays
+    // exactly where it was, because that position is what was resigned.
+    //
+    // Remembered on what it is computed from: reading the position is the expensive part of a frame (it generates
+    // the legal moves to decide mate, stalemate and the draws), and a tap that only changes the selection must not
+    // pay for it again.
+    val outcome = remember(resigned, position, mode, repetitions) {
+        if (resigned) {
+            ChessOutcome.Win(Side.Black, WinReason.Resignation)
+        } else {
+            ChessRules.outcome(position, mode, repetitions)
+        }
+    }
     val legalMoves = remember(position, mode) { ChessRules.legalMoves(position, mode) }
+    // Whether the ruleset is forcing a capture right now: the board marks it and the rail says it, because a
+    // player whose quiet move does nothing needs to know it was the rules rather than a broken tap. Asked of the
+    // move list this frame already has, not of a second generation of it.
+    val forcedCapture = remember(position, mode, legalMoves) {
+        ChessRules.captureIsCompulsory(position, legalMoves, mode)
+    }
     val lastFrom = lastMove?.from
     val lastTo = lastMove?.to
 
-    fun startGame(next: ChessMode) {
+    /** Put a game on the board. The mode names the rules; the position is whatever it is played from. */
+    fun resetBoard(next: ChessMode, start: ChessPosition, note: String?) {
         mode = next
         gameId = newChessGameId()
-        position = newPosition(next)
-        startFen = position.toFen().takeIf { it != ChessPosition.STANDARD_FEN }
+        position = start
+        startFen = start.toFen().takeIf { it != ChessPosition.STANDARD_FEN }
         moves = emptyList()
         resignation = null
         resigned = false
@@ -119,6 +167,63 @@ internal fun ChessScreen(
         selected = null
         pendingPromotion = null
         thinking = false
+        startNote = note
+    }
+
+    /** A start that did not arrive leaves the board where it is, and says why under the chips. */
+    fun failStart(message: String) {
+        startNote = message
+        // An untouched board has nothing to abandon, so it goes back to the mode that needs no service.
+        if (moves.isEmpty()) mode = ChessMode.Classic
+    }
+
+    /**
+     * Start a game in [next].
+     *
+     * Classic is immediate. Random is not: the position is the service's, so the board is not touched until one is
+     * issued — a Random board showing a position nobody issued is the hole this closes.
+     */
+    fun startGame(next: ChessMode) {
+        if (next != ChessMode.Random) {
+            // Classic and Anti-Chess both start from the standard position; only Random is issued.
+            resetBoard(next, ChessPosition.standard(), null)
+            return
+        }
+        val ask = onRequestRandomStart
+        if (ask == null) {
+            failStart("Random needs the games service, which this build is not connected to.")
+            return
+        }
+        requestingStart = true
+        startNote = null
+        startScope.launch {
+            val outcome = runCatching { ask() }.getOrElse {
+                ChessStartOutcome.Unavailable(it.message ?: "The Random start could not be requested.")
+            }
+            requestingStart = false
+            when (outcome) {
+                is ChessStartOutcome.Issued -> {
+                    // The service is the authority on what it issued, but the app still has to read it: a FEN this
+                    // build cannot parse is a board it cannot draw, and saying so beats drawing something else.
+                    val issued = runCatching { ChessPosition.fromFen(outcome.fen) }.getOrNull()
+                    if (issued == null) {
+                        failStart("The service issued a position this app cannot read, so Random was not started.")
+                    } else {
+                        resetBoard(
+                            ChessMode.Random,
+                            issued,
+                            if (outcome.reused) {
+                                "Random start for ${outcome.day}: the position already issued to this wallet today."
+                            } else {
+                                "Random start for ${outcome.day}, issued by the service."
+                            },
+                        )
+                    }
+                }
+                is ChessStartOutcome.Refused -> failStart(outcome.message)
+                is ChessStartOutcome.Unavailable -> failStart(outcome.message)
+            }
+        }
     }
 
     fun play(move: Move) {
@@ -136,9 +241,10 @@ internal fun ChessScreen(
     LaunchedEffect(gameId, playerWon) {
         if (!playerWon) return@LaunchedEffect
         // The game itself travels with the win, so the service's referee can replay it and decide the
-        // result from the position rather than from this screen's word. A game the referee cannot read —
-        // Anti-Chess, or one too long to encode — is reported without a payload rather than not at all:
-        // the win is still recorded, and its receipt says nothing proved it.
+        // result from the position rather than from this screen's word. All three rulesets encode now:
+        // Classic as result/v1, Random and Anti-Chess as result/v2 with their variant. A game too long to
+        // encode is still reported without a payload rather than not at all — the win is recorded, and its
+        // receipt says nothing proved it.
         val payload = runCatching {
             ChessPayload.forWin(
                 mode = mode,
@@ -172,12 +278,55 @@ internal fun ChessScreen(
 
         ModeStrip(
             mode = mode,
+            enabled = !requestingStart,
             onSelect = { next ->
                 if (next == mode) return@ModeStrip
                 // Switching games mid-play throws the position away, so ask first.
                 if (history.isEmpty() && lastMove == null) startGame(next) else pendingMode = next
             },
         )
+        if (requestingStart || startNote != null) {
+            Text(
+                text = if (requestingStart) {
+                    "Asking the service for this wallet's Random start…"
+                } else {
+                    startNote.orEmpty()
+                },
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .testTag("chess-start-note"),
+            )
+        }
+
+        // The ruleset says what it changes rather than only its name: a player choosing Anti-Chess is choosing a
+        // different game, and the one sentence that decides it is cheaper than a rules page nobody opens.
+        Text(
+            text = modeNote(mode),
+            color = UltraVerseColors.dim,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp)
+                .testTag("chess-mode-note"),
+        )
+
+        if (forcedCapture) {
+            Text(
+                text = "× A capture exists, so it must be taken. Only the captures are offered.",
+                color = UltraVerseColors.gold,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .testTag("chess-forced-capture"),
+            )
+        }
 
         Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Spacer(Modifier.height(10.dp))
@@ -188,6 +337,7 @@ internal fun ChessScreen(
                 lastFrom = lastFrom,
                 lastTo = lastTo,
                 mode = mode,
+                forcedCapture = forcedCapture,
                 enabled = outcome == ChessOutcome.Ongoing && !thinking && position.sideToMove == Side.White,
                 onSquare = { square ->
                     val alreadySelected = selected
@@ -213,10 +363,15 @@ internal fun ChessScreen(
                 outcome = outcome,
                 mode = mode,
                 thinking = thinking,
-                check = position.sideToMove == Side.White && ChessRules.isInCheck(position, Side.White),
+                // There is no check in Anti-Chess, so there is no sentence about one: a royal king is what "in check"
+                // describes, and that ruleset does not have one.
+                check = mode.kingIsRoyal &&
+                    position.sideToMove == Side.White &&
+                    ChessRules.isInCheck(position, Side.White),
                 position = position,
                 lastMoveLabel = lastMoveLabel,
                 rewardNote = rewardNote,
+                forcedCapture = forcedCapture,
             )
 
             Spacer(Modifier.height(10.dp))
@@ -282,10 +437,20 @@ internal fun ChessScreen(
         AlertDialog(
             onDismissRequest = { pendingPromotion = null },
             title = { Text("Promote the pawn") },
-            text = { Text("The pawn reaches the last rank and must become another piece.") },
+            text = {
+                // The fifth choice is explained where it is offered: a king is a surprising promotion, and Anti-Chess
+                // is the only ruleset in which it is not a position the rules cannot describe.
+                Text(
+                    if (mode.allowsKingPromotion) {
+                        "The pawn reaches the last rank. Here a king is an ordinary piece, so it may become one."
+                    } else {
+                        "The pawn reaches the last rank and must become another piece."
+                    },
+                )
+            },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(PieceType.Queen, PieceType.Rook, PieceType.Bishop, PieceType.Knight).forEach { type ->
+                    ChessRules.promotionTypes(mode).forEach { type ->
                         TextButton(
                             onClick = {
                                 play(move.copy(promotion = type))
@@ -319,6 +484,9 @@ internal fun ChessScreen(
                             startFen = startFen,
                             moves = moves,
                             side = Side.White,
+                            // The resignation's payload has to name the ruleset, or an anti game is written as
+                            // result/v1 and replayed by standard rules.
+                            mode = mode,
                         )
                         resignScope.launch {
                             val answer = onResign(snapshot)
@@ -347,14 +515,16 @@ internal fun ChessScreen(
     }
 }
 
-private fun newPosition(mode: ChessMode): ChessPosition =
-    if (mode == ChessMode.Random) ChessPosition.random(Random.Default) else ChessPosition.standard()
+// There is deliberately no `newPosition(mode)` here any more: a Random position is the service's, and the screen
+// asks for it in `startGame`. `ChessPosition.random` stays in the rules for tests and for anything that needs a
+// shuffled board locally, but no production path builds a Random game out of it.
 
 /**
  * A win by the player: what the app reports to the games service.
  *
- * [payloadHex] is the `result/v1` game the service's referee replays — null when this game is one the
- * format cannot describe, which is only Anti-Chess. Nothing about the reward is decided here.
+ * [payloadHex] is the `result/v1` or `result/v2` game the service's referee replays — null when the game could not be
+ * encoded at all, which now means a game too long for the payload rather than a ruleset the format cannot name.
+ * Nothing about the reward is decided here.
  */
 internal data class ChessWin(
     val gameId: String,
@@ -373,6 +543,19 @@ internal fun ChessMode.serverCode(): String = when (this) {
 /** 36 characters of hex and hyphens: inside the server's 16 to 64 letters, digits, `-` and `_`. */
 internal fun newChessGameId(): String = java.util.UUID.randomUUID().toString()
 
+/**
+ * The one sentence that decides each ruleset, shown under the chips.
+ *
+ * Only the part a player would otherwise get wrong: Classic does not need to be told it is chess, and Anti-Chess
+ * cannot be played at all without knowing that the capture is not optional.
+ */
+internal fun modeNote(mode: ChessMode): String = when (mode) {
+    ChessMode.Classic -> "Checkmate wins. Repetition, the fifty-move rule or an agreed draw ends it level."
+    ChessMode.Random -> "Classic rules, from the start the service issued to this wallet today."
+    ChessMode.AntiChess ->
+        "Capture is compulsory, the king is not royal, and you win by losing every piece or by being stalemated."
+}
+
 private fun subtitle(mode: ChessMode, position: ChessPosition, outcome: ChessOutcome): String = when (outcome) {
     is ChessOutcome.Win -> if (outcome.side == Side.White) "You won" else "The computer won"
     ChessOutcome.Draw -> "Draw"
@@ -384,7 +567,7 @@ private fun subtitle(mode: ChessMode, position: ChessPosition, outcome: ChessOut
  * stay flat, so the control reads as a choice rather than three buttons.
  */
 @Composable
-private fun ModeStrip(mode: ChessMode, onSelect: (ChessMode) -> Unit) {
+private fun ModeStrip(mode: ChessMode, enabled: Boolean, onSelect: (ChessMode) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -405,7 +588,7 @@ private fun ModeStrip(mode: ChessMode, onSelect: (ChessMode) -> Unit) {
                         color = if (selectedMode) UltraVerseColors.cyan else UltraVerseColors.outline.copy(alpha = 0.6f),
                         shape = shape,
                     )
-                    .clickable(role = Role.Tab, onClick = { onSelect(entry) })
+                    .clickable(enabled = enabled, role = Role.Tab, onClick = { onSelect(entry) })
                     .testTag("chess-mode-${entry.name}"),
                 contentAlignment = Alignment.Center,
             ) {
@@ -427,19 +610,24 @@ private fun ModeStrip(mode: ChessMode, onSelect: (ChessMode) -> Unit) {
  * never needs a legend.
  */
 @Composable
-private fun ChessBoard(
+internal fun ChessBoard(
     position: ChessPosition,
     legalMoves: List<Move>,
     selected: Int?,
     lastFrom: Int?,
     lastTo: Int?,
     mode: ChessMode,
+    forcedCapture: Boolean,
     enabled: Boolean,
     onSquare: (Int) -> Unit,
 ) {
     val destinations = remember(legalMoves, selected) {
         if (selected == null) emptySet() else legalMoves.filter { it.from == selected }.map { it.to }.toSet()
     }
+    // A destination the ruleset forces is drawn in the warning colour, not in the ordinary cyan: "you may take" and
+    // "you must take" are the same move in two different games, and a mark that cannot tell them apart cannot be
+    // played by.
+    val destinationColour = if (forcedCapture) UltraVerseColors.gold else UltraVerseColors.cyan
     val checkedKing = remember(position, mode) {
         if (!mode.kingIsRoyal) return@remember null
         val side = position.sideToMove
@@ -470,7 +658,11 @@ private fun ChessBoard(
                                 .clickable(enabled = enabled, onClick = { onSquare(square) })
                                 .semantics {
                                     contentDescription = squareDescription(position, square) +
-                                        if (square in destinations) ", legal destination" else ""
+                                        when {
+                                            square !in destinations -> ""
+                                            forcedCapture -> ", must take"
+                                            else -> ", legal destination"
+                                        }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -505,14 +697,14 @@ private fun ChessBoard(
                                 Box(
                                     Modifier
                                         .size(squareSize * 0.22f)
-                                        .background(UltraVerseColors.cyan.copy(alpha = 0.55f), CircleShape),
+                                        .background(destinationColour.copy(alpha = 0.55f), CircleShape),
                                 )
                             }
                             if (square in destinations && piece != ' ') {
                                 Box(
                                     Modifier
                                         .size(squareSize * 0.86f)
-                                        .border(3.dp, UltraVerseColors.cyan.copy(alpha = 0.7f), CircleShape),
+                                        .border(3.dp, destinationColour.copy(alpha = 0.7f), CircleShape),
                                 )
                             }
                         }
@@ -533,18 +725,27 @@ private fun StatusRail(
     position: ChessPosition,
     lastMoveLabel: String?,
     rewardNote: String?,
+    forcedCapture: Boolean,
 ) {
+    // A result is stated in the vocabulary of the ruleset that ended it. In Anti-Chess nothing is "mated": there are
+    // two ways to win, and each says which one happened, from the winner's point of view and from this player's.
     val headline = when (outcome) {
-        is ChessOutcome.Win -> when {
-            outcome.side == Side.White && mode.kingIsRoyal -> "You won — Black is mated"
-            outcome.side == Side.White -> "You won — Black has no pieces left"
-            mode.kingIsRoyal -> "The computer won"
-            else -> "The computer lost every piece first"
+        is ChessOutcome.Win -> {
+            val player = outcome.side == Side.White
+            when (outcome.reason) {
+                WinReason.Checkmate -> if (player) "You won — Black is mated" else "The computer won — you are mated"
+                WinReason.AllPiecesLost ->
+                    if (player) "You won — you gave away every piece" else "The computer won — it gave away every piece"
+                WinReason.NoLegalMove ->
+                    if (player) "You won — you were stalemated" else "The computer won — it was stalemated"
+                WinReason.Resignation -> "You resigned — Black wins"
+            }
         }
         ChessOutcome.Draw -> "Draw"
         ChessOutcome.Ongoing -> when {
             thinking -> "Computer thinking…"
             check -> "Check — your move"
+            forcedCapture -> "Your move — the capture is the move"
             else -> "Your move"
         }
     }

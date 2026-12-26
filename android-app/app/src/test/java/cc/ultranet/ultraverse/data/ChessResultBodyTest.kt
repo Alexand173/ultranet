@@ -58,13 +58,15 @@ class ChessResultBodyTest {
         moves: List<Move>,
         mode: ChessMode = ChessMode.Classic,
         onDay: Int = day,
-    ): String? = ChessPayload.forWin(
-        mode = mode,
-        chainId = CHESS_CHAIN_ID,
-        day = onDay,
-        startFen = fen,
-        moves = moves,
-    )?.let(GameEventSigner::toHex)
+    ): String? = runCatching {
+        ChessPayload.forWin(
+            mode = mode,
+            chainId = CHESS_CHAIN_ID,
+            day = onDay,
+            startFen = fen,
+            moves = moves,
+        )
+    }.getOrNull()?.let(GameEventSigner::toHex)
 
     @Test
     fun theBodyCarriesTheUnchangedFieldsAndThePayloadAsHex() {
@@ -98,19 +100,21 @@ class ChessResultBodyTest {
     }
 
     @Test
-    fun aGameTheFormatCannotDescribeIsReportedWithoutAPayload() {
+    fun anAntiChessWinTravelsAsResultV2WithItsVariant() {
+        // 1. e4 d5 2. exd5 — a capture, taken because it must be. This used to report without a payload, because
+        // `result/v1` had no way to say which rules judged it; v2 says it in a byte, so the win is proved now.
         val played = play(ChessPosition.standard(), ChessMode.AntiChess, "e2e4", "d7d5", "e4d5")
-        assertNull(
-            "Anti-Chess has no result/v1 form",
-            payloadHex(startFen, played, mode = ChessMode.AntiChess),
-        )
+        val payload = payloadHex(null, played, mode = ChessMode.AntiChess)
+        assertNotNull("Anti-Chess is result/v2 with variant 2", payload)
+        // version 02, game 02, chain 03000000, day, side 00, variant 02 — v1 would keep its flags here.
+        assertTrue(payload!!.startsWith("020203000000"))
+        assertEquals("02", payload.substring(22, 24))
 
-        val body = chessResultBody(address, gameId, "anti", played.size, null)
-
-        // The win is still reported and still recorded; only the proof is absent.
+        val body = chessResultBody(address, gameId, "anti", played.size, payload)
         assertEquals("player_win", body.getString("result"))
+        assertEquals("anti", body.getString("mode"))
         assertEquals(played.size, body.getInt("plies"))
-        assertFalse("no payload, rather than an empty one", body.has("payload"))
+        assertEquals(payload, body.getString("payload"))
     }
 
     @Test

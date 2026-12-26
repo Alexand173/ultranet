@@ -4,7 +4,8 @@
 //! tests are the other implementation, and they take **no expected value from the package itself**:
 //!
 //! * the chain comes from the frames, at the offset the ABI puts it at;
-//! * the version comes from the registry's own validator, which is asked what it accepts;
+//! * the version comes from the registry's own validator, which is asked what it accepts, plus one: the first
+//!   version belongs to the referee that shipped first, and a second judge for the same game is the next one;
 //! * the class comes from `VerifierClass`, and the schema names from the shipped referee's declaration in
 //!   `adapters.rs`, cross-checked against the spec's payload section;
 //! * the limits come from `RuntimeLimits::default()` and the in-tree row's own run-time budget;
@@ -35,7 +36,11 @@ const EVIDENCE: &str = include_str!("../../deploy/games-gate2/p3-2/P3-2-EVIDENCE
 /// The route's own body struct, which the package must match field for field and in order.
 const API: &str = include_str!("api.rs");
 /// The document the chess payload and the referee's contract are defined by.
-const SPEC: &str = include_str!("../../docs/ULTRACHESS_REFEREE_SPEC_V1.md");
+///
+/// The second document, because this package registers the second referee. `result/v1` keeps its meaning and
+/// its own specification; the payload this submission reads is `result/v2`, and the spec that defines it is
+/// the one that has to name it.
+const SPEC: &str = include_str!("../../docs/ULTRACHESS_REFEREE_SPEC_V2.md");
 /// This module's shipped verifier declarations. The chess row there describes the referee's ABI contract.
 const ADAPTERS: &str = include_str!("adapters.rs");
 
@@ -110,6 +115,19 @@ fn registry_first_version() -> u32 {
         "the version below the first must be refused for that reason"
     );
     version
+}
+
+/// The version this package declares: the second judge for the same game.
+///
+/// Asked of the registry rather than quoted, and then plus one. Version 1 is the referee that went in first,
+/// already submitted and approved, and the registry refuses a second row under a version it already holds
+/// (`UNIQUE(game_id, version)`). So a new module for chess is the *next* version, never a re-use of the one
+/// that is already there — a re-use would silently change how games approved under it are read.
+///
+/// The `+ 1` is a bump and not a search: if a third version is ever needed, this function and the generator
+/// move together, on purpose, and both are checked below.
+fn declared_version() -> u32 {
+    registry_first_version() + 1
 }
 
 /// The class the referee plays. `VerifierClass::Replay` is defined as "replay an initial state and ordered
@@ -249,7 +267,7 @@ fn require(condition: bool, message: impl FnOnce() -> String) -> Result<(), Stri
 fn check_package(body: &Value, manifest: &Value) -> Result<(), String> {
     let module_hash = verifier::sha3(CHESS_REFEREE);
     let chain = chain_from_vectors();
-    let version = registry_first_version();
+    let version = declared_version();
     let (input_schema, output_schema) = declared_schemas()?;
     let limits = declared_limits()?;
 
@@ -274,7 +292,7 @@ fn check_package(body: &Value, manifest: &Value) -> Result<(), String> {
     )?;
     require(
         body["version"].as_u64() == Some(u64::from(version)),
-        || format!("`version` is not the {version} the registry starts at"),
+        || format!("`version` is not {version}, the version after the registry's first"),
     )?;
     require(
         body["abi_version"].as_u64() == Some(u64::from(ABI_VERSION)),
@@ -471,7 +489,7 @@ fn canonical_body(vectors: &[TestVector], module_hash: &[u8; 32]) -> String {
     text.push_str("{\n");
     text.push_str(&format!("  \"game_id\": {},\n", string(CHESS_REGISTRY_ID)));
     text.push_str(&format!("  \"chain_id\": {},\n", chain_from_vectors()));
-    text.push_str(&format!("  \"version\": {},\n", registry_first_version()));
+    text.push_str(&format!("  \"version\": {},\n", declared_version()));
     text.push_str(&format!("  \"module_hash\": {},\n", string(&hex::encode(module_hash))));
     text.push_str(&format!("  \"abi_version\": {},\n", ABI_VERSION));
     text.push_str(&format!("  \"verifier_class\": {},\n", string(replay_class())));
@@ -558,14 +576,36 @@ fn a_chain_the_frames_do_not_name_is_refused_even_when_the_package_agrees_with_i
     assert!(error.contains("chain_id"), "{error}");
 }
 
-/// A version that is not the registry's first is refused, however consistent the package is with itself.
+/// The package declares the version after the registry's first, and neither a re-use nor a jump passes.
 #[test]
-fn a_version_the_registry_does_not_start_at_is_refused() {
-    let mut body = body_value();
-    let mut manifest = manifest_value();
-    body["version"] = 2.into();
-    manifest["submission"]["version"] = 2.into();
-    let error = check_package(&body, &manifest).expect_err("a first submission cannot be version 2");
+fn the_package_declares_the_version_after_the_registrys_first() {
+    let body = body_value();
+    assert_eq!(
+        body["version"].as_u64(),
+        Some(u64::from(declared_version())),
+        "the shipped package is not the version this module declares"
+    );
+
+    /// The committed package with one field changed in both artefacts, which is how a self-consistent wrong
+    /// package is built: the negative tests below edit the body *and* the manifest, so agreement between the
+    /// two cannot be what decides.
+    fn with_version(version: u64) -> (Value, Value) {
+        let mut body = body_value();
+        let mut manifest = manifest_value();
+        body["version"] = version.into();
+        manifest["submission"]["version"] = version.into();
+        (body, manifest)
+    }
+
+    // Version 1 is the referee that shipped first and is already approved; a second module may not take it.
+    let (body, manifest) = with_version(1);
+    let error = check_package(&body, &manifest).expect_err("version 1 is the first judge, not this one");
+    assert!(error.contains("version"), "{error}");
+
+    // Nor is a jump a bump: the next judge is the next number, not any later one.
+    let jump = u64::from(declared_version()) + 1;
+    let (body, manifest) = with_version(jump);
+    let error = check_package(&body, &manifest).expect_err("a version nobody submitted yet is not this package");
     assert!(error.contains("version"), "{error}");
 }
 
@@ -585,9 +625,11 @@ fn a_class_the_referee_does_not_play_is_refused() {
 fn a_schema_the_spec_does_not_name_is_refused() {
     let mut body = body_value();
     let mut manifest = manifest_value();
-    body["input_schema"] = "result/v2".into();
-    manifest["submission"]["input_schema"] = "result/v2".into();
-    let error = check_package(&body, &manifest).expect_err("the spec names the payload result/v1");
+    // A payload version no document defines: `result/v1` and `result/v2` are both real, so neither can stand in
+    // for "a name nobody uses".
+    body["input_schema"] = "result/v9".into();
+    manifest["submission"]["input_schema"] = "result/v9".into();
+    let error = check_package(&body, &manifest).expect_err("no spec defines result/v9");
     assert!(error.contains("input_schema"), "{error}");
 }
 
@@ -763,4 +805,103 @@ fn the_package_states_its_provenance_and_claims_no_second_oracle() {
         EVIDENCE.contains(&hex::encode(verifier::sha3(CHESS_REFEREE))),
         "the evidence report must quote the module's registry identity"
     );
+}
+
+/// The committed body as the store's own type, read field by field — the route does the same conversion from the
+/// request body, so what the registry is asked to accept here is what it will be asked to accept there.
+fn submission_from_body(body: &Value) -> Submission {
+    fn digest(value: &Value) -> [u8; 32] {
+        let bytes = hex::decode(value.as_str().expect("a hex digest")).expect("hex");
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        out
+    }
+    let integer = |key: &str| body[key].as_u64().unwrap_or_else(|| panic!("{key} is a number"));
+    let text = |key: &str| body[key].as_str().unwrap_or_else(|| panic!("{key} is a string")).to_string();
+    let vectors = body["test_vectors"]
+        .as_array()
+        .expect("the body carries vectors")
+        .iter()
+        .map(|vector| TestVector {
+            name: vector["name"].as_str().expect("a name").to_string(),
+            input_hash: digest(&vector["input_hash"]),
+            expected_output_hash: digest(&vector["expected_output_hash"]),
+            input: Some(hex::decode(vector["input"].as_str().expect("input hex")).expect("hex")),
+            expected_output: Some(
+                hex::decode(vector["expected_output"].as_str().expect("expected hex")).expect("hex"),
+            ),
+        })
+        .collect();
+    Submission {
+        game_id: text("game_id"),
+        chain_id: integer("chain_id") as u32,
+        version: integer("version") as u32,
+        module_hash: digest(&body["module_hash"]),
+        abi_version: integer("abi_version") as u32,
+        class: VerifierClass::Replay,
+        input_schema: text("input_schema"),
+        output_schema: text("output_schema"),
+        limits: Limits {
+            fuel: integer("fuel"),
+            memory_pages: integer("memory_pages") as u32,
+            max_input_bytes: integer("max_input_bytes") as u32,
+            max_run_ms: integer("max_run_ms"),
+        },
+        submitted_by: "c".repeat(64),
+        vectors,
+    }
+}
+
+/// The package as the registry sees it: the second version for chess, and a row an operator can approve.
+///
+/// Two claims, and they are the two the phase turns on. The registry accepts these bytes under version 2 with
+/// `result/v2` and all 24 vectors — which is the submission, minus the wallet signature the HTTP route adds on
+/// top. And the approval is where the vectors are actually executed: the store runs them against the module
+/// before the row changes, so an approval cannot bless a hash nobody ran.
+#[test]
+fn the_package_is_a_version_two_row_an_operator_can_approve() {
+    use crate::games::store::GamesStore;
+    use crate::games::verifier::VerifierStatus;
+
+    const OPERATOR: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let submission = submission_from_body(&body_value());
+    assert_eq!(submission.version, 2, "the package is the second judge, not the first");
+    assert_eq!(submission.vectors.len(), VECTORS.len());
+
+    let store = GamesStore::open(std::path::Path::new(":memory:")).expect("an in-memory registry");
+    let submitted = store
+        .verifier_submit(&submission, 1_766_400_000)
+        .expect("the registry accepts the committed package");
+    assert_eq!(submitted.status, VerifierStatus::Submitted);
+    assert_eq!(submitted.input_schema, "result/v2");
+    assert_eq!(submitted.module_hash, verifier::sha3(CHESS_REFEREE));
+    assert_eq!(
+        submitted.test_vectors_hash,
+        verifier::vectors_hash(&submission.vectors),
+        "the row commits to the vectors it stored"
+    );
+
+    // Nobody approves their own submission, however valid it is.
+    assert_eq!(
+        store.verifier_approve(
+            &submitted.verifier_id,
+            CHESS_REFEREE,
+            &submission.submitted_by,
+            1_766_400_100
+        ),
+        Err(verifier::VerifierError::SelfApproval)
+    );
+
+    // An operator does, and that call is where the 24 vectors run on the exact bytes being approved.
+    let approved = store
+        .verifier_approve(&submitted.verifier_id, CHESS_REFEREE, OPERATOR, 1_766_400_100)
+        .expect("approval executes the vectors and records the row");
+    assert_eq!(approved.status, VerifierStatus::Approved);
+    assert_eq!(approved.approved_by.as_deref(), Some(OPERATOR));
+    assert_eq!(approved.version, 2);
+    let authorised = store
+        .approved_verifier_for(CHESS_REGISTRY_ID)
+        .expect("the lookup answers")
+        .expect("an approved row authorises the game");
+    assert_eq!(authorised.verifier_id, submitted.verifier_id);
 }

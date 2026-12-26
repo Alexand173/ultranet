@@ -847,6 +847,75 @@ impl GamesStore {
         Ok(view)
     }
 
+    /// Every pool, as an operator's audit reads it. One `read_pool` per row, in one snapshot, so the numbers
+    /// cannot come from two different moments.
+    pub fn pools_all(&self) -> Result<Vec<PoolView>, PoolError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        let ids = {
+            let mut statement = tx.prepare("SELECT game_id FROM game_pools ORDER BY game_id")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut pools = Vec::with_capacity(ids.len());
+        for game_id in ids {
+            pools.push(read_pool(&tx, &game_id)?);
+        }
+        tx.commit()?;
+        Ok(pools)
+    }
+
+    /// Take the holds off every pool, deliberately.
+    ///
+    /// Freezing is automatic — the worker and the solvency check do it without being asked — and it stays that
+    /// way. This is the one hand-operated transition, so it demands three things the automatic path does not:
+    /// that there is something to undo, a reason, and an address that did it. The solvency that justifies the
+    /// unfreeze is **not** checked here: the wallet balance lives behind the chain client, and a store method
+    /// that reached for it would be the only place where money is unfrozen without looking at what is held.
+    /// `ultranet-games pools-unfreeze` checks it, refuses on a shortfall, and then calls this.
+    pub fn pools_unfreeze(&self, reason: &str, operator: &str, now: u64) -> Result<(), PoolError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(PoolError::Invalid("an unfreeze needs a reason".into()));
+        }
+        if operator.len() != 64 || !operator.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(PoolError::Invalid(
+                "the operator must be a 64-character hex address".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (frozen, previous): (i64, Option<String>) = tx.query_row(
+            "SELECT frozen, reason FROM pool_state WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if frozen == 0 {
+            return Err(PoolError::Invalid("the pools are not frozen".into()));
+        }
+        // The row is written under a game id that no chain can own, because no game is involved: the decision is
+        // about the platform's own holds. `chain_owner` is the operator, so the row still satisfies its length
+        // check and still names a wallet rather than a token.
+        let detail = serde_json::json!({ "reason": reason, "previous": previous }).to_string();
+        let digest: [u8; 32] =
+            Sha3_256::digest(format!("UltraNet/pool-unfreeze/v1|{operator}|{now}|{reason}").as_bytes()).into();
+        catalog::write_audit(
+            &tx,
+            "pool-state",
+            now,
+            &AuditRecord {
+                actor: operator,
+                action: "pools-unfreeze",
+                chain_owner: operator,
+                detail: &detail,
+                digest,
+            },
+        )?;
+        tx.execute("UPDATE pool_state SET frozen = 0, reason = NULL WHERE id = 1", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Re-derive every pool from the deposits, credits and withdrawals that should explain it.
     pub fn pool_audit(&self) -> Result<Vec<String>, PoolError> {
         let guard = self.lock()?;

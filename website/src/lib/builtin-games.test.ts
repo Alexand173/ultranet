@@ -64,7 +64,10 @@ describe("verifierTargetGameId", () => {
         chainId: 3,
       }),
     ).toBeNull();
-    expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid"]);
+    // Chess is a built-in *page* this site plays, but not a verifier the portal files: those are two different
+    // claims, and the second one is still Grid's alone.
+    expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid", "chess"]);
+    expect(BUILTIN_GAMES.filter((entry) => entry.verifierMapped).map((entry) => entry.internal)).toEqual(["grid"]);
   });
 
   it("refuses the mapping on another chain, because the submission signs its chain", () => {
@@ -117,5 +120,21 @@ describe("the listing this site plays", () => {
   it("gives the play page's path for that listing and nothing else", () => {
     expect(runtimePath(CATALOG_ID)).toBe(`/games/${CATALOG_ID}/play`);
     expect(runtimePath("9".repeat(32))).toBeNull();
+  });
+
+  /**
+   * Chess is on AppChain 3 and has its own listing, so the same two names have to resolve to it and no other. A
+   * chess row under Grid's chain would file an approval where nothing reads it.
+   */
+  it("links the Ultra Chess listing to the chess engine identity on AppChain 3", () => {
+    const CHESS_LISTING = "3ad5f0381149fa50cf608fa87c4e5b48";
+    const chess = builtinGameForCatalogId(CHESS_LISTING);
+    expect(chess?.internal).toBe("chess");
+    expect(chess?.registryGameId).toBe("530bc94d06453de7d659cf0c5ca53487");
+    expect(chess?.chainId).toBe(3);
+    expect(runtimePath(CHESS_LISTING)).toBe(`/games/${CHESS_LISTING}/play`);
+    // The two listings are different games, so neither resolves through the other.
+    expect(builtinGameForCatalogId(CATALOG_ID)?.internal).toBe("grid");
+    expect(builtinGameForCatalogId(CHESS_LISTING)?.internal).not.toBe("grid");
   });
 });

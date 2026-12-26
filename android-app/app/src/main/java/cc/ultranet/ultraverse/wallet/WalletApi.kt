@@ -15,6 +15,13 @@ internal interface WalletApi {
     fun estimate(recipient: String, amount: Long): FeeEstimate
     fun submit(transfer: SignedTransfer): TransactionRecord
     fun transactionStatus(hash: String): TransactionRecord
+
+    /**
+     * The node's own clock, in seconds, as read from the `Date` header of its last answer, or null when it did not
+     * send one. A stake's deadline is taken from the server's time: the node is what will refuse a transfer it
+     * considers stale, so its clock is the only one that can define "now".
+     */
+    fun serverTimeSeconds(): Long? = null
 }
 
 internal class UltraNetWalletApi(
@@ -105,6 +112,11 @@ internal class UltraNetWalletApi(
         return parseTransaction(requiredData(request("GET", "/api/transaction/$hash")))
     }
 
+    @Volatile
+    private var lastServerDateSeconds: Long? = null
+
+    override fun serverTimeSeconds(): Long? = lastServerDateSeconds
+
     private fun request(method: String, path: String, body: ByteArray? = null): JSONObject {
         val fullUrl = URL(baseUrl.trimEnd('/') + path)
         require(fullUrl.protocol == "https" || allowHttpForTests && fullUrl.protocol == "http") { "Only HTTPS network requests are permitted." }
@@ -123,6 +135,10 @@ internal class UltraNetWalletApi(
         try {
             if (body != null) connection.outputStream.use { it.write(body) }
             val status = connection.responseCode
+            // Every HTTP answer carries the server's clock; this is the one the stake terms are built from.
+            connection.getHeaderFieldDate("Date", 0L).takeIf { it > 0L }?.let { millis ->
+                lastServerDateSeconds = millis / 1_000L
+            }
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use(BufferedReader::readText).orEmpty()
             val payload = runCatching { JSONObject(text) }.getOrNull()

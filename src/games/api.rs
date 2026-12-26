@@ -9,6 +9,7 @@
 //! POST /api/games/auth/logout             (X-Wallet-Session)  end the session
 //! GET  /api/games/days/{game}/{date}      a persisted day: state, roots and previous-anchor link (read-only)
 //! POST /api/games/grid/answers            {address, date, level, answer:[{cell,turns}]}
+//! POST /api/games/chess/start             {address}   this wallet's Random start for the UTC day
 //! POST /api/games/chess/results           {address, game_id, mode, result, plies, app?}
 //! GET  /api/games/wallet/{address}        the balance, today's counts and recent wins
 //! POST /api/games/withdraw                {address}   queue the whole balance for withdrawal
@@ -45,8 +46,8 @@
 
 use super::service::{
     AdminProof,
-    date_start, shift_date, ChessResultRequest, GamesError, GamesService, GridAnswerRequest,
-    MatchRequest, SignedEventRequest,
+    date_start, shift_date, ChessResultRequest, ChessStartRequest, GamesError, GamesService,
+    GridAnswerRequest, MatchRequest, MatchStartRequest, MoveRequest, SignedEventRequest, StakeHoldRequest,
 };
 use super::cors;
 use super::operator::OperatorIdentity;
@@ -568,10 +569,27 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/days/{game}/{date}", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/grid/answers", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/chess/results", web::method(Method::OPTIONS).to(cors::preflight_session))
+        .route("/api/games/chess/start", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/events", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route("/api/games/matches", web::method(Method::OPTIONS).to(cors::preflight_session))
         .route(
             "/api/games/matches/{game_id}/{match_id}",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/stake",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/start",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/move",
+            web::method(Method::OPTIONS).to(cors::preflight_session),
+        )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/moves",
             web::method(Method::OPTIONS).to(cors::preflight_session),
         )
         .route("/api/games/withdraw", web::method(Method::OPTIONS).to(cors::preflight_session))
@@ -633,11 +651,33 @@ pub fn configure_routes(config: &mut web::ServiceConfig) {
         .route("/api/games/auth/logout", web::post().to(auth_logout))
         .route("/api/games/grid/answers", web::post().to(grid_answer))
         .route("/api/games/chess/results", web::post().to(chess_result))
+        .route("/api/games/chess/start", web::post().to(chess_start))
         // Generic: any game whose players want to record an authenticated resignation or agreed draw.
         .route("/api/games/events", web::post().to(signed_event))
         // And the match those events belong to: a signed declaration by its players, in two steps.
         .route("/api/games/matches", web::post().to(match_register))
         .route("/api/games/matches/{game_id}/{match_id}", web::get().to(match_read))
+        // The stake a player signs before the game: stored, never sent. It is what pays the winner if this
+        // side loses, so it belongs to the match rather than to a game id of its own.
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/stake",
+            web::post().to(match_stake),
+        )
+        // Both stakes held and one player says go: the only way into a playable PvP match.
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/start",
+            web::post().to(match_start),
+        )
+        // One signed ply, appended to the transcript. The transcript is public and proved by replay when read,
+        // so the read is a plain GET with nothing to authenticate.
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/move",
+            web::post().to(match_move),
+        )
+        .route(
+            "/api/games/matches/{game_id}/{match_id}/moves",
+            web::get().to(match_moves),
+        )
         .route("/api/games/wallet/{address}", web::get().to(wallet))
         .route("/api/games/withdraw", web::post().to(withdraw))
         .route("/api/games/payouts/{id}", web::get().to(payout));
@@ -917,6 +957,16 @@ async fn grid_answer(
     )
 }
 
+/// The largest stake body this route accepts.
+///
+/// A stake carries a whole signed transfer, hex-encoded: the transfer is a Dilithium-5 public key (2,592 bytes) and
+/// signature (4,627 bytes) as JSON byte arrays, which the node itself caps at 32 KiB, so as hex it is about 60 KiB
+/// before any JSON. The shared 32 KiB could never hold one — a real device's stake measured 59 KB — and widening it
+/// for every route would let any client push that at the sign-in endpoints, so this route declares its own, the
+/// same arrangement the event and verifier routes use. 128 KiB leaves room for the terms, the envelope hash and two
+/// hex proofs over a 32 KiB envelope.
+pub const MAX_STAKE_BODY_BYTES: usize = 128 * 1024;
+
 /// The largest event body this route accepts.
 ///
 /// A draw is two public keys and two signatures, hex (about 20 KB), plus the `result/v1` payload it is
@@ -953,6 +1003,74 @@ async fn match_register(
     cors::apply(&request, respond(service.register_match(body).await))
 }
 
+/// Hold one side's pre-signed transfer against one active match.
+///
+/// The route stores the envelope and sends nothing: a stake is not a payment, it is the payment that will be
+/// made if this side loses, and the worker submits it when the match is decided. Everything is authenticated by
+/// the payer's signature over the terms plus the hash over the bytes, so no session is involved.
+async fn match_stake(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    let body =
+        match read_limited_json::<StakeHoldRequest>(&request, payload, MAX_STAKE_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(error) => return cors::apply(&request, error_response(&error)),
+        };
+    cors::apply(&request, respond(service.hold_stake(&game_id, &match_id, body)))
+}
+
+/// Begin a staked match.
+///
+/// No session, like every write on this surface: the signature over the start is what proves who is asking, and
+/// the body is small — a chain id, a nonce, a timestamp and one proof — so the shared JSON limit is right for it.
+async fn match_start(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    let body =
+        match read_limited_json::<MatchStartRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(error) => return cors::apply(&request, error_response(&error)),
+        };
+    cors::apply(&request, respond(service.start_match(&game_id, &match_id, body)))
+}
+
+/// Append one signed ply to a playing match's transcript.
+///
+/// The body is small — a chain id, a ply, a move, a nonce, a timestamp and one proof — so the shared JSON limit is
+/// right for it. A move is not a result: nothing is settled here, and an illegal move is discovered when the
+/// transcript is read, not when it is written.
+async fn match_move(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    payload: web::Payload,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    let body = match read_limited_json::<MoveRequest>(&request, payload, MAX_JSON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return cors::apply(&request, error_response(&error)),
+    };
+    cors::apply(&request, respond(service.record_move(&game_id, &match_id, body)))
+}
+
+/// A match's transcript, with the board only when the referee has confirmed it.
+async fn match_moves(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (game_id, match_id) = path.into_inner();
+    cors::apply(&request, respond(service.match_moves(&game_id, &match_id)))
+}
+
 /// One registered match. A declaration is public: a client needs to know whether its opponent has accepted.
 async fn match_read(
     service: web::Data<GamesService>,
@@ -961,6 +1079,22 @@ async fn match_read(
 ) -> HttpResponse {
     let (game_id, match_id) = path.into_inner();
     cors::apply(&request, respond(service.registered_match(&game_id, &match_id)))
+}
+
+/// This wallet's Random start for today, issued the first time it is asked for.
+///
+/// The session is checked against the address in the body before anything is generated: a start is a position a
+/// game will be judged from, and handing one to a caller who cannot prove the wallet would file it under an address
+/// somebody else plays as.
+async fn chess_start(
+    service: web::Data<GamesService>,
+    request: HttpRequest,
+    body: web::Json<ChessStartRequest>,
+) -> HttpResponse {
+    if let Err(error) = service.require_player(session_token(&request).as_deref(), &body.address) {
+        return cors::apply(&request, error_response(&error));
+    }
+    cors::apply(&request, respond(service.issue_chess_start(&body.address)))
 }
 
 async fn chess_result(
@@ -1800,6 +1934,9 @@ mod tests {
             "/api/games/chess/results",
             "/api/games/events",
             "/api/games/matches",
+            // Holding a stake is a player's own signed write, like a declaration: the payer's key and the hash
+            // over the transfer are the whole authentication, so a browser is exactly who it is for.
+            "/api/games/matches/530bc94d06453de7d659cf0c5ca53487/9a1c4f70-2b3d-4e6a-8c15-7f0e3d2b1a90/stake",
             "/api/games/withdraw",
             // Verifier submission, because it is a developer's owner-signed write and not an operator action:
             // the body carries the proof and what it creates waits for an operator to approve.
@@ -1902,5 +2039,37 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(response.headers().get("access-control-allow-origin").is_none());
+    }
+
+    /// The committed submission package is a body **this route** reads.
+    ///
+    /// `VerifierSubmitBody` refuses unknown fields, so a package generated from the vectors alone could still be
+    /// refused at the door for a field named `class` instead of `verifier_class` — and the operator would find that
+    /// out after signing it. This is the gap between the package and the route, closed here: the bytes an operator
+    /// signs deserialise, the vectors decode, and the set hashes to the commitment the manifest publishes.
+    #[test]
+    fn the_committed_package_is_a_body_this_route_accepts() {
+        let committed = include_str!("../../deploy/games-gate2/p3-2/submission-body.json");
+        let body: VerifierSubmitBody =
+            serde_json::from_str(committed).expect("the package is a body this route reads");
+
+        let (submission, nonce, timestamp, public_key, signature) =
+            body.into_parts().expect("every field decodes");
+        assert_eq!(submission.version, 2, "the package is the second judge");
+        assert_eq!(submission.input_schema, "result/v2");
+        assert_eq!(submission.vectors.len(), 24);
+        // As committed it is unsigned, which is why nothing here posts it: the four fields below are the wallet's.
+        assert!(nonce.is_empty() && timestamp == 0 && public_key.is_empty() && signature.is_empty());
+
+        // The bytes the route just decoded are the vectors the manifest commits to.
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../deploy/games-gate2/p3-2/manifest.json"))
+                .expect("the manifest is JSON");
+        assert_eq!(
+            hex::encode(verifier::vectors_hash(&submission.vectors)),
+            manifest["submission"]["test_vectors_hash"]
+                .as_str()
+                .expect("the manifest publishes the commitment"),
+        );
     }
 }
