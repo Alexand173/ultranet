@@ -263,18 +263,36 @@ proveri.
 
 ```rust
 // src/games/service.rs, u hold_stake, posle provere iznosa:
-let floor = (transfer.amount / 100).max(1);
+let floor = matches::stake_fee_floor(transfer.amount);
 if transfer.fee < floor {
     return Err(GamesError::StakeRefused(format!(
         "the envelope's fee is {}, and the ledger asks for at least {floor}",
         transfer.fee
     )));
 }
+
+// src/games/matches.rs:
+pub fn stake_fee_floor(amount_units: u64) -> u64 {
+    crate::UltraBlockchain::minimum_transfer_fee(amount_units)
+}
 ```
 
-Formula, ne literal `1`: `PVP_STAKE_UNITS` je danas 100 pa je floor 1, ali ako se veličina stake-a promeni ovo prati
-ledger umesto da se od njega odvoji — ista klasa greške koju je gas limit već platio. `GamesError::StakeRefused` doc
-komentar je dopunjen, jer je do sada nabrajao razloge bez ovog.
+**Ispravka prvobitne verzije.** Prva verzija je računala `(transfer.amount / 100).max(1)` i tvrdila da „prati ledger".
+To je bilo numerički tačno za 100 jedinica, ali tvrdnja je bila prejaka: ledger ima **dve** formule i one se ne
+poklapaju ispod 100 jedinica.
+
+| mesto | pravilo | za iznos 50 |
+| --- | --- | --- |
+| `UltraBlockchain::minimum_transfer_fee` (`src/lib.rs`) — prijem transfera, `/api/transaction/estimate`, faucet, `rules::payout_fee` | `max(1, amount / 100)`, a `0` za `amount == 0` | **1** |
+| `src/async_validator.rs:103` (inline) | `tx.amount / 100`, celobrojno | **0** |
+
+Dakle asinhroni validator je **labaviji** od node-ovog sopstvenog minimuma, i to je jedino mesto koje odstupa. Servis
+zato ne izvodi ni jednu formulu sam: pita `UltraBlockchain::minimum_transfer_fee`, funkciju koju node koristi i za
+prijem i za quote. Time sedi na strožem od dva pravila — stake koji prođe njega prođe i oba, pa servis ne može da
+drži transfer koji bi node odbio. `amount == 0` daje floor 0, ali do njega se ne stiže: provera iznosa odbija sve
+osim tačno `PVP_STAKE_UNITS` pre nego što se fee pročita.
+
+`GamesError::StakeRefused` doc komentar je dopunjen, jer je do sada nabrajao razloge bez ovog.
 
 ### 11.3 Testovi i dokaz da imaju zube
 
@@ -282,6 +300,10 @@ komentar je dopunjen, jer je do sada nabrajao razloge bez ovog.
 | --- | --- |
 | `a_stake_whose_envelope_underpays_the_ledgers_fee_floor_is_refused` | `fee = 0` → `StakeRefused`, poruka imenuje oba broja, i **nijedan red ne ostaje** u `match_stakes` |
 | `a_stake_whose_envelope_pays_exactly_the_fee_floor_is_held` | `fee = 1` → `held`; bez ovoga test odbijanja ne razlikuje floor od zabrane (`fee < 10` bi ga prošao) |
+| `the_stake_fee_floor_is_the_nodes_own_answer_for_every_amount` | za `0, 1, 50, 99, 100, 101, 9 999, 10 000, 1 000 000`: servisov floor **je** `minimum_transfer_fee` i **nikad nije ispod** `amount / 100`; plus da se dve ledger formule razilaze na 50 (validator 0, node 1) i da servis prati node |
+
+Treći test postoji jer je prva verzija tvrdila poklapanje sa ledgerom koje nije bilo provereno — sada je provereno,
+i to na mestu gde se formule zaista razilaze.
 
 **Mutaciona provera:** kada se floor privremeno postavi na `0`, test odbijanja pada sa
 `an envelope the ledger would refuse must not be held: Ok(StakeResponse { … "state": "held" })` — dakle pre pravila

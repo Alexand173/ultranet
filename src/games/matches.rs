@@ -212,6 +212,21 @@ pub fn match_digest(fields: &MatchFields<'_>) -> [u8; 32] {
 pub const STAKE_DOMAIN: &str = "UltraNet/match-stake/v1";
 /// What a PvP win is worth: the same 100 base units every chess win is worth, in every mode.
 pub const PVP_STAKE_UNITS: u64 = 100;
+
+/// The fee floor for a stake of `amount_units`, asked of the node's own function instead of re-derived here.
+///
+/// `UltraBlockchain::minimum_transfer_fee` is what admits a transfer (`src/lib.rs`, "Fee is too low! Minimum: …"),
+/// what `/api/transaction/estimate` quotes (`src/api.rs`), what the faucet checks, and what this platform asks for
+/// its own payouts (`rules::payout_fee`). One formula, one answer, no second copy to drift from.
+///
+/// The async validator inlines its own `tx.amount / 100` (`src/async_validator.rs`), which is the same rule above
+/// 100 base units and **looser below it** — it answers 0 where the node's own minimum is 1. The node's rule is the
+/// stricter of the two, so a stake that clears it clears both, and the service can never hold a transfer the node
+/// would refuse. `amount_units == 0` answers 0, which no stake can reach: the amount check refuses anything but
+/// exactly [`PVP_STAKE_UNITS`] before the fee is read.
+pub fn stake_fee_floor(amount_units: u64) -> u64 {
+    crate::UltraBlockchain::minimum_transfer_fee(amount_units)
+}
 /// The longest a stake may stay claimable. An authority to take money that survives for a year is not a stake.
 pub const MAX_STAKE_LIFETIME_SECONDS: u64 = 24 * 3_600;
 

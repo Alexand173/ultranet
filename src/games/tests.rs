@@ -10896,6 +10896,35 @@ mod reward_pools {
         assert_eq!(held.state, "held");
     }
 
+    /// The floor the service applies is the node's own answer, for every amount — not a formula re-derived beside it.
+    ///
+    /// `UltraBlockchain::minimum_transfer_fee` admits a transfer (`src/lib.rs`, "Fee is too low! Minimum: …"), quotes
+    /// it at `/api/transaction/estimate`, and prices this platform's payouts (`rules::payout_fee`). The async
+    /// validator inlines a looser `tx.amount / 100` (`src/async_validator.rs`), which is the same rule above 100 base
+    /// units and answers **0 below it**, so the two ledger rules genuinely disagree there. The service asks the
+    /// node's function rather than re-deriving either, which puts it on the stricter rule: a stake that clears it
+    /// clears both, and no stake can be held that the node would refuse.
+    #[test]
+    fn the_stake_fee_floor_is_the_nodes_own_answer_for_every_amount() {
+        for amount in [0u64, 1, 50, 99, 100, 101, 9_999, 10_000, 1_000_000] {
+            let floor = crate::games::matches::stake_fee_floor(amount);
+            assert_eq!(
+                floor,
+                crate::UltraBlockchain::minimum_transfer_fee(amount),
+                "the service must ask the node, not re-derive its rule, for {amount}"
+            );
+            assert!(
+                floor >= amount / 100,
+                "the service's floor may never sit below the validator's inline floor: {amount}"
+            );
+        }
+        // The disagreement, pinned rather than assumed: below 100 base units the validator's integer division
+        // answers 0, while the node's own minimum is 1. The service follows the node.
+        assert_eq!(50u64 / 100, 0, "the validator's inline rule is integer division");
+        assert_eq!(crate::UltraBlockchain::minimum_transfer_fee(50), 1);
+        assert_eq!(crate::games::matches::stake_fee_floor(50), 1);
+    }
+
     /// A stake carries the payer's own signature. A bystander — or the opponent — signing these terms
     /// authorises nothing, even though the terms are the ones White would sign.
     #[tokio::test]

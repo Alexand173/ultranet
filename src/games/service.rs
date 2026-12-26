@@ -2921,11 +2921,11 @@ impl GamesService {
                 "the envelope is not for the staked amount".into(),
             ));
         }
-        // The ledger asks for `fee >= amount / 100` (src/async_validator.rs:103), and asks it at submission
-        // time — after the game is played and the match settled. An envelope that cannot clear that floor is
-        // refused while it is still only bytes, so no wallet holds a stake it could never spend and no winner
-        // holds a charge that could never be collected.
-        let floor = (transfer.amount / 100).max(1);
+        // The node asks for this fee at submission time — after the game is played and the match settled — so an
+        // envelope that cannot clear it must be refused while it is still only bytes. The floor is the node's own
+        // `minimum_transfer_fee`, not a copy of it: see `matches::stake_fee_floor` for why the async validator's
+        // inline `amount / 100` is the looser of the two rules and why following the stricter one is safe.
+        let floor = matches::stake_fee_floor(transfer.amount);
         if transfer.fee < floor {
             return Err(GamesError::StakeRefused(format!(
                 "the envelope's fee is {}, and the ledger asks for at least {floor}",
