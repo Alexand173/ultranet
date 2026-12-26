@@ -237,12 +237,14 @@ class PvpBoardDeviceTest {
         read = { gameId, matchId -> api.registeredMatch(gameId, matchId) },
         // The terms the node would supply. These wallets hold nothing, and the run is about the protocol: a stake is
         // signed and stored, and what the ledger later makes of the transfer is the collection worker's problem.
+        // The gas limit still has to be the network's: it travels inside the signature, and a limit below
+        // `calculate_gas()` makes the envelope unminable no matter who submits it afterwards.
         terms = { _, _ ->
             PvpStakeTerms(
                 accountNonce = 0,
                 fee = 10,
-                gasLimit = 21_000,
-                gasPrice = 1,
+                gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
+                gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
                 serverNowSeconds = System.currentTimeMillis() / 1_000L,
                 lifetimeSeconds = 3_600,
             )

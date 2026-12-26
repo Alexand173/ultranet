@@ -226,8 +226,10 @@ class PvpLiveResultTest {
                 PvpStakeTerms(
                     accountNonce = 0,
                     fee = 10,
-                    gasLimit = 21_000,
-                    gasPrice = 1,
+                    // The limit travels inside the signature, so a fake that invents one models a transfer the
+                    // chain would never mine. This is what the node answers for a Dilithium transfer.
+                    gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
+                    gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
                     serverNowSeconds = System.currentTimeMillis() / 1_000L,
                     lifetimeSeconds = 3_600,
                 )

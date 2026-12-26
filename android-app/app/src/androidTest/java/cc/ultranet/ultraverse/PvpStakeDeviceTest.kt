@@ -303,11 +303,16 @@ class PvpStakeDeviceTest {
             address = { controller.state.storedWallet?.address },
             read = { gameId, matchId -> api.registeredMatch(gameId, matchId) },
             terms = { _, _ ->
+                // The gas limit is the one the chain will ask for, not a round number: it is part of the signed
+                // envelope, and `calculate_gas()` for a Dilithium-5 transfer is 21 000 + 10 000 + the signature's
+                // size — 81 475 at the time of writing. A limit below that is refused before the transfer is ever
+                // mined, and no later party can repair it because the limit is inside the signature. The app's own
+                // estimate returns `ULTRA_GAS_LIMIT` for exactly this reason.
                 PvpStakeTerms(
                     accountNonce = 0,
                     fee = 10,
-                    gasLimit = 21_000,
-                    gasPrice = 1,
+                    gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
+                    gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
                     serverNowSeconds = System.currentTimeMillis() / 1_000L + offsetSeconds,
                     lifetimeSeconds = 3_600,
                 )
@@ -702,8 +707,10 @@ private object SilentNode : cc.ultranet.ultraverse.wallet.WalletApi {
         recipient = recipient,
         amountBaseUnits = amount,
         feeBaseUnits = 10,
-        gasLimit = 21_000,
-        gasPrice = 1,
+        // What the node answers for a transfer the wallet will sign: the same constant the app uses, so this fake
+        // models the network instead of a number that happens to look like a transfer.
+        gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
+        gasPrice = cc.ultranet.ultraverse.wallet.ULTRA_GAS_PRICE,
         totalBaseUnits = amount + 10,
     )
 
