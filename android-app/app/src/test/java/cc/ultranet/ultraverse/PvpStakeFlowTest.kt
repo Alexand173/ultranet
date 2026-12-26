@@ -39,7 +39,9 @@ class PvpStakeFlowTest {
     private val schedule = PvpStakeTerms(
         accountNonce = 7,
         fee = 10,
-        gasLimit = 21_000,
+        // The terms the node actually supplies. 21 000 was here until a funded run showed the ledger refuses an
+        // envelope signed with it, and that the field is inside the signature.
+        gasLimit = cc.ultranet.ultraverse.wallet.ULTRA_GAS_LIMIT,
         gasPrice = 1,
         serverNowSeconds = now,
         lifetimeSeconds = 3_600,
@@ -228,7 +230,26 @@ class PvpStakeFlowTest {
         val refused = outcome as PvpStakeOutcome.Refused
         assertEquals("bad_terms", refused.code)
         assertTrue("the wallet is not the problem: ${refused.message}", refused.message.contains("deadline"))
-        assertTrue(recorder.bodies.isEmpty())
+    }
+
+    /**
+     * A gas limit the ledger would refuse is refused before a key is touched.
+     *
+     * This is the failure a funded run paid for: the limit is one of the signed fields, so an envelope built with a
+     * small one is stored by the service, played to a settlement, and only then rejected by the node — with the
+     * stake marked used and the money still in the payer's wallet. Refusing here costs a message instead.
+     */
+    @Test
+    fun aGasLimitTheLedgerRefusesIsNeverSigned() = runBlocking {
+        val recorder = Recorder()
+        val refused = flow(recorder, terms = schedule.copy(gasLimit = 21_000)).stake(code)
+
+        assertTrue("expected a refusal, got $refused", refused is PvpStakeOutcome.Refused)
+        refused as PvpStakeOutcome.Refused
+        assertEquals("bad_terms", refused.code)
+        assertTrue("the message names the number: ${refused.message}", refused.message.contains("81475"))
+        assertTrue("nothing may be signed", recorder.requests.isEmpty())
+        assertTrue("nothing may be sent", recorder.bodies.isEmpty())
     }
 
     @Test

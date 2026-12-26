@@ -20,6 +20,28 @@ import java.nio.charset.StandardCharsets
  *
  * Nothing here touches a key. The transfer is signed by `WalletController`, the digest by `GameEventSigner`.
  */
+/**
+ * `Transaction::calculate_gas()` for the transfer a stake is, from the parts this app owns.
+ *
+ * The node makes a Groth16 proof for every L1 transfer it accepts (`api.rs`, `add_transaction`), so 50 000 of gas
+ * are charged even though the phone never sends a proof. The rest is 21 000 base, 10 000 for the nullifier, and the
+ * signer, recipient and Dilithium-5 signature divided by ten. For a 64-character address and a 4 627-byte signature
+ * that is 81 475 — the number the node demanded when an envelope signed with 21 000 was first sent for real.
+ */
+internal const val TRANSFER_BASE_GAS = 21_000L
+internal const val TRANSFER_ZK_GAS = 50_000L
+internal const val TRANSFER_NULLIFIER_GAS = 10_000L
+
+/** The smallest gas limit the node will mine for this transfer. Below it the envelope is dead on arrival. */
+internal fun requiredTransferGas(
+    signatureBytes: Int = DILITHIUM_SIGNATURE_BYTES,
+    addressBytes: Int = 64,
+): Long = TRANSFER_BASE_GAS + TRANSFER_ZK_GAS + TRANSFER_NULLIFIER_GAS +
+    (2 * addressBytes + signatureBytes) / 10
+
+/** `UltraBlockchain::minimum_transfer_fee`, for the amount this stake moves. */
+internal fun minimumTransferFee(amountUnits: Long): Long = maxOf(1L, amountUnits / 100)
+
 internal data class MatchStakeRequest(
     val matchId: String,
     val payer: String,
@@ -35,7 +57,7 @@ internal data class MatchStakeRequest(
     val expiresAt: Long,
     val amountUnits: Long = GameEventSigner.STAKE_UNITS,
 ) {
-    /** The four rules the service applies without the signature, so a phone is told which one it hit. */
+    /** The rules the service and the ledger apply, so a phone is told which one it hit before it signs. */
     fun problem(nowSeconds: Long = System.currentTimeMillis() / 1_000L): String? = when {
         amountUnits != GameEventSigner.STAKE_UNITS ->
             "A PvP stake is exactly ${GameEventSigner.STAKE_UNITS} base units."
@@ -43,6 +65,15 @@ internal data class MatchStakeRequest(
         payee == GameEventSigner.NO_WALLET -> "A machine has no wallet to charge."
         !Regex("^[0-9a-f]{16,64}$").matches(nonce) ->
             "A stake nonce is 16 to 64 lowercase hexadecimal characters."
+        // The two rules below are the ledger's, not the service's, and the service cannot repair them afterwards:
+        // both fields travel inside the signed envelope, so a stake that fails them is stored, played, settled and
+        // then refused by the node — with the stake marked used and the money still in the payer's wallet.
+        gasLimit < requiredTransferGas() ->
+            "The node would refuse this transfer: it needs a gas limit of at least ${requiredTransferGas()}, and " +
+                "these terms say $gasLimit. Nothing was signed."
+        fee < minimumTransferFee(amountUnits) ->
+            "The node would refuse this transfer: the fee for $amountUnits base units is at least " +
+                "${minimumTransferFee(amountUnits)}, and these terms say $fee. Nothing was signed."
         expiresAt <= nowSeconds -> "That deadline has passed, so the transfer could never be used."
         expiresAt > nowSeconds + GameEventSigner.STAKE_MAX_LIFETIME_SECONDS ->
             "A stake may not outlive the next 24 hours."

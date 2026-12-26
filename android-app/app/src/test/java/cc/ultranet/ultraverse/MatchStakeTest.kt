@@ -5,6 +5,8 @@ import cc.ultranet.ultraverse.wallet.GameEventSigner
 import cc.ultranet.ultraverse.wallet.MatchStake
 import cc.ultranet.ultraverse.wallet.MatchStakeRequest
 import cc.ultranet.ultraverse.wallet.SignedTransfer
+import cc.ultranet.ultraverse.wallet.minimumTransferFee
+import cc.ultranet.ultraverse.wallet.requiredTransferGas
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -139,6 +141,33 @@ class MatchStakeTest {
             "A stake nonce is 16 to 64 lowercase hexadecimal characters.",
             base.copy(nonce = "xyz").problem(nowSeconds = now),
         )
+        // The ledger's two rules. Both fields travel inside the signature, so a stake that fails them would be
+        // stored, played out and settled before the node refused the transfer.
+        assertEquals(
+            "The node would refuse this transfer: it needs a gas limit of at least 81475, and these terms say " +
+                "21000. Nothing was signed.",
+            base.copy(gasLimit = 21_000).problem(nowSeconds = now),
+        )
+        assertEquals(
+            "The node would refuse this transfer: the fee for 100 base units is at least 1, and these terms say " +
+                "0. Nothing was signed.",
+            base.copy(fee = 0).problem(nowSeconds = now),
+        )
+    }
+
+    /**
+     * The floor is the node's own arithmetic, pinned here so a change in the ledger's gas model fails in a unit test
+     * rather than in a collected charge:
+     *
+     * `21 000` base + `50 000` for the Groth16 proof the node attaches to every transfer + `10 000` nullifier +
+     * `(64 + 64 + 4 627) / 10` for the two addresses and the Dilithium-5 signature.
+     */
+    @Test
+    fun theLedgerFloorForAStakeIsPinned() {
+        assertEquals(81_475L, requiredTransferGas())
+        assertEquals(1L, minimumTransferFee(100))
+        assertEquals(1L, minimumTransferFee(0))
+        assertEquals(100L, minimumTransferFee(10_000))
     }
 
     /**
