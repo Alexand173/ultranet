@@ -10840,6 +10840,91 @@ mod reward_pools {
         );
     }
 
+    /// The ledger's fee floor, refused at the door instead of after the game.
+    ///
+    /// `src/async_validator.rs:103` accepts a transfer only when `fee >= amount / 100`, which is 1 for a 100-unit
+    /// stake, and it applies that rule when the transfer is submitted — long after the game was played and the
+    /// match settled. An envelope that cannot clear the floor must not be held: it would leave the payer with a
+    /// stake they can never spend and the winner with a charge nobody can collect.
+    #[tokio::test]
+    async fn a_stake_whose_envelope_underpays_the_ledgers_fee_floor_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        // 100 base units with a fee of 0: the floor is `max(1, 100 / 100)` = 1.
+        let envelope = transfer_envelope(&w, &b, 100, 0);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope),
+        ) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(
+                    reason.contains("fee is 0") && reason.contains("at least 1"),
+                    "the refusal names what it got and what the ledger asks: {reason}"
+                )
+            }
+            other => panic!("an envelope the ledger would refuse must not be held: {other:?}"),
+        }
+        assert!(
+            h.service.store().stake_of(&match_id, &w).unwrap().is_none(),
+            "a refused stake leaves no row behind"
+        );
+    }
+
+    /// The floor is inclusive: the node accepts a fee equal to `amount / 100`, so the service must too.
+    ///
+    /// Without this, the test above cannot tell a floor from a ban — `fee < 10` would satisfy it just as well, and
+    /// that is the wrong rule. The vector the clients pin carries 10 for the same reason: anything at or above the
+    /// floor is a fee a payer may choose.
+    #[tokio::test]
+    async fn a_stake_whose_envelope_pays_exactly_the_fee_floor_is_held() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 1);
+        let held = hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope),
+        )
+        .expect("a fee at the floor is what the node itself answers for 100 units");
+        assert_eq!(held.state, "held");
+    }
+
+    /// The floor the service applies is the node's own answer, for every amount — not a formula re-derived beside it.
+    ///
+    /// `UltraBlockchain::minimum_transfer_fee` admits a transfer (`src/lib.rs`, "Fee is too low! Minimum: …"), quotes
+    /// it at `/api/transaction/estimate`, and prices this platform's payouts (`rules::payout_fee`). The async
+    /// validator inlines a looser `tx.amount / 100` (`src/async_validator.rs`), which is the same rule above 100 base
+    /// units and answers **0 below it**, so the two ledger rules genuinely disagree there. The service asks the
+    /// node's function rather than re-deriving either, which puts it on the stricter rule: a stake that clears it
+    /// clears both, and no stake can be held that the node would refuse.
+    #[test]
+    fn the_stake_fee_floor_is_the_nodes_own_answer_for_every_amount() {
+        for amount in [0u64, 1, 50, 99, 100, 101, 9_999, 10_000, 1_000_000] {
+            let floor = crate::games::matches::stake_fee_floor(amount);
+            assert_eq!(
+                floor,
+                crate::UltraBlockchain::minimum_transfer_fee(amount),
+                "the service must ask the node, not re-derive its rule, for {amount}"
+            );
+            assert!(
+                floor >= amount / 100,
+                "the service's floor may never sit below the validator's inline floor: {amount}"
+            );
+        }
+        // The disagreement, pinned rather than assumed: below 100 base units the validator's integer division
+        // answers 0, while the node's own minimum is 1. The service follows the node.
+        assert_eq!(50u64 / 100, 0, "the validator's inline rule is integer division");
+        assert_eq!(crate::UltraBlockchain::minimum_transfer_fee(50), 1);
+        assert_eq!(crate::games::matches::stake_fee_floor(50), 1);
+    }
+
     /// A stake carries the payer's own signature. A bystander — or the opponent — signing these terms
     /// authorises nothing, even though the terms are the ones White would sign.
     #[tokio::test]

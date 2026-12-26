@@ -241,5 +241,86 @@ nije popunio, i tako je zapisana.
 ### 10.5 Otvoreno
 
 - Rust test za floor (envelope sa `fee < amount/100` se odbija) ne postoji; predlog je jedinični test u
-  `src/games/tests.rs`.
+  `src/games/tests.rs`. **Zatvoreno u §11.**
 - `src/games/tests.rs:10893` ima `unused variable: b` upozorenje koje postoji pre ovog koraka.
+
+---
+
+## 11. Fee floor na strani servisa — 2026-12-26, 09:09–09:11 UTC
+
+Grana `test/games-stake-fee-floor`, izvedena iz `143a46c` (vrh PR-a #58), jer fiksturi `stake_for` /
+`transfer_envelope` / `hold` postoje samo tamo.
+
+### 11.1 Praznina je bila veća od „nema testa"
+
+`hold_stake` (`src/games/service.rs`) odbija stake zbog neaktivnog meča, tuđih novčanika, hash-a koji ne odgovara
+bajtovima, pogrešnog primaoca, pogrešnog iznosa, lošeg potpisa i već držanog stake-a — a **`transfer.fee` nikad ne
+čita**. Polje se parsira i odbacuje. Ispravna formulacija §10.5 zato nije „nema Rust testa" nego „**nema Rust
+pravila**": klijenti su odbijali pre potpisa, node posle naseljene partije, a servis u sredini nije imao šta da
+proveri.
+
+### 11.2 Pravilo
+
+```rust
+// src/games/service.rs, u hold_stake, posle provere iznosa:
+let floor = matches::stake_fee_floor(transfer.amount);
+if transfer.fee < floor {
+    return Err(GamesError::StakeRefused(format!(
+        "the envelope's fee is {}, and the ledger asks for at least {floor}",
+        transfer.fee
+    )));
+}
+
+// src/games/matches.rs:
+pub fn stake_fee_floor(amount_units: u64) -> u64 {
+    crate::UltraBlockchain::minimum_transfer_fee(amount_units)
+}
+```
+
+**Ispravka prvobitne verzije.** Prva verzija je računala `(transfer.amount / 100).max(1)` i tvrdila da „prati ledger".
+To je bilo numerički tačno za 100 jedinica, ali tvrdnja je bila prejaka: ledger ima **dve** formule i one se ne
+poklapaju ispod 100 jedinica.
+
+| mesto | pravilo | za iznos 50 |
+| --- | --- | --- |
+| `UltraBlockchain::minimum_transfer_fee` (`src/lib.rs`) — prijem transfera, `/api/transaction/estimate`, faucet, `rules::payout_fee` | `max(1, amount / 100)`, a `0` za `amount == 0` | **1** |
+| `src/async_validator.rs:103` (inline) | `tx.amount / 100`, celobrojno | **0** |
+
+Dakle asinhroni validator je **labaviji** od node-ovog sopstvenog minimuma, i to je jedino mesto koje odstupa. Servis
+zato ne izvodi ni jednu formulu sam: pita `UltraBlockchain::minimum_transfer_fee`, funkciju koju node koristi i za
+prijem i za quote. Time sedi na strožem od dva pravila — stake koji prođe njega prođe i oba, pa servis ne može da
+drži transfer koji bi node odbio. `amount == 0` daje floor 0, ali do njega se ne stiže: provera iznosa odbija sve
+osim tačno `PVP_STAKE_UNITS` pre nego što se fee pročita.
+
+`GamesError::StakeRefused` doc komentar je dopunjen, jer je do sada nabrajao razloge bez ovog.
+
+### 11.3 Testovi i dokaz da imaju zube
+
+| test | tvrdi |
+| --- | --- |
+| `a_stake_whose_envelope_underpays_the_ledgers_fee_floor_is_refused` | `fee = 0` → `StakeRefused`, poruka imenuje oba broja, i **nijedan red ne ostaje** u `match_stakes` |
+| `a_stake_whose_envelope_pays_exactly_the_fee_floor_is_held` | `fee = 1` → `held`; bez ovoga test odbijanja ne razlikuje floor od zabrane (`fee < 10` bi ga prošao) |
+| `the_stake_fee_floor_is_the_nodes_own_answer_for_every_amount` | za `0, 1, 50, 99, 100, 101, 9 999, 10 000, 1 000 000`: servisov floor **je** `minimum_transfer_fee` i **nikad nije ispod** `amount / 100`; plus da se dve ledger formule razilaze na 50 (validator 0, node 1) i da servis prati node |
+
+Treći test postoji jer je prva verzija tvrdila poklapanje sa ledgerom koje nije bilo provereno — sada je provereno,
+i to na mestu gde se formule zaista razilaze.
+
+**Mutaciona provera:** kada se floor privremeno postavi na `0`, test odbijanja pada sa
+`an envelope the ledger would refuse must not be held: Ok(StakeResponse { … "state": "held" })` — dakle pre pravila
+servis zaista **primi** stake sa fee 0. Pravilo je vraćeno i sve je ponovo zeleno.
+
+| provera | rezultat |
+| --- | --- |
+| `cargo test --lib -j 1 games::tests::reward_pools::a_stake` | **8/8** (happy path, tuđi novčanik, pogrešan iznos, neaktivan meč, tuđi potpis, naplata, dva nova) |
+| `cargo test --lib -j 1 the_canonical` | **5/5** — pinovi netaknuti |
+| `cargo test --lib -j 1 a_stake_whose_envelope` | **2/2** |
+
+### 11.4 Šta ostaje
+
+- **Stacked PR ne pokreće CI.** Sva tri `pull_request` trigera (`windows-tests`, `version-consistency`,
+  `adapter-reproducibility`) traže `branches: [main]`, a PR #59 je otvoren prema `fix/chess-verified-per-result`, pa
+  GitHub ne prijavljuje nijedan check. Dokaz za ovaj commit je zato samo lokalni, serijski (`8/8` + `5/5`). CI se
+  pokreće tek kada se PR preusmeri na `main` posle #58, ili ručno preko `gh workflow run windows-tests.yml --ref
+  test/games-stake-fee-floor` — dispatch radi na grani i ne dira #58.
+- Gas floor (`81 475`) nije dodat u istu proveru: menja šta device fiksturi vežbaju i traži novi dust prolaz.
+- Odbijanje je novi ugovor prema klijentima: `400`, kod `stake_refused`, poruka imenuje brojeve.
