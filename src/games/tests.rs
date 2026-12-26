@@ -1073,6 +1073,150 @@ async fn a_chess_win_the_board_contradicts_is_refused_rather_than_recorded() {
     assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
 }
 
+/// A `result/v2` payload for `moves`: the same shape as v1 with `variant` inserted where v1 keeps `flags`.
+fn chess_v2_payload_for(variant: u8, moves: &[(u8, u8, u8)], fen: Option<&str>) -> Vec<u8> {
+    let mut out = vec![2u8, 2];
+    out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+    out.extend_from_slice(&20_000u32.to_le_bytes());
+    out.push(0); // the side the submitting address plays: White
+    out.push(variant);
+    out.push(if fen.is_some() { 1 } else { 0 }); // flags: bit 0 is FEN_START
+    out.push(0); // claimed: unfinished
+    out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+    if let Some(fen) = fen {
+        out.push(fen.len() as u8);
+        out.extend_from_slice(fen.as_bytes());
+    }
+    for (from, to, promo) in moves {
+        out.extend_from_slice(&[*from, *to, *promo]);
+    }
+    out
+}
+
+/// The service reads the version before anything else, so a payload that names another ruleset than the report
+/// does is refused rather than judged under one of them.
+#[tokio::test]
+async fn a_v2_payload_whose_variant_disagrees_with_the_mode_is_refused() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "classic".into();
+    request.payload = Some(hex::encode(chess_v2_payload_for(2, &[(12, 28, 0)], None)));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("different games"), "{reason}");
+        }
+        other => panic!("a payload naming another ruleset must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+/// `result/v1` has no variant byte, so an anti game reported with it would be judged by the standard rules. The
+/// service refuses it instead, which is what stops a wrong verdict being recorded as merely unverified.
+#[tokio::test]
+async fn an_anti_report_must_name_its_variant() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    request.payload = Some(hex::encode(chess_payload_for(0, &[])));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("result/v2"), "{reason}"),
+        other => panic!("a v1 anti report must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_chess_payload_version_is_refused() {
+    let h = harness(Options::default());
+    let mut payload = chess_payload_for(0, &[]);
+    payload[0] = 3;
+    let mut request = h.chess(A, GAME_ID_1);
+    request.payload = Some(hex::encode(&payload));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("result/v3"), "{reason}"),
+        other => panic!("a version this service does not read must be refused, got {other:?}"),
+    }
+}
+
+/// The half of the pair that matters now: a correct v2 anti payload must get **past** the header checks. The
+/// referee is still v1-only, so the request is refused — but by the board, not by the version. When H1 lands this
+/// assertion flips to a verdict, and the test name says which phase it belongs to.
+#[tokio::test]
+async fn an_anti_v2_payload_reaches_the_referee_instead_of_being_refused_for_its_version() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    request.payload = Some(hex::encode(chess_v2_payload_for(2, &[(12, 28, 0)], None)));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::AnswerRefused(reason)) => {
+            assert!(reason.contains("referee"), "the board must be the one refusing: {reason}");
+            assert!(
+                !reason.contains("this service reads result/v1"),
+                "the service must not refuse the version it now reads: {reason}"
+            );
+        }
+        other => panic!("expected the referee's refusal, got {other:?}"),
+    }
+}
+
+/// Anti-Chess has no issued start, so a start position in an anti payload is a game the service never bound the
+/// player to.
+#[tokio::test]
+async fn an_anti_v2_payload_may_not_carry_a_start_position() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    request.payload = Some(hex::encode(chess_v2_payload_for(2, &[], Some(fen))));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => assert!(reason.contains("carries no FEN"), "{reason}"),
+        other => panic!("an anti payload with a start must be refused, got {other:?}"),
+    }
+}
+
+/// A v2 Classic game starts from the standard position. A payload naming its own start is a mate in a position
+/// the service never bound the game to, so it is refused rather than judged.
+#[tokio::test]
+async fn a_v2_classic_payload_may_not_carry_a_start_position() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "classic".into();
+    let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    request.payload = Some(hex::encode(chess_v2_payload_for(0, &[(12, 28, 0)], Some(fen))));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("a Classic result starts from the standard position"), "{reason}");
+        }
+        other => panic!("a v2 classic payload with a start must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+/// A v1 Classic payload is not read for a start at all — H0 must leave that path exactly as it found it. The FEN
+/// field here is nonsense on purpose: if the service read it, the refusal would be its own, naming the length.
+#[tokio::test]
+async fn a_v1_classic_payload_does_not_have_its_start_read() {
+    let h = harness(Options::default());
+    let mut payload = vec![1u8, 2];
+    payload.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+    payload.extend_from_slice(&20_000u32.to_le_bytes());
+    payload.push(0); // side
+    payload.push(1); // flags: FEN_START, which v1 Classic ignores
+    payload.push(0); // claimed
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.push(0); // fen_len = 0: nonsense, and never read on this path
+    payload.extend_from_slice(&[12, 28, 0]);
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "classic".into();
+    request.payload = Some(hex::encode(&payload));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::AnswerRefused(reason)) => {
+            assert!(reason.contains("referee"), "the board must be the one answering: {reason}");
+        }
+        other => panic!("v1 Classic must not have its FEN read by the service, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_chess_game_id_pays_once_and_cannot_be_claimed_by_two_addresses() {
     let h = harness(Options::default());
@@ -2642,6 +2786,125 @@ mod http {
         assert_eq!(body["games"][0]["game"], "grid");
         assert_eq!(body["games"][0]["verified"], true);
         assert_eq!(body["games"][1]["verified"], false);
+    }
+
+    /// The stake route, through the router a client actually talks to: a held stake answers `held`, creates no
+    /// charge, and a second one for the same wallet and match is the conflict it is.
+    ///
+    /// The second half of the point is what is *not* here: the route returns a row and no transaction hash,
+    /// because a stake is the payment that would be made if this side loses, not a payment.
+    #[actix_web::test]
+    async fn the_stake_route_holds_the_transfer_and_sends_nothing() {
+        let h = harness(Options::default());
+        let app = app!(h);
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let uri = format!(
+            "/api/games/matches/{}/{match_id}/stake",
+            crate::games::identity::CHESS_REGISTRY_ID
+        );
+        let stake = stake_for(
+            &match_id,
+            &w,
+            &b,
+            &white,
+            "0123456789abcdef",
+            now + 3_600,
+            transfer_envelope(&w, &b, 100, 10),
+        );
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::post().uri(&uri).set_json(&stake).to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["success"], true);
+        assert_eq!(body["state"], "held");
+        assert_eq!(body["payer"], w.as_str());
+        assert_eq!(body["amount_units"], 100);
+        assert!(body.get("tx_hash").is_none(), "{body}");
+        assert_eq!(
+            h.service.store().match_charge(&match_id).unwrap(),
+            None,
+            "the route holds the transfer; the worker is what sends it"
+        );
+
+        // The same wallet, the same match: the first stake is the one on record.
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::post().uri(&uri).set_json(&stake).to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "stake_already_held");
+
+        // And a stake the payer did not sign over is a `400`, not a `409`: it is the request that is wrong.
+        let mut swapped = stake;
+        swapped.envelope = transfer_envelope(&w, &b, 100, 9_999);
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::post().uri(&uri).set_json(&swapped).to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "stake_refused");
+    }
+
+    /// A stake is a whole signed transfer, hex-encoded — about 60 KB for a real Dilithium-5 key and signature —
+    /// so the shared 32 KiB body limit would refuse every stake a phone could make. This route has its own, and
+    /// this is the test that keeps it there: a realistic body must reach the rules (and be refused for a reason
+    /// about the stake), while a body over the route's own cap is still refused as too large.
+    #[actix_web::test]
+    async fn a_stake_body_that_carries_a_real_transfer_reaches_the_rules() {
+        let h = harness(Options::default());
+        let app = app!(h);
+        let uri = format!(
+            "/api/games/matches/{}/abcdef0123456789/stake",
+            crate::games::identity::CHESS_REGISTRY_ID
+        );
+        // 30,000 bytes of envelope, hex: the size of a transfer with a real public key and signature in it.
+        let envelope = "ab".repeat(30_000);
+        let body = json!({
+            "payer": "1".repeat(64),
+            "payee": "2".repeat(64),
+            "amount_units": 100,
+            "nonce": "abcdef0123456789",
+            "expires_at": 1_800_000_010_u64,
+            "envelope_hash": "5a".repeat(32),
+            "envelope": envelope,
+            "proof": { "public_key": "ab".repeat(16), "signature": "cd".repeat(16) },
+        });
+        let (status, answer) = json_of(
+            call_service(
+                &app,
+                TestRequest::post()
+                    .uri(&uri)
+                    .insert_header(("Content-Type", "application/json"))
+                    .set_payload(body.to_string())
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_ne!(
+            answer["code"], "payload_too_large",
+            "a real stake body ({status}) is larger than the shared limit and must still reach the route: {answer}"
+        );
+        // Over this route's own cap, it is still refused before parsing — a bigger envelope cannot be smuggled in.
+        let oversized = json!({ "envelope": "ab".repeat(140_000) });
+        let (status, answer) = json_of(
+            call_service(
+                &app,
+                TestRequest::post()
+                    .uri(&uri)
+                    .insert_header(("Content-Type", "application/json"))
+                    .set_payload(oversized.to_string())
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(answer["code"], "payload_too_large");
     }
 
     /// The retention pass runs on the service's own clock, and its boundary is the window itself: a board
@@ -9038,6 +9301,30 @@ mod reward_pools {
             signature: hex::encode(keys.sign(&digest)),
         };
 
+        // The match must have been played for a result to be about it: the plies the payload reports, recorded.
+        let played_at = h.service.now();
+        for (index, mv) in super::payload_plies(&payload).into_iter().enumerate() {
+            let ply = index as u32 + 1;
+            let signer = if ply % 2 == 1 { &white } else { &black };
+            h.service
+                .store()
+                .move_append(
+                    &crate::games::store::MoveInput {
+                        game: crate::games::identity::CHESS_REGISTRY_ID,
+                        match_id: &match_id,
+                        ply,
+                        by_address: &signer.address(),
+                        mv: &mv,
+                        nonce: "0123456789abcdef",
+                        timestamp: played_at,
+                        signature: "00",
+                        public_key: "00",
+                    },
+                    played_at,
+                )
+                .expect("the ply the result reports is recorded");
+        }
+
         let day = h.service.today();
         let before = h.service.wallet(&white_address).unwrap();
         let response = h
@@ -9077,6 +9364,49 @@ mod reward_pools {
         assert_eq!(credit.amount_units, 100);
         assert_eq!(h.service.wallet(&white_address).unwrap().credited_units, before.credited_units,
             "a pool-paid result must never move the legacy balance");
+        // The payout is not left for the worker's sweep: the reservation and the network fee it will be sent
+        // with are one commitment, written in the transaction that promised the money.
+        let queued = h.service.store().pool_payouts_for(crate::games::identity::CHESS_REGISTRY_ID).unwrap();
+        assert_eq!(queued.len(), 1, "the reward is already queued when the result is recorded");
+        assert_eq!(queued[0].to_address, white_address);
+        assert_eq!(queued[0].amount_units, 100);
+    }
+
+    /// A game paid from its own pool is limited by its approved policy, not by the platform's older counters.
+    ///
+    /// The counters and the legacy solvency answer "may this be promised out of a shared balance". A pool game's
+    /// money is not in that balance: `reserve_in` applies the policy's per-player and per-game limits and asks
+    /// the pool, in the transaction that creates the promise. Gating the two paths twice would refuse a win the
+    /// owner's policy allows, and blame a balance the result never touches.
+    #[test]
+    fn a_pool_game_is_not_gated_by_the_legacy_counters() {
+        use crate::games::rules::{decide, Counters, RecordedReason, Solvency, Verification, Verdict};
+        let policy = crate::games::rules::Policy::standard(crate::games::rules::TEST_CHESS_CHAIN_ID)
+            .with_chess_paying();
+        let chess = policy.game("chess").expect("chess has terms");
+        let spent = Counters {
+            address_in_game: 99,
+            game: 9_999,
+            global: 99_999,
+            client: 999,
+        };
+        let nothing_left = Solvency {
+            pool_units: 0,
+            outstanding_units: 0,
+            reserve_units: 0,
+        };
+        assert_eq!(
+            decide(&policy, &chess, &spent, true, &nothing_left),
+            Verdict::Rewarded { units: chess.reward_units },
+            "the policy and the pool decide; neither the counters nor the legacy balance is asked"
+        );
+        // The same counters still stop a game that pays from the legacy balance: that path is untouched.
+        let mut legacy_paid = chess.clone();
+        legacy_paid.verification = Verification::NativeEngine;
+        assert_eq!(
+            decide(&policy, &legacy_paid, &spent, true, &nothing_left),
+            Verdict::Recorded(RecordedReason::AddressLimit)
+        );
     }
 
     fn verdict(outcome: Outcome, module: [u8; 32]) -> ValidatedResult {
@@ -10329,6 +10659,1337 @@ mod reward_pools {
         h.service.pool_check_solvency().await.unwrap();
         h.service.store().pools_set_frozen(false, None).unwrap();
         assert!(h.service.reserve_reward(&game.game_id, "after", &player(2), &win).is_ok());
+    }
+
+    /// The one hand-operated pool transition. Freezing needs nobody's permission; clearing it needs a reason,
+    /// an address, and something to clear — and a refusal must leave the freeze exactly where it was.
+    #[tokio::test]
+    async fn an_unfreeze_needs_a_reason_a_freeze_and_an_operator() {
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let operator = player(9);
+        let now = 1_700_000_000;
+        assert!(
+            matches!(
+                store.pools_unfreeze("topped up", &operator, now),
+                Err(crate::games::pools::PoolError::Invalid(_))
+            ),
+            "nothing is frozen, so there is nothing to undo"
+        );
+        store
+            .pools_set_frozen(true, Some("the payout wallet holds 500 but 1,000 is owed"))
+            .unwrap();
+        for (reason, who) in [("   ", operator.as_str()), ("the wallet was topped up", "not-a-wallet")] {
+            assert!(
+                matches!(
+                    store.pools_unfreeze(reason, who, now),
+                    Err(crate::games::pools::PoolError::Invalid(_))
+                ),
+                "{reason:?} by {who} must be refused"
+            );
+        }
+        assert!(store.pools_frozen().unwrap().is_some(), "a refused unfreeze changes nothing");
+        store.pools_unfreeze("the wallet was topped up to 5,000", &operator, now).unwrap();
+        assert!(store.pools_frozen().unwrap().is_none(), "the holds are off");
+        assert!(
+            matches!(
+                store.pools_unfreeze("again", &operator, now),
+                Err(crate::games::pools::PoolError::Invalid(_))
+            ),
+            "the second unfreeze has nothing to do"
+        );
+    }
+
+    /// What the operator's audit reads: every pool once, with the numbers a `read_pool` gives.
+    #[tokio::test]
+    async fn the_pool_audit_lists_every_pool_with_what_it_holds() {
+        let h = harness(Options::default());
+        assert!(h.service.store().pools_all().unwrap().is_empty(), "no pool before anything is funded");
+        let (_, _, game) = ready(&h, 7, 1_000, 100).await;
+        let pools = h.service.store().pools_all().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].game_id, game.game_id);
+        assert_eq!(pools[0].funded, 1_000);
+        assert_eq!(pools[0].available, 1_000, "nothing reserved yet, so all of it is available");
+    }
+
+    /// A PvP stake is consumed once, for the winner the loser named, and never for a draw.
+    ///
+    /// The safety is in the keys: `match_stakes` is keyed by `(match_id, payer)` and `match_charges` by
+    /// `match_id` alone, so the second report of one finish finds the first charge instead of producing a second
+    /// transfer, and a second wallet cannot add a stake to a match that already has one from it.
+    #[tokio::test]
+    async fn a_stake_is_charged_once_for_the_winner_the_loser_named() {
+        use crate::games::matches::{StakeBinding, StakeError};
+        use sha3::Digest;
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = 1_700_000_000;
+        let (winner, loser, third) = (player(1), player(2), player(3));
+        let envelope = hex::encode(br#"{"signed":"transfer"}"#);
+        let digest: [u8; 32] = sha3::Sha3_256::digest(br#"{"signed":"transfer"}"#).into();
+        let binding = StakeBinding {
+            match_id: "match-000000000001",
+            payer: &loser,
+            payee: &winner,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 3_600,
+            envelope_hash: digest,
+        };
+        store
+            .stake_hold(&binding, &envelope, now)
+            .expect("the loser's stake is held");
+        // A staked match is symmetric: the winner staked too, or nothing is collected. The same envelope bytes
+        // serve both rows here because this test is about the charge, not about the envelopes.
+        let counterpart = StakeBinding {
+            payer: &winner,
+            payee: &loser,
+            ..binding
+        };
+        store
+            .stake_hold(&counterpart, &envelope, now)
+            .expect("the winner's stake is held");
+        assert!(
+            matches!(store.stake_hold(&binding, &envelope, now), Err(StakeError::AlreadyClaimed)),
+            "a wallet holds one stake per match; a second is refused rather than replacing the first"
+        );
+        assert!(
+            matches!(store.stake_charge(binding.match_id, &winner, &winner, now), Err(StakeError::Invalid(_))),
+            "a draw names one address twice and charges nobody"
+        );
+        assert!(
+            matches!(store.stake_charge(binding.match_id, &third, &loser, now), Err(StakeError::Mismatch(_))),
+            "the stake pays the opponent it names, not whoever happened to win"
+        );
+        let charge = store.stake_charge(binding.match_id, &winner, &loser, now).expect("the win charges");
+        assert_eq!(charge.state, "queued");
+        assert_eq!(charge.amount_units, 100);
+        assert_eq!(
+            store.stake_of(binding.match_id, &loser).unwrap().expect("the stake").state,
+            "charged"
+        );
+        assert_eq!(
+            store.stake_charge(binding.match_id, &winner, &loser, now).unwrap(),
+            charge,
+            "the same finish reported again is the same charge, never a second transfer"
+        );
+        assert!(
+            matches!(
+                store.stake_charge(binding.match_id, &loser, &winner, now),
+                Err(StakeError::Conflict(_)) | Err(StakeError::AlreadyClaimed)
+            ),
+            "a different result for a match already charged is refused"
+        );
+        assert!(
+            matches!(
+                store.stake_charge("match-000000000002", &loser, &winner, now),
+                Err(StakeError::NotFound(_))
+            ),
+            "the winner held no stake, so nothing may be claimed from them"
+        );
+    }
+
+    // --- the stake route: what a payer signs, and what the service will not hold --------------------
+
+    fn hold(
+        h: &Harness,
+        match_id: &str,
+        request: crate::games::service::StakeHoldRequest,
+    ) -> Result<crate::games::service::StakeResponse, GamesError> {
+        h.service
+            .hold_stake(crate::games::identity::CHESS_REGISTRY_ID, match_id, request)
+    }
+
+    /// The happy path, and the property that makes it safe: the bytes are stored, and nothing is sent.
+    #[tokio::test]
+    async fn a_stake_is_held_for_the_transfer_its_payer_signed() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 10);
+        let held = hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope.clone()),
+        )
+        .expect("White's stake is held");
+        assert_eq!(held.state, "held");
+        assert_eq!((held.payer.as_str(), held.payee.as_str()), (w.as_str(), b.as_str()));
+        assert_eq!(held.amount_units, 100);
+        let stored = h.service.store().stake_of(&match_id, &w).unwrap().expect("the stake");
+        assert_eq!(
+            stored.envelope, envelope,
+            "the bytes stored are the bytes signed, so the worker can submit them unchanged"
+        );
+        assert_eq!(stored.state, "held");
+        assert_eq!(
+            h.service.store().match_charge(&match_id).unwrap(),
+            None,
+            "holding a stake is not a payment: no charge exists until the match is decided"
+        );
+        assert_eq!(
+            h.service
+                .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+                .unwrap()
+                .state,
+            "active",
+            "a stake says nothing about the result of the match"
+        );
+    }
+
+    /// A stake carries the payer's own signature. A bystander — or the opponent — signing these terms
+    /// authorises nothing, even though the terms are the ones White would sign.
+    #[tokio::test]
+    async fn a_stake_signed_by_the_opponent_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 10);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &black, "0123456789abcdef", now + 3_600, envelope),
+        ) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("somebody other than the payer"), "{reason}")
+            }
+            other => panic!("expected a refused stake, got {other:?}"),
+        }
+        assert_eq!(h.service.store().stake_of(&match_id, &w).unwrap(), None, "nothing was held");
+    }
+
+    /// The hash is the reason the service can hold a transfer it cannot re-sign: the bytes it will send must be
+    /// the bytes the payer signed over. An envelope swapped for one with a larger fee is a different envelope.
+    #[tokio::test]
+    async fn an_envelope_swapped_after_signing_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let signed_over = transfer_envelope(&w, &b, 100, 10);
+        let mut request = stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, signed_over);
+        // The same payer, the same payee, the same amount — and a fee that is not the one signed.
+        request.envelope = transfer_envelope(&w, &b, 100, 9_999);
+        match hold(&h, &match_id, request) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("not the transfer its hash names"), "{reason}")
+            }
+            other => panic!("expected a refused stake, got {other:?}"),
+        }
+    }
+
+    /// A stake pays one wallet: the opponent of this match. Paying a third wallet is a transfer to a stranger.
+    #[tokio::test]
+    async fn a_stake_that_pays_a_third_wallet_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let stranger = address_of(&QuantumKeyPair::generate());
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &stranger, 100, 10);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &stranger, &white, "0123456789abcdef", now + 3_600, envelope),
+        ) {
+            Err(GamesError::MatchMismatch(reason)) => {
+                assert!(reason.contains("not the players of this match"), "{reason}")
+            }
+            other => panic!("expected a mismatch, got {other:?}"),
+        }
+    }
+
+    /// A deadline that has passed is dead: the service will not hold a transfer it may never send.
+    #[tokio::test]
+    async fn an_expired_stake_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 100, 10);
+        match hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now, envelope),
+        ) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("expired"), "{reason}")
+            }
+            other => panic!("expected an expired stake, got {other:?}"),
+        }
+    }
+
+    /// The amount is not the client's to choose: a PvP stake is 100 base units, one model for all three modes.
+    #[tokio::test]
+    async fn a_stake_for_another_amount_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let envelope = transfer_envelope(&w, &b, 50, 10);
+        let mut request =
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, envelope);
+        request.amount_units = 50;
+        match hold(&h, &match_id, request) {
+            Err(GamesError::StakeRefused(reason)) => {
+                assert!(reason.contains("exactly 100 base units"), "{reason}")
+            }
+            other => panic!("expected a refused amount, got {other:?}"),
+        }
+    }
+
+    /// One wallet, one stake, one match. A second hold is refused rather than replacing the first, which would
+    /// leave a transfer the payer signed alive and unreferenced.
+    #[tokio::test]
+    async fn a_second_stake_for_the_same_match_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let request = || {
+            stake_for(
+                &match_id,
+                &w,
+                &b,
+                &white,
+                "0123456789abcdef",
+                now + 3_600,
+                transfer_envelope(&w, &b, 100, 10),
+            )
+        };
+        hold(&h, &match_id, request()).expect("the first stake is held");
+        assert!(
+            matches!(hold(&h, &match_id, request()), Err(GamesError::StakeAlreadyHeld)),
+            "the second hold is refused, so the first transfer stays the one on record"
+        );
+    }
+
+    /// A stake is only meaningful for a match that can still be played: a declaration nobody accepted has no
+    /// agreed opponent, and a match id nobody registered has no match.
+    #[tokio::test]
+    async fn a_stake_on_a_match_that_is_not_active_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let pending = "stake-pending-0001";
+        // White declares it and Black never accepts: the row is `pending`, and no opponent is agreed.
+        h.service
+            .register_match(match_declaration(
+                "create",
+                pending,
+                &w,
+                &b,
+                &white,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("white declares the match");
+        match hold(
+            &h,
+            pending,
+            stake_for(pending, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        ) {
+            Err(GamesError::MatchNotActive(state)) => assert_eq!(state, "pending"),
+            other => panic!("expected a pending match, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                hold(
+                    &h,
+                    "stake-nobody-registered",
+                    stake_for(
+                        "stake-nobody-registered",
+                        &w,
+                        &b,
+                        &white,
+                        "0123456789abcdef",
+                        now + 3_600,
+                        transfer_envelope(&w, &b, 100, 10),
+                    ),
+                ),
+                Err(GamesError::UnknownMatch)
+            ),
+            "a match id nobody registered has no players to stake"
+        );
+    }
+
+    /// One decided match with both sides staked, leaving a `queued` charge behind.
+    fn queued_charge(store: &crate::games::store::GamesStore, match_id: &str, now: u64) {
+        use crate::games::matches::StakeBinding;
+        use sha3::Digest;
+        let (winner, loser) = (player(1), player(2));
+        let bytes = br#"{"signed":"transfer"}"#;
+        let envelope = hex::encode(bytes);
+        let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
+        let binding = StakeBinding {
+            match_id,
+            payer: &loser,
+            payee: &winner,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 3_600,
+            envelope_hash,
+        };
+        store.stake_hold(&binding, &envelope, now).expect("the loser's stake is held");
+        let counterpart = StakeBinding {
+            payer: &winner,
+            payee: &loser,
+            ..binding
+        };
+        store.stake_hold(&counterpart, &envelope, now).expect("the winner's stake is held");
+        store.stake_charge(match_id, &winner, &loser, now).expect("the win charges");
+    }
+
+    /// What `pool-audit` reads: the four states counted apart, and the rows that need a person listed with
+    /// their reason. A settled charge is not among them, because nothing is left to do about it.
+    #[tokio::test]
+    async fn the_audit_separates_queued_submitted_settled_and_failed_charges() {
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = 1_700_000_000;
+        assert_eq!(
+            store.match_charge_counts().unwrap(),
+            crate::games::store::MatchChargeCounts::default(),
+            "nothing has been decided with a stake, so every count is zero"
+        );
+        for match_id in ["audit-queued-0001", "audit-inflight-001", "audit-settled-000", "audit-failed-0001"] {
+            queued_charge(store, match_id, now);
+        }
+        store
+            .match_charge_mark_submitted("audit-inflight-001", &"ab".repeat(32), now)
+            .unwrap();
+        store
+            .match_charge_mark_submitted("audit-settled-000", &"cd".repeat(32), now)
+            .unwrap();
+        store.match_charge_settle("audit-settled-000", now).unwrap();
+        store
+            .match_charge_fail(
+                "audit-failed-0001",
+                "the stored envelope is not the one the stake was signed over",
+                now,
+            )
+            .unwrap();
+
+        let counts = store.match_charge_counts().unwrap();
+        assert_eq!(
+            (counts.queued, counts.submitted, counts.settled, counts.failed),
+            (1, 1, 1, 1),
+            "each state is counted as itself"
+        );
+        assert_eq!(counts.open(), 2, "queued and submitted are the worker's; failed is a person's");
+        let open = store.match_charges_open().unwrap();
+        let mut states: Vec<(&str, &str)> = open
+            .iter()
+            .map(|charge| (charge.state.as_str(), charge.match_id.as_str()))
+            .collect();
+        states.sort();
+        assert_eq!(
+            states,
+            vec![
+                ("failed", "audit-failed-0001"),
+                ("queued", "audit-queued-0001"),
+                ("submitted", "audit-inflight-001"),
+            ],
+            "a settled charge is not open, and a failure is"
+        );
+        let failed = open
+            .iter()
+            .find(|charge| charge.state == "failed")
+            .expect("the failed charge is listed");
+        assert_eq!(
+            failed.detail.as_deref(),
+            Some("the stored envelope is not the one the stake was signed over"),
+            "the operator reads why it failed, not only that it did"
+        );
+        assert_eq!(
+            failed.attempts, 0,
+            "it failed before anything was sent, so no attempt was counted"
+        );
+        assert_eq!(
+            store.match_charge("audit-settled-000").unwrap().expect("the settled charge").state,
+            "settled",
+        );
+    }
+
+    /// What a lobby reads, and what a client may gate a game on: the declaration's own terms (so a joiner who
+    /// knows only the match id can rebuild the digest), and each side's stake as the service holds it.
+    #[tokio::test]
+    async fn the_match_read_carries_the_terms_a_joiner_signs_and_both_stakes() {
+        use crate::games::service::MatchStakes;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let read = || {
+            h.service
+                .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+                .expect("the match is readable")
+        };
+
+        let before = read();
+        assert_eq!(before.nonce.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(before.timestamp, Some(now), "the declaration's own timestamp, not the row's");
+        assert_eq!(before.stakes, MatchStakes::none());
+        assert!(!before.stakes.both_held());
+
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+        let one = read();
+        assert_eq!(one.stakes.white.as_deref(), Some("held"));
+        assert_eq!(one.stakes.black, None);
+        assert!(!one.stakes.both_held(), "one side staked is not a game that may start");
+
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &b, &w, &black, "fedcba9876543210", now + 3_600, transfer_envelope(&b, &w, 100, 12)),
+        )
+        .expect("Black's stake is held");
+        let both = read();
+        assert_eq!(both.stakes.white.as_deref(), Some("held"));
+        assert_eq!(both.stakes.black.as_deref(), Some("held"));
+        assert!(both.stakes.both_held(), "both sides held is the only startable state");
+    }
+
+    // --- beginning a staked match: the one way into `playing` ---------------------------------------
+
+    /// One player's signed start, over the chain the game plays on.
+    fn start_for(
+        match_id: &str,
+        signer: &QuantumKeyPair,
+        nonce: &str,
+        timestamp: u64,
+    ) -> crate::games::service::MatchStartRequest {
+        use crate::games::matches::{start_digest, StartFields};
+        let fields = StartFields {
+            game_id: crate::games::identity::CHESS_REGISTRY_ID,
+            chain_id: CHESS_CHAIN,
+            match_id,
+            nonce,
+            timestamp,
+        };
+        crate::games::service::MatchStartRequest {
+            chain_id: CHESS_CHAIN,
+            nonce: nonce.to_string(),
+            timestamp,
+            proof: crate::games::service::EventProofBody {
+                public_key: hex::encode(&signer.public_key),
+                signature: hex::encode(signer.sign(&start_digest(&fields))),
+            },
+        }
+    }
+
+    fn begin(
+        h: &Harness,
+        match_id: &str,
+        request: crate::games::service::MatchStartRequest,
+    ) -> Result<crate::games::service::MatchResponse, GamesError> {
+        h.service
+            .start_match(crate::games::identity::CHESS_REGISTRY_ID, match_id, request)
+    }
+
+    /// Both sides stake, which is the precondition a start has to find already true.
+    fn stake_both(h: &Harness, match_id: &str, white: &QuantumKeyPair, black: &QuantumKeyPair, now: u64) {
+        let (w, b) = (address_of(white), address_of(black));
+        hold(
+            h,
+            match_id,
+            stake_for(match_id, &w, &b, white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+        hold(
+            h,
+            match_id,
+            stake_for(match_id, &b, &w, black, "fedcba9876543210", now + 3_600, transfer_envelope(&b, &w, 100, 12)),
+        )
+        .expect("Black's stake is held");
+    }
+
+    /// The rule the whole state exists for: one stake is not a game, and the refusal leaves the match exactly
+    /// where it was rather than half-begun.
+    #[tokio::test]
+    async fn a_match_with_one_stake_cannot_begin() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+
+        assert!(
+            matches!(begin(&h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)), Err(GamesError::StakesNotHeld)),
+            "a start on one stake must be refused, not recorded"
+        );
+        let after = h
+            .service
+            .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("still readable");
+        assert_eq!(after.state, "active", "a refused start changes nothing");
+        assert_eq!(after.started_at, None);
+        assert_eq!(after.started_by, None);
+    }
+
+    /// The store is the last line: even a caller that skipped the service cannot write `playing` on one stake.
+    #[tokio::test]
+    async fn the_store_refuses_to_begin_a_match_on_one_stake() {
+        use crate::games::store::StoreError;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        hold(
+            &h,
+            &match_id,
+            stake_for(&match_id, &w, &b, &white, "0123456789abcdef", now + 3_600, transfer_envelope(&w, &b, 100, 10)),
+        )
+        .expect("White's stake is held");
+
+        assert!(
+            matches!(
+                h.service.store().start_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id, &w, now),
+                Err(StoreError::MatchStakesNotHeld)
+            ),
+            "the two holds are counted in the same statement that writes the state"
+        );
+        assert_eq!(
+            h.service.store().match_row(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap().unwrap().state,
+            crate::games::matches::MatchState::Active,
+        );
+    }
+
+    /// The happy path, and the fact that two phones each press the button: the second start is an answer, and it
+    /// does not overwrite who began the game.
+    #[tokio::test]
+    async fn both_stakes_let_a_player_begin_the_match_and_the_second_start_is_an_answer() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+
+        let begun = begin(&h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)).expect("White begins");
+        assert_eq!(begun.state, "playing");
+        assert_eq!(begun.started_at, Some(now));
+        assert_eq!(begun.started_by.as_deref(), Some(address_of(&white).as_str()));
+        assert!(begun.stakes.both_held(), "a playing match still reports both stakes");
+
+        let again = begin(&h, &match_id, start_for(&match_id, &black, "1111222233334444", now))
+            .expect("Black's press is answered with the match, not refused");
+        assert_eq!(again.state, "playing");
+        assert_eq!(
+            again.started_by.as_deref(),
+            Some(address_of(&white).as_str()),
+            "the first start is the one the row keeps"
+        );
+    }
+
+    /// A wallet that is not one of the two players cannot begin their match, however well it signs.
+    #[tokio::test]
+    async fn a_stranger_cannot_begin_a_match() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let stranger = QuantumKeyPair::generate();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+
+        assert!(
+            matches!(begin(&h, &match_id, start_for(&match_id, &stranger, "aaaabbbbccccdddd", now)), Err(GamesError::Forbidden(_))),
+            "the message names no players, so the row is what decides who may say go"
+        );
+        let after = h.service.registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap();
+        assert_eq!(after.state, "active");
+    }
+
+    /// One signed ply, as the player whose turn it is sends it.
+    fn move_for(
+        match_id: &str,
+        ply: u32,
+        mv: &str,
+        signer: &QuantumKeyPair,
+        nonce: &str,
+        timestamp: u64,
+    ) -> crate::games::service::MoveRequest {
+        use crate::games::transcript::{move_digest, MoveFields};
+        let fields = MoveFields {
+            game_id: crate::games::identity::CHESS_REGISTRY_ID,
+            chain_id: CHESS_CHAIN,
+            match_id,
+            ply,
+            mv,
+            nonce,
+            timestamp,
+        };
+        crate::games::service::MoveRequest {
+            chain_id: CHESS_CHAIN,
+            ply,
+            mv: mv.to_string(),
+            nonce: nonce.to_string(),
+            timestamp,
+            proof: crate::games::service::EventProofBody {
+                public_key: hex::encode(&signer.public_key),
+                signature: hex::encode(signer.sign(&move_digest(&fields))),
+            },
+        }
+    }
+
+    fn play(
+        h: &Harness,
+        match_id: &str,
+        request: crate::games::service::MoveRequest,
+    ) -> Result<crate::games::service::MoveAccepted, GamesError> {
+        h.service
+            .record_move(crate::games::identity::CHESS_REGISTRY_ID, match_id, request)
+    }
+
+    /// A match that is playing, with both stakes in: the state a move needs.
+    async fn playing_match(h: &Harness) -> (String, QuantumKeyPair, QuantumKeyPair) {
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(h, &match_id, &white, &black, now);
+        begin(h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)).expect("begun");
+        (match_id, white, black)
+    }
+
+    /// What one read of a two-hundred-ply transcript costs, measured before any cache exists.
+    ///
+    /// The service owns no native replay, so a read compiles the shipped referee module and runs it over the whole
+    /// transcript. That is the price of the accepted "validate on read" decision, and this test exists to record it
+    /// rather than to guess: the board polls, so a number here decides whether a verdict cache is needed at all.
+    /// The ceiling is deliberately loose — it catches a collapse, not a slow afternoon on a busy build machine.
+    #[tokio::test]
+    async fn the_cost_of_reading_a_two_hundred_ply_transcript() {
+        let h = harness(Options::default());
+        let (match_id, white, _black) = playing_match(&h).await;
+        let now = h.service.now();
+        // A knight shuffle, fifty times: every ply is legal, the board returns to the start, and the game never ends.
+        let shuffle = ["g1f3", "g8f6", "f3g1", "f6g8"];
+        let mut plies = 0u32;
+        for _ in 0..50 {
+            for mv in shuffle {
+                plies += 1;
+                let mover = if plies % 2 == 1 { &white } else { &_black };
+                h.service
+                    .store()
+                    .move_append(
+                        &crate::games::store::MoveInput {
+                            game: crate::games::identity::CHESS_REGISTRY_ID,
+                            match_id: &match_id,
+                            ply: plies,
+                            by_address: &address_of(mover),
+                            mv,
+                            nonce: "aaaabbbbccccdddd",
+                            timestamp: now,
+                            signature: "00",
+                            public_key: "00",
+                        },
+                        now,
+                    )
+                    .expect("a ply is stored");
+            }
+        }
+        assert_eq!(plies, 200);
+
+        // Once to warm the module, then five timed reads: the number a polling client pays.
+        let warm = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert!(warm.verified, "two hundred legal plies are a game: {:?}", warm.reason);
+        // A knight shuffle is a draw by repetition, and the referee saying so is the proof that it read the game
+        // rather than the first few plies of it.
+        assert_eq!(warm.outcome.as_deref(), Some("draw"));
+        let runs = 5;
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            let read = h
+                .service
+                .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+                .expect("readable");
+            assert!(read.verified);
+        }
+        let each = started.elapsed() / runs;
+        println!("MEASURED one 200-ply transcript read: {each:?}");
+        assert!(
+            each < std::time::Duration::from_millis(2_000),
+            "one transcript read took {each:?}, which is past the point a poll can pay for it"
+        );
+    }
+
+    /// The turn is the transcript's, not the client's: a ply out of order, or signed by the wrong side, is refused
+    /// before anything is written.
+    #[tokio::test]
+    async fn a_ply_must_be_the_next_one_and_signed_by_the_side_to_move() {
+        let h = harness(Options::default());
+        let (match_id, white, black) = playing_match(&h).await;
+        let now = h.service.now();
+
+        play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)).expect("White's first ply");
+
+        // Out of order: the transcript is waiting for ply 2.
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 3, "d2d4", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::PlyMismatch { expected: 2, found: 3 })
+        ));
+        // Right ply, wrong wallet: Black moves on the even plies.
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 2, "e7e5", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::NotYourTurn(_))
+        ));
+        // And a wallet that is not playing at all.
+        let stranger = QuantumKeyPair::generate();
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 2, "e7e5", &stranger, "aaaabbbbccccdddd", now)),
+            Err(GamesError::Forbidden(_))
+        ));
+
+        play(&h, &match_id, move_for(&match_id, 2, "e7e5", &black, "fedcba9876543210", now)).expect("Black's ply");
+        assert_eq!(h.service.store().moves_of(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap().len(), 2);
+    }
+
+    /// The referee, not the writer, decides whether the transcript is a board. A legal pair of plies is `verified`
+    /// with White to move; a stored ply that is not legal makes the whole transcript unverified, and the answer then
+    /// carries no turn, no outcome and no digest.
+    #[tokio::test]
+    async fn the_transcript_is_verified_by_the_referee_or_it_is_nothing() {
+        let h = harness(Options::default());
+        let (match_id, white, black) = playing_match(&h).await;
+        let now = h.service.now();
+
+        play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)).expect("e4");
+        play(&h, &match_id, move_for(&match_id, 2, "e7e5", &black, "fedcba9876543210", now)).expect("e5");
+
+        let read = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert!(read.verified, "two legal plies are a game: {:?}", read.reason);
+        assert_eq!(read.plies, 2);
+        assert_eq!(read.moves, vec!["e2e4".to_string(), "e7e5".to_string()]);
+        assert_eq!(read.turn.as_deref(), Some("white"), "after two plies it is White's move");
+        assert_eq!(read.outcome.as_deref(), Some("ongoing"));
+        assert!(read.transcript_digest.is_some());
+        assert!(read.reason.is_none());
+
+        // A ply that is not legal, written straight to the store so the route's authorship checks are not what is
+        // being tested here: a pawn cannot go to a square it already left for one that is occupied.
+        h.service
+            .store()
+            .move_append(
+                &crate::games::store::MoveInput {
+                    game: crate::games::identity::CHESS_REGISTRY_ID,
+                    match_id: &match_id,
+                    ply: 3,
+                    by_address: &address_of(&white),
+                    mv: "e2e4",
+                    nonce: "aaaabbbbccccdddd",
+                    timestamp: now,
+                    signature: "00",
+                    public_key: "00",
+                },
+                now,
+            )
+            .expect("stored: the store does not judge chess");
+
+        let refused = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert!(!refused.verified, "an illegal ply is not a board");
+        assert_eq!(refused.plies, 3, "the transcript is still what the service holds");
+        assert!(refused.reason.is_some());
+        assert_eq!(refused.turn, None, "no turn may be reported for an unverified transcript");
+        assert_eq!(refused.outcome, None);
+        assert_eq!(refused.transcript_digest, None);
+    }
+
+    /// A lost answer must not cost a player their move, and a second, different move must not fork the game.
+    #[tokio::test]
+    async fn a_resubmitted_ply_is_the_same_move_and_a_different_one_is_refused() {
+        let h = harness(Options::default());
+        let (match_id, white, _black) = playing_match(&h).await;
+        let now = h.service.now();
+        let first = move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now);
+
+        play(&h, &match_id, first.clone()).expect("e4");
+        play(&h, &match_id, first).expect("the same ply again is the same move, not a second one");
+        assert_eq!(h.service.store().moves_of(crate::games::identity::CHESS_REGISTRY_ID, &match_id).unwrap().len(), 1);
+
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 1, "d2d4", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::MoveRefused)
+        ));
+    }
+
+    /// A move on a match that has not begun is refused: the transcript is only open while the game is `playing`.
+    #[tokio::test]
+    async fn a_move_on_a_match_that_has_not_begun_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+        assert!(matches!(
+            play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)),
+            Err(GamesError::MatchNotActive(state)) if state == "active"
+        ));
+    }
+
+    // --- the result must be the game the match recorded ---------------------------------------------
+
+    /// A PvP result is checked against the transcript, not only against the payload it carries: a player could
+    /// otherwise play one game through the service and report a different, winning one.
+    #[tokio::test]
+    async fn a_pvp_result_that_is_not_the_recorded_game_is_refused() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        // The match recorded a quiet opening; the report is a mate in seven. Both are legal games, and only one of
+        // them is this match's.
+        declare_played_match(&h, "match-00000000res1", &white, &black, &unfinished_board(0)).await;
+        let now = h.service.now();
+        let request = signed_event(
+            crate::games::event::EventKind::Result,
+            0,
+            "match-00000000res1",
+            &scholar_mate_board(),
+            &white,
+            &black,
+            "0123456789abcdef",
+            now,
+        );
+        match h.service.submit_signed_event(request).await {
+            Err(GamesError::TranscriptMismatch(reason)) => {
+                assert!(reason.contains("2") || reason.contains("ply"), "the refusal names the ply: {reason}")
+            }
+            other => panic!("a result that is not the recorded game must be refused, got {other:?}"),
+        }
+        assert!(
+            h.service.store().wins_for_day(crate::games::rules::GAME_CHESS, DAY).unwrap().is_empty(),
+            "a refused result writes no receipt"
+        );
+    }
+
+    /// A PvP match nobody has moved in has no game to report, however well the result is signed.
+    #[tokio::test]
+    async fn a_pvp_match_with_no_recorded_moves_refuses_a_result() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        declare_match(&h, "match-00000000res2", &white, &black).await;
+        let now = h.service.now();
+        let request = signed_event(
+            crate::games::event::EventKind::Result,
+            0,
+            "match-00000000res2",
+            &scholar_mate_board(),
+            &white,
+            &black,
+            "0123456789abcdef",
+            now,
+        );
+        match h.service.submit_signed_event(request).await {
+            Err(GamesError::TranscriptMismatch(reason)) => {
+                assert!(reason.contains("no recorded moves"), "{reason}")
+            }
+            other => panic!("an unplayed match has no result, got {other:?}"),
+        }
+    }
+
+    /// The happy path, and the thing an auditor needs: the receipt and the answer name the transcript the game was
+    /// played on, and that name is the same one `GET /moves` reports for the same match.
+    #[tokio::test]
+    async fn a_pvp_result_names_the_transcript_it_was_played_on() {
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        declare_played_match(&h, "match-00000000res3", &white, &black, &scholar_mate_board()).await;
+        let now = h.service.now();
+        let request = signed_event(
+            crate::games::event::EventKind::Result,
+            0,
+            "match-00000000res3",
+            &scholar_mate_board(),
+            &white,
+            &black,
+            "0123456789abcdef",
+            now,
+        );
+        let response = h.service.submit_signed_event(request).await.expect("the recorded game, reported");
+        let named = response.transcript_digest.expect("a PvP result names its transcript");
+
+        let read = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, "match-00000000res3")
+            .expect("the transcript is still readable");
+        assert_eq!(
+            read.transcript_digest.as_deref(),
+            Some(named.as_str()),
+            "the read and the settlement name the same bytes"
+        );
+        let wins = h.service.store().wins_for_day(crate::games::rules::GAME_CHESS, DAY).unwrap();
+        assert_eq!(wins.len(), 1);
+        assert!(
+            wins[0].detail.contains(&named),
+            "the receipt carries the name beside its payload hash: {}",
+            wins[0].detail
+        );
+    }
+
+    /// A match against a machine has no transcript — no ply can be sent for one — so its result is asked for none.
+    #[tokio::test]
+    async fn a_machine_match_reports_a_result_without_a_transcript() {
+        use crate::games::event::{event_digest, state_commitment, EventFields, EventKind, EventProof};
+        use crate::games::matches::NO_WALLET;
+        let h = harness(Options::default());
+        let player = QuantumKeyPair::generate();
+        declare_solo_match(&h, "match-00000000res4", &player).await;
+
+        // Built by hand because the machine side is an address no key hashes to, which a key-pair helper cannot say.
+        let payload = scholar_mate_board();
+        let game_id = crate::games::identity::CHESS_REGISTRY_ID;
+        let commitment = state_commitment(game_id, CHESS_CHAIN, "match-00000000res4", &payload);
+        let address = player.address();
+        let fields = EventFields {
+            kind: EventKind::Result,
+            game_id,
+            chain_id: CHESS_CHAIN,
+            match_id: "match-00000000res4",
+            state_commitment: commitment,
+            white: &address,
+            black: NO_WALLET,
+            side: 0,
+            nonce: "0123456789abcdef",
+            timestamp: h.service.now(),
+        };
+        let proof = EventProof {
+            public_key: hex::encode(&player.public_key),
+            signature: hex::encode(player.sign(&event_digest(&fields))),
+        };
+        let request = crate::games::service::SignedEventRequest {
+            game_id: game_id.to_string(),
+            chain_id: CHESS_CHAIN,
+            match_id: "match-00000000res4".to_string(),
+            kind: "result".to_string(),
+            side: 0,
+            payload: hex::encode(&payload),
+            state_commitment: hex::encode(commitment),
+            white: address.clone(),
+            black: NO_WALLET.to_string(),
+            nonce: "0123456789abcdef".to_string(),
+            timestamp: fields.timestamp,
+            proofs: vec![crate::games::service::EventProofBody {
+                public_key: proof.public_key,
+                signature: proof.signature,
+            }],
+        };
+        let response = h.service.submit_signed_event(request).await.expect("a machine match settles as before");
+        assert_eq!(response.outcome, "white_wins");
+        assert_eq!(response.transcript_digest, None, "there is no transcript to name");
+    }
+
+    /// The verdict cache is keyed by the exact transcript: the same game answers identically without being replayed,
+    /// and a ply that arrives is a new question with a new answer.
+    #[tokio::test]
+    async fn a_second_read_of_the_same_transcript_is_a_cached_answer() {
+        let h = harness(Options::default());
+        let (match_id, white, black) = playing_match(&h).await;
+        let now = h.service.now();
+        play(&h, &match_id, move_for(&match_id, 1, "e2e4", &white, "aaaabbbbccccdddd", now)).expect("e4");
+
+        assert_eq!(h.service.cached_transcript_verdicts(), 0, "nothing has been asked yet");
+        let first = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert_eq!(h.service.cached_transcript_verdicts(), 1, "one replay, one remembered answer");
+
+        let second = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert_eq!(first, second, "an unchanged transcript answers identically");
+        assert_eq!(
+            h.service.cached_transcript_verdicts(),
+            1,
+            "and the second read did not add a second entry, so it was the cache that answered"
+        );
+
+        play(&h, &match_id, move_for(&match_id, 2, "e7e5", &black, "fedcba9876543210", now)).expect("e5");
+        let grown = h
+            .service
+            .match_moves(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("readable");
+        assert_eq!(grown.plies, 2);
+        assert_ne!(
+            grown.transcript_digest, first.transcript_digest,
+            "a different game has a different name"
+        );
+        assert_eq!(
+            h.service.cached_transcript_verdicts(),
+            2,
+            "a grown transcript is a new question, not a stale answer"
+        );
+    }
+
+    /// `playing` is not a dead end: an event settles a match that has begun, and the side that lost pays.
+    #[tokio::test]
+    async fn a_playing_match_takes_its_event_and_charges_the_loser() {
+        use crate::games::event::EventKind;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        stake_both(&h, &match_id, &white, &black, now);
+        begin(&h, &match_id, start_for(&match_id, &white, "aaaabbbbccccdddd", now)).expect("White begins");
+
+        // Black resigns on an undecided board: the board decides nothing, the resignation does.
+        let payload = unfinished_board(1);
+        let response = h
+            .service
+            .submit_signed_event(signed_event(
+                EventKind::Resign,
+                1,
+                &match_id,
+                &payload,
+                &white,
+                &black,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("a playing match takes its event");
+
+        let after = h
+            .service
+            .registered_match(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("still readable");
+        assert_eq!(after.state, "settled", "playing is settled by an event, not stuck in it");
+        assert_eq!(after.outcome.as_deref(), Some(response.outcome.as_str()));
+
+        let charge = h.service.store().match_charge(&match_id).unwrap().expect("the loser's stake is charged");
+        // The outcome names the winner, so the payer is the other side: `white_wins` means Black resigned here.
+        let loser = match response.outcome.as_str() {
+            "white_wins" => &b,
+            "black_wins" => &w,
+            other => panic!("a resignation decides a side, not {other}"),
+        };
+        assert_eq!(&charge.loser, loser, "the side that resigned pays the stake");
+        assert_eq!(charge.amount_units, 100);
+        assert_eq!(
+            h.service.store().stake_of(&match_id, &charge.loser).unwrap().unwrap().state,
+            "charged"
+        );
+    }
+
+    /// A match nobody has accepted has no opponent to play, and one that is over cannot be begun again.
+    #[tokio::test]
+    async fn a_match_that_is_not_active_cannot_begin() {
+        use crate::games::matches::MatchState;
+        use crate::games::store::MatchInput;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let now = h.service.now();
+
+        // Declared by one player and not yet accepted: `pending`, so there is no opponent to play.
+        h.service
+            .register_match(match_declaration(
+                "create",
+                "match-0000000000p1",
+                &address_of(&white),
+                &address_of(&black),
+                &white,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("declared");
+        assert!(
+            matches!(
+                begin(&h, "match-0000000000p1", start_for("match-0000000000p1", &white, "aaaabbbbccccdddd", now)),
+                Err(GamesError::MatchNotActive(state)) if state == "pending"
+            ),
+            "a match nobody accepted has no game to begin"
+        );
+
+        // A match that already has a result is written directly here: producing one needs a played board, and this
+        // test is about the state a start finds, not about the game that produced it.
+        h.service
+            .store()
+            .insert_match(
+                &MatchInput {
+                    game: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                    match_id: "match-0000000000s1".to_string(),
+                    chain_id: CHESS_CHAIN,
+                    white: address_of(&white),
+                    black: address_of(&black),
+                    creator: address_of(&white),
+                    state: MatchState::Settled,
+                    digest: [0x11; 32],
+                    nonce: "0123456789abcdef".to_string(),
+                    declared_at: now,
+                },
+                now,
+            )
+            .expect("a settled row");
+        assert!(
+            matches!(
+                begin(&h, "match-0000000000s1", start_for("match-0000000000s1", &white, "aaaabbbbccccdddd", now)),
+                Err(GamesError::MatchNotActive(state)) if state == "settled"
+            ),
+            "a finished match is not a match that may begin"
+        );
+    }
+
+    /// A stake whose deadline passed is dead: nothing is charged, and the row says so.
+    #[tokio::test]
+    async fn an_expired_stake_charges_nothing_and_is_released() {
+        use crate::games::matches::{StakeBinding, StakeError};
+        use sha3::Digest;
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = 1_700_000_000;
+        let (winner, loser) = (player(1), player(2));
+        let envelope = hex::encode(br#"{"signed":"transfer"}"#);
+        let digest: [u8; 32] = sha3::Sha3_256::digest(br#"{"signed":"transfer"}"#).into();
+        let binding = StakeBinding {
+            match_id: "match-000000000003",
+            payer: &loser,
+            payee: &winner,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 60,
+            envelope_hash: digest,
+        };
+        store
+            .stake_hold(&binding, &envelope, now)
+            .expect("held while it is live");
+        assert_eq!(
+            store.stake_charge(binding.match_id, &winner, &loser, now + 61),
+            Err(StakeError::Expired)
+        );
+        assert_eq!(store.stakes_release_expired(now + 61).unwrap(), 1, "the row is released");
+        assert_eq!(
+            store.stake_of(binding.match_id, &loser).unwrap().expect("the row").state,
+            "released"
+        );
+        assert!(
+            store.stake_charge(binding.match_id, &winner, &loser, now + 62).is_err(),
+            "a released stake can never be charged"
+        );
+    }
+
+    /// The node accepted the transfer and the answer never arrived.
+    ///
+    /// The service holds no key, so it cannot sign again and must not pretend it knows the hash. It counts the
+    /// attempt and sends **the same bytes** on the next pass; the node answers with the hash it already has for
+    /// them, and the charge follows that to the ledger. One finish, one charge, one transfer.
+    #[tokio::test]
+    async fn an_accepted_envelope_whose_reply_was_lost_is_sent_again_identically() {
+        use crate::games::matches::StakeBinding;
+        use sha3::{Digest, Sha3_256};
+        let h = harness(Options::default());
+        let store = h.service.store();
+        let now = h.service.now();
+        let (winner, loser) = (player(1), player(2));
+        let match_id = "match-000000000010";
+        let envelope_for = |sender: &str, recipient: &str, nonce: u64| {
+            serde_json::json!({
+                "sender": sender,
+                "sender_public_key": vec![7u8; 2592],
+                "recipient": recipient,
+                "amount": 100u64,
+                "fee": 1u64,
+                "nonce": nonce,
+                "timestamp": 1_700_000_000u64,
+                "nullifier": vec![3u8; 32],
+                "gas_limit": 500_000u64,
+                "gas_price": 1u64,
+                "signature": vec![9u8; 4627],
+                "chain_id": 0u32,
+                "version": 1u32,
+            })
+            .to_string()
+        };
+        let hold = |payer: &str, payee: &str, _nonce: u64, text: String| {
+            let bytes = text.into_bytes();
+            let hash: [u8; 32] = Sha3_256::digest(&bytes).into();
+            let binding = StakeBinding {
+                match_id,
+                payer,
+                payee,
+                amount_units: 100,
+                nonce: "0123456789abcdef",
+                expires_at: now + 3_600,
+                envelope_hash: hash,
+            };
+            store
+                .stake_hold(&binding, &hex::encode(&bytes), now)
+                .expect("the stake is held");
+            hash
+        };
+        hold(&winner, &loser, 41, envelope_for(&winner, &loser, 41));
+        hold(&loser, &winner, 42, envelope_for(&loser, &winner, 42));
+        let charge = store.stake_charge(match_id, &winner, &loser, now).expect("the win charges");
+        assert_eq!(charge.state, "queued");
+
+        // First pass: the node takes the transfer, the reply is lost.
+        *h.node.submit_mode.lock().unwrap() = SubmitMode::Unavailable;
+        assert!(h.service.process_match_charge_once().await.expect("a step runs"));
+        let waiting = store.match_charge(match_id).unwrap().expect("the charge");
+        assert_eq!(waiting.state, "queued", "a lost reply changes no state, because nothing was learned");
+        assert_eq!(waiting.attempts, 1);
+        assert_eq!(h.node.submissions.lock().unwrap().len(), 1);
+
+        // Second pass: the identical bytes, and this time the node answers.
+        *h.node.submit_mode.lock().unwrap() = SubmitMode::Accept;
+        assert!(h.service.process_match_charge_once().await.expect("a step runs"));
+        let submitted = store.match_charge(match_id).unwrap().expect("the charge");
+        assert_eq!(submitted.state, "submitted");
+        assert!(submitted.tx_hash.is_some(), "the node named the transfer");
+        {
+            let submissions = h.node.submissions.lock().unwrap();
+            assert_eq!(submissions.len(), 2, "the second pass submitted");
+            assert_eq!(submissions[0], submissions[1], "the same bytes, byte for byte");
+        }
+
+        // Third pass: the ledger confirms, the charge settles, and the charge stops being open.
+        let hash = submitted.tx_hash.clone().unwrap();
+        h.node.statuses.lock().unwrap().insert(hash, "confirmed".into());
+        assert!(h.service.process_match_charge_once().await.expect("a step runs"));
+        assert_eq!(
+            store.match_charge(match_id).unwrap().expect("the charge").state,
+            "settled"
+        );
+        assert!(store.match_charges_open().unwrap().is_empty(), "nothing is left for the worker");
+        assert_eq!(
+            store.stake_of(match_id, &loser).unwrap().expect("the loser's stake").state,
+            "charged",
+            "the stake was consumed once, by the match it names"
+        );
+        assert!(!h.service.process_match_charge_once().await.expect("an idle step"), "no second charge appears");
     }
 
     // --- paying from a pool: the worker against the fake node's failure modes ---------------------
@@ -11848,7 +13509,7 @@ mod shipped_chess_referee {
         // not a prefix, so two modules cannot share a pin by accident.
         assert_eq!(
             hex::encode(module.hash()),
-            "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+            "3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c",
             "the shipped Chess referee's bytes changed: rebuild with scripts/build-adapters.sh and update this pin and the runbook's identity table"
         );
         assert_eq!(
@@ -14653,6 +16314,71 @@ fn signed_event(
 const EVENT_MATCH: &str = "3f2b6c1e-8a4d-4c1e-9f7a-0d5e2b6c1a44";
 const OTHER_MATCH: &str = "99999999-0000-0000-0000-000000000000";
 
+/// The transfer a payer would sign for one opponent, serialised and hex-encoded: the shape the route
+/// accepts and the worker later submits.
+///
+/// The transfer's own signature is filler, because the service cannot check one without a chain — the node
+/// judges it when the bytes are submitted. What the route does check is that these bytes are a transfer from
+/// this payer to this payee for this amount, and that the payer signed over their hash. `fee` is a parameter
+/// because a swapped envelope that differs only in its fee is exactly the substitution the hash exists to
+/// catch.
+fn transfer_envelope(payer: &str, payee: &str, amount: u64, fee: u64) -> String {
+    let transfer = crate::faucet::models::SignedTransferRequest {
+        sender: payer.to_string(),
+        sender_public_key: vec![0x11; 32],
+        recipient: payee.to_string(),
+        amount,
+        fee,
+        nonce: 7,
+        timestamp: 1_700_000_000,
+        nullifier: vec![0x22; 32],
+        gas_limit: 100_000,
+        gas_price: 1,
+        signature: vec![0x33; 64],
+        chain_id: CHESS_CHAIN,
+        version: 1,
+    };
+    hex::encode(serde_json::to_vec(&transfer).expect("a transfer serialises"))
+}
+
+/// One side's stake, signed by `signer` over exactly the terms the service will hold.
+fn stake_for(
+    match_id: &str,
+    payer_address: &str,
+    payee_address: &str,
+    signer: &QuantumKeyPair,
+    nonce: &str,
+    expires_at: u64,
+    envelope: String,
+) -> crate::games::service::StakeHoldRequest {
+    use crate::games::matches::{stake_digest, StakeBinding, PVP_STAKE_UNITS};
+    use sha3::Digest;
+    let bytes = hex::decode(&envelope).expect("an envelope built here is hex");
+    let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(&bytes).into();
+    let binding = StakeBinding {
+        match_id,
+        payer: payer_address,
+        payee: payee_address,
+        amount_units: PVP_STAKE_UNITS,
+        nonce,
+        expires_at,
+        envelope_hash,
+    };
+    crate::games::service::StakeHoldRequest {
+        payer: payer_address.to_string(),
+        payee: payee_address.to_string(),
+        amount_units: PVP_STAKE_UNITS,
+        nonce: nonce.to_string(),
+        expires_at,
+        envelope_hash: hex::encode(envelope_hash),
+        envelope,
+        proof: crate::games::service::EventProofBody {
+            public_key: hex::encode(&signer.public_key),
+            signature: hex::encode(signer.sign(&stake_digest(&binding))),
+        },
+    }
+}
+
 /// One participant's declaration of a match, signed by `signer`. The message is the same shape for both
 /// signatures: the players, the chain, the match and the signer's own nonce and timestamp.
 fn match_declaration(
@@ -14709,6 +16435,62 @@ async fn declare_match(h: &Harness, match_id: &str, white: &QuantumKeyPair, blac
         .register_match(match_declaration("join", match_id, &w, &b, black, "fedcba9876543210", now))
         .await
         .expect("Black may accept it");
+}
+
+
+/// The plies a test payload carries, as UCI — what a PvP match must have recorded before its result is accepted.
+fn payload_plies(payload: &[u8]) -> Vec<String> {
+    let count = usize::from(u16::from_le_bytes([payload[13], payload[14]]));
+    let name = |square: u8| format!("{}{}", (b'a' + square % 8) as char, (b'1' + square / 8) as char);
+    (0..count)
+        .map(|index| {
+            let at = 15 + index * 3;
+            let (from, to, promo) = (payload[at], payload[at + 1], payload[at + 2]);
+            let mut text = format!("{}{}", name(from), name(to));
+            // A payload's promotion byte is read only when a pawn reaches the last rank. These boards have none, so
+            // the letter is added only for a move that could be one.
+            if promo <= 3 && (to / 8 == 7 || to / 8 == 0) && (from / 8 == 6 || from / 8 == 1) {
+                text.push(['q', 'r', 'b', 'n'][usize::from(promo)]);
+            }
+            text
+        })
+        .collect()
+}
+
+/// A PvP match that was actually played: declared, and then the plies its payload reports, recorded in order.
+///
+/// The service refuses a PvP result that is not the game the match recorded, so a test that reports a result has to
+/// have played one. Building the transcript from the payload keeps the two identical by construction.
+async fn declare_played_match(
+    h: &Harness,
+    match_id: &str,
+    white: &QuantumKeyPair,
+    black: &QuantumKeyPair,
+    payload: &[u8],
+) {
+    declare_match(h, match_id, white, black).await;
+    let now = h.service.now();
+    for (index, mv) in payload_plies(payload).into_iter().enumerate() {
+        let ply = index as u32 + 1;
+        let signer = if ply % 2 == 1 { white } else { black };
+        h.service
+            .store()
+            .move_append(
+                &crate::games::store::MoveInput {
+                    game: crate::games::identity::CHESS_REGISTRY_ID,
+                    match_id,
+                    ply,
+                    by_address: &address_of(signer),
+                    mv: &mv,
+                    nonce: "0123456789abcdef",
+                    timestamp: now,
+                    signature: "00",
+                    public_key: "00",
+                },
+                now,
+            )
+            .expect("the ply the result reports is recorded");
+    }
 }
 
 /// A match against no wallet at all: the shape of a game against a local computer. One signature.
@@ -14843,6 +16625,86 @@ async fn two_players_signing_the_same_message_record_a_draw() {
     assert_eq!(response.signers.len(), 2);
 }
 
+/// A variant the service does not know is not a game it can judge, and it is refused before the mode is even
+/// compared — the byte is a claim about the rules, so an unreadable claim stops the request.
+#[tokio::test]
+async fn a_v2_payload_with_an_unknown_variant_is_refused() {
+    let h = harness(Options::default());
+    let mut request = h.chess(A, GAME_ID_1);
+    request.mode = "anti".into();
+    request.payload = Some(hex::encode(chess_v2_payload_for(3, &[(12, 28, 0)], None)));
+    match h.service.submit_chess_result(request, None).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("is not classic, random or anti"), "{reason}");
+        }
+        other => panic!("a variant this service does not know must be refused, got {other:?}"),
+    }
+    assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+}
+
+/// The signed-event route names no mode, so it cannot check the variant a `result/v2` payload carries, and it
+/// refuses one rather than trusting it. Its other boundary is unchanged: a payload is mandatory here, and the
+/// empty case is refused by the input bound before the version byte is ever read.
+#[tokio::test]
+async fn a_signed_event_carries_result_v1_and_refuses_a_v2_payload() {
+    use crate::games::event::EventKind;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_match(&h, EVENT_MATCH, &white, &black).await;
+
+    let v2 = chess_v2_payload_for(2, &[(12, 28, 0)], None);
+    let request = signed_event(
+        EventKind::Resign,
+        1,
+        EVENT_MATCH,
+        &v2,
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(reason)) => assert!(
+            reason.contains("result/v2 must be reported where the mode is named"),
+            "{reason}"
+        ),
+        other => panic!("a v2 payload on this route must be refused, got {other:?}"),
+    }
+
+    let request = signed_event(
+        EventKind::Resign,
+        1,
+        EVENT_MATCH,
+        &[],
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    match h.service.submit_signed_event(request).await {
+        Err(GamesError::Invalid(reason)) => {
+            assert!(reason.contains("input bound"), "{reason}");
+        }
+        other => panic!("an empty payload must be refused before its version is read, got {other:?}"),
+    }
+
+    // And v1 still records the event, so the refusals above are a boundary and not the route failing shut.
+    let v1 = unfinished_board(1);
+    let request = signed_event(
+        EventKind::Resign,
+        1,
+        EVENT_MATCH,
+        &v1,
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.unwrap();
+    assert_eq!(response.outcome, "white_wins", "black resigned in a v1 position");
+    assert_eq!(response.signers, vec![black.address()]);
+}
+
 #[tokio::test]
 async fn a_result_is_recorded_for_the_side_the_board_decided_for_and_bound_to_its_match() {
     use crate::games::event::EventKind;
@@ -14850,7 +16712,7 @@ async fn a_result_is_recorded_for_the_side_the_board_decided_for_and_bound_to_it
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
     // The judge is not enough: the money has to exist and what it pays has to be approved before a reservation
     // can succeed. Funded first, then approved by the same wallet that funded it.
@@ -14915,8 +16777,8 @@ async fn a_result_cannot_be_moved_to_another_match_and_two_matches_get_two_recei
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
-    declare_match(&h, OTHER_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
+    declare_played_match(&h, OTHER_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let payload = scholar_mate_board();
     let now = h.service.now();
@@ -14951,7 +16813,7 @@ async fn a_result_naming_another_appchain_is_refused() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let mut request =
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
@@ -14971,7 +16833,7 @@ async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -15014,7 +16876,7 @@ async fn a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_no
     let h = harness(Options::default());
     assert!(h.service.policy().chess.pays, "the harness must be the paying one");
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     let request = signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", h.service.now());
     let response = h.service.submit_signed_event(request).await.expect("the result is still recorded");
 
@@ -15094,7 +16956,7 @@ async fn a_result_rolls_back_when_the_evidence_binding_cannot_be_written() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let request = |now| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
@@ -15112,7 +16974,7 @@ async fn a_result_rolls_back_when_the_lifecycle_row_cannot_be_written() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let request = |now| {
         signed_event(EventKind::Result, 0, EVENT_MATCH, &scholar_mate_board(), &white, &black, "0123456789abcdef", now)
@@ -15130,7 +16992,7 @@ async fn a_result_rolls_back_when_the_reward_cannot_be_credited() {
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -15152,7 +17014,7 @@ async fn a_verified_receipt_always_has_its_evidence_and_a_credit_always_has_a_ju
     use crate::games::event::EventKind;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -15211,7 +17073,7 @@ async fn a_result_can_be_resubmitted_after_a_failed_attempt() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -15242,7 +17104,7 @@ async fn concurrent_results_for_one_match_produce_one_receipt() {
     use crate::games::rules::GAME_CHESS;
     let h = harness(Options::default());
     let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
-    declare_match(&h, EVENT_MATCH, &white, &black).await;
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
     approve_chess_referee(&h, CHESS_CHAIN);
     let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
     reward_pools::approve_chess_policy(&h, &game, &keys).await;
@@ -16649,10 +18511,14 @@ mod status_registry {
                     "reward_units",
                     "rewarded_per_address_per_day",
                     "verified",
+                    "verifier_approved",
+                    "verifier_matches_runtime",
                 ]),
-                "a game entry keeps its fields"
+                "a game entry keeps its fields, and names the two facts behind `verified`"
             );
             assert!(game["verified"].is_boolean(), "verified is still a boolean");
+            assert!(game["verifier_approved"].is_boolean());
+            assert!(game["verifier_matches_runtime"].is_boolean());
         }
     }
 
@@ -16672,5 +18538,414 @@ mod status_registry {
             guard.query_row("SELECT COUNT(*) FROM evidence", rusqlite::params![], |row| row.get(0)).unwrap()
         };
         assert_eq!(before, after, "reading the status writes no evidence: availability is not an adjudication");
+    }
+}
+
+// --- Ultra Chess: the Random start the service issues -------------------------------------------
+//
+// Random mode used to begin from a position the client supplied, which meant a player could offer a mate in one.
+// These tests pin the replacement: one position per wallet per UTC day, unchanged when asked for again, and
+// required — byte for byte — when a Random result is reported. Classic is asserted to be untouched.
+
+mod chess_starts {
+    use super::*;
+
+    /// A `result/v1` payload that starts from `fen`, with `moves` played from it.
+    pub(super) fn payload_from(fen: &str, moves: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut out = vec![1u8, 2];
+        out.extend_from_slice(&CHESS_CHAIN.to_le_bytes());
+        out.extend_from_slice(&20_000u32.to_le_bytes());
+        out.push(0); // the player is White
+        out.push(1); // FEN_START: the payload carries its position
+        out.push(0); // nothing claimed
+        out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+        out.push(u8::try_from(fen.len()).expect("a start is shorter than 255 bytes"));
+        out.extend_from_slice(fen.as_bytes());
+        for (from, to, promo) in moves {
+            out.extend_from_slice(&[*from, *to, *promo]);
+        }
+        out
+    }
+
+    #[test]
+    fn one_start_a_wallet_a_utc_day_and_it_does_not_change_when_asked_again() {
+        let h = harness(Options::default());
+        let first = h.service.issue_chess_start(A).unwrap();
+        let second = h.service.issue_chess_start(A).unwrap();
+
+        assert_eq!(first.day, h.service.today(), "the start belongs to today in UTC");
+        assert_eq!(first.fen, second.fen, "the position a game was played from cannot change");
+        assert!(!first.reused, "the first ask is the one that issued it");
+        assert!(second.reused, "the second ask is handed the position already issued");
+        assert_eq!(first.issued_at, second.issued_at, "and it keeps the time it was first issued");
+    }
+
+    #[test]
+    fn the_issued_start_is_a_position_the_referee_reads_back_unchanged() {
+        let h = harness(Options::default());
+        let start = h.service.issue_chess_start(A).unwrap();
+        let position = crate::chess::Position::from_fen(&start.fen)
+            .unwrap_or_else(|error| panic!("the service issued a start it cannot read: {error:?} in {}", start.fen));
+        assert_eq!(position.to_fen(), start.fen, "the served string is the canonical one");
+        assert!(start.fen.ends_with(" w - - 0 1"), "no castling rights: {}", start.fen);
+        assert!(start.fen.len() <= 92, "a served start fits the payload's own FEN limit: {}", start.fen);
+    }
+
+    #[test]
+    fn a_new_utc_day_issues_a_new_start() {
+        let h = harness(Options::default());
+        let first = h.service.issue_chess_start(A).unwrap();
+        h.advance(86_400);
+        let next = h.service.issue_chess_start(A).unwrap();
+
+        assert_ne!(first.day, next.day, "the day rolled over in UTC");
+        assert_ne!(first.fen, next.fen, "a new day is a new position, not yesterday's");
+        assert!(!next.reused, "the first ask of the new day issues it");
+    }
+
+    #[test]
+    fn two_wallets_get_their_own_start_and_neither_is_a_reuse() {
+        let h = harness(Options::default());
+        let mine = h.service.issue_chess_start(A).unwrap();
+        let other = h.service.issue_chess_start(B).unwrap();
+        assert!(!mine.reused && !other.reused);
+        assert_ne!(mine.fen, other.fen, "one wallet's start is not another's");
+        assert_eq!(mine.day, other.day);
+    }
+
+    #[tokio::test]
+    async fn a_random_result_must_carry_the_start_the_service_issued() {
+        let h = harness(Options::default());
+        let start = h.service.issue_chess_start(A).unwrap();
+
+        // The issued start with nothing played: the start check passes and the referee answers about the position.
+        let mut accepted = h.chess(A, GAME_ID_1);
+        accepted.mode = "random".into();
+        accepted.payload = Some(hex::encode(payload_from(&start.fen, &[])));
+        match h.service.submit_chess_result(accepted, None).await {
+            Err(GamesError::AnswerRefused(message)) => assert!(message.contains("unfinished"), "{message}"),
+            other => panic!("expected the referee's unfinished answer, got {other:?}"),
+        }
+
+        // A different position of the player's own choosing is refused before the board is replayed at all.
+        let mut replaced = h.chess(A, GAME_ID_1);
+        replaced.mode = "random".into();
+        replaced.payload = Some(hex::encode(payload_from(
+            "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            &[],
+        )));
+        match h.service.submit_chess_result(replaced, None).await {
+            Err(GamesError::AnswerRefused(message)) => {
+                assert!(message.contains("not the position the service issued"), "{message}")
+            }
+            other => panic!("expected a refused start, got {other:?}"),
+        }
+
+        // A Random report that carries no start at all is not a Random game the service can place.
+        let mut absent = h.chess(A, GAME_ID_1);
+        absent.mode = "random".into();
+        absent.payload = Some(hex::encode(chess_payload_for(0, &[])));
+        match h.service.submit_chess_result(absent, None).await {
+            Err(GamesError::Invalid(message)) => assert!(message.contains("must carry the start"), "{message}"),
+            other => panic!("expected a missing-start refusal, got {other:?}"),
+        }
+
+        // And a wallet that was never issued one has nothing to match.
+        let mut stranger = h.chess(B, GAME_ID_1);
+        stranger.mode = "random".into();
+        stranger.payload = Some(hex::encode(payload_from(&start.fen, &[])));
+        match h.service.submit_chess_result(stranger, None).await {
+            Err(GamesError::Invalid(message)) => {
+                assert!(message.contains("no Random start was issued"), "{message}")
+            }
+            other => panic!("expected a no-start refusal, got {other:?}"),
+        }
+
+        assert!(
+            h.service.store().wins_for_day("chess", DAY).unwrap().is_empty(),
+            "not one of the refused reports was recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_classic_result_is_not_asked_for_a_start() {
+        let h = harness(Options::default());
+        // Classic keeps its own path: a payload carrying a FEN is replayed by the referee, not compared with a
+        // stored position, and no start has to exist for the wallet.
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(payload_from(
+            "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            &[],
+        )));
+        match h.service.submit_chess_result(request, None).await {
+            Err(GamesError::AnswerRefused(message)) => assert!(message.contains("unfinished"), "{message}"),
+            other => panic!("classic must behave exactly as before, got {other:?}"),
+        }
+    }
+}
+
+// --- Ultra Chess: what makes a receipt `verified`, and what only looks like it -------------------
+//
+// The status' `verified` is a capability ("this service can prove a result for this game"), while a receipt's
+// `verified` is a judgement about one game. These tests pin the link between them: a receipt is verified only when
+// the game was replayed **and** the approved verifier names the referee that replayed it, and the status reports
+// those two facts separately so neither can be read as the other.
+
+mod chess_verified {
+    use super::chess_starts::payload_from;
+    use super::*;
+
+    const STANDARD: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1";
+
+    /// The scholar's mate in `result/v1` bytes: e4 e5, Bc4 Nc6, Qh5 Nf6, Qxf7#. Seven plies, a `Win` for White —
+    /// the side the report endpoint records, which is why the fools' mate (White mated) would be the wrong fixture.
+    fn mate_payload() -> Vec<u8> {
+        let moves = [
+            (0x0cu8, 0x1cu8, 0u8),
+            (0x34, 0x24, 0),
+            (0x05, 0x1a, 0),
+            (0x39, 0x2a, 0),
+            (0x03, 0x27, 0),
+            (0x3e, 0x2d, 0),
+            (0x27, 0x35, 0),
+        ];
+        payload_from(STANDARD, &moves)
+    }
+
+    /// Approve a verifier for chess on `chain` whose recorded module is `module_hash`.
+    fn approve(h: &Harness, chain: u32, tag: u8, module_hash: &[u8; 32]) -> String {
+        let verifier_id = hex::encode([tag; 16]);
+        let now = h.service.now() as i64;
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'result/v1', 'judgement/v1', 5000000, 16, 4096, 2000,
+                         'approved', ?5, ?6, ?7, ?8, ?9, ?9)",
+                rusqlite::params![
+                    verifier_id,
+                    crate::games::identity::CHESS_REGISTRY_ID,
+                    i64::from(chain),
+                    module_hash.as_slice(),
+                    "a".repeat(64),
+                    "b".repeat(64),
+                    now - 60,
+                    [0u8; 32].as_slice(),
+                    now,
+                ],
+            )
+            .expect("the fixture writes a registry row the store can read back");
+        verifier_id
+    }
+
+    /// Approve the referee this build ships, which is the only approval that authorises a receipt here.
+    fn approve_shipped_referee(h: &Harness, chain: u32, tag: u8) -> String {
+        let module_hash = crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE);
+        approve(h, chain, tag, &module_hash)
+    }
+
+    fn revoke(h: &Harness, verifier_id: &str) {
+        let guard = h.service.store().lock().unwrap();
+        let changed = guard
+            .execute(
+                "UPDATE verifier_registry SET status = 'revoked', revoked_at = 1, revoked_reason = 'withdrawn'
+                 WHERE verifier_id = ?1",
+                rusqlite::params![verifier_id],
+            )
+            .expect("the fixture revokes the row");
+        assert_eq!(changed, 1);
+    }
+
+    /// `(capability, approved, names this build's referee)` for one game, as the status reports them.
+    fn standing(h: &Harness, game: &str) -> (bool, bool, bool) {
+        let status = h.service.status().expect("the status reads");
+        let view = status
+            .games
+            .iter()
+            .find(|view| view.game == game)
+            .unwrap_or_else(|| panic!("the status lists {game}"));
+        (view.verified, view.verifier_approved, view.verifier_matches_runtime)
+    }
+
+    /// Give chess the money a rewarded result is paid from.
+    async fn fund(h: &Harness) {
+        let (game, keys) = super::reward_pools::fund_chess_pool(h, 1_000).await;
+        super::reward_pools::approve_chess_policy(h, &game, &keys).await;
+    }
+
+    #[tokio::test]
+    async fn an_approved_verifier_makes_a_replayed_win_verified_and_payable() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        super::approve_chess_referee(&h, CHESS_CHAIN);
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true), "the approval is visible before the report");
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("a judged win is recorded");
+
+        assert!(receipt.win, "the referee read the payload as a win for the reporter");
+        assert!(
+            receipt.verified,
+            "the game was replayed, and an approved verifier names the referee that replayed it; \
+             status={:?} detail={:?}",
+            standing(&h, GAME_CHESS),
+            h.service.store().wins_for_day("chess", DAY).unwrap().iter().map(|win| win.detail.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(receipt.outcome, Some("rewarded"), "a verified chess win is what the pool pays");
+        assert_eq!(receipt.reward_units, 100);
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(capability, "the capability follows the approval");
+        assert!(approved && matches, "and both named facts are true of one row");
+    }
+
+    #[tokio::test]
+    async fn the_same_win_without_an_approval_is_recorded_and_worth_nothing() {
+        let h = harness(Options::default());
+        fund(&h).await;
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("the win is still recorded");
+
+        assert!(receipt.win, "the board agreed, and that is still worth recording");
+        assert!(!receipt.verified, "nobody approved a verifier, so no judgement was made");
+        assert_eq!(receipt.outcome, Some("recorded"));
+        assert_eq!(receipt.reward_units, 0, "the pool pays for a judgement, not for a claim");
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(!capability && !approved && !matches, "an empty registry says all three are false");
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_names_another_module_does_not_verify_anything() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        // A real approval for a module this build does not run: the registry says yes, and no result here can be
+        // judged by it. This is the case the status must not paper over.
+        approve(&h, CHESS_CHAIN, 0x22, &[0xAB; 32]);
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("the win is recorded");
+
+        assert!(!receipt.verified, "the approval authorises a module that did not judge this game");
+        assert_eq!(receipt.outcome, Some("recorded"));
+        assert_eq!(receipt.reward_units, 0);
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(capability && approved, "a verifier is approved, and the status says so");
+        assert!(!matches, "but it does not name the referee this build runs");
+    }
+
+    #[tokio::test]
+    async fn an_approval_on_another_chain_authorises_nothing() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        approve_shipped_referee(&h, CHESS_CHAIN + 1, 0x23);
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("the win is recorded");
+        assert!(!receipt.verified);
+        assert_eq!(receipt.reward_units, 0);
+
+        let (capability, approved, matches) = standing(&h, GAME_CHESS);
+        assert!(!capability && !approved && !matches, "an approval on another chain is not this game's approval");
+    }
+
+    #[tokio::test]
+    async fn a_random_win_is_verified_from_the_start_the_service_issued_and_no_other() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        approve_shipped_referee(&h, CHESS_CHAIN, 0x24);
+        // The service issued the standard position for this wallet today; the game played from it is judged and
+        // verified like any other. What Random adds is that the start had to be the issued one.
+        h.service
+            .store()
+            .record_chess_start(A, &h.service.today(), STANDARD, h.service.now())
+            .expect("the fixture files today's start");
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.mode = "random".into();
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h.service.submit_chess_result(request, None).await.expect("a judged Random win is recorded");
+        assert!(receipt.verified, "the same referee judged it, so the same approval verifies it");
+
+        // And an approval does not buy a Random report the right to choose its own position.
+        let mut foreign = h.chess(A, GAME_ID_2);
+        foreign.mode = "random".into();
+        foreign.payload = Some(hex::encode(payload_from(
+            "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            &[],
+        )));
+        match h.service.submit_chess_result(foreign, None).await {
+            Err(GamesError::AnswerRefused(message)) => {
+                assert!(message.contains("not the position the service issued"), "{message}")
+            }
+            other => panic!("the start rule runs before the referee, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_an_approval_nor_a_mode_makes_an_undecided_game_verified() {
+        let h = harness(Options::default());
+        approve_shipped_referee(&h, CHESS_CHAIN, 0x25);
+
+        for mode in ["classic", "random", "anti"] {
+            let mut request = h.chess(A, GAME_ID_1);
+            request.mode = mode.into();
+            // An empty replay is undecided in every mode, so no mode alone can mint a verified receipt. Random is
+            // refused one step earlier — its report has to carry the start the service issued — which is the same
+            // point: the mode buys nothing.
+            request.payload = Some(hex::encode(chess_payload_for(0, &[])));
+            match h.service.submit_chess_result(request, None).await {
+                Err(GamesError::AnswerRefused(message)) => {
+                    assert_ne!(mode, "random", "a Random report is refused before the referee runs: {message}");
+                    assert!(message.contains("unfinished"), "{mode}: {message}");
+                }
+                // Two refusals happen before the referee runs, and they are the same point: a report may not
+                // choose the vocabulary its result would be read in. Random must carry the issued start, and an
+                // Anti-Chess game must be `result/v2`, because v1 has no way to say which ruleset judged it.
+                Err(GamesError::Invalid(message)) if mode == "random" => {
+                    assert!(message.contains("must carry the start"), "{message}")
+                }
+                Err(GamesError::Invalid(message)) if mode == "anti" => {
+                    assert!(message.contains("result/v2"), "{message}")
+                }
+                other => panic!("{mode} must not record an undecided game, got {other:?}"),
+            }
+        }
+        assert!(
+            h.service.store().wins_for_day("chess", DAY).unwrap().is_empty(),
+            "nothing undecided was written, in any mode"
+        );
+        // The approval still stands; it just has nothing to verify.
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true));
+    }
+
+    #[tokio::test]
+    async fn revoking_the_approval_takes_the_next_receipt_back_to_recorded() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        let verifier_id = approve_shipped_referee(&h, CHESS_CHAIN, 0x26);
+
+        let mut first = h.chess(A, GAME_ID_1);
+        first.payload = Some(hex::encode(mate_payload()));
+        let judged = h.service.submit_chess_result(first, None).await.expect("judged");
+        assert!(judged.verified && judged.outcome == Some("rewarded"));
+
+        revoke(&h, &verifier_id);
+        assert_eq!(standing(&h, GAME_CHESS), (false, false, false), "a revoked row authorises nothing");
+
+        let mut second = h.chess(A, GAME_ID_2);
+        second.payload = Some(hex::encode(mate_payload()));
+        let unjudged = h.service.submit_chess_result(second, None).await.expect("still recorded");
+        assert!(!unjudged.verified, "the same game after a revocation is a claim again, not a judgement");
+        assert_eq!(unjudged.reward_units, 0);
     }
 }

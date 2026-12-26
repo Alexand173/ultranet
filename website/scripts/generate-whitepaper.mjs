@@ -82,7 +82,10 @@ function createRenderer() {
   };
 
   renderer.table = function table(token) {
-    return `<div class="table-scroll">${defaultTable(token)}</div>\n`;
+    // A table wider than the phone is a horizontal scroll region, and a scroll region a keyboard cannot reach is
+    // content a keyboard-only reader cannot read. `tabindex="0"` is what makes it focusable, and the stylesheet
+    // gives it a visible focus ring so the reachability is legible.
+    return `<div class="table-scroll" tabindex="0">${defaultTable(token)}</div>\n`;
   };
 
   return renderer;
@@ -251,6 +254,7 @@ function documentTemplate(renderedMarkdown) {
       }
 
       .table-scroll { max-width: 100%; margin: 1.25rem 0 1.5rem; overflow-x: auto; }
+      .table-scroll:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
       .document-body table { width: 100%; min-width: 38rem; border-collapse: collapse; font-size: 0.92rem; }
       .document-body th, .document-body td { padding: 0.7rem 0.8rem; border: 1px solid var(--line); text-align: left; vertical-align: top; }
       .document-body th { background: var(--paper-muted); color: #08141c; font-weight: 700; }

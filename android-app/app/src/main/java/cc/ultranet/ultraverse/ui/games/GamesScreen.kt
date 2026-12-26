@@ -71,12 +71,22 @@ import cc.ultranet.ultraverse.ui.tool.ToolTopBar
  *
  * UltraGrid is here because the platform published it on 2026-12-12 under [GRID_CATALOG_GAME_ID], the id
  * `website/src/lib/builtin-games.ts` resolves to the same game — so the phone and the site open one game for
- * one listing. Ultra Chess has no published listing, and an entry for it would offer a game the catalog does
- * not sell.
+ * one listing. Ultra Chess is here under [CHESS_CATALOG_GAME_ID], the listing that table publishes it as.
+ *
+ * One known inconsistency, and it is not this app's to fix: the catalog row's own copy still reads "Not
+ * available on Android yet", because that sentence lives in the listing the platform serves. This build has
+ * carried the screen since H10d, so the sentence is stale; it should be corrected when the listing is next
+ * edited, and until then a player is told the game is unavailable by the row that opens it.
  */
 internal object NativeGameScreens {
     const val CHESS = "ultra-chess"
     const val GRID = "ultragrid"
+
+    /**
+     * This build's PvP lobby. Not a catalog id and never in [published]: no game is published for it, because a PvP
+     * match is Ultra Chess played between two wallets, and its entry belongs to the app rather than to a listing.
+     */
+    const val PVP = "ultra-chess-pvp"
 
     /**
      * The catalog id UltraGrid is published under, copied from the website's built-in game table.
@@ -86,8 +96,19 @@ internal object NativeGameScreens {
      */
     const val GRID_CATALOG_GAME_ID = "b32ac38661adf4ef7ed5c39213a03af1"
 
+    /**
+     * The catalog id Ultra Chess is published under, from the same table.
+     *
+     * Also a listing, and the same listing this site plays on the web at `/games/<id>/play`. It is not
+     * `CHESS_REGISTRY_ID`: that is the identity the service files receipts under, and a catalog id is never one.
+     */
+    const val CHESS_CATALOG_GAME_ID = "3ad5f0381149fa50cf608fa87c4e5b48"
+
     /** Published catalog id to the local screen that runs it. */
-    val published: Map<String, String> = mapOf(GRID_CATALOG_GAME_ID to GRID)
+    val published: Map<String, String> = mapOf(
+        GRID_CATALOG_GAME_ID to GRID,
+        CHESS_CATALOG_GAME_ID to CHESS,
+    )
 }
 
 /**
@@ -116,6 +137,8 @@ private sealed interface CatalogState {
 internal fun GamesScreen(
     onBack: () -> Unit,
     onOpen: (gameId: String) -> Unit,
+    /** The PvP lobby, which is this app's own screen rather than a published game. */
+    onOpenPvp: () -> Unit = {},
     modifier: Modifier = Modifier,
     /** The address rewards are credited to; null when the phone has no wallet. */
     walletAddress: String? = null,
@@ -153,6 +176,8 @@ internal fun GamesScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(Modifier.height(14.dp))
+            PvpEntryCard(onOpenPvp)
+            Spacer(Modifier.height(14.dp))
             CatalogCard(
                 state = catalog,
                 nativeScreens = nativeScreens,
@@ -170,6 +195,42 @@ internal fun GamesScreen(
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+/**
+ * The way into PvP, shown whether or not anything is published.
+ *
+ * It is not a catalog row and must not look like one: a match is Ultra Chess between two wallets, so the entry is
+ * this app's, and the card says what it is for rather than borrowing a marketplace's authority.
+ */
+@Composable
+private fun PvpEntryCard(onOpen: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .background(UltraVerseColors.surface, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Ultra Chess PvP",
+                color = UltraVerseColors.ink,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Two wallets, one match. Each side stakes 0.000100 ULTRA before the first move.",
+                color = UltraVerseColors.muted,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onOpen) { Text("Open", color = UltraVerseColors.cyan, fontSize = 13.sp) }
     }
 }
 

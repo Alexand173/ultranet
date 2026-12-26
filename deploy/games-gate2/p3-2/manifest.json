@@ -10,9 +10,9 @@
   },
   "wasm": {
     "path": "src/games/adapters/chess-referee.wasm",
-    "size": 40597,
-    "sha256": "9ac5e69ec0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5",
-    "sha3_256": "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+    "size": 41785,
+    "sha256": "1842582bd4f925d17c30b85f87c7ceb1b595219ceaf08dd2db82a521cffcb868",
+    "sha3_256": "3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c",
     "sha3_256_is": "the registry's module identity — `verifier_approve` compares sha3 of the bytes with the submitted `module_hash`",
     "sha256_is": "the file checksum; two different digests of the same bytes, not two versions",
     "embedded_in_the_service_binary": true,
@@ -36,27 +36,27 @@
   "submission": {
     "game_id": "530bc94d06453de7d659cf0c5ca53487",
     "chain_id": 3,
-    "version": 1,
-    "module_hash": "4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a",
+    "version": 2,
+    "module_hash": "3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c",
     "abi_version": 1,
     "verifier_class": "replay",
-    "input_schema": "result/v1",
+    "input_schema": "result/v2",
     "output_schema": "judgement/v1",
     "fuel": 5000000,
     "memory_pages": 16,
     "max_input_bytes": 4096,
     "max_run_ms": 2000,
-    "test_vectors_hash": "ba17d9a616ee02c40ef779680152b5c0cf2b88102e5dea5904ee2b5af37e27ab",
+    "test_vectors_hash": "791eac811380dcead6316a9d12d330d887a37f669dba5b4968a1e1fb2b0abec7",
     "test_vectors_hash_encoding": "SHA3-256 over \"UltraNet/verifier-vectors/v1\", then per vector in the order below: u32le(len(name)) ‖ name ‖ sha3(input) ‖ sha3(expected_output)",
     "ordering": "ascending name order (ASCII byte order), which `validate_submission` requires",
-    "vector_count": 16,
-    "vector_bytes": 2156,
+    "vector_count": 24,
+    "vector_bytes": 3021,
     "limits_are": "the three the host enforces are its own default ceilings (fuel, memory pages, payload bytes); max_run_ms is the in-tree row's value, because the host enforces no wall-clock limit. Declared so an approval states what it approved",
     "body": {
       "path": "deploy/games-gate2/p3-2/submission-body.json",
-      "bytes": 9443,
-      "sha256": "a4802dce8a23de5f4c1064ac0ae799fc0d4871aab55048961e3137f1e7efcf6c",
-      "sha3_256": "4c7eadd6697f6b336f04e0572c21d251149b5517c035c2c1f8e86ab5334f8d11",
+      "bytes": 13439,
+      "sha256": "b2922265dae3dd5bf24ca976862066f19460ccb840c81f4809bf79de9baa67b5",
+      "sha3_256": "c8fd1632c4632af5d3a252f8ed891585d0af4b613790b659c780a491e76951ea",
       "canonical_encoding": "UTF-8, 2-space indent, keys in api::VerifierSubmitBody order, LF, one trailing newline — byte-identical on every run",
       "wallet_fields_left_empty": [
         "nonce",
@@ -69,7 +69,7 @@
       "domain": "UltraNet/verifier-admin/v1",
       "nonce": "00000000000000000000000000000000",
       "timestamp": 0,
-      "digest": "136671f6a6e9432e6e2f32f495b17a512e7ff535a09032ed34df056ab49a2f63",
+      "digest": "82b26d65b07da2ab34054b30953df2d105e8677587513d539c0f27d57030a650",
       "note": "an example, not a valid submission: the service refuses a timestamp more than 300 s from its clock. `--digest NONCE TIMESTAMP` prints the digest for a live nonce"
     }
   },
@@ -79,7 +79,7 @@
     "re_derivable": "python3 scripts/chess-vectors.py --check",
     "independent_oracles": 1,
     "independently_verified_as_a_package": false,
-    "why_not": "one independent rules engine stands behind the adjudicated vectors and it is the same engine that produced them; the encoder that turns its verdict into 38 bytes exists once, and the two malformed vectors have no adjudicator at all. This package reproduces that provenance, it does not add a second opinion",
+    "why_not": "one independent rules engine stands behind the classic and random vectors and it is the same engine that produced them; no third-party engine implements losing chess, so the five anti vectors are decided by the spec implemented in the generator rather than by an oracle, and the encoder that turns a verdict into 38 bytes exists once. The two malformed vectors have no adjudicator at all. This package reproduces that provenance, it does not add a second opinion",
     "classes": {
       "chess-oracle": {
         "decided_by": "python-chess 1.11.2, via scripts/chess-vectors.py",
@@ -87,8 +87,14 @@
         "independent_of_the_encoder": false,
         "note": "the outcome comes from a rules engine the referee is not; the 38 encoded bytes (score, digest) come from the generator's encoder, written from docs/ULTRACHESS_REFEREE_SPEC_V1.md. One independent implementation stands behind it, not two"
       },
+      "anti-spec": {
+        "decided_by": "scripts/chess-vectors.py (`anti_adjudicate`), from docs/ULTRACHESS_REFEREE_SPEC_V2.md §5",
+        "independent_of_the_module": true,
+        "independent_of_the_encoder": false,
+        "note": "no third-party engine implements losing chess, so the verdict comes from the spec's rules re-implemented in the generator; it is independent of the referee and of its encoder, but not of the document both follow, so a shared misreading of §5 would not be caught here"
+      },
       "frame-decoder-only": {
-        "decided_by": "scripts/chess-vectors.py, from docs/ULTRACHESS_REFEREE_SPEC_V1.md §2",
+        "decided_by": "scripts/chess-vectors.py, from docs/ULTRACHESS_REFEREE_SPEC_V2.md §2",
         "independent_of_the_module": false,
         "independent_of_the_encoder": false,
         "note": "no adjudicator is involved: the vector asserts that a frame the spec calls malformed is refused, and both the refusal and its digest are computed by the generator"
@@ -97,8 +103,134 @@
   },
   "vectors": [
     {
-      "id": "castling/long-castle-then-rook-to-the-eighth",
+      "id": "anti/capture-taken",
       "index": 1,
+      "name": "anti/capture-taken",
+      "note": "1. e4 d5 2. exd5 — a capture, taken because it must be",
+      "outcome": 4,
+      "outcome_name": "cancelled",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c003323001c2300",
+        "bytes": 62,
+        "sha256": "97cfd5c0c22008de7395bac4f316c553ce4b9ced5541ce15f52717749876d2a9",
+        "sha3_256": "93c4f007c5626cea37cff2db3117d431f56c83b5510e91f2f0973d104e5c7ccd"
+      },
+      "expected_output": {
+        "hex": "010403000000f2ca03aa4d9ee7ad368290e0d703950c7e131a9db2bc13078b0ce56a99858b87",
+        "bytes": 38,
+        "sha256": "6079901ebdaa28deed356bd13ed09ece17f3c8b55d2d03c4533df488f9b0a8aa",
+        "sha3_256": "ec60684c1b11aae2bdb17f2a490e5d125bbe7eecb0448980e86be726c3dfb463"
+      },
+      "provenance": "anti-spec"
+    },
+    {
+      "id": "anti/castling-refused",
+      "index": 2,
+      "name": "anti/castling-refused",
+      "note": "the king's two-square move is castling, and castling does not exist here — refused: e1g1 is not a move the pieces allow",
+      "outcome": 0,
+      "outcome_name": "invalid",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e0000000200000100040600",
+        "bytes": 56,
+        "sha256": "637b048e2f3466eddd10381321805b02a04bae17bbcb0592e8efa12e509746b7",
+        "sha3_256": "3e10383fe14b1e9a0fe97ffca62a313a154165f63b6de42f37c933e68259a37f"
+      },
+      "expected_output": {
+        "hex": "0100000000003a076e10086549bef2aa2f32be6e39e3bb61c9001f828e10162dfa2547d3a090",
+        "bytes": 38,
+        "sha256": "f8a15310adcedf72e8115620bc8f28a9400d084048ba7b301c4681a7f2160a62",
+        "sha3_256": "457cbf78c88688100f9542329170fa1b80b85e526deac0870f3270454badacb3"
+      },
+      "provenance": "anti-spec"
+    },
+    {
+      "id": "anti/legal-move",
+      "index": 3,
+      "name": "anti/legal-move",
+      "note": "1. e4, no capture available, so the game simply goes on",
+      "outcome": 4,
+      "outcome_name": "cancelled",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e00000002000001000c1c00",
+        "bytes": 56,
+        "sha256": "db3f815dda987b4693ab6105164a208137c4e32414c6115e6248d3abddb21fad",
+        "sha3_256": "881a59222379d8f1f660aee10c8b8ecee2d366554a371eaf56cc7942a566b454"
+      },
+      "expected_output": {
+        "hex": "01040100000018c12805be943bf96b15f321afa9af2a0ad4c107dc3278088c32ae1365443287",
+        "bytes": 38,
+        "sha256": "0e0c3e99fff5dd953aa0bea92992fa73cfbb7be98e5dbc0299eb9b7bcd158ea7",
+        "sha3_256": "ee0f2cbec678b80a3f189128ef46355fd14a6113ef6591452569003f0c053b4b"
+      },
+      "provenance": "anti-spec"
+    },
+    {
+      "id": "anti/mandatory-capture-refused",
+      "index": 4,
+      "name": "anti/mandatory-capture-refused",
+      "note": "after 1. e4 d5 the pawn on e4 can take, so a knight move is not a move in this game — refused: g1f3 ignores a capture that exists",
+      "outcome": 0,
+      "outcome_name": "invalid",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c00332300061500",
+        "bytes": 62,
+        "sha256": "c900c137d0a44618df2ca730863ce6f3be48e1b3b6e25aeb93afcf75205642df",
+        "sha3_256": "0b29cf4190567ea436d4d9cfdb91ed51b6f1939de382d52b6db65af3778dd327"
+      },
+      "expected_output": {
+        "hex": "010000000000462547432bda00ec92b8d9b6afcea05d44a8079aa9aa1756883703747420b42e",
+        "bytes": 38,
+        "sha256": "605e8985cd4f1f29da41a18dabdbc22940ade71b803a1449e7cdb6df83a79731",
+        "sha3_256": "27f9af26f31455406362757b1f39018a4cf2f271b083c68eeb5dd159f5a3a00f"
+      },
+      "provenance": "anti-spec"
+    },
+    {
+      "id": "anti/threefold",
+      "index": 5,
+      "name": "anti/threefold",
+      "note": "knights out and back twice: the start position occurs for the third time",
+      "outcome": 3,
+      "outcome_name": "tie",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b28000000020203000000204e0000000200000800011200392a001201002a3900011200392a001201002a3900",
+        "bytes": 77,
+        "sha256": "5d5cb7a3c125a82456148ff958f6f4032a806a727f51abe57cfb3cddb439a831",
+        "sha3_256": "1fbe5b9da4689214b08d7f85bcc035c3c867d1c1cbb6cff6b64b43ae88dac30d"
+      },
+      "expected_output": {
+        "hex": "01030800000018c9d8502b70574ec2b79c34a3b7ccb6961a0e139fc56736b9603c64385d09ff",
+        "bytes": 38,
+        "sha256": "6d2c6e1195789412356a9e00b3e80fda03de57c142a95fd88ba37fe58a65db35",
+        "sha3_256": "98154e73f2acf6fbb37267efba30f57029f7bcfbe40304cddcdb4b676d3bf48a"
+      },
+      "provenance": "anti-spec"
+    },
+    {
+      "id": "castling/kingside",
+      "index": 6,
+      "name": "castling/kingside",
+      "note": "O-O: the king goes e1->g1 and the h1 rook to f1, over an empty f1 and an unattacked g1",
+      "outcome": 4,
+      "outcome_name": "cancelled",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b24000000010203000000204e000000000007000c1c00342400061500392a00051a003e2d00040600",
+        "bytes": 73,
+        "sha256": "edca235aeea5d84dc0fe15174b56b9aee3e713f23c514cac482f935c6aceb0e8",
+        "sha3_256": "20b58ec44e4a3f4a5edc4e039fdae877a34ce53662c49f74421a606d25472548"
+      },
+      "expected_output": {
+        "hex": "01040700000051612014ed828df2865cb078e856cfb737f3ec0c4340a0e78834217def30b42e",
+        "bytes": 38,
+        "sha256": "74b7a27704cbf82954be40e37da7a3ccf9d79f3de1ccd7f06926f96b6a305cda",
+        "sha3_256": "87f22ee8379486e8ff848aaa5683cc4ac7e80a76e79624e9473956710e6affdd"
+      },
+      "provenance": "chess-oracle"
+    },
+    {
+      "id": "castling/long-castle-then-rook-to-the-eighth",
+      "index": 7,
       "name": "castling/long-castle-then-rook-to-the-eighth",
       "note": "white castles long (king c1, rook d1) and the third move is made by that rook, from d1",
       "outcome": 4,
@@ -118,8 +250,29 @@
       "provenance": "chess-oracle"
     },
     {
+      "id": "castling/through-check",
+      "index": 8,
+      "name": "castling/through-check",
+      "note": "f1 is attacked by the a6 bishop, so O-O is not a legal move and the replay refuses it",
+      "outcome": 0,
+      "outcome_name": "invalid",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b32000000010203000000204e000000010001001f346b332f382f62372f382f382f382f382f344b32522077204b202d20302031040600",
+        "bytes": 87,
+        "sha256": "8579416957c7685f052a284af8217c8b84c648add4532765b9868298a692dace",
+        "sha3_256": "dfce638b19d045f308e705700bd937001a2fb754f7217c1cbea99d9f99bf7d53"
+      },
+      "expected_output": {
+        "hex": "0100000000001c539fb2e985765127e343d3aa20eb84684531f24f7507b843cd03ed199a052e",
+        "bytes": 38,
+        "sha256": "affb172b04d681d7b3dcdee00cfa875e7a0c718f5d88d6ac84265196d60a4155",
+        "sha3_256": "fd3664657fb74795f1d32b8120f78150493faff03a2a32d18ff07dcc9becb1cf"
+      },
+      "provenance": "chess-oracle"
+    },
+    {
       "id": "checkmate/back-rank-rook",
-      "index": 2,
+      "index": 9,
       "name": "checkmate/back-rank-rook",
       "note": "Ra8# on an empty eighth rank",
       "outcome": 1,
@@ -140,7 +293,7 @@
     },
     {
       "id": "draw-agreed/flag-and-claim",
-      "index": 3,
+      "index": 10,
       "name": "draw-agreed/flag-and-claim",
       "note": "the protocol records an agreement; the position is not terminal",
       "outcome": 3,
@@ -161,7 +314,7 @@
     },
     {
       "id": "en-passant/capture-on-the-target",
-      "index": 4,
+      "index": 11,
       "name": "en-passant/capture-on-the-target",
       "note": "exd6 en passant removes the pawn on d5",
       "outcome": 4,
@@ -182,7 +335,7 @@
     },
     {
       "id": "fifty-move/hundredth-quiet-ply",
-      "index": 5,
+      "index": 12,
       "name": "fifty-move/hundredth-quiet-ply",
       "note": "the clock reaches 100 without a capture or a pawn move",
       "outcome": 3,
@@ -203,7 +356,7 @@
     },
     {
       "id": "fools-mate/black-wins",
-      "index": 6,
+      "index": 13,
       "name": "fools-mate/black-wins",
       "note": "the same game, the player is black",
       "outcome": 1,
@@ -224,7 +377,7 @@
     },
     {
       "id": "fools-mate/white-is-mated",
-      "index": 7,
+      "index": 14,
       "name": "fools-mate/white-is-mated",
       "note": "1. f3 e5 2. g4 Qh4# — the player is white",
       "outcome": 2,
@@ -245,7 +398,7 @@
     },
     {
       "id": "illegal/black-moves-first",
-      "index": 8,
+      "index": 15,
       "name": "illegal/black-moves-first",
       "note": "a move by the side that is not to move",
       "outcome": 0,
@@ -266,7 +419,7 @@
     },
     {
       "id": "illegal/pinned-knight",
-      "index": 9,
+      "index": 16,
       "name": "illegal/pinned-knight",
       "note": "the knight is pinned on the e-file and every move leaves the king in check",
       "outcome": 0,
@@ -287,7 +440,7 @@
     },
     {
       "id": "long-game/one-hundred-and-twenty-plies",
-      "index": 10,
+      "index": 17,
       "name": "long-game/one-hundred-and-twenty-plies",
       "note": "120 legal plies from a seeded generator; the fuel it costs is why the per-ply check is the single-move one",
       "outcome": 4,
@@ -308,7 +461,7 @@
     },
     {
       "id": "malformed/missing-promotion",
-      "index": 11,
+      "index": 18,
       "name": "malformed/missing-promotion",
       "note": "a pawn reaches the last rank without naming a piece",
       "outcome": 0,
@@ -329,7 +482,7 @@
     },
     {
       "id": "malformed/trailing-byte",
-      "index": 12,
+      "index": 19,
       "name": "malformed/trailing-byte",
       "note": "one byte after the last move, so the payload is not the length it declares",
       "outcome": 0,
@@ -349,8 +502,29 @@
       "provenance": "frame-decoder-only"
     },
     {
+      "id": "promotion/capture",
+      "index": 20,
+      "name": "promotion/capture",
+      "note": "the b7 pawn captures the a8 rook and promotes: promotion onto an occupied square",
+      "outcome": 4,
+      "outcome_name": "cancelled",
+      "input": {
+        "hex": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b33000000010203000000204e000000010001002072336b332f3150362f382f382f382f382f382f344b332077202d202d20302031313801",
+        "bytes": 88,
+        "sha256": "b52a765400663b3a9b321e0bcb3e97f65fb229596657fb04edf89b7791edf361",
+        "sha3_256": "be48cb847203b1b6a45aaafe4c8bf9ab54b95f66b7468296f6f1e45318833969"
+      },
+      "expected_output": {
+        "hex": "0104010000005bdb6a55b46edbc7f5acd82eb77ecd7f386daa685f2f3aba9a6e781fc6c3f299",
+        "bytes": 38,
+        "sha256": "e67855099c28083d961d046d59440ff95a55070da8a9a3196c350f87a4df9f46",
+        "sha3_256": "7d5ce8b345780799762b99026a769990843a31ac95242140a0782538822a93e4"
+      },
+      "provenance": "chess-oracle"
+    },
+    {
       "id": "promotion/queen-mates",
-      "index": 13,
+      "index": 21,
       "name": "promotion/queen-mates",
       "note": "e8=Q# — a rook mates too, a bishop or knight does not",
       "outcome": 1,
@@ -371,7 +545,7 @@
     },
     {
       "id": "repetition/threefold-knight-shuffle",
-      "index": 14,
+      "index": 22,
       "name": "repetition/threefold-knight-shuffle",
       "note": "the standard position occurs three times",
       "outcome": 3,
@@ -392,7 +566,7 @@
     },
     {
       "id": "stalemate/cornered-king",
-      "index": 15,
+      "index": 23,
       "name": "stalemate/cornered-king",
       "note": "black to move, not in check, no legal move",
       "outcome": 3,
@@ -413,7 +587,7 @@
     },
     {
       "id": "unfinished/two-plies",
-      "index": 16,
+      "index": 24,
       "name": "unfinished/two-plies",
       "note": "no terminal condition, so the result is not decided",
       "outcome": 4,

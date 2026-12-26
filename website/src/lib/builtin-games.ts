@@ -32,6 +32,14 @@ export interface BuiltinGame {
    * come and go, and the game is still `internal`. Used only to recognise the published page as one this site plays.
    */
   readonly catalogGameId: string;
+  /**
+   * Whether a verifier approval is filed under `registryGameId` by this site's portal.
+   *
+   * Grid's is: its producer looks the approval up by that id. Chess's is not, and this stays `false` until that is
+   * decided on purpose — a listing whose page this site plays is not the same claim as an approval it files, and
+   * `verifierTargetGameId` answering chess's registry id would file one nobody reads.
+   */
+  readonly verifierMapped: boolean;
 }
 
 export const BUILTIN_GAMES: readonly BuiltinGame[] = [
@@ -41,6 +49,19 @@ export const BUILTIN_GAMES: readonly BuiltinGame[] = [
     registryGameId: "7a358592d71c98b2d4682f4fda79ebbe",
     chainId: 1,
     catalogGameId: "b32ac38661adf4ef7ed5c39213a03af1",
+    verifierMapped: true,
+  },
+  {
+    internal: "chess",
+    // `CHESS_LISTING_ID` names the same listing; the link between them is the one identity link the service makes
+    // (`link_chess_identity`), and a listing no row links stays an ordinary catalog game.
+    label: "Ultra Chess",
+    // `CHESS_REGISTRY_ID` in `src/games/identity.rs`, verbatim. Chess is on AppChain 3, which is why its chain is 3
+    // and not Grid's 1: a verifier submitted for it is filed on the chain its receipts are anchored to.
+    registryGameId: "530bc94d06453de7d659cf0c5ca53487",
+    chainId: 3,
+    catalogGameId: "3ad5f0381149fa50cf608fa87c4e5b48",
+    verifierMapped: false,
   },
 ];
 
@@ -81,9 +102,9 @@ export interface VerifierTargetGame {
 export function verifierTargetGameId(game: VerifierTargetGame | null | undefined): string | null {
   if (!game) return null;
   const byRef = game.adapterRef
-    ? BUILTIN_GAMES.find((entry) => entry.internal === game.adapterRef)
+    ? BUILTIN_GAMES.find((entry) => entry.internal === game.adapterRef && entry.verifierMapped)
     : undefined;
-  const match = byRef ?? BUILTIN_GAMES.find((entry) => entry.label === game.name);
+  const match = byRef ?? BUILTIN_GAMES.find((entry) => entry.label === game.name && entry.verifierMapped);
   if (!match) return null;
   return match.chainId === game.chainId ? match.registryGameId : null;
 }

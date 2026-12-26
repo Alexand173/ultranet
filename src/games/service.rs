@@ -16,6 +16,7 @@ use super::{
     catalog::{self, AuditEntry, AuditRecord, CatalogError, CatalogGame},
     anchor::Anchorer,
     chain::{ChainError, GamesChain},
+    chess_start,
     registry::RegistryError,
     roots::{self, ChessResult, GridResult},
     rules::{self, Policy, RecordedReason, GAME_CHESS, GAME_GRID},
@@ -199,6 +200,30 @@ pub enum GamesError {
     /// The event or registration names a game, chain or pair of players the registration does not.
     #[error("this does not match the registered match: {0}")]
     MatchMismatch(String),
+    /// A stake the service will not hold: the wrong signer, an envelope other than the one signed over, the
+    /// wrong amount, or a deadline that has passed.
+    #[error("the stake was refused: {0}")]
+    StakeRefused(String),
+    /// This wallet already holds a stake for this match. Holding a second would leave the first alive and
+    /// unreferenced, so the first is kept and the second refused.
+    #[error("this wallet already holds a stake for that match")]
+    StakeAlreadyHeld,
+    /// A staked match cannot begin until both sides have staked. A refusal to start, not a refusal to play: the
+    /// match is open and the missing stake can still arrive.
+    #[error("both players must stake before the match can begin")]
+    StakesNotHeld,
+    /// A ply numbered for a transcript the service does not hold. The next ply is the only one that can be added.
+    #[error("this move is ply {found}, and the transcript is waiting for ply {expected}")]
+    PlyMismatch { expected: u32, found: u32 },
+    /// A ply signed by the player who is not to move.
+    #[error("{0}")]
+    NotYourTurn(String),
+    /// A ply the transcript already has, with a different move. One ply is one move.
+    #[error("that ply already has a different move")]
+    MoveRefused,
+    /// A result that is not the game this match recorded. The message names the first ply that disagrees.
+    #[error("the result is not this match's game: {0}")]
+    TranscriptMismatch(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -245,6 +270,13 @@ impl GamesError {
             GamesError::MatchNotActive(_) => "match_not_active",
             GamesError::MatchExists => "match_exists",
             GamesError::MatchMismatch(_) => "match_mismatch",
+            GamesError::StakeRefused(_) => "stake_refused",
+            GamesError::StakeAlreadyHeld => "stake_already_held",
+            GamesError::StakesNotHeld => "stakes_not_held",
+            GamesError::PlyMismatch { .. } => "wrong_ply",
+            GamesError::NotYourTurn(_) => "not_your_turn",
+            GamesError::MoveRefused => "move_refused",
+            GamesError::TranscriptMismatch(_) => "transcript_mismatch",
             GamesError::Internal(_) => "internal_error",
         }
     }
@@ -256,7 +288,8 @@ impl GamesError {
             | GamesError::AnswerRefused(_)
             | GamesError::EventProofInvalid(_)
             | GamesError::BoardUndecided(_)
-            | GamesError::NoReferee(_) => 400,
+            | GamesError::NoReferee(_)
+            | GamesError::StakeRefused(_) => 400,
             GamesError::Conflict
             | GamesError::ResultConflict
             | GamesError::EventAlreadyRecorded
@@ -264,6 +297,12 @@ impl GamesError {
             | GamesError::MatchExists
             | GamesError::MatchNotActive(_)
             | GamesError::MatchMismatch(_)
+            | GamesError::StakeAlreadyHeld
+            | GamesError::StakesNotHeld
+            | GamesError::PlyMismatch { .. }
+            | GamesError::NotYourTurn(_)
+            | GamesError::MoveRefused
+            | GamesError::TranscriptMismatch(_)
             | GamesError::VerifierNotApproved(_) => 409,
             GamesError::InvalidKey
             | GamesError::PeerUnauthenticated
@@ -415,6 +454,27 @@ pub struct GridAnswerRequest {
     pub answer: Vec<TurnInput>,
 }
 
+/// A request for this wallet's Random start today. The address is a body field rather than a path segment so the
+/// route reads like the submission route beside it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChessStartRequest {
+    pub address: String,
+}
+
+/// What a player is handed when they ask for a Random start.
+#[derive(Debug, Serialize)]
+pub struct ChessStartView {
+    /// The UTC day the start belongs to. One start a day, keyed on it.
+    pub day: String,
+    /// The six-field FEN, exactly the string a report must carry back.
+    pub fen: String,
+    /// True when this wallet already had a start today and this is the one issued then.
+    pub reused: bool,
+    /// When the start was first issued, seconds since the epoch.
+    pub issued_at: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChessResultRequest {
@@ -500,6 +560,10 @@ pub struct SignedEventResponse {
     pub evidence_id: Option<u64>,
     /// The units this result credited, if any. Zero whenever nothing was judged.
     pub reward_units: u64,
+    /// The name of the transcript this result was played on, for a PvP match. `None` for a match against a machine,
+    /// which has no transcript, and for a resignation or an agreement, which record no game.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_digest: Option<String>,
     pub recorded_at: u64,
 }
 
@@ -539,6 +603,143 @@ pub struct MatchResponse {
     /// The address the signature proved, derived from its key.
     pub signer: String,
     pub created_at: u64,
+    /// The declaration's nonce and timestamp — what a joiner must reproduce to sign the same match. `None` for a
+    /// match registered before the service recorded them, which a client reads as "declare again".
+    pub nonce: Option<String>,
+    pub timestamp: Option<u64>,
+    /// What each side's stake is, as the service holds it. `None` means that wallet has not staked.
+    pub stakes: MatchStakes,
+    /// When a player began the game, and which one — the transition that makes the match `playing`. `None` means
+    /// no game has begun, and a client reads that as "the board is not available yet" rather than as a zero.
+    pub started_at: Option<u64>,
+    pub started_by: Option<String>,
+}
+
+/// One side's stake, or the absence of one. The value is the store's own word: `held`, `charged` or `released`.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MatchStakes {
+    pub white: Option<String>,
+    pub black: Option<String>,
+}
+
+impl MatchStakes {
+    /// Whether both players have staked and neither stake has been used — the only state a PvP game may start in.
+    pub fn both_held(&self) -> bool {
+        self.white.as_deref() == Some("held") && self.black.as_deref() == Some("held")
+    }
+}
+
+impl MatchStakes {
+    /// Neither side has staked — what a freshly registered match reads as.
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
+/// One side's stake for one match: the transfer the payer signed in advance, and the terms it commits to.
+///
+/// `envelope` is that transfer as the payer signed it — the JSON text, hex-encoded — and `envelope_hash` is
+/// SHA3-256 over exactly those bytes. The service cannot re-sign a player's money, so what is accepted here is
+/// what will be submitted later, byte for byte. Nothing about this request is trusted: the signature covers the
+/// terms, the hash covers the bytes, and the route holds the result rather than sending it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StakeHoldRequest {
+    /// The wallet whose money this is.
+    pub payer: String,
+    /// The opponent it pays if this side loses.
+    pub payee: String,
+    pub amount_units: u64,
+    pub nonce: String,
+    /// The second after which the transfer must not be used.
+    pub expires_at: u64,
+    pub envelope_hash: String,
+    pub envelope: String,
+    pub proof: EventProofBody,
+}
+
+/// A held stake, as the service answers for it. There is no transaction hash in it: nothing has been sent.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct StakeResponse {
+    pub match_id: String,
+    pub payer: String,
+    pub payee: String,
+    pub amount_units: u64,
+    pub envelope_hash: String,
+    /// `held`. A stake that has been charged or released is not answered for by this route.
+    pub state: &'static str,
+    pub expires_at: u64,
+    pub held_at: u64,
+}
+
+/// One ply of a PvP game, signed by the player whose turn it is.
+///
+/// The game and the match travel in the path. `ply` is the number this move claims to be, and the service refuses it
+/// unless it is the next one after the transcript it holds — a move numbered from the client's memory would let two
+/// devices disagree about the same game.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveRequest {
+    pub chain_id: u32,
+    pub ply: u32,
+    /// UCI: `e2e4`, or `e7e8q`.
+    #[serde(rename = "move")]
+    pub mv: String,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub proof: EventProofBody,
+}
+
+/// A ply that was appended to the transcript.
+///
+/// It says nothing about whether the move is legal: under the accepted decision the transcript is proved by replay
+/// when it is read, so this is a receipt for a stored claim, not a board.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct MoveAccepted {
+    pub match_id: String,
+    pub ply: u32,
+    pub by: String,
+    /// How many plies the transcript holds now.
+    pub plies: u32,
+}
+
+/// A transcript, and whether the referee has confirmed it.
+///
+/// `verified` is the whole point of this answer. When it is true the board is described — whose turn it is, the
+/// position, the outcome and the digest that names the transcript. When it is false **none of those fields are
+/// sent**: an unverified transcript has no state a client may act on, and a partial answer would be read as one.
+/// `moves` and `match_state` always travel, because they are what the service holds rather than what the referee
+/// concluded.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct MovesResponse {
+    pub match_id: String,
+    pub plies: usize,
+    pub match_state: String,
+    pub moves: Vec<String>,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// `moves_root` over the whole transcript: what a result must name to claim it was played on this game.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_digest: Option<String>,
+}
+
+/// One player's signature that the game may begin.
+///
+/// The game and the match travel in the path, and everything else is the message `matches::verify_start` reads.
+/// Nothing about the other side is here: whether **both** stakes are held is the service's fact, checked in the
+/// same statement that writes `playing`, not a claim a client can make about its opponent.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchStartRequest {
+    pub chain_id: u32,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub proof: EventProofBody,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -567,7 +768,9 @@ pub struct WinResponse {
     pub game: &'static str,
     /// Whether the submission was a win. A Grid answer that does not solve the puzzle is not recorded.
     pub win: bool,
-    /// Whether the server replayed and proved the win. Chess results are reported by the phone.
+    /// Whether this receipt rests on a judgement: Grid's engine in this binary always proves an answer, and a chess
+    /// result is verified only when the game was replayed **and** an approved verifier names the referee that
+    /// replayed it. A report nobody judged is recorded, and this stays false.
     pub verified: bool,
     /// `rewarded` or `recorded`; null when it was not a win.
     pub outcome: Option<&'static str>,
@@ -634,7 +837,16 @@ pub struct GamePolicyView {
     pub pays: bool,
     pub reward_units: u64,
     pub rewarded_per_address_per_day: u32,
+    /// Whether this service **can** prove a result for this game. A capability, never a claim about a receipt: the
+    /// native engine's proof is in this binary and needs no approval, while an adapter's depends on the registry.
     pub verified: bool,
+    /// Whether the registry holds an approved verifier for this game on this chain. For the native engine there is
+    /// nothing to approve, so this is `true` and means "the proof is compiled in".
+    pub verifier_approved: bool,
+    /// Whether that approval names the module this build actually runs. An approval for a different module is a
+    /// real registry record that authorises no result this service can produce, so a receipt stays unverified
+    /// under it — which is why the two facts are reported separately instead of folded into `verified`.
+    pub verifier_matches_runtime: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -843,6 +1055,9 @@ pub struct GamesService {
     /// One verifier per game, kept so its replay window survives between requests. Bounded by the catalog:
     /// an entry is created only for a game that actually signs in.
     announce_verifiers: Mutex<HashMap<String, Arc<PeerVerifier>>>,
+    /// What the referee said about recent transcripts, keyed by the exact bytes. Never a source of truth: a miss or a
+    /// cleared entry costs one replay and never a different answer. See `games::verdict`.
+    verdicts: super::verdict::VerdictCache,
 }
 
 pub fn date_of(timestamp: u64) -> String {
@@ -885,7 +1100,7 @@ fn valid_game_id(value: &str) -> bool {
 }
 
 /// One registered match as the service answers for it, and the signer of the declaration being answered.
-fn match_view(row: &super::store::MatchRow, signer: &str) -> MatchResponse {
+fn match_view(row: &super::store::MatchRow, signer: &str, stakes: MatchStakes) -> MatchResponse {
     MatchResponse {
         game: row.game.clone(),
         match_id: row.match_id.clone(),
@@ -897,6 +1112,11 @@ fn match_view(row: &super::store::MatchRow, signer: &str) -> MatchResponse {
         digest: hex::encode(row.digest),
         signer: signer.to_string(),
         created_at: row.created_at,
+        nonce: row.nonce.clone(),
+        timestamp: row.declared_at,
+        stakes,
+        started_at: row.started_at,
+        started_by: row.started_by.clone(),
     }
 }
 
@@ -935,13 +1155,81 @@ fn result_of(side: u8, outcome: super::adapter::Outcome) -> crate::games::event:
     }
 }
 
-/// How many plies a `result/v1` payload says were played, for the receipt's `moves` column.
-fn chess_payload_plies(payload: &[u8]) -> Result<u32, GamesError> {
-    // `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`: the count is at 13.
+/// The game byte Ultra Chess carries in every payload version (UltraGrid is 1).
+const CHESS_GAME: u8 = 2;
+/// `result/v1`: no variant byte, and the rules the referee applies are implicit.
+const CHESS_V1: u8 = 1;
+/// `result/v2`: the variant byte sits where v1 keeps `flags`.
+const CHESS_V2: u8 = 2;
+
+/// Where a payload version keeps the fields this service reads by offset.
+///
+/// `header` is the length of the fixed part, `flags` the byte carrying `FEN_START`, and `plies` the two bytes of
+/// `move_count`. v1 is 15/11/13; v2 inserts `variant` at offset 11 and shifts everything after it by one, so a
+/// v2 payload read with v1's offsets would take `variant` for the agreed-draw flag and the claimed result for
+/// the ply count — silently, which is the failure this function exists to prevent.
+fn chess_layout(version: u8) -> Result<(usize, usize, usize), GamesError> {
+    match version {
+        CHESS_V1 => Ok((15, 11, 13)),
+        CHESS_V2 => Ok((16, 12, 14)),
+        other => Err(GamesError::Invalid(format!(
+            "the payload is result/v{other}, and this service reads result/v1 and result/v2"
+        ))),
+    }
+}
+
+/// What a chess payload's header says, before the referee sees the payload itself.
+struct ChessPayloadIdentity {
+    chain: u32,
+    side: u8,
+    version: u8,
+    /// `0` for `result/v1`, which has no variant byte; `0..=2` for `result/v2`.
+    variant: u8,
+}
+
+/// How many plies a result payload says were played, for the receipt's `moves` column.
+fn chess_payload_plies(payload: &[u8], version: u8) -> Result<u32, GamesError> {
+    let (_, _, offset) = chess_layout(version)?;
     let count = payload
-        .get(13..15)
+        .get(offset..offset + 2)
         .ok_or_else(|| GamesError::Invalid("the payload is shorter than its header".into()))?;
     Ok(u32::from(u16::from_le_bytes([count[0], count[1]])))
+}
+
+/// The plies a result payload carries, as the referee's three bytes each, in order.
+///
+/// Read from the same offsets `chess_payload_identity` uses, so the two cannot disagree about where the moves begin.
+/// A count that does not match the bytes actually present is refused rather than truncated: comparing a transcript
+/// against a list shorter than the payload holds would be comparing against nothing.
+fn chess_payload_moves(payload: &[u8], version: u8) -> Result<Vec<[u8; 3]>, GamesError> {
+    /// Bit 0 of the flags field: the payload carries its starting position.
+    const FLAG_FEN_START: u8 = 1;
+    let (header, flags, _) = chess_layout(version)?;
+    if payload.len() < header {
+        return Err(GamesError::Invalid("the payload is shorter than its header".into()));
+    }
+    let count = usize::from(chess_payload_plies(payload, version)? as u16);
+    let mut cursor = header;
+    if payload[flags] & FLAG_FEN_START != 0 {
+        let length = usize::from(
+            *payload
+                .get(cursor)
+                .ok_or_else(|| GamesError::Invalid("the payload's FEN length is missing".into()))?,
+        );
+        cursor += 1 + length;
+    }
+    let end = cursor
+        .checked_add(count * 3)
+        .ok_or_else(|| GamesError::Invalid("the payload's move count is not a length".into()))?;
+    if end != payload.len() {
+        return Err(GamesError::Invalid(
+            "the payload's move count does not match the bytes it carries".into(),
+        ));
+    }
+    Ok(payload[cursor..end]
+        .chunks_exact(3)
+        .map(|ply| [ply[0], ply[1], ply[2]])
+        .collect())
 }
 
 /// The referee's reading of a position, in the one word the answer uses.
@@ -957,23 +1245,30 @@ fn board_word(outcome: super::adapter::Outcome) -> String {
     .to_string()
 }
 
-fn chess_payload_identity(payload: &[u8]) -> Result<(u32, u8), GamesError> {
-    /// `version, game, chain u32, day u32, player_side, flags, claimed, move_count u16`.
-    const HEADER: usize = 15;
-    /// The game byte Ultra Chess carries in `result/v1` (UltraGrid is 1).
-    const CHESS_GAME: u8 = 2;
-    if payload.len() < HEADER {
+fn chess_payload_identity(payload: &[u8]) -> Result<ChessPayloadIdentity, GamesError> {
+    let version = *payload
+        .first()
+        .ok_or_else(|| GamesError::Invalid("the payload is empty".into()))?;
+    let (header, _, _) = chess_layout(version)?;
+    if payload.len() < header {
         return Err(GamesError::Invalid("the payload is shorter than its header".into()));
-    }
-    if payload[0] != 1 {
-        return Err(GamesError::Invalid(format!(
-            "the payload is result/v{}, and this service reads result/v1",
-            payload[0]
-        )));
     }
     if payload[1] != CHESS_GAME {
         return Err(GamesError::Invalid("the payload is not an Ultra Chess result".into()));
     }
+    // The variant byte is the ruleset the referee will judge with, so it is validated here as a claim about the
+    // rules, and then again against the report's `mode` at the call site. Two statements that must agree.
+    let variant = if version == CHESS_V2 {
+        let variant = payload[11];
+        if variant > 2 {
+            return Err(GamesError::Invalid(format!(
+                "the payload's variant {variant} is not classic, random or anti"
+            )));
+        }
+        variant
+    } else {
+        0
+    };
     let chain = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
     let side = payload[10];
     if side > 1 {
@@ -981,7 +1276,58 @@ fn chess_payload_identity(payload: &[u8]) -> Result<(u32, u8), GamesError> {
             "the payload's player side is neither white nor black".into(),
         ));
     }
-    Ok((chain, side))
+    Ok(ChessPayloadIdentity { chain, side, version, variant })
+}
+
+/// The FEN a `result/v1` payload starts from, when it carries one.
+///
+/// The string is returned exactly as the payload spells it, because that is what a Random report is compared with:
+/// the service issued one spelling, and a different spelling of the same position is not the start it issued.
+fn chess_payload_start(
+    payload: &[u8],
+    identity: &ChessPayloadIdentity,
+) -> Result<Option<String>, GamesError> {
+    /// Bit 0 of the flags field: the payload carries its starting position.
+    const FLAG_FEN_START: u8 = 1;
+    const MAX_FEN_BYTES: usize = 92;
+    let (header, flags, _) = chess_layout(identity.version)?;
+    if payload.len() < header {
+        return Err(GamesError::Invalid("the payload is shorter than its header".into()));
+    }
+    if payload[flags] & FLAG_FEN_START == 0 {
+        return Ok(None);
+    }
+    // Anti-Chess has no start to issue, so a start position in an anti payload is a game the service never bound
+    // the player to. The spec says so at §3, and this is where it is enforced.
+    if identity.variant == 2 {
+        return Err(GamesError::Invalid(
+            "an Anti-Chess result starts from the standard position and carries no FEN".into(),
+        ));
+    }
+    // A v2 Classic game starts from the standard position too (§3). Without this, a payload could name its own
+    // start and a mate in a position the service never bound the game to would be reported as a Classic win.
+    // v1 has no variant byte and keeps its own behaviour, which reads no start outside Random.
+    if identity.version == CHESS_V2 && identity.variant == 0 {
+        return Err(GamesError::Invalid(
+            "a Classic result starts from the standard position and carries no FEN".into(),
+        ));
+    }
+    let length = usize::from(payload[header]);
+    if length == 0 || length > MAX_FEN_BYTES {
+        return Err(GamesError::Invalid(
+            "the payload's FEN length is outside 1 to 92 bytes".into(),
+        ));
+    }
+    let start = header + 1;
+    let bytes = payload
+        .get(start..start + length)
+        .ok_or_else(|| GamesError::Invalid("the payload's FEN runs past its end".into()))?;
+    let fen = std::str::from_utf8(bytes)
+        .map_err(|_| GamesError::Invalid("the payload's FEN is not ASCII".into()))?;
+    // Not parsed here: a Random report is compared with the exact string the service issued, which was checked
+    // when it was issued, and a spelling that differs is refused by that comparison. The referee parses it again
+    // when it replays the moves.
+    Ok(Some(fen.to_string()))
 }
 
 /// What one checkpoint pass did, for the worker's log and for `checkpoint-build`.
@@ -1046,6 +1392,7 @@ impl GamesService {
             prober: None,
             probe_key: None,
             announce_verifiers: Mutex::new(HashMap::new()),
+            verdicts: super::verdict::VerdictCache::new(),
         }
     }
 
@@ -2464,9 +2811,11 @@ impl GamesService {
                     creator: verified.signer.clone(),
                     state: verified.state,
                     digest: verified.digest,
+                    nonce: request.nonce.clone(),
+                    declared_at: request.timestamp,
                 };
                 match self.store.insert_match(&input, now) {
-                    Ok(row) => Ok(match_view(&row, &verified.signer)),
+                    Ok(row) => Ok(match_view(&row, &verified.signer, MatchStakes::none())),
                     Err(super::store::StoreError::MatchExists) => Err(GamesError::MatchExists),
                     Err(error) => Err(GamesError::Internal(error.to_string())),
                 }
@@ -2505,9 +2854,105 @@ impl GamesService {
                     .match_row(&request.game_id, &request.match_id)
                     .map_err(|error| GamesError::Internal(error.to_string()))?
                     .ok_or(GamesError::UnknownMatch)?;
-                Ok(match_view(&row, &verified.signer))
+                Ok(match_view(&row, &verified.signer, MatchStakes::none()))
             }
         }
+    }
+
+    /// Hold one side's pre-signed transfer against one active match.
+    ///
+    /// The order is the rule, and every step is one a client could otherwise skip: the match must exist, be
+    /// `active` and name exactly these two wallets; the envelope must be the bytes its hash names, a transfer
+    /// from this payer to this payee for this amount; and the payer must have signed over the terms. Only then is
+    /// the row written. **No transfer is sent here** — a route that returned could otherwise move money on a
+    /// match that has not been played, so submitting is the worker's job, once the match is decided.
+    pub fn hold_stake(
+        &self,
+        game_id: &str,
+        match_id: &str,
+        request: StakeHoldRequest,
+    ) -> Result<StakeResponse, GamesError> {
+        use super::event::EventProof;
+        use super::matches::{self, StakeBinding, StakeError};
+        use sha3::{Digest, Sha3_256};
+        self.require_accepting()?;
+        let registered = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        // A stake is only meaningful for a match that can still be played: a `pending` one has no agreed
+        // opponent yet, and a `settled` one has already derived whoever owes whom.
+        if registered.state != matches::MatchState::Active {
+            return Err(GamesError::MatchNotActive(registered.state.code().into()));
+        }
+        // The two sides of a stake are the two players of this match, in either order: a stake that pays a
+        // third wallet is a transfer to a stranger dressed as an opponent.
+        let names_the_players = (request.payer == registered.white && request.payee == registered.black)
+            || (request.payer == registered.black && request.payee == registered.white);
+        if !names_the_players {
+            return Err(GamesError::MatchMismatch(
+                "the stake names two wallets that are not the players of this match".into(),
+            ));
+        }
+        let envelope_hash: [u8; 32] = hex::decode(&request.envelope_hash)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| GamesError::Invalid("the envelope hash is not 32 bytes of hex".into()))?;
+        // The bytes behind the hash must be a transfer between exactly these two wallets, for exactly the
+        // staked amount. The worker refuses anything else before the node hears of it; refusing it here as well
+        // keeps a stake that could never be collected out of the store entirely.
+        let envelope = hex::decode(request.envelope.trim())
+            .map_err(|_| GamesError::Invalid("the envelope is not hex".into()))?;
+        if Sha3_256::digest(&envelope)[..] != envelope_hash[..] {
+            return Err(GamesError::StakeRefused(
+                "the envelope is not the transfer its hash names".into(),
+            ));
+        }
+        let transfer: SignedTransferRequest = serde_json::from_slice(&envelope)
+            .map_err(|_| GamesError::Invalid("the envelope is not a signed transfer".into()))?;
+        if transfer.sender != request.payer || transfer.recipient != request.payee {
+            return Err(GamesError::StakeRefused(
+                "the envelope does not pay the opponent of the wallet it is held for".into(),
+            ));
+        }
+        if transfer.amount != request.amount_units {
+            return Err(GamesError::StakeRefused(
+                "the envelope is not for the staked amount".into(),
+            ));
+        }
+        let binding = StakeBinding {
+            match_id,
+            payer: &request.payer,
+            payee: &request.payee,
+            amount_units: request.amount_units,
+            nonce: &request.nonce,
+            expires_at: request.expires_at,
+            envelope_hash,
+        };
+        let proof = EventProof {
+            public_key: request.proof.public_key,
+            signature: request.proof.signature,
+        };
+        let now = self.now();
+        matches::verify_stake(&binding, &proof, now)
+            .map_err(|error| GamesError::StakeRefused(error.to_string()))?;
+        match self.store.stake_hold(&binding, request.envelope.trim(), now) {
+            Ok(()) => {}
+            Err(StakeError::AlreadyClaimed) => return Err(GamesError::StakeAlreadyHeld),
+            Err(StakeError::Store(detail)) => return Err(GamesError::Internal(detail)),
+            Err(other) => return Err(GamesError::StakeRefused(other.to_string())),
+        }
+        Ok(StakeResponse {
+            match_id: match_id.to_string(),
+            payer: binding.payer.to_string(),
+            payee: binding.payee.to_string(),
+            amount_units: binding.amount_units,
+            envelope_hash: hex::encode(binding.envelope_hash),
+            state: "held",
+            expires_at: binding.expires_at,
+            held_at: now,
+        })
     }
 
     /// One registered match, read back. Public: it is a declaration, not a secret, and a client needs it to
@@ -2518,7 +2963,387 @@ impl GamesService {
             .match_row(game_id, match_id)
             .map_err(|error| GamesError::Internal(error.to_string()))?
             .ok_or(GamesError::UnknownMatch)?;
-        Ok(match_view(&row, &row.creator))
+        // Both stakes, by the wallets the declaration names: this is what a client gates the game on, and it must
+        // be the service's answer rather than a phone's memory, because a player who reconnects has neither.
+        let stake_state = |address: &str| {
+            self.store
+                .stake_of(match_id, address)
+                .map(|held| held.map(|stake| stake.state))
+                .map_err(|error| GamesError::Internal(error.to_string()))
+        };
+        let stakes = MatchStakes {
+            white: stake_state(&row.white)?,
+            black: stake_state(&row.black)?,
+        };
+        Ok(match_view(&row, &row.creator, stakes))
+    }
+
+    /// Begin a staked match: the one transition into `playing`.
+    ///
+    /// The order is the rule. The match must exist, be on the chain the request names, and be `active` — a `pending`
+    /// match has no agreed opponent, and a `settled` one has already derived whoever owes whom. The signature must
+    /// prove one of the two players, which the message itself cannot say: it names no players, so that a stranger
+    /// cannot sign a start for a match it is not in. And the last rule is not checked here at all — both stakes
+    /// held is a condition of the write, in the same statement, so a match cannot walk into `playing` on one stake.
+    ///
+    /// A match that is already `playing` is answered with itself: each player presses start on their own phone, and
+    /// the second press is a question ("has the game begun?"), not a repetition to refuse.
+    ///
+    /// Nothing here moves money. What it does is make the game playable, which is what a result worth settling on
+    /// is about.
+    pub fn start_match(
+        &self,
+        game_id: &str,
+        match_id: &str,
+        request: MatchStartRequest,
+    ) -> Result<MatchResponse, GamesError> {
+        use super::{event, matches};
+        self.require_accepting()?;
+        let chain = self.game_chain(game_id)?;
+        if request.chain_id != chain {
+            return Err(GamesError::Invalid("the start names a chain this game does not play on".into()));
+        }
+        let row = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        if row.chain_id != request.chain_id {
+            return Err(GamesError::MatchMismatch("the chain is not the registered one".into()));
+        }
+        match row.state {
+            matches::MatchState::Playing => return self.registered_match(game_id, match_id),
+            matches::MatchState::Settled | matches::MatchState::Pending => {
+                return Err(GamesError::MatchNotActive(row.state.code().into()))
+            }
+            matches::MatchState::Active => {}
+        }
+        let fields = matches::StartFields {
+            game_id,
+            chain_id: request.chain_id,
+            match_id,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+        };
+        let proof = event::EventProof {
+            public_key: request.proof.public_key,
+            signature: request.proof.signature,
+        };
+        let now = self.now();
+        let verified = matches::verify_start(&fields, &[proof], now)
+            .map_err(|error| GamesError::EventProofInvalid(error.to_string()))?;
+        if verified.signer != row.white && verified.signer != row.black {
+            return Err(GamesError::Forbidden(
+                "a match is begun by one of its two players, and this signature is neither".into(),
+            ));
+        }
+        match self.store.start_match(game_id, match_id, &verified.signer, now) {
+            Ok(()) => {}
+            Err(super::store::StoreError::MatchStakesNotHeld) => return Err(GamesError::StakesNotHeld),
+            Err(super::store::StoreError::MatchMissing) => return Err(GamesError::UnknownMatch),
+            Err(super::store::StoreError::MatchNotOpen(state)) => {
+                return Err(GamesError::MatchNotActive(state))
+            }
+            Err(error) => return Err(GamesError::Internal(error.to_string())),
+        }
+        self.registered_match(game_id, match_id)
+    }
+
+    /// Append one signed ply to a `playing` match's transcript.
+    ///
+    /// Everything checked here is about *authorship*, not about chess: that the match is playing, that this ply is the
+    /// next one, and that the wallet that signed it is the side whose move it is. Whether the move is legal in the
+    /// position is the referee's question, answered when the transcript is read — the accepted C2.3 decision, and the
+    /// reason a stored ply is a claim rather than a board.
+    ///
+    /// A resend of the same ply with the same move is accepted and changes nothing: a lost answer must not cost a
+    /// player their move.
+    pub fn record_move(
+        &self,
+        game_id: &str,
+        match_id: &str,
+        request: MoveRequest,
+    ) -> Result<MoveAccepted, GamesError> {
+        use super::{event, matches, transcript};
+        self.require_accepting()?;
+        let chain = self.game_chain(game_id)?;
+        if request.chain_id != chain {
+            return Err(GamesError::Invalid("the move names a chain this game does not play on".into()));
+        }
+        let row = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        if row.chain_id != request.chain_id {
+            return Err(GamesError::MatchMismatch("the chain is not the registered one".into()));
+        }
+        if row.state != matches::MatchState::Playing {
+            return Err(GamesError::MatchNotActive(row.state.code().into()));
+        }
+        let taken = self
+            .store
+            .moves_of(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        let next = u32::try_from(taken.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| GamesError::Internal("a transcript is longer than a game".into()))?;
+        // The ply the transcript already holds may be sent again: a lost answer must not cost a player their move.
+        // Whether it is the *same* move is the store's question, and a different one is a refusal there.
+        let is_resend = request.ply.checked_add(1) == Some(next);
+        if request.ply != next && !is_resend {
+            return Err(GamesError::PlyMismatch {
+                expected: next,
+                found: request.ply,
+            });
+        }
+        let fields = transcript::MoveFields {
+            game_id,
+            chain_id: request.chain_id,
+            match_id,
+            ply: request.ply,
+            mv: &request.mv,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+        };
+        // Cloned, not moved: the same proof is stored with the row, so the transcript can be re-checked later
+        // without this service's memory of who signed it.
+        let proof = event::EventProof {
+            public_key: request.proof.public_key.clone(),
+            signature: request.proof.signature.clone(),
+        };
+        let now = self.now();
+        let verified = transcript::verify_move(&fields, &[proof], now)
+            .map_err(|error| GamesError::EventProofInvalid(error.to_string()))?;
+        if verified.signer != row.white && verified.signer != row.black {
+            return Err(GamesError::Forbidden(
+                "this match is between two wallets, and this signature is neither".into(),
+            ));
+        }
+        // White plays the odd plies. The colour is decided by the transcript, never by the request.
+        let expected_signature = match transcript::mover_of(request.ply) {
+            transcript::Mover::White => &row.white,
+            transcript::Mover::Black => &row.black,
+        };
+        if &verified.signer != expected_signature {
+            return Err(GamesError::NotYourTurn(format!(
+                "ply {} is not this wallet's move",
+                request.ply
+            )));
+        }
+        let input = super::store::MoveInput {
+            game: game_id,
+            match_id,
+            ply: request.ply,
+            by_address: &verified.signer,
+            mv: &request.mv,
+            nonce: &request.nonce,
+            timestamp: request.timestamp,
+            signature: &request.proof.signature,
+            public_key: &request.proof.public_key,
+        };
+        match self.store.move_append(&input, now) {
+            Ok(()) => {}
+            Err(super::store::StoreError::MoveConflict(_)) => return Err(GamesError::MoveRefused),
+            Err(error) => return Err(GamesError::Internal(error.to_string())),
+        }
+        Ok(MoveAccepted {
+            match_id: match_id.to_string(),
+            ply: request.ply,
+            by: verified.signer,
+            // A resend does not make the transcript longer, and the answer says how long it is.
+            plies: if is_resend { next - 1 } else { next },
+        })
+    }
+
+    /// Whether a PvP result was played on the transcript this match holds, and what that transcript is called.
+    ///
+    /// `None` for a match with a machine on either side: such a match can never be `playing`, no ply can be sent for
+    /// it, and it has no transcript — so there is nothing to require of its result. `Some(digest)` when the payload's
+    /// plies are exactly the plies the match recorded, in order and byte for byte.
+    ///
+    /// The comparison is over **plies, not hashes**. A finished result's payload carries the claimed result, and a
+    /// transcript that has been read carries `unfinished`, so the two payloads differ by a byte and their hashes could
+    /// never be equal. The digest is computed here from the transcript and reported, never taken from the client.
+    fn transcript_binds_result(
+        &self,
+        row: &super::store::MatchRow,
+        payload_moves: &[[u8; 3]],
+    ) -> Result<Option<String>, GamesError> {
+        use super::matches::NO_WALLET;
+        use super::transcript;
+        if row.white == NO_WALLET || row.black == NO_WALLET {
+            return Ok(None);
+        }
+        let taken = self
+            .store
+            .moves_of(&row.game, &row.match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        if taken.is_empty() {
+            return Err(GamesError::TranscriptMismatch(
+                "this match has no recorded moves, so a result cannot be about it".into(),
+            ));
+        }
+        if taken.len() != payload_moves.len() {
+            return Err(GamesError::TranscriptMismatch(format!(
+                "the result reports {} plies and this match recorded {}",
+                payload_moves.len(),
+                taken.len()
+            )));
+        }
+        for (index, (recorded, reported)) in taken.iter().zip(payload_moves).enumerate() {
+            let ply = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let encoded = transcript::uci_bytes(&recorded.mv).ok_or_else(|| {
+                GamesError::Internal(format!("the ply this match recorded as {ply} is not UCI"))
+            })?;
+            if &encoded != reported {
+                return Err(GamesError::TranscriptMismatch(format!(
+                    "the result's ply {ply} is not the ply this match recorded"
+                )));
+            }
+        }
+        let played: Vec<String> = taken.iter().map(|ply| ply.mv.clone()).collect();
+        let digest = transcript::transcript_digest(row.chain_id, &played).map_err(|error| {
+            GamesError::Internal(format!("the transcript this match holds cannot be named: {error}"))
+        })?;
+        Ok(Some(hex::encode(digest)))
+    }
+
+    /// How many transcript verdicts this process remembers. For an operator asking whether the cache is bounded,
+    /// and for the test that proves a second read does not grow it.
+    pub fn cached_transcript_verdicts(&self) -> usize {
+        self.verdicts.len()
+    }
+
+    /// One match's transcript, and whether the referee has confirmed it.
+    ///
+    /// The transcript is replayed in full on every read. Two things are checked, in this order, because they answer
+    /// different questions — *who* played it, and *whether it is a game*:
+    ///
+    /// 1. each row's signer is the side that moves at that ply, so a legal game written by the wrong wallets is not
+    ///    the game the players agreed to;
+    /// 2. the referee replays the plies from the standard position, so an illegal move makes the transcript
+    ///    unverified rather than making it a state somebody could act on.
+    ///
+    /// When either fails, the answer carries `verified: false` and a reason, and **no** `turn`, `final_fen`,
+    /// `outcome` or digest. A client cannot read a half-answer as a board.
+    pub fn match_moves(&self, game_id: &str, match_id: &str) -> Result<MovesResponse, GamesError> {
+        use super::transcript;
+        let row = self
+            .store
+            .match_row(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?
+            .ok_or(GamesError::UnknownMatch)?;
+        if row.chain_id == 0 {
+            return Err(GamesError::Internal("a registered match has no chain".into()));
+        }
+        let taken = self
+            .store
+            .moves_of(game_id, match_id)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        let mut answer = MovesResponse {
+            match_id: match_id.to_string(),
+            plies: taken.len(),
+            match_state: row.state.code().to_string(),
+            moves: taken.iter().map(|play| play.mv.clone()).collect(),
+            verified: false,
+            reason: None,
+            turn: None,
+            outcome: None,
+            transcript_digest: None,
+        };
+        // Authorship first: it is cheap, and it is the reason a transcript can be a legal game and still not this
+        // match's game.
+        for (index, play) in taken.iter().enumerate() {
+            let ply = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let should_be = match transcript::mover_of(ply) {
+                transcript::Mover::White => &row.white,
+                transcript::Mover::Black => &row.black,
+            };
+            if &play.by_address != should_be {
+                answer.reason = Some(format!("wrong_mover_at_ply_{ply}"));
+                return Ok(answer);
+            }
+        }
+        // Then the referee. The service ships no native replay: a game is judged by the module, and the only way to
+        // ask it "what is this game so far" is a `result/v1` payload that claims nothing.
+        let payload = match transcript::replay_payload(row.chain_id, &answer.moves) {
+            Ok(payload) => payload,
+            Err(error) => {
+                answer.reason = Some(format!("the transcript cannot be put to the referee: {error}"));
+                return Ok(answer);
+            }
+        };
+        // The transcript's own name, from the one function that defines it, so a read and a settlement cannot
+        // disagree. It is cheap (bytes plus a hash) and it is the cache key, so it is computed whether or not the
+        // verdict is already known.
+        let digest = match transcript::transcript_digest(row.chain_id, &answer.moves) {
+            Ok(digest) => digest,
+            Err(error) => {
+                answer.reason = Some(format!("the transcript cannot be named: {error}"));
+                return Ok(answer);
+            }
+        };
+        let key = super::verdict::VerdictKey {
+            game: game_id.to_string(),
+            match_id: match_id.to_string(),
+            plies: answer.moves.len(),
+            digest,
+        };
+        if let Some(known) = self.verdicts.get(&key) {
+            answer.verified = known.verified;
+            answer.turn = known.turn;
+            answer.outcome = known.outcome;
+            answer.reason = known.reason;
+            answer.transcript_digest = known.verified.then(|| hex::encode(digest));
+            return Ok(answer);
+        }
+        let mut verdict = super::verdict::TranscriptVerdict {
+            verified: false,
+            outcome: None,
+            turn: None,
+            reason: None,
+        };
+        let player = player_bytes(&row.white)?;
+        let next = u32::try_from(taken.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .unwrap_or(u32::MAX);
+        match self.board_record(crate::games::identity::CHESS_REGISTRY_ID, &payload, &player) {
+            Ok(record) => match record.output.outcome {
+                // The referee read the game and refused it: an illegal ply, or a game that cannot be. Either way the
+                // transcript is not a board, and nothing about it is reported as one.
+                super::adapter::Outcome::Invalid => {
+                    verdict.reason = Some("the referee refused this transcript".to_string())
+                }
+                outcome => {
+                    verdict.verified = true;
+                    verdict.turn = Some(transcript::mover_of(next).name().to_string());
+                    // The referee answers about the player it was given, which here is White.
+                    verdict.outcome = Some(
+                        match outcome {
+                            super::adapter::Outcome::Win => "white_wins",
+                            super::adapter::Outcome::Loss => "black_wins",
+                            super::adapter::Outcome::Tie => "draw",
+                            super::adapter::Outcome::Cancelled => "ongoing",
+                            super::adapter::Outcome::Invalid => "refused",
+                        }
+                        .to_string(),
+                    );
+                }
+            },
+            Err(error) => verdict.reason = Some(format!("the referee could not run: {error}")),
+        }
+        self.verdicts.put(key, verdict.clone());
+        answer.verified = verdict.verified;
+        answer.turn = verdict.turn;
+        answer.outcome = verdict.outcome;
+        answer.reason = verdict.reason;
+        // A name for exactly the bytes the referee read, so a result can claim this transcript — and only when the
+        // referee confirmed them.
+        answer.transcript_digest = verdict.verified.then(|| hex::encode(digest));
+        Ok(answer)
     }
 
     // --- Ultra Chess -----------------------------------------------------------------------
@@ -2575,7 +3400,9 @@ impl GamesService {
         {
             return Err(GamesError::EventAlreadyRecorded);
         }
-        if registered.state != super::matches::MatchState::Active {
+        // `active` or `playing`: a machine opponent never stakes, so a match of that kind is played and settled
+        // while still `active`, and a staked match is settled from `playing`.
+        if !registered.state.may_settle() {
             return Err(GamesError::MatchNotActive(registered.state.code().into()));
         }
         let limit = super::adapter::RuntimeLimits::default().max_payload_bytes;
@@ -2598,20 +3425,37 @@ impl GamesService {
         // The payload's own header must agree with the event. Without this a signature over one game's position
         // could be carried by a request naming another, and a resignation could be attached to a position in
         // which the other side is to move.
-        let (payload_chain, payload_side) = chess_payload_identity(&payload)?;
-        if payload_chain != request.chain_id {
+        let identity = chess_payload_identity(&payload)?;
+        // This route carries no chess mode, so a v2 payload's variant cannot be checked against one. Accepting it
+        // would let a signed event commit to a ruleset the game was never played under, so v2 stays refused here
+        // until this path knows the mode; `submit_chess_result` is the route that names it.
+        if identity.version != CHESS_V1 {
+            return Err(GamesError::Invalid(
+                "a signed chess event carries result/v1; result/v2 must be reported where the mode is named"
+                    .into(),
+            ));
+        }
+        if identity.chain != request.chain_id {
             return Err(GamesError::Invalid("the payload names a different chain".into()));
         }
         // A resignation and a result both name a side, and the payload says which side it is written for.
         // They have to be the same side: otherwise the signature is over one player's report while the board
         // it commits to is the other player's.
-        if kind.carries_side() && payload_side != request.side {
+        if kind.carries_side() && identity.side != request.side {
             let side_name = |side: u8| if side == 0 { "white" } else { "black" };
             return Err(GamesError::Invalid(format!(
                 "the payload is written for {} and the event names {}",
-                side_name(payload_side),
+                side_name(identity.side),
                 side_name(request.side),
             )));
+        }
+        // A PvP result must have been played on the transcript this match holds. Checked here — after the
+        // payload's own header, before a signature is verified or the referee is run — so a game that is not this
+        // game costs nothing, and is refused with the ply that disagrees.
+        let mut transcript_digest: Option<String> = None;
+        if matches!(kind, event::EventKind::Result) {
+            let payload_moves = chess_payload_moves(&payload, identity.version)?;
+            transcript_digest = self.transcript_binds_result(&registered, &payload_moves)?;
         }
         let fields = event::EventFields {
             kind,
@@ -2693,25 +3537,16 @@ impl GamesService {
                     event::EventOutcome::BlackWins => request.black.clone(),
                     event::EventOutcome::Draw => reporter.clone(),
                 };
-                // An approved verifier is what turns a report into a verified result, and the approval names
-                // the exact module it authorises — the referee this service runs, on this game's chain.
-                let module_hash = super::verifier::sha3(super::adapters::CHESS_REFEREE);
-                let approved = self
-                    .store
-                    .approved_verifier_for(GAME_CHESS)
-                    .map_err(|error| GamesError::Internal(error.to_string()))?
-                    .filter(|verifier| {
-                        verifier.authorises(
-                            crate::games::identity::CHESS_REGISTRY_ID,
-                            &module_hash,
-                            verifier.version,
-                        ) && verifier.chain_id == request.chain_id
-                    });
+                // An approved verifier is what turns a report into a verified result, and it has to name the exact
+                // module this service runs — the same rule the status reports and the report endpoint applies. The
+                // row itself is kept: the evidence written beside the receipt names it.
+                let approved = self.approved_referee(&self.policy.chess)?;
+                let judged_by_approved = approved.is_some();
                 // Chess pays for a result only when an approved verifier judged it. "Pays" is the policy's
                 // own flag, so switching it off for this one call says exactly that without inventing a
                 // second reward formula: the rules still decide the amount and the caps.
                 let mut policy = self.policy.clone();
-                if approved.is_none() {
+                if !judged_by_approved {
                     policy.chess.pays = false;
                 }
                 let on_chain = self.on_chain(&policy.chess, &credited_to).await?;
@@ -2721,15 +3556,16 @@ impl GamesService {
                     address: credited_to,
                     day: self.today(),
                     item: request.match_id.clone(),
-                    moves: chess_payload_plies(&payload)?,
+                    moves: chess_payload_plies(&payload, identity.version)?,
                     detail: serde_json::json!({
                         "kind": "result",
                         "board": outcome.as_str(),
                         "reported_by": reporter,
                         "payload_sha3": hex::encode(super::verifier::sha3(&payload)),
+                        "transcript_digest": transcript_digest,
                     })
                     .to_string(),
-                    verified: approved.is_some(),
+                    verified: judged_by_approved,
                     // This route carries no client identity, so the per-client flood limit cannot apply to
                     // it; the per-address and per-game caps still do.
                     client_digest: None,
@@ -2832,6 +3668,7 @@ impl GamesService {
             signers: verified.signers,
             authenticated: true,
             board: board_word(board.output.outcome),
+            transcript_digest,
             verified: receipt.as_ref().is_some_and(|receipt| receipt.verified),
             evidence_id: receipt.as_ref().map(|receipt| receipt.evidence_id),
             reward_units: receipt.map(|receipt| receipt.reward_units).unwrap_or(0),
@@ -2866,11 +3703,38 @@ impl GamesService {
         })
     }
 
+    /// The approved verifier that authorises a result for `policy`'s game, when it names the module this build runs.
+    ///
+    /// `None` covers every way a receipt must stay a claim: no registry identity, no approved row, a row on another
+    /// chain, or a row whose module hash is not this build's referee.
+    fn approved_referee(
+        &self,
+        policy: &rules::GamePolicy,
+    ) -> Result<Option<super::verifier::Verifier>, GamesError> {
+        let Some(registry_id) = crate::games::identity::registry_game_id(policy.game) else {
+            return Ok(None);
+        };
+        let module = match policy.game {
+            GAME_CHESS => super::adapters::CHESS_REFEREE,
+            _ => return Ok(None),
+        };
+        let module_hash = super::verifier::sha3(module);
+        let approved = self
+            .store
+            .approved_verifier_for(policy.game)
+            .map_err(|error| GamesError::Internal(error.to_string()))?;
+        Ok(approved.filter(|verifier| {
+            verifier.chain_id == policy.chain_id
+                && verifier.authorises(registry_id, &module_hash, verifier.version)
+        }))
+    }
+
     /// The referee's verdict for a `result/v1` payload, asked of the module the platform ships.
     ///
     /// Used where only the verdict matters: an event about an unfinished position is accepted only when the
     /// board is `cancelled` (undecided), and a reported win is recorded as board-verified only when the
     /// referee agrees it is one.
+    #[allow(dead_code)]
     fn board_verdict(
         &self,
         game_id: &str,
@@ -2879,6 +3743,29 @@ impl GamesService {
     ) -> Result<super::adapter::Outcome, GamesError> {
         let player = player_bytes(player_hex)?;
         Ok(self.board_record(game_id, payload, &player)?.output.outcome)
+    }
+
+    /// The Random start for a wallet on today's UTC day, issuing one the first time it is asked for.
+    ///
+    /// Asking twice is not an error and does not deal again: the second call gets the same position, byte for byte,
+    /// because the position is the one a game already played was played from. The store's primary key on
+    /// `(address, day)` is what holds under two simultaneous requests; the row read back after the insert is the
+    /// winner's, and `reused` says so.
+    pub fn issue_chess_start(&self, address: &str) -> Result<ChessStartView, GamesError> {
+        self.require_accepting()?;
+        let address = self.normalize_address(address)?;
+        let day = self.today();
+        if let Some(row) = self.store.chess_start(&address, &day)? {
+            return Ok(ChessStartView {
+                day: row.day,
+                fen: row.fen,
+                reused: true,
+                issued_at: row.created_at,
+            });
+        }
+        let fen = chess_start::generate_start();
+        let (row, inserted) = self.store.record_chess_start(&address, &day, &fen, self.now())?;
+        Ok(ChessStartView { day: row.day, fen: row.fen, reused: !inserted, issued_at: row.created_at })
     }
 
     pub async fn submit_chess_result(
@@ -2913,35 +3800,89 @@ impl GamesService {
         if request.app.as_ref().is_some_and(|app| app.len() > 32) {
             return Err(GamesError::Invalid("app is too long".into()));
         }
-        // When the client can hand over the game, the board decides whether this was a win. The receipt is still
-        // not `verified` — no approved verifier judges chess, and nothing here pays — but a claim the referee
-        // contradicts is refused rather than recorded, and the verdict is written beside the receipt so an
-        // auditor can replay it from the stored bytes.
+        // When the client can hand over the game, the board decides whether this was a win. A claim the referee
+        // contradicts is refused rather than recorded, and the verdict is written beside the receipt so an auditor
+        // can replay it from the stored bytes. The receipt is `verified` only when the approval below names the
+        // referee that produced that verdict — decided here, in the same transaction as the receipt.
+        // Pinned once: the Random start is filed under this day and the receipt is written under the same one, so a
+        // request that crosses UTC midnight cannot be checked against one day and recorded in another.
+        let today = self.today();
         let mut board_detail = None;
+        // The binding and the verdict a judged result is written with, filled only when an approval authorises it.
+        let mut verification: Option<super::evidence::VerificationRecord> = None;
+        let mut verdict: Option<super::adapter::ValidatedResult> = None;
         if let Some(hex_payload) = &request.payload {
             let payload = hex::decode(hex_payload)
                 .map_err(|_| GamesError::Invalid("the payload is not hex".into()))?;
             if payload.len() > super::adapter::RuntimeLimits::default().max_payload_bytes {
                 return Err(GamesError::Invalid("the payload is larger than the referee accepts".into()));
             }
-            let (payload_chain, payload_side) = chess_payload_identity(&payload)?;
-            if payload_chain != self.policy.chess.chain_id {
+            let identity = chess_payload_identity(&payload)?;
+            if identity.chain != self.policy.chess.chain_id {
                 return Err(GamesError::Invalid("the payload names a different chain".into()));
             }
-            if payload_side != 0 {
+            if identity.side != 0 {
                 return Err(GamesError::Invalid(
                     "this endpoint records a win for the player in the payload, who must be White".into(),
                 ));
             }
-            let verdict = self.board_verdict(
+            // Anti-Chess cannot be judged by result/v1: that format has no variant byte, so the referee would
+            // apply the standard rules and refuse a win that really happened. Refusing here keeps a wrong verdict
+            // from being recorded as an unverified one instead.
+            if identity.version == CHESS_V1 && mode == "anti" {
+                return Err(GamesError::Invalid(
+                    "an Anti-Chess result must be result/v2, which names the variant".into(),
+                ));
+            }
+            if identity.version == CHESS_V2 {
+                let named = super::roots::chess_mode_code(mode).ok_or_else(|| {
+                    GamesError::Invalid("the report names no chess mode".into())
+                })?;
+                if identity.variant != named {
+                    return Err(GamesError::Invalid(format!(
+                        "the payload's variant {} and the report's mode {mode} are different games",
+                        identity.variant
+                    )));
+                }
+            }
+            // A Random game is played from the position the service issued. The payload carries the day and the
+            // moves but no per-game identifier, so "the start this wallet was given today" is the only binding the
+            // format can express — and it is enough to stop a player offering a position of their own choosing.
+            // Read only where it can matter: Random needs the start, and a v2 payload is read for every mode
+            // because its variant decides which starts are allowed. A v1 payload outside Random is left exactly as
+            // it was — the field is not read, so a v1 Classic game is judged from the standard position as before.
+            let start = if mode == "random" || identity.version == CHESS_V2 {
+                chess_payload_start(&payload, &identity)?
+            } else {
+                None
+            };
+            if mode == "random" {
+                let start = start.ok_or_else(|| {
+                    GamesError::Invalid(
+                        "a Random result must carry the start position the service issued".into(),
+                    )
+                })?;
+                let issued = self.store.chess_start(&address, &today)?.ok_or_else(|| {
+                    GamesError::Invalid(
+                        "no Random start was issued to this wallet today; ask for one before playing".into(),
+                    )
+                })?;
+                if issued.fen != start {
+                    return Err(GamesError::AnswerRefused(
+                        "the payload's start is not the position the service issued for this wallet today".into(),
+                    ));
+                }
+            }
+            let reporter = player_bytes(&address)?;
+            let board = self.board_record(
                 crate::games::identity::CHESS_REGISTRY_ID,
                 &payload,
-                &address,
+                &reporter,
             )?;
-            if verdict != super::adapter::Outcome::Win {
+            if board.output.outcome != super::adapter::Outcome::Win {
                 return Err(GamesError::AnswerRefused(format!(
                     "the referee reads the final position as {}, not a win for the player",
-                    match verdict {
+                    match board.output.outcome {
                         super::adapter::Outcome::Loss => "a loss",
                         super::adapter::Outcome::Tie => "a draw",
                         super::adapter::Outcome::Cancelled => "unfinished",
@@ -2958,11 +3899,46 @@ impl GamesService {
                 "payload_sha3": hex::encode(digest),
                 "payload": hex::encode(&payload),
             }));
+            // The approval that authorises this result, if any. Only a row that names the referee this build
+            // shipped can bind a verdict: the registry records what was approved, and the module hash is what makes
+            // the approval about *this* referee rather than about a module nobody here can run.
+            if let Some(verifier) = self.approved_referee(&self.policy.chess)? {
+                verification = Some(super::evidence::VerificationRecord {
+                    evidence_id: 0,
+                    game_id: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+                    chain_id: self.policy.chess.chain_id,
+                    verifier_id: verifier.verifier_id.clone(),
+                    verifier_version: verifier.version,
+                    module_hash: verifier.module_hash,
+                    abi_version: u32::from(super::adapter::ABI_VERSION),
+                    verified: true,
+                    sufficient: true,
+                    input: super::adapter::transcript_input(&reporter, &payload),
+                    output: board.raw_output.clone(),
+                    fuel_used: board.fuel_used,
+                    verified_at: self.now(),
+                });
+                verdict = Some(super::adapter::ValidatedResult {
+                    output: board.output.clone(),
+                    fuel_used: board.fuel_used,
+                    module_hash: verifier.module_hash,
+                });
+            }
         }
-        let today = self.today();
+        // A receipt says `verified` only when this service replayed the game **and** an approved verifier names the
+        // referee that did the replaying. Chess pays on that same condition and on nothing else: the reward is the
+        // price of a judgement, so a game nobody judged is recorded and worth zero.
+        // The policy is left exactly as configured: the reward rule already refuses to pay a result no verifier
+        // judged, and it says so (`unverified`) instead of pretending the operator switched payouts off.
+        let judged = verification.is_some();
         let on_chain = self.on_chain(&self.policy.chess, &address).await?;
         let pool = self.pool_units(&self.policy.chess).await?;
-        let mut detail = serde_json::json!({ "mode": mode, "plies": request.plies });
+        let mut detail = serde_json::json!({
+            "mode": mode,
+            "plies": request.plies,
+            // The same sentence an auditor reads on the receipt: which referee produced the verdict.
+            "judged_by": if judged { "approved verifier" } else { "none" },
+        });
         if let Some(board) = board_detail {
             detail["board"] = board;
         }
@@ -2973,9 +3949,10 @@ impl GamesService {
             item: request.game_id.clone(),
             moves: request.plies,
             detail: detail.to_string(),
-            // Unchanged, and deliberately: the board was replayed, but no approved verifier judges chess. The
-            // receipt says what is true — this is a claim, with the referee's answer written next to it.
-            verified: false,
+            // True only when the board was replayed **and** an approved verifier names the referee that replayed
+            // it. Without an approval this stays false, which is what makes the word mean a judgement rather than
+            // a claim; the referee's own answer is written next to it either way.
+            verified: judged,
             client_digest: abuse::client_digest(&self.abuse_key, client),
             // The report endpoint predates matches: it names the game, not the match it was played in. A
             // result that arrives as a signed event carries the match, and only that path sets these.
@@ -2983,13 +3960,20 @@ impl GamesService {
             chain_id: None,
             kind: rules::WinKind::Result,
         };
-        let recorded = self
-            .store
-            .record_win(&input, &self.policy, on_chain, pool, self.now())?;
+        let recorded = self.store.record_reported_result(
+            &input,
+            &self.policy,
+            on_chain,
+            pool,
+            verification,
+            verdict.as_ref(),
+            self.now(),
+        )?;
         Ok(WinResponse {
             game: GAME_CHESS,
             win: true,
-            verified: false,
+            // The row the store wrote, which is true only once the binding was written beside it.
+            verified: recorded.win.verified,
             outcome: Some(match recorded.win.outcome {
                 WinOutcome::Rewarded => "rewarded",
                 WinOutcome::Recorded => "recorded",
@@ -3124,6 +4108,7 @@ impl GamesService {
         let state = self.store.state()?;
         let mut games = Vec::with_capacity(2);
         for policy in [&self.policy.grid, &self.policy.chess] {
+            let (verifier_approved, verifier_matches_runtime) = self.verifier_standing(policy)?;
             games.push(GamePolicyView {
                 game: policy.game,
                 chain_id: policy.chain_id,
@@ -3131,6 +4116,8 @@ impl GamesService {
                 reward_units: policy.reward_units,
                 rewarded_per_address_per_day: policy.rewarded_per_address_per_day,
                 verified: self.can_prove(policy)?,
+                verifier_approved,
+                verifier_matches_runtime,
             });
         }
         Ok(StatusResponse {
@@ -3185,6 +4172,28 @@ impl GamesService {
             .approved_verifier_for(policy.game)
             .map_err(|error| GamesError::Internal(error.to_string()))?;
         Ok(approved.is_some_and(|verifier| verifier.chain_id == policy.chain_id))
+    }
+
+    /// The two facts the status reports and every result path acts on, answered in one place.
+    ///
+    /// `(approved, matches_runtime)`: whether a verifier is approved for this game on this chain, and whether that
+    /// approval names the module this build actually runs. A receipt may say `verified` only when the second is
+    /// true **and** the payload was replayed — an approval for another module authorises nothing here, and a report
+    /// with no payload was never judged at all.
+    fn verifier_standing(&self, policy: &rules::GamePolicy) -> Result<(bool, bool), GamesError> {
+        match policy.verification {
+            // The engine is in this binary and needs no permission, so there is nothing the registry could add and
+            // nothing it could take away.
+            rules::Verification::NativeEngine => Ok((true, true)),
+            rules::Verification::AdapterRegistry => {
+                // One filter, used by the status and by every result path: a row that authorises *this* build's
+                // referee on *this* game's chain. The status then reports the two halves separately, because
+                // "approved" and "approves what we can run" are different facts.
+                let matches = self.approved_referee(policy)?.is_some();
+                let approved = self.approved_verifier_available(policy)?;
+                Ok((approved, matches))
+            }
+        }
     }
 
     // --- the payout worker -----------------------------------------------------------------
@@ -3458,6 +4467,13 @@ impl GamesService {
             match self.process_pool_payout_once().await {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(error = %error, "pool payout step failed"),
+            }
+            // PvP collection: a transfer the loser signed, sent once and followed to the ledger. It takes the
+            // same lock as the pool payout (one signer, one queue) and ignores the pool freeze entirely — the
+            // pools being short has nothing to do with money that is not theirs.
+            match self.process_match_charge_once().await {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error = %error, "PvP charge step failed"),
             }
             let now = self.now();
             if now.saturating_sub(last_daily) >= 600 {

@@ -87,6 +87,21 @@ class ChessScreenTest {
         compose.onNodeWithContentDescription("e2, white pawn", substring = true).assertExists()
     }
 
+    /** Choosing Anti-Chess tells the player what changed, and the warning is absent until a capture is forced. */
+    @Test
+    fun antiChessStatesTheRulesThatDecideIt() {
+        openChess()
+        // Nothing can be taken on the opening position, so the compulsory-capture line is not shown at all.
+        compose.onNodeWithTag("chess-forced-capture").assertDoesNotExist()
+
+        compose.onNodeWithTag("chess-mode-AntiChess").performClick()
+        compose.waitUntil(5_000) { textExists("Anti-Chess · you are White") }
+
+        compose.onNodeWithText("Capture is compulsory", substring = true).assertExists()
+        compose.onNodeWithText("losing every piece", substring = true).assertExists()
+        compose.onNodeWithTag("chess-mode-note").assertExists()
+    }
+
     private fun tagExists(tag: String): Boolean = runCatching {
         compose.onNodeWithTag(tag).assertExists()
         true

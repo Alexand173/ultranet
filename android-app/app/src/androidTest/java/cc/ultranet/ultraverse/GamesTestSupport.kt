@@ -40,4 +40,6 @@ internal fun payloadHex(
     startFen: String?,
     moves: List<Move>,
     day: Int = 20_700,
-): String? = ChessPayload.forWin(mode, CHESS_CHAIN_ID, day, startFen, moves)?.let(GameEventSigner::toHex)
+): String? = runCatching { ChessPayload.forWin(mode, CHESS_CHAIN_ID, day, startFen, moves) }
+    .getOrNull()
+    ?.let(GameEventSigner::toHex)

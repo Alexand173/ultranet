@@ -33,6 +33,19 @@ pub const ROOK: u8 = 4;
 pub const QUEEN: u8 = 5;
 pub const KING: u8 = 6;
 
+// ── the rulesets ────────────────────────────────────────────────────────────────────────────────
+//
+// The numbering is the payload's (`result/v2` byte 11) and the service's (`chess_mode_code`). A ruleset is a
+// property of the position, not a parameter of every function: it travels in `Position` so `apply` carries it
+// for free and `key` — which reads the board, the side, the rights and the en passant file — ignores it.
+
+/// Standard chess: the king is royal and four pieces may be promoted to.
+pub const VARIANT_CLASSIC: u8 = 0;
+/// The same rules from a service-issued start.
+pub const VARIANT_RANDOM: u8 = 1;
+/// Losing chess: the king is a `mann`, capturing is compulsory, and a pawn may become a king.
+pub const VARIANT_ANTI: u8 = 2;
+
 /// Castling-right bits, in the order the FEN field uses.
 pub const CASTLE_WHITE_KING: u8 = 1;
 pub const CASTLE_WHITE_QUEEN: u8 = 2;
@@ -90,6 +103,10 @@ pub struct Position {
     pub ep: u8,
     /// Plies since the last capture or pawn move — the fifty-move counter.
     pub halfmove: u16,
+    /// The ruleset this position is played under: one of [`VARIANT_CLASSIC`], [`VARIANT_RANDOM`] or
+    /// [`VARIANT_ANTI`]. Carried here so `apply` propagates it and no function signature grows a parameter that
+    /// every caller would have to thread by hand.
+    pub variant: u8,
 }
 
 #[inline]
@@ -134,24 +151,27 @@ fn on_board(file: i8, rank: i8) -> bool {
 /// king detectable. Passing one where the other is meant is the kind of bug that promotes to a pawn, so
 /// the translation happens here once, in both directions, and nowhere else.
 #[inline]
-pub fn promo_kind(code: u8) -> u8 {
+pub fn promo_kind(variant: u8, code: u8) -> u8 {
     match code {
         1 => QUEEN,
         2 => ROOK,
         3 => BISHOP,
         4 => KNIGHT,
+        // Only where the king is a mann: in Losing Chess a pawn may become one, and a side may then hold two.
+        5 if variant == VARIANT_ANTI => KING,
         _ => 0,
     }
 }
 
-/// The payload code for a promotion to `kind`, or `0` if `kind` cannot be promoted to.
+/// The payload code for a promotion to `kind`, or `0` if `kind` cannot be promoted to under `variant`.
 #[inline]
-pub fn promo_code(kind: u8) -> u8 {
+pub fn promo_code(variant: u8, kind: u8) -> u8 {
     match kind {
         QUEEN => 1,
         ROOK => 2,
         BISHOP => 3,
         KNIGHT => 4,
+        KING if variant == VARIANT_ANTI => 5,
         _ => 0,
     }
 }
@@ -353,11 +373,31 @@ pub fn king_square(pos: &Position, colour: u8) -> Option<u8> {
 
 /// Whether the side to move is in check.
 pub fn in_check(pos: &Position) -> bool {
+    // Losing Chess has no check: the king is a mann, and being attacked is not a state the game has.
+    if pos.variant == VARIANT_ANTI {
+        return false;
+    }
     match king_square(pos, pos.side) {
         Some(king) => is_attacked(pos, king, 1 - pos.side),
         // A position without its own king cannot be checked; parsing refuses such a position, so this is
         // only reachable from a bug, and answering "no" keeps the caller's next step deterministic.
         None => false,
+    }
+}
+
+impl Position {
+    /// The ruleset's own invariants, applied once after a position is built.
+    ///
+    /// A position arriving from a FEN or from `standard` is standard chess: it carries whatever castling rights
+    /// its FEN spelled out. Losing Chess has no castling, so the rights are dropped rather than left in a position
+    /// that can never use them — a right nothing can exercise must not sit in the repetition key pretending the
+    /// game had a choice it does not have.
+    pub fn under_ruleset(mut self, variant: u8) -> Position {
+        self.variant = variant;
+        if variant == VARIANT_ANTI {
+            self.castling = 0;
+        }
+        self
     }
 }
 
@@ -388,7 +428,11 @@ pub fn generate(pos: &Position, list: &mut MoveList) {
             }
             KING => {
                 generate_steps(pos, list, from, side, &KING_STEPS);
-                generate_castling(pos, list, side);
+                // Castling does not exist in Losing Chess; the rights are cleared when the position is built, and
+                // this is the generation half of the same rule.
+                if pos.variant != VARIANT_ANTI {
+                    generate_castling(pos, list, side);
+                }
             }
             _ => {}
         }
@@ -441,7 +485,7 @@ fn generate_pawn(pos: &Position, list: &mut MoveList, from: u8, side: u8) {
     if on_board(file, one) {
         let to = square_of(file, one);
         if pos.squares[usize::from(to)] == EMPTY {
-            push_pawn_move(list, from, to, one == last_rank);
+            push_pawn_move(list, from, to, one == last_rank, pos.variant);
             if rank == start_rank {
                 let two = rank + forward * 2;
                 let through = square_of(file, two);
@@ -459,7 +503,7 @@ fn generate_pawn(pos: &Position, list: &mut MoveList, from: u8, side: u8) {
         let to = square_of(f, r);
         let target = pos.squares[usize::from(to)];
         if target != EMPTY && colour_of(target) != side {
-            push_pawn_move(list, from, to, r == last_rank);
+            push_pawn_move(list, from, to, r == last_rank, pos.variant);
         } else if target == EMPTY && to == pos.ep {
             // The captured pawn stands beside the destination, not on it, so `apply` removes it there.
             list.push(from, to, 0);
@@ -469,9 +513,11 @@ fn generate_pawn(pos: &Position, list: &mut MoveList, from: u8, side: u8) {
 
 /// A pawn reaching the last rank must promote, and the protocol wants the piece named: all four are
 /// generated so a request that names any of them can be matched, and one that names none cannot.
-fn push_pawn_move(list: &mut MoveList, from: u8, to: u8, promotion_rank: bool) {
+fn push_pawn_move(list: &mut MoveList, from: u8, to: u8, promotion_rank: bool, variant: u8) {
     if promotion_rank {
-        for code in [1u8, 2, 3, 4] {
+        // Four pieces in standard chess; Losing Chess adds a king, and the payload numbers it 5.
+        let highest = if variant == VARIANT_ANTI { 5 } else { 4 };
+        for code in 1u8..=highest {
             list.push(from, to, code);
         }
     } else {
@@ -529,7 +575,7 @@ pub fn apply(pos: &Position, mv: Move) -> Position {
 
     next.squares[usize::from(mv.from)] = EMPTY;
     next.squares[usize::from(mv.to)] =
-        if mv.promo != 0 { piece(mover, promo_kind(mv.promo)) } else { moving };
+        if mv.promo != 0 { piece(mover, promo_kind(pos.variant, mv.promo)) } else { moving };
 
     // En passant: a pawn that moves diagonally onto an empty square has taken the pawn beside it.
     let en_passant = kind == PAWN && target == EMPTY && file_of(mv.from) != file_of(mv.to);
@@ -582,6 +628,10 @@ fn castling_mask(pos: &Position, mv: Move, kind: u8) -> u8 {
 
 /// Whether applying `mv` would leave the mover's own king attacked.
 pub fn mover_left_in_check(pos: &Position, mv: Move) -> bool {
+    // Moving into an attack, or exposing the king, is an ordinary legal choice here — there is nothing to be in.
+    if pos.variant == VARIANT_ANTI {
+        return false;
+    }
     let mover = colour_of(pos.squares[usize::from(mv.from)]);
     let next = apply(pos, mv);
     match king_square(&next, mover) {
@@ -599,7 +649,10 @@ pub fn mover_left_in_check(pos: &Position, mv: Move) -> bool {
 /// here but *proved* by `the_single_move_check_agrees_with_the_generator`: for several positions, every
 /// one of the 20,480 possible triples is asked of both, and a single disagreement fails the test.
 pub fn pseudo_legal(pos: &Position, mv: Move) -> bool {
-    if mv.from > 63 || mv.to > 63 || mv.promo > 4 || mv.from == mv.to {
+    // Five codes only where a king may be promoted to. The generator offers the same set, and the test that
+    // compares them across all 20,480 triples is what keeps the two in step.
+    let highest_code = if pos.variant == VARIANT_ANTI { 5 } else { 4 };
+    if mv.from > 63 || mv.to > 63 || mv.promo > highest_code || mv.from == mv.to {
         return false;
     }
     let moving = pos.squares[usize::from(mv.from)];
@@ -699,6 +752,10 @@ fn king_legal(pos: &Position, mv: Move) -> bool {
     if is_step(mv, &KING_STEPS) {
         return true;
     }
+    // The two-square move is castling, and castling does not exist in Losing Chess.
+    if pos.variant == VARIANT_ANTI {
+        return false;
+    }
     let side = pos.side;
     let (home, king_right, queen_right, rank) = if side == WHITE {
         (4u8, CASTLE_WHITE_KING, CASTLE_WHITE_QUEEN, 0i8)
@@ -733,12 +790,95 @@ fn king_legal(pos: &Position, mv: Move) -> bool {
 pub fn has_legal_move(pos: &Position) -> bool {
     let mut list = MoveList::new();
     generate(pos, &mut list);
+    // No check to filter on, so every generated move is one this ruleset allows. Saying so here is what keeps a
+    // position in which every move "exposes the king" from looking like stalemate.
+    if pos.variant == VARIANT_ANTI {
+        return !list.as_slice().is_empty();
+    }
     for mv in list.as_slice() {
         if !mover_left_in_check(pos, *mv) {
             return true;
         }
     }
     false
+}
+
+/// Whether `mv` takes a piece: onto an occupied enemy square, or en passant onto the empty target.
+///
+/// A king is a piece like any other here, so taking one is a capture too — nothing in this function knows what a
+/// king is worth.
+pub fn is_capture(pos: &Position, mv: Move) -> bool {
+    let mover = pos.squares[usize::from(mv.from)];
+    if mover == EMPTY {
+        return false;
+    }
+    let target = pos.squares[usize::from(mv.to)];
+    if target != EMPTY {
+        return colour_of(target) != colour_of(mover);
+    }
+    // En passant: a pawn moving diagonally onto the empty target square takes the pawn beside it. Nothing else in
+    // these rules captures onto an empty square.
+    kind_of(mover) == PAWN && mv.to == pos.ep && file_of(mv.from) != file_of(mv.to)
+}
+
+/// Whether the side to move has a capture at all — the question the compulsory-capture rule is made of.
+///
+/// The pseudo-legal list is the right list here: this is only asked under a ruleset in which every generated move
+/// is a legal one.
+pub fn has_capture(pos: &Position) -> bool {
+    let mut list = MoveList::new();
+    generate(pos, &mut list);
+    list.as_slice().iter().any(|mv| is_capture(pos, *mv))
+}
+
+/// The rule as one question: a capture was available and this move did not take one.
+pub fn capture_was_missed(pos: &Position, mv: Move) -> bool {
+    !is_capture(pos, mv) && has_capture(pos)
+}
+
+/// Whether nothing can ever happen again: exactly two bishops, one a side, on opposite square colours.
+///
+/// The proof is §5.4 of the v2 spec. A bishop never leaves its square colour, so the two can never reach each
+/// other; and because the opponent is always on the other complex, it can never block, so the side to move always
+/// has a move — which rules out the stalemate that *wins* in this ruleset.
+///
+/// Two or more bishops a side would **not** be sound: a side can block itself into a stalemate. That is why this
+/// counts pieces instead of matching a shape, and why the count is exactly two.
+pub fn dead_anti(pos: &Position) -> bool {
+    let mut pieces = 0u32;
+    // Per side: bit 0 means a light-square bishop exists, bit 1 a dark-square one.
+    let mut complexes = [0u8; 2];
+    for square in 0..64u8 {
+        let p = pos.squares[usize::from(square)];
+        if p == EMPTY {
+            continue;
+        }
+        if kind_of(p) != BISHOP {
+            return false;
+        }
+        pieces += 1;
+        let light = (file_of(square) + rank_of(square)) % 2 != 0;
+        complexes[usize::from(colour_of(p))] |= if light { 1 } else { 2 };
+    }
+    pieces == 2
+        && complexes[usize::from(WHITE)].count_ones() == 1
+        && complexes[usize::from(BLACK)].count_ones() == 1
+        && complexes[usize::from(WHITE)] != complexes[usize::from(BLACK)]
+}
+
+/// How many pieces `colour` has on the board.
+///
+/// Anti-Chess's win condition is a count and nothing else, so this counts every piece — a second king included,
+/// and a promoted one too. It knows no piece by its worth.
+pub fn piece_count(pos: &Position, colour: u8) -> u32 {
+    let mut total = 0u32;
+    for square in 0..64usize {
+        let p = pos.squares[square];
+        if p != EMPTY && colour_of(p) == colour {
+            total += 1;
+        }
+    }
+    total
 }
 
 /// Whether the position is dead: no sequence of legal moves can produce mate, so the game is drawn
@@ -829,7 +969,17 @@ pub fn parse_fen(bytes: &[u8]) -> Option<Position> {
         return None;
     }
 
-    let mut pos = Position { squares: [EMPTY; 64], side: WHITE, castling: 0, ep: NO_SQUARE, halfmove: 0 };
+    // A FEN is always standard chess: Anti-Chess has no start to issue and the service refuses one (spec §3), so
+    // this is the only ruleset a parsed position can be. The caller that knows better — `result/v2` — sets
+    // `variant` once, after construction.
+    let mut pos = Position {
+        squares: [EMPTY; 64],
+        side: WHITE,
+        castling: 0,
+        ep: NO_SQUARE,
+        halfmove: 0,
+        variant: VARIANT_CLASSIC,
+    };
     let mut rank: i8 = 7;
     let mut file: i8 = 0;
     for &byte in fields[0] {
@@ -1109,13 +1259,315 @@ mod tests {
         assert_eq!(promotions, vec![1, 2, 3, 4], "the protocol's codes: 1 queen, 2 rook, 3 bishop, 4 knight");
         for promo in promotions {
             let after = apply(&pos, Move { from: 48, to: 56, promo });
-            assert_eq!(after.squares[56], piece(WHITE, promo_kind(promo)), "code {promo}");
+            assert_eq!(after.squares[56], piece(WHITE, promo_kind(VARIANT_CLASSIC, promo)), "code {promo}");
         }
-        assert_eq!(promo_kind(1), QUEEN);
-        assert_eq!(promo_kind(4), KNIGHT);
-        assert_eq!(promo_kind(0), 0, "no promotion");
-        assert_eq!(promo_kind(5), 0, "a king is not a promotion");
-        assert_eq!(promo_code(KING), 0, "and cannot be encoded as one");
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 1), QUEEN);
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 4), KNIGHT);
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 0), 0, "no promotion");
+        assert_eq!(promo_kind(VARIANT_CLASSIC, 5), 0, "a king is not a promotion in standard chess");
+        assert_eq!(promo_code(VARIANT_CLASSIC, KING), 0, "and cannot be encoded as one");
+        // Losing Chess is where the fifth code exists, and it is the same piece by another name.
+        assert_eq!(promo_kind(VARIANT_ANTI, 5), KING, "in Anti-Chess a pawn may become a king");
+        assert_eq!(promo_code(VARIANT_ANTI, KING), 5);
+    }
+
+    // --- Losing Chess promotion (H2) ---------------------------------------------------------------
+
+    /// An Anti-Chess position one pawn move from the fifth promotion code.
+    fn anti_position(fen: &str) -> Position {
+        let mut pos = position(fen);
+        pos.variant = VARIANT_ANTI;
+        pos
+    }
+
+    #[test]
+    fn a_pawn_promotes_to_a_king_in_anti() {
+        let pos = anti_position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let promotion = Move { from: 48, to: 56, promo: 5 };
+        assert!(pseudo_legal(&pos, promotion), "code 5 is a move the pieces allow here");
+        let after = apply(&pos, promotion);
+        assert_eq!(after.squares[56], piece(WHITE, KING), "a king, not a queen");
+    }
+
+    #[test]
+    fn a_pawn_may_not_promote_to_a_king_in_classic() {
+        let pos = position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        assert!(!pseudo_legal(&pos, Move { from: 48, to: 56, promo: 5 }), "four pieces, not five");
+    }
+
+    #[test]
+    fn two_kings_of_one_side_coexist_after_a_promotion() {
+        let pos = anti_position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let after = apply(&pos, Move { from: 48, to: 56, promo: 5 });
+        let kings = (0..64u8).filter(|square| after.squares[usize::from(*square)] == piece(WHITE, KING)).count();
+        assert_eq!(kings, 2, "the original king on e1 and the promoted one on a8");
+        // Both are ordinary pieces to the generator: a king is a mann here, and nothing counts kings.
+        let mut list = MoveList::new();
+        generate(&after, &mut list);
+        assert!(!list.as_slice().is_empty());
+    }
+
+    #[test]
+    fn anti_generates_five_promotions_and_classic_four() {
+        let classic = position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let anti = anti_position("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        let codes = |pos: &Position| -> Vec<u8> {
+            legal_moves(pos)
+                .iter()
+                .filter(|(from, to, _)| *from == 48 && *to == 56)
+                .map(|(_, _, promo)| *promo)
+                .collect()
+        };
+        assert_eq!(codes(&classic), vec![1, 2, 3, 4]);
+        assert_eq!(codes(&anti), vec![1, 2, 3, 4, 5], "the generator and `pseudo_legal` offer the same five");
+        for code in [1u8, 2, 3, 4, 5] {
+            assert!(pseudo_legal(&anti, Move { from: 48, to: 56, promo: code }), "code {code}");
+        }
+        assert!(!pseudo_legal(&anti, Move { from: 48, to: 56, promo: 6 }), "and nothing above five");
+    }
+
+    #[test]
+    fn promotion_is_offered_on_both_far_ranks() {
+        // Black promotes on rank one; white on rank eight. Both cross the same rule from the other end.
+        let black = anti_position("4k3/8/8/8/8/8/p7/4K3 b - - 0 1");
+        let codes: Vec<u8> = legal_moves(&black)
+            .iter()
+            .filter(|(from, to, _)| *from == 8 && *to == 0)
+            .map(|(_, _, promo)| *promo)
+            .collect();
+        assert_eq!(codes, vec![1, 2, 3, 4, 5], "a black pawn on a2 promotes on a1");
+        let after = apply(&black, Move { from: 8, to: 0, promo: 5 });
+        assert_eq!(after.squares[0], piece(BLACK, KING));
+    }
+
+    #[test]
+    fn a_king_can_be_the_target_of_a_generated_move() {
+        // No check in this ruleset, so a rook may be looking straight at a king. Whether the game accepts the
+        // capture is H3's question; that the move is generated at all is this one's.
+        let mut pos = anti_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        pos.squares[usize::from(square_of(4, 7))] = EMPTY;
+        pos.squares[usize::from(square_of(7, 7))] = piece(BLACK, KING);
+        pos.squares[usize::from(square_of(7, 0))] = piece(WHITE, ROOK);
+        let mut list = MoveList::new();
+        generate(&pos, &mut list);
+        let capture = Move { from: square_of(7, 0), to: square_of(7, 7), promo: 0 };
+        assert!(list.as_slice().contains(&capture), "the rook's move onto the king is a legal move to offer");
+    }
+
+    #[test]
+    fn the_variant_does_not_change_the_position_key() {
+        let mut pos = position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        let classic = key(&pos);
+        pos.variant = VARIANT_ANTI;
+        assert_eq!(classic, key(&pos), "repetition is a fact about the board, not about the ruleset");
+    }
+
+    // --- the clock and the key under the anti ruleset (H6) ------------------------------------------
+
+    #[test]
+    fn a_promotion_resets_the_fifty_move_counter() {
+        let pos = position("4k3/P7/8/8/8/8/8/4K3 w - - 99 1");
+        assert_eq!(pos.halfmove, 99, "the FEN says ninety-nine quiet plies");
+        let after = apply(&pos, Move { from: 48, to: 56, promo: 1 });
+        assert_eq!(after.halfmove, 0, "a promotion is a pawn move, and a pawn move resets the clock");
+    }
+
+    // --- the dead position, exactly as far as it is proved (H7) -------------------------------------
+
+    /// The whole board emptied and two bishops placed on the squares a test names.
+    fn only_bishops(white_square: u8, black_square: u8) -> Position {
+        let mut pos = standard();
+        for square in 0..64usize {
+            pos.squares[square] = EMPTY;
+        }
+        pos.squares[usize::from(white_square)] = piece(WHITE, BISHOP);
+        pos.squares[usize::from(black_square)] = piece(BLACK, BISHOP);
+        pos.under_ruleset(VARIANT_ANTI)
+    }
+
+    #[test]
+    fn two_opposite_bishops_are_dead() {
+        // h1 is light (7), a1 is dark (0): opposite complexes, so neither can ever reach the other.
+        assert!(dead_anti(&only_bishops(square_of(7, 0), square_of(0, 0))));
+    }
+
+    #[test]
+    fn two_bishops_of_one_colour_are_not_dead() {
+        // h1 and g2 are both light: one can take the other, and the game goes on.
+        assert!(!dead_anti(&only_bishops(square_of(7, 0), square_of(6, 1))));
+    }
+
+    #[test]
+    fn bare_kings_are_not_dead() {
+        // In this ruleset king against king is decisive, not dead — the side forced to capture loses.
+        assert!(!dead_anti(&position("4k3/8/8/8/8/8/8/4K3 w - - 0 1").under_ruleset(VARIANT_ANTI)));
+    }
+
+    #[test]
+    fn one_bishop_and_a_king_are_not_dead() {
+        let mut pos = only_bishops(square_of(7, 0), square_of(0, 0));
+        pos.squares[usize::from(square_of(4, 0))] = piece(WHITE, KING);
+        assert!(!dead_anti(&pos), "a king moves on both complexes, so a capture is reachable");
+    }
+
+    #[test]
+    fn a_position_with_three_bishops_is_not_dead() {
+        // The boundary the proof set. A side with two bishops can block itself into a stalemate, which wins, so
+        // this predicate must refuse to call it dead — and this test is what would fail if it were widened.
+        let mut pos = only_bishops(square_of(7, 0), square_of(0, 0));
+        pos.squares[usize::from(square_of(5, 0))] = piece(WHITE, BISHOP);
+        assert!(!dead_anti(&pos));
+    }
+
+    #[test]
+    fn the_anti_key_carries_no_castling_rights() {
+        // One position arrives with all four rights and one with none. Under the anti ruleset the rights are
+        // dropped at construction, so the two must be the same position — otherwise a repetition that is real
+        // would be counted as two.
+        let with_rights = standard().under_ruleset(VARIANT_ANTI);
+        let without_rights =
+            position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1").under_ruleset(VARIANT_ANTI);
+        assert_eq!(key(&with_rights), key(&without_rights));
+        // In standard chess the same two positions are different, which is what makes the first assertion mean
+        // something.
+        assert_ne!(key(&standard()), key(&without_rights));
+    }
+
+    // --- the king is not royal (H3) ----------------------------------------------------------------
+
+    #[test]
+    fn a_king_may_be_captured_in_anti() {
+        let mut pos = anti_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        pos.squares[usize::from(square_of(4, 7))] = EMPTY; // the black king leaves e8
+        pos.squares[usize::from(square_of(7, 7))] = piece(BLACK, KING);
+        pos.squares[usize::from(square_of(7, 0))] = piece(WHITE, ROOK);
+        let capture = Move { from: square_of(7, 0), to: square_of(7, 7), promo: 0 };
+        assert!(pseudo_legal(&pos, capture), "the move is one the pieces allow");
+        assert!(!mover_left_in_check(&pos, capture), "and taking a king is not an error here");
+        let after = apply(&pos, capture);
+        let black_kings =
+            (0..64u8).filter(|square| after.squares[usize::from(*square)] == piece(BLACK, KING)).count();
+        assert_eq!(black_kings, 0, "the king is gone — which is the win in this ruleset");
+    }
+
+    /// The same position under both rulesets, which is what makes this a proof about check and not about luck.
+    #[test]
+    fn a_move_that_leaves_the_king_attacked_is_legal_in_anti() {
+        // A white rook on e2 shielded from a black rook on e8 by the white king on e1: moving the rook sideways
+        // exposes the king, which standard chess forbids.
+        let classic = position("4r2k/8/8/8/8/8/4R3/4K3 w - - 0 1");
+        let sideways = Move { from: square_of(4, 1), to: square_of(5, 1), promo: 0 };
+        assert!(pseudo_legal(&classic, sideways));
+        assert!(mover_left_in_check(&classic, sideways), "standard chess: this exposes the king");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        assert!(!mover_left_in_check(&anti, sideways), "Losing Chess: it is only a move");
+    }
+
+    #[test]
+    fn castling_is_never_generated_in_anti() {
+        let classic = position("4k3/8/8/8/8/8/8/4K2R w K - 0 1");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        let castles = |pos: &Position| -> bool {
+            let mut list = MoveList::new();
+            generate(pos, &mut list);
+            list.as_slice().iter().any(|mv| mv.from == 4 && (mv.to == 6 || mv.to == 2))
+        };
+        assert!(castles(&classic), "the classic position may castle king side");
+        assert!(!castles(&anti), "the same position under Losing Chess may not");
+    }
+
+    #[test]
+    fn a_king_two_square_move_is_refused_in_anti() {
+        let classic = position("4k3/8/8/8/8/8/8/4K2R w K - 0 1");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        let castle = Move { from: 4, to: 6, promo: 0 };
+        assert!(pseudo_legal(&classic, castle));
+        assert!(!pseudo_legal(&anti, castle), "the two-square move is castling, and castling is not a move here");
+    }
+
+    #[test]
+    fn the_anti_start_holds_no_castling_rights() {
+        assert_eq!(standard().castling, 15, "the standard position arrives with all four rights");
+        assert_eq!(standard().under_ruleset(VARIANT_ANTI).castling, 0, "and Anti-Chess drops every one of them");
+        assert_eq!(standard().under_ruleset(VARIANT_CLASSIC).castling, 15, "while standard chess keeps them");
+    }
+
+    // --- capturing is compulsory (H4) ---------------------------------------------------------------
+
+    #[test]
+    fn a_normal_capture_is_a_capture() {
+        // The white king on e1 and a black pawn on e2: taking it is a capture.
+        let pos = position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1");
+        assert!(is_capture(&pos, Move { from: square_of(4, 0), to: square_of(4, 1), promo: 0 }));
+    }
+
+    #[test]
+    fn en_passant_is_a_capture() {
+        // Black has just pushed d7-d5; the white pawn on e5 may take it by moving onto the empty d6.
+        let pos = position("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+        let capture = Move { from: square_of(4, 4), to: square_of(3, 5), promo: 0 };
+        assert_eq!(pos.squares[usize::from(capture.to)], EMPTY, "the destination is empty");
+        assert!(is_capture(&pos, capture), "and the move still takes a pawn");
+    }
+
+    #[test]
+    fn a_double_push_is_not_a_capture() {
+        // An en passant target exists, and a pawn double-pushes somewhere else. It must not read as a capture.
+        let pos = position("4k3/8/8/3p4/8/8/4P3/4K3 w - d6 0 1");
+        let push = Move { from: square_of(4, 1), to: square_of(4, 3), promo: 0 };
+        assert!(!is_capture(&pos, push));
+    }
+
+    #[test]
+    fn a_quiet_move_is_not_a_capture() {
+        let pos = position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert!(!is_capture(&pos, Move { from: square_of(4, 0), to: square_of(3, 0), promo: 0 }));
+    }
+
+    #[test]
+    fn capturing_a_king_is_a_capture() {
+        let mut pos = anti_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        pos.squares[usize::from(square_of(4, 7))] = EMPTY;
+        pos.squares[usize::from(square_of(7, 7))] = piece(BLACK, KING);
+        pos.squares[usize::from(square_of(7, 0))] = piece(WHITE, ROOK);
+        assert!(
+            is_capture(&pos, Move { from: square_of(7, 0), to: square_of(7, 7), promo: 0 }),
+            "a king is a piece like any other"
+        );
+    }
+
+    #[test]
+    fn has_capture_sees_an_available_capture() {
+        assert!(has_capture(&position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1")), "the pawn on e2 can be taken");
+        assert!(!has_capture(&position("4k3/8/8/8/8/8/8/4K3 w - - 0 1")), "two bare kings capture nothing");
+    }
+
+    #[test]
+    fn has_legal_move_is_true_where_capturing_is_compulsory() {
+        // A capture exists, so a non-capturing move would be refused — and the side still has a move, because the
+        // capture itself is one. That is why "no legal move" cannot be produced by the compulsory-capture rule.
+        let pos = anti_position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1");
+        assert!(has_capture(&pos));
+        assert!(has_legal_move(&pos));
+    }
+
+    #[test]
+    fn a_missed_capture_is_refused_by_the_rule() {
+        let pos = position("4k3/8/8/8/8/8/4p3/4K3 w - - 0 1");
+        let capturing = Move { from: square_of(4, 0), to: square_of(4, 1), promo: 0 };
+        let stepping = Move { from: square_of(4, 0), to: square_of(3, 0), promo: 0 };
+        assert!(!capture_was_missed(&pos, capturing), "taking the pawn satisfies the rule");
+        assert!(capture_was_missed(&pos, stepping), "stepping aside while a capture exists does not");
+    }
+
+    #[test]
+    fn an_attacked_king_is_not_in_check_in_anti() {
+        let classic = position("4r2k/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert!(is_attacked(&classic, 4, BLACK), "the rook on e8 attacks e1");
+        assert!(in_check(&classic), "so the white king is in check in standard chess");
+        let anti = classic.under_ruleset(VARIANT_ANTI);
+        assert!(!in_check(&anti), "Losing Chess has no check to be in");
+        assert!(has_legal_move(&anti), "and the king's moves are ordinary moves");
     }
 
     #[test]

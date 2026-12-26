@@ -129,7 +129,9 @@ mod tests {
             module_hash: sha3(CHESS_REFEREE),
             abi_version: u32::from(ABI_VERSION),
             class: VerifierClass::Replay,
-            input_schema: "result/v1".into(),
+            // The payload this referee reads. `result/v1` remains defined and remains what the first referee
+            // was approved for; the second one reads the version that can name a ruleset.
+            input_schema: "result/v2".into(),
             output_schema: "judgement/v1".into(),
             limits: Limits {
                 fuel: host.fuel_per_run,

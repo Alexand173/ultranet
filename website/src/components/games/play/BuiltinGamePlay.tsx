@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Lock, RotateCcw, ShieldAlert, ShieldCheck, Send } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
+import ChessPlay from "@/components/games/play/ChessPlay";
 import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
 import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
@@ -24,6 +25,20 @@ import { requestGamesChallenge, verifyGamesChallenge, type GamesSession } from "
 import { gamesGet, gamesPost, isGamesApiError } from "@/lib/games-transport";
 
 /**
+ * The play route for a game this site runs, whichever board that game has.
+ *
+ * The built-in games share nothing but the route they are reached by: UltraGrid plays a published day board, Ultra
+ * Chess plays the two modes the service judges. So the lookup decides which screen renders, and an id this site
+ * does not run falls through to the Grid board's own not-played case exactly as before. The dispatcher adds a game;
+ * it changes nothing about the one that was already here.
+ */
+export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
+  const builtin = builtinGameForCatalogId(gameId);
+  if (builtin?.internal === "chess") return <ChessPlay gameId={gameId} />;
+  return <GridBoardPlay gameId={gameId} />;
+}
+
+/**
  * The play page for a game this site runs.
  *
  * What is here: the board the service published, the turns the player applies to it, and the answer as the service
@@ -34,7 +49,7 @@ import { gamesGet, gamesPost, isGamesApiError } from "@/lib/games-transport";
  * The session is minted here rather than on the game page because a token lives in memory and cannot cross a route:
  * `PLAY` sends an unlocked wallet here, and this page proves it with the same challenge the rest of the site uses.
  */
-export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
+function GridBoardPlay({ gameId }: { gameId: string }) {
   const { walletAddress, sessionState, localProvider } = useWalletSession();
   const [session, setSession] = useState<GamesSession | null>(null);
   const [day, setDay] = useState<GridDay | null>(null);
