@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -122,6 +123,8 @@ internal fun GamesScreen(
     gamesApi: UltraNetGamesApi = remember { UltraNetGamesApi() },
     /** Catalog game id to the local screen that runs it. Empty until a published id is known. */
     nativeScreens: Map<String, String> = NativeGameScreens.published,
+    /** Opens the owner's actions: the identity link and a pool deposit, for a game this wallet owns. */
+    onOpenAdmin: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var reload by remember { mutableIntStateOf(0) }
@@ -167,6 +170,28 @@ internal fun GamesScreen(
             if (live != null && live.snapshot.games.isEmpty()) {
                 Spacer(Modifier.height(12.dp))
                 CatalogPublishingNote()
+            }
+            // The owner's side is a separate destination rather than a row inside a game's card: it is signed by a
+            // key, it acts on a chain, and it must not look like something a player taps.
+            Spacer(Modifier.height(12.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .background(UltraVerseColors.surface, RoundedCornerShape(16.dp))
+                    .testTag("games-admin-entry"),
+            ) {
+                ToolSectionLabel(
+                    "FOR GAME OWNERS",
+                    color = UltraVerseColors.cyan,
+                    modifier = Modifier.padding(start = 16.dp, top = 12.dp),
+                )
+                ToolActionRow(
+                    title = "Administration",
+                    description = "Link the chess listing to its runtime, then record pool deposits. Signed by your wallet.",
+                    icon = Icons.Outlined.Settings,
+                    onClick = onOpenAdmin,
+                )
             }
             Spacer(Modifier.height(16.dp))
         }

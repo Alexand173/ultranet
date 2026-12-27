@@ -57,6 +57,9 @@ import cc.ultranet.ultraverse.ui.appchains.AppChainsScreen
 import cc.ultranet.ultraverse.ui.chess.ChessScreen
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
+import cc.ultranet.ultraverse.data.ConfiguredAppChainGateway
+import cc.ultranet.ultraverse.ui.games.GamesAdmin
+import cc.ultranet.ultraverse.ui.games.GamesAdminScreen
 import cc.ultranet.ultraverse.ui.games.GamesSigner
 import cc.ultranet.ultraverse.ui.games.NativeGameScreens
 import cc.ultranet.ultraverse.ui.games.resignChessGame
@@ -95,7 +98,7 @@ import cc.ultranet.ultraverse.wallet.faucetAmountLabel
 import kotlinx.coroutines.launch
 
 /** Top-level native destinations. Every supported catalog entry maps to one of these. */
-private enum class HomeSection { Apps, Wallet, Pay, Contacts, Profile, AppChains, Registry, Validator, Mining, Games, Chess, Grid }
+private enum class HomeSection { Apps, Wallet, Pay, Contacts, Profile, AppChains, Registry, Validator, Mining, Games, GamesAdmin, Chess, Grid }
 
 /** How often the unlocked-session timer is checked. Cheap next to the socket work around it. */
 private const val IDLE_LOCK_POLL_MILLIS = 30_000L
@@ -113,6 +116,11 @@ internal fun UltraVerseApp(
     val controller = remember { WalletController(context.applicationContext) }
     val contactBook = remember { ContactBook(ContactStore(context.applicationContext)) }
     val gamesApi = remember { UltraNetGamesApi() }
+    // The owner's side of the games service. Its state (the roles it read, the link it confirmed) lives here so it
+    // survives leaving and re-entering the screen, which is what makes "linked in this session" mean anything.
+    val gamesAdmin = remember {
+        GamesAdmin(controller, gamesApi, ConfiguredAppChainGateway(context.applicationContext))
+    }
     // What became of the last chess win, shown under the result. Cleared whenever the screen is left.
     var chessRewardNote by remember { mutableStateOf<String?>(null) }
     // An address handed to Pay from a contact; Pay consumes it after resetting its draft.
@@ -413,7 +421,17 @@ internal fun UltraVerseApp(
                         NativeGameScreens.GRID -> section = HomeSection.Grid
                     }
                 },
+                onOpenAdmin = { section = HomeSection.GamesAdmin },
                 modifier = Modifier.padding(scaffoldPadding),
+            )
+
+            // The owner's actions return to the directory, which is where an operator came from.
+            HomeSection.GamesAdmin -> GamesAdminScreen(
+                admin = gamesAdmin,
+                onBack = { section = HomeSection.Games },
+                modifier = Modifier.padding(scaffoldPadding),
+                walletAddress = controller.state.storedWallet?.address,
+                walletUnlocked = controller.state.unlocked,
             )
 
             // Back from a game returns to the directory it was opened from, not to the catalogue.
