@@ -148,13 +148,13 @@ GET  /api/chess/results/{prize_id}
 queued|paid|recorded|rejected, transaction_hash?, reason? }`. Same contract as the faucet:
 `Idempotency-Key`, acceptance is not payment, the app polls.
 
-**Every win is recorded, only the first three per address per day are paid.** That is a two-outcome
+**Every win is recorded, only the first ten per address per day are paid.** That is a two-outcome
 acceptance, and the response must say which one happened:
 
 - `paid` — receipt written, 100 base units queued
 - `recorded` — receipt written, no money (daily limit reached); the win still counts and still anchors
 
-The screen must show the difference. A player who wins a fourth game and sees "Prize paid" would be
+The screen must show the difference. A player who wins an eleventh game and sees "Prize paid" would be
 right to call the app a liar, and a player who sees nothing at all would think the win was lost.
 
 Order inside the service, and it matters:
@@ -175,10 +175,10 @@ prize without a receipt, never a silent loss of one.
 |---|---|---|
 | Prize | 100 base units (0.0001 $ULTRA) | one ten-thousandth of a coin: a token of a win, not income |
 | One prize per `game_id` | database constraint | replaying one win is impossible |
-| Paid wins per address per day | 3 | an address can earn at most 0.0003 in a day |
+| Paid wins per address per day | 10 (0.001 $ULTRA) | the approved limit, and the platform's ceiling on it |
 | Wins **recorded** per address per day | unlimited | the chain is a record of play, not a payment ledger |
-| Paid wins per IP per day | 3 | matches the per-address cap; a NAT is not a farm |
-| Paid wins per appchain per day | 2,000 (0.2 $ULTRA) | one chain cannot monopolise the global budget |
+| Paid wins per IP per day | 30 | a flood limit, deliberately far above the per-address cap: many phones share one carrier address |
+| Paid wins per appchain per day | 20 (2,000 base units) | one chain cannot monopolise the global budget. Two players who each take their ten exhaust the day |
 | Paid wins globally per day | 20,000 (2 $ULTRA + fees) | the backstop, whatever the number of chains |
 | Minimum plies | 10 | a "win" in three moves is not a game |
 | Address must hold a confirmed faucet claim | checked once per address | the prize cannot mint a wallet that never onboarded |

@@ -9224,7 +9224,7 @@ mod reward_pools {
         (game, keys)
     }
 
-    /// Approve what Chess pays: 100 units for a verified win, at most three a day per player.
+    /// Approve what Chess pays: 100 units for a verified win, at most ten a day per player.
     pub(super) async fn approve_chess_policy(h: &Harness, game: &CatalogGame, keys: &QuantumKeyPair) {
         let row = propose(h, keys, game, terms(100)).await.unwrap();
         h.service
@@ -10527,7 +10527,7 @@ mod reward_pools {
                 .collect();
             handles.into_iter().map(|handle| handle.join().unwrap()).collect()
         });
-        // The per-player limit also applies (3 a day), so count what the funds alone allow with distinct players.
+        // The per-player limit also applies, so count what the funds alone allow with distinct players.
         let granted = outcomes.iter().filter(|r| r.is_ok()).count();
         let pool = h.service.pool(&game.game_id).unwrap();
         assert_eq!(pool.reserved, 100 * granted as u64, "what was reserved is exactly what was granted");
