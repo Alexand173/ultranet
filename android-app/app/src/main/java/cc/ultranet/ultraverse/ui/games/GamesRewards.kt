@@ -41,7 +41,8 @@ import cc.ultranet.ultraverse.data.WalletReport
 import cc.ultranet.ultraverse.data.WinReport
 import cc.ultranet.ultraverse.ui.chess.ChessGameSnapshot
 import cc.ultranet.ultraverse.ui.chess.ChessResignOutcome
-import cc.ultranet.ultraverse.ui.chess.ChessResignationFlow
+import cc.ultranet.ultraverse.ui.chess.ChessEndingFlow
+import cc.ultranet.ultraverse.ui.chess.ChessStartOutcome
 import cc.ultranet.ultraverse.ui.chess.ChessWin
 import cc.ultranet.ultraverse.ui.chess.EventSubmission
 import cc.ultranet.ultraverse.ui.chess.MatchDeclaration
@@ -71,8 +72,25 @@ internal suspend fun resignChessGame(
     controller: WalletController,
     gamesApi: UltraNetGamesApi,
     snapshot: ChessGameSnapshot,
-): ChessResignOutcome {
-    val flow = ChessResignationFlow(
+): ChessResignOutcome = chessEndingFlow(controller, gamesApi).resign(snapshot)
+
+/**
+ * Report a finished game: the same event machinery as a resignation, with kind `result` and this side's claim.
+ *
+ * The payload carries the plies the game was played with, so the service can check the result against the transcript
+ * it holds (§3.3) and settle the stakes on the game that actually happened. Only the service's word settles anything;
+ * this function returns what it answered and nothing more.
+ */
+internal suspend fun reportChessResult(
+    controller: WalletController,
+    gamesApi: UltraNetGamesApi,
+    snapshot: ChessGameSnapshot,
+    claim: Int,
+): ChessResignOutcome = chessEndingFlow(controller, gamesApi).report(snapshot, claim)
+
+/** The ending flow, wired to the live wallet and the service. One wiring for both endings. */
+private fun chessEndingFlow(controller: WalletController, gamesApi: UltraNetGamesApi): ChessEndingFlow {
+    return ChessEndingFlow(
         address = { controller.state.storedWallet?.address?.takeIf { controller.state.unlocked } },
         sign = { preimage -> controller.signGameMessage(preimage) },
         stateCommitment = { game, chain, match, payload ->
@@ -109,7 +127,6 @@ internal suspend fun resignChessGame(
             )
         },
     )
-    return flow.resign(snapshot)
 }
 
 /** Mirrors the server's rule: a chess game shorter than this is not reported for a reward. */
@@ -213,6 +230,35 @@ private suspend fun ensureSession(
     if (api.session.current() != null) return true
     if (signer == null) return false
     return signIn(api, address, signer.publicKeyHex, signer.signDigest) is GamesResult.Ok
+}
+
+/**
+ * Ask the service for this wallet's Random start.
+ *
+ * Random's position is the service's, so this is the only way the screen may obtain one. A session is what the start
+ * is filed against, so it signs in first when there is none — the same rule the result submission follows — and every
+ * failure comes back as a sentence for the player rather than as an empty board.
+ */
+internal suspend fun requestRandomChessStart(
+    api: UltraNetGamesApi,
+    address: String?,
+    signer: GamesSigner?,
+): ChessStartOutcome {
+    if (address == null) {
+        return ChessStartOutcome.Refused(
+            "Create a wallet to play Random: the service issues each day's start to a wallet.",
+        )
+    }
+    if (!ensureSession(api, address, signer)) {
+        return ChessStartOutcome.Refused(
+            "Sign in to play Random: the service issues each day's start to a wallet, not to a browser.",
+        )
+    }
+    return when (val answer = api.requestChessStart(address)) {
+        is GamesResult.Ok -> ChessStartOutcome.Issued(answer.value.fen, answer.value.day, answer.value.reused)
+        is GamesResult.Refused -> ChessStartOutcome.Refused(answer.message)
+        is GamesResult.Unavailable -> ChessStartOutcome.Unavailable(answer.message)
+    }
 }
 
 /**

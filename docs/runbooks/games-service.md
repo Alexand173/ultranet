@@ -441,11 +441,11 @@ a chess result:
 | Module | UltraChess deterministic referee |
 |---|---|
 | File | `src/games/adapters/chess-referee.wasm` |
-| Source | `adapters/chess-referee` — it reads the `result/v1` payload and replays the game from it |
-| Payload | `result/v1` — the format is `docs/ULTRACHESS_REFEREE_SPEC_V1.md` |
-| Input schema | `result/v1` (declared in `src/games/adapters.rs`) |
-| Size | 40,597 bytes |
-| SHA3-256 | `4d2385867b14303a6c86400f6b9879c5a3c72fd970ff9812760ec91af28f929a` (its SHA-256 is `9ac5e69e0ccd1712e6034c1dbfa02d7555b93391779d0209b4726d82cc131a5`) |
+| Source | `adapters/chess-referee` — it reads the payload and replays the game from it |
+| Payload | `result/v1` (`docs/ULTRACHESS_REFEREE_SPEC_V1.md`) and `result/v2` (`docs/ULTRACHESS_REFEREE_SPEC_V2.md`). All three variants are adjudicated: v1 as standard chess, v2 by the variant byte it carries |
+| Input schema | `result/v1` (declared in `src/games/adapters.rs`; the registry row a v2 verifier will need is a separate submission) |
+| Size | 41,785 bytes |
+| SHA3-256 | `3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c` (its SHA-256 is `1842582bd4f925d17c30b85f87c7ceb1b595219ceaf08dd2db82a521cffcb868`) |
 | Rebuilt by | `ADAPTERS=chess-referee ./scripts/build-adapters.sh` — one adapter at a time, so working on Chess cannot move UltraGrid's bytes; `--verify` then runs its vectors |
 | Proved by | `src/games/adapters.rs`: the vectors are replayed through the module, two runs agree in output and fuel, a tampered payload is never a win, and a payload over the host ceiling is refused before it runs |
 

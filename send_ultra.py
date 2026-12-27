@@ -65,7 +65,7 @@ args = parser.parse_args()
 # CONFIG
 NODE_URL = "https://api.ultranetwork.cc"
 SOVEREIGN_ADDR = "3b8ef38ada262f3290bbab6a89b9ae436921f13a8900493af925dde29487ee3c"
-FAUCET_ADDR = "fe0b9a9227ebb2bb40b408c5b10b0155a2591fdf97ce43580a1ab873271af1f8"
+FAUCET_ADDR = "7d2cd1cc30c1088e0382b040c8b3832acf9e45feae88624d06c42cd3f9d9388e"
 
 # The recipient is the faucet unless `--to` says otherwise. It is validated here, before any key is
 # read: the recipient is part of the signed digest, so a typo would be signed and irreversible.

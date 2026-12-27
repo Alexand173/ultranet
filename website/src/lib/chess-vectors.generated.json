@@ -1,0 +1,198 @@
+{
+  "reference": "python-chess 1.11.2; spec v2 \u00a75",
+  "source": "src/games/chess_vectors.rs",
+  "vectors": [
+    {
+      "expected": "0102040000003d983fa704c57ffa6b1db075bee5ea9eca57473f5ca01be70e7f901e0b38aec0",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b1b000000010203000000204e000000000004000d15003424000e1e003b1f00",
+      "name": "fools-mate/white-is-mated",
+      "note": "1. f3 e5 2. g4 Qh4# \u2014 the player is white",
+      "outcome": 2,
+      "outcomeName": "loss"
+    },
+    {
+      "expected": "01010400000089362cf988d407d0cf3b18dc5ce31b6a0051151e7beb2dc3757ce8e9c7123c0f",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b1b000000010203000000204e000001000104000d15003424000e1e003b1f00",
+      "name": "fools-mate/black-wins",
+      "note": "the same game, the player is black",
+      "outcome": 1,
+      "outcomeName": "win"
+    },
+    {
+      "expected": "0100000000006fbecf6cbccf0ad1d0152529f05970a71c5a1b96e217a7d8806fb080b7273f1d",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b12000000010203000000204e00000000000100342400",
+      "name": "illegal/black-moves-first",
+      "note": "a move by the side that is not to move",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "0100000000003df5e8c32e7f487483312d2ced21320a70c61bb49831d42c46ae7f4ef8a1fbd4",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b33000000010203000000204e00000001000100203472326b2f382f382f382f382f382f344e332f344b332077202d202d203020310c1200",
+      "name": "illegal/pinned-knight",
+      "note": "the knight is pinned on the e-file and every move leaves the king in check",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "01030000000013caaf112eb7dde901a94704f65f9ab54bff4aed8e5a555d69bb5d254de9a79b",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2e000000010203000000204e000000010300001e376b2f3551322f364b312f382f382f382f382f382062202d202d20302031",
+      "name": "stalemate/cornered-king",
+      "note": "black to move, not in check, no legal move",
+      "outcome": 3,
+      "outcomeName": "tie"
+    },
+    {
+      "expected": "01010100000050a7dbbbb4246671aec4c7eb617881693f1f2f1ff000b4e1b078be745ff32fad",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b33000000010203000000204e0000000100010020366b312f357070702f382f382f382f382f382f52364b2077202d202d20302031003800",
+      "name": "checkmate/back-rank-rook",
+      "note": "Ra8# on an empty eighth rank",
+      "outcome": 1,
+      "outcomeName": "win"
+    },
+    {
+      "expected": "010403000000699e78d1f8e33b526ba163c03dc1fc273c13aca2d5ba97a7f35c29ea55b0718b",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b3d000000010203000000204e000000010003002472336b32722f382f382f382f382f382f382f52334b32522077204b516b71202d20302031040200383900033b00",
+      "name": "castling/long-castle-then-rook-to-the-eighth",
+      "note": "white castles long (king c1, rook d1) and the third move is made by that rook, from d1",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010401000000096fb15ea49bab34e2df810cb0b62b0cf04dffac337c78af4a2efa370c1dd03f",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b34000000010203000000204e0000000100010021346b332f382f382f337050332f382f382f382f344b332077202d20643620302031242b00",
+      "name": "en-passant/capture-on-the-target",
+      "note": "exd6 en passant removes the pawn on d5",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010101000000086d826bd74a99b78a46cc08ff22c3e4d56aef2b4129aa9205c7861421c36f00",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b31000000010203000000204e000000010001001e6b372f3450332f314b362f382f382f382f382f382077202d202d20302031343c01",
+      "name": "promotion/queen-mates",
+      "note": "e8=Q# \u2014 a rook mates too, a bishop or knight does not",
+      "outcome": 1,
+      "outcomeName": "win"
+    },
+    {
+      "expected": "010308000000419c86340e83cc2d016397faf2c3cb2c0bec35db9ddfd12bb4437c283b05192b",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b27000000010203000000204e000000000008000615003e2d001506002d3e000615003e2d001506002d3e00",
+      "name": "repetition/threefold-knight-shuffle",
+      "note": "the standard position occurs three times",
+      "outcome": 3,
+      "outcomeName": "tie"
+    },
+    {
+      "expected": "01030100000098bbbbf6fb5162b105a863bc116d7c8e216c6c428e471d6e745b31645147261d",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b32000000010203000000204e000000010001001f346b332f382f382f382f382f382f382f52334b332077202d202d2039392031000100",
+      "name": "fifty-move/hundredth-quiet-ply",
+      "note": "the clock reaches 100 without a capture or a pawn move",
+      "outcome": 3,
+      "outcomeName": "tie"
+    },
+    {
+      "expected": "01030200000079b6fa7a893e129f76298a4c17cbb8934aafef711440b791b018539a742d5942",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b15000000010203000000204e000000020302000c1c00342400",
+      "name": "draw-agreed/flag-and-claim",
+      "note": "the protocol records an agreement; the position is not terminal",
+      "outcome": 3,
+      "outcomeName": "tie"
+    },
+    {
+      "expected": "01047800000017cd0ef2afc99b7731e6f8a98386b783d77b12f86775ea5e5f5286de89d42f6f",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b77010000010203000000204e000000000078000617003626000b1300392800171d00332b00020b003727000c1c003424000b02003b2d001d2c003d34000810003a33002c32003c3d000f1700261e000a1a00383b001a22003f37000919003b3a00030c00312100171e003e2f000717002819000214003a3b00323800302800101900271f003832002f25000d1d002d2e000c0b003d36001e2600343d00131b003b3c00052100352d000b0300332c000110003c3a003238002b2200210500252f00040c00221900170f002e26000c0400363500050c002820003832003d22000c28001f17000f0700223000281a00353400323800263e00031800170e001d24003736000727003a3200142f00361e00181900343b002717003222001001003e2600172700262e00270f000e06033832002e2f001912001e16001a0500060d00040c00222a00322c003b3300120900162e000018002a02000c13002f37000f1f00373e00130b000d0600090a000614000b1200333c001f1d00141b00",
+      "name": "long-game/one-hundred-and-twenty-plies",
+      "note": "120 legal plies from a seeded generator; the fuel it costs is why the per-ply check is the single-move one",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010402000000a6966770a134b84c02a19931621d86b9b9f42df5dfd709c6a86b13f39ab5c1e6",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b15000000010203000000204e000000000002000c1c00342400",
+      "name": "unfinished/two-plies",
+      "note": "no terminal condition, so the result is not decided",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "01040700000051612014ed828df2865cb078e856cfb737f3ec0c4340a0e78834217def30b42e",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b24000000010203000000204e000000000007000c1c00342400061500392a00051a003e2d00040600",
+      "name": "castling/kingside",
+      "note": "O-O: the king goes e1->g1 and the h1 rook to f1, over an empty f1 and an unattacked g1",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "0100000000001c539fb2e985765127e343d3aa20eb84684531f24f7507b843cd03ed199a052e",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b32000000010203000000204e000000010001001f346b332f382f62372f382f382f382f382f344b32522077204b202d20302031040600",
+      "name": "castling/through-check",
+      "note": "f1 is attacked by the a6 bishop, so O-O is not a legal move and the replay refuses it",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "0104010000005bdb6a55b46edbc7f5acd82eb77ecd7f386daa685f2f3aba9a6e781fc6c3f299",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b33000000010203000000204e000000010001002072336b332f3150362f382f382f382f382f382f344b332077202d202d20302031313801",
+      "name": "promotion/capture",
+      "note": "the b7 pawn captures the a8 rook and promotes: promotion onto an occupied square",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010000000000955dfccc1a23175067fb1d720b254e755caa9441da7ed1d0da76edce698067c7",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000010203000000204e000000000001000c1c0000",
+      "name": "malformed/trailing-byte",
+      "note": "one byte after the last move, so the payload is not the length it declares",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "01000000000084bc4eb506f397d3892096acfb7bbe1a68af50148c1b7e4c2f6ceee6d292a266",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b31000000010203000000204e000000010001001e346b332f50372f382f382f382f382f382f344b332077202d202d20302031303800",
+      "name": "malformed/missing-promotion",
+      "note": "a pawn reaches the last rank without naming a piece",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "01040100000018c12805be943bf96b15f321afa9af2a0ad4c107dc3278088c32ae1365443287",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e00000002000001000c1c00",
+      "name": "anti/legal-move",
+      "note": "1. e4, no capture available, so the game simply goes on",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010403000000f2ca03aa4d9ee7ad368290e0d703950c7e131a9db2bc13078b0ce56a99858b87",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c003323001c2300",
+      "name": "anti/capture-taken",
+      "note": "1. e4 d5 2. exd5 \u2014 a capture, taken because it must be",
+      "outcome": 4,
+      "outcomeName": "cancelled"
+    },
+    {
+      "expected": "010000000000462547432bda00ec92b8d9b6afcea05d44a8079aa9aa1756883703747420b42e",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b19000000020203000000204e00000002000003000c1c00332300061500",
+      "name": "anti/mandatory-capture-refused",
+      "note": "after 1. e4 d5 the pawn on e4 can take, so a knight move is not a move in this game \u2014 refused: g1f3 ignores a capture that exists",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "0100000000003a076e10086549bef2aa2f32be6e39e3bb61c9001f828e10162dfa2547d3a090",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b13000000020203000000204e0000000200000100040600",
+      "name": "anti/castling-refused",
+      "note": "the king's two-square move is castling, and castling does not exist here \u2014 refused: e1g1 is not a move the pieces allow",
+      "outcome": 0,
+      "outcomeName": "invalid"
+    },
+    {
+      "expected": "01030800000018c9d8502b70574ec2b79c34a3b7ccb6961a0e139fc56736b9603c64385d09ff",
+      "input": "012b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b28000000020203000000204e0000000200000800011200392a001201002a3900011200392a001201002a3900",
+      "name": "anti/threefold",
+      "note": "knights out and back twice: the start position occurs for the third time",
+      "outcome": 3,
+      "outcomeName": "tie"
+    }
+  ]
+}

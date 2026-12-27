@@ -183,6 +183,22 @@ class GamesAdminScreenTest {
     }
 
     @Test
+    fun anUndeliveredClaimSaysTheOutcomeIsUnknownNotRefused() {
+        render(
+            AdminRoles(chainOwner = "aa".repeat(32), games = listOf(chess), pool = pool),
+            linkedGame = GamesAdmin.CHESS_LISTING_ID,
+            txHash = "ab".repeat(32),
+            outcome = AdminOutcome.Unsent("The games service did not answer (timed out)."),
+        )
+
+        compose.onNodeWithText("Outcome unknown", substring = true).assertExists()
+        // The one instruction that matters: the claim may have landed, so re-read before signing again.
+        compose.onNodeWithText("Re-read the pool before signing again", substring = true).assertExists()
+        // And the refusal title must not appear for a request the service may never have received.
+        compose.onNodeWithText("The service refused it", substring = true).assertDoesNotExist()
+    }
+
+    @Test
     fun anUnsignedOutcomeSaysNoKeyWasUsed() {
         render(
             AdminRoles(chainOwner = null, games = listOf(chess), pool = pool),

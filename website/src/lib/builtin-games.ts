@@ -35,8 +35,8 @@ export interface BuiltinGame {
   /**
    * Whether this site plays the game at `/games/<catalog id>/play`.
    *
-   * Chess is in this table for its verifier identity only: it is played on the phone, so it has no web route.
-   * Without this flag, listing it here would open a play page for a board this site cannot draw.
+   * Both built-in games do now: `BuiltinGamePlay` sends a chess listing to `ChessPlay`, so chess has a board here
+   * as well as on the phone. A game listed without this flag would open a board this site cannot draw.
    */
   readonly playable: boolean;
   /**
@@ -52,6 +52,14 @@ export interface BuiltinGame {
     readonly inputSchema: string;
     readonly outputSchema: string;
   };
+  /**
+   * Whether a verifier approval is filed under `registryGameId` by this site's portal.
+   *
+   * Grid's is: its producer looks the approval up by that id. Chess's is not, and this stays `false` until that is
+   * decided on purpose — a listing whose page this site plays is not the same claim as an approval it files, and
+   * `verifierTargetGameId` answering chess's registry id would file one nobody reads.
+   */
+  readonly verifierMapped: boolean;
 }
 
 export const BUILTIN_GAMES: readonly BuiltinGame[] = [
@@ -62,17 +70,22 @@ export const BUILTIN_GAMES: readonly BuiltinGame[] = [
     chainId: 1,
     catalogGameId: "b32ac38661adf4ef7ed5c39213a03af1",
     playable: true,
+    verifierMapped: true,
   },
   {
     // Two identities, one game. The catalog id names the listing; the registry id is what
     // `identity::registry_game_id("chess")` derives and what `approved_verifier_for("chess")` looks up, so a
     // verifier filed under the listing would exist and nothing would ever read it.
     internal: "chess",
-    label: "UltraChess",
+    // `CHESS_LISTING_ID` names the same listing; the link between them is the one identity link the service makes
+    // (`link_chess_identity`), and a listing no row links stays an ordinary catalog game.
+    label: "Ultra Chess",
+    // `CHESS_REGISTRY_ID` in `src/games/identity.rs`, verbatim. Chess is on AppChain 3, which is why its chain is 3
+    // and not Grid's 1: a verifier submitted for it is filed on the chain its receipts are anchored to.
     registryGameId: "530bc94d06453de7d659cf0c5ca53487",
     chainId: 3,
     catalogGameId: "3ad5f0381149fa50cf608fa87c4e5b48",
-    playable: false,
+    playable: true,
     verifierDefaults: {
       fuel: 5_000_000,
       memoryPages: 16,
@@ -82,6 +95,7 @@ export const BUILTIN_GAMES: readonly BuiltinGame[] = [
       inputSchema: "result/v1",
       outputSchema: "judgement/v1",
     },
+    verifierMapped: false,
   },
 ];
 
@@ -128,9 +142,9 @@ export interface VerifierTargetGame {
 export function verifierTargetGameId(game: VerifierTargetGame | null | undefined): string | null {
   if (!game) return null;
   const byRef = game.adapterRef
-    ? BUILTIN_GAMES.find((entry) => entry.internal === game.adapterRef)
+    ? BUILTIN_GAMES.find((entry) => entry.internal === game.adapterRef && entry.verifierMapped)
     : undefined;
-  const match = byRef ?? BUILTIN_GAMES.find((entry) => entry.label === game.name);
+  const match = byRef ?? BUILTIN_GAMES.find((entry) => entry.label === game.name && entry.verifierMapped);
   if (!match) return null;
   return match.chainId === game.chainId ? match.registryGameId : null;
 }

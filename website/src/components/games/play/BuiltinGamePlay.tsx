@@ -4,12 +4,14 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Lock, RotateCcw, ShieldAlert, ShieldCheck, Send } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
+import ChessPlay from "@/components/games/play/ChessPlay";
 import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
 import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
 import { providerSigner } from "@/lib/games-admin-signing";
 import { fetchVerifierVersions, latestVerifier } from "@/lib/games-portal";
 import {
+  EXAMPLE_LEVEL,
   buildAnswerRequest,
   dayProgress,
   freshTurns,
@@ -25,6 +27,20 @@ import { requestGamesChallenge, verifyGamesChallenge, type GamesSession } from "
 import { gamesGet, gamesPost, isGamesApiError } from "@/lib/games-transport";
 
 /**
+ * The play route for a game this site runs, whichever board that game has.
+ *
+ * The built-in games share nothing but the route they are reached by: UltraGrid plays a published day board, Ultra
+ * Chess plays the two modes the service judges. So the lookup decides which screen renders, and an id this site
+ * does not run falls through to the Grid board's own not-played case exactly as before. The dispatcher adds a game;
+ * it changes nothing about the one that was already here.
+ */
+export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
+  const builtin = builtinGameForCatalogId(gameId);
+  if (builtin?.internal === "chess") return <ChessPlay gameId={gameId} />;
+  return <GridBoardPlay gameId={gameId} />;
+}
+
+/**
  * The play page for a game this site runs.
  *
  * What is here: the board the service published, the turns the player applies to it, and the answer as the service
@@ -35,7 +51,7 @@ import { gamesGet, gamesPost, isGamesApiError } from "@/lib/games-transport";
  * The session is minted here rather than on the game page because a token lives in memory and cannot cross a route:
  * `PLAY` sends an unlocked wallet here, and this page proves it with the same challenge the rest of the site uses.
  */
-export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
+function GridBoardPlay({ gameId }: { gameId: string }) {
   const { walletAddress, sessionState, localProvider } = useWalletSession();
   const [session, setSession] = useState<GamesSession | null>(null);
   const [day, setDay] = useState<GridDay | null>(null);
@@ -221,34 +237,42 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
         judges every answer — this page draws what it is given and sends what the player does.
       </p>
 
-      <dl className="mt-6 grid gap-2 border border-platinum/10 bg-ink-black px-5 py-4 font-mono text-[11px] sm:grid-cols-3">
-        <div>
-          <dt className="text-platinum-muted">Catalog game</dt>
-          <dd className="mt-1 break-all text-platinum/85">{builtin.catalogGameId}</dd>
-        </div>
-        <div>
-          <dt className="text-platinum-muted">Engine identity</dt>
-          <dd className="mt-1 break-all text-platinum/85">{builtin.registryGameId}</dd>
-        </div>
-        <div>
-          <dt className="text-platinum-muted">AppChain</dt>
-          <dd className="mt-1 text-platinum/85">#{builtin.chainId}</dd>
-        </div>
-      </dl>
+      {/* The ids are for support and for comparing a page against the service, not for a player deciding to play.
+          They stay on the page and out of the way: a disclosure costs one click and reads as detail, not headline. */}
+      <details className="mt-6 border border-platinum/10 bg-ink-black px-5 py-3">
+        <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-[0.16em] text-platinum-muted hover:text-cyan-glow">
+          Identifiers
+        </summary>
+        <dl className="mt-3 grid gap-2 font-mono text-[11px] sm:grid-cols-3">
+          <div>
+            <dt className="text-platinum-muted">Catalog game</dt>
+            <dd className="mt-1 break-all text-platinum/85">{builtin.catalogGameId}</dd>
+          </div>
+          <div>
+            <dt className="text-platinum-muted">Runtime game</dt>
+            <dd className="mt-1 break-all text-platinum/85">{builtin.registryGameId}</dd>
+          </div>
+          <div>
+            <dt className="text-platinum-muted">AppChain</dt>
+            <dd className="mt-1 text-platinum/85">#{builtin.chainId}</dd>
+          </div>
+        </dl>
+      </details>
 
       <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 border border-platinum/10 px-5 py-3 font-mono text-[11px]">
         {verifier === undefined ? (
           <span className="text-platinum-muted">Reading verifier status…</span>
         ) : verifier === null ? (
+          // An unreadable status is not an approval: a player is told prizes are not on, not which read failed.
           <span className="flex items-center gap-2 text-platinum-muted">
             <ShieldAlert className="h-3.5 w-3.5 text-amber-300/70" aria-hidden="true" />
-            Verifier status could not be read
+            Prizes not enabled yet
           </span>
         ) : verifier.status === "approved" ? (
           <>
             <span className="flex items-center gap-2 text-platinum/80">
               <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow" aria-hidden="true" />
-              WASM verifier approved
+              Prizes enabled
             </span>
             <span className="break-all text-platinum-muted">
               module {verifier.moduleHash.slice(0, 16)}…
@@ -258,7 +282,7 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
           <>
             <span className="flex items-center gap-2 text-platinum/80">
               <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-              WASM verifier not approved ({verifier.status})
+              Prizes not enabled yet
             </span>
             <span className="flex items-center gap-2 text-platinum/80">
               <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
@@ -266,6 +290,8 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
             </span>
           </>
         )}
+        {/* Play against the engine carries no stake; a Human-vs-Human match is where a player risks units. */}
+        <span className="text-platinum-muted">No entry fee</span>
       </div>
 
       <section aria-labelledby="play-board" className="mt-6 border border-platinum/10 bg-ink-black p-5">
@@ -274,13 +300,26 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
         </h2>
 
         {!walletAddress ? (
-          <p className="mt-3 text-sm leading-6 text-platinum/70">
-            This browser holds no wallet. A board belongs to an address, so there is nothing to load yet.{" "}
-            <Link href="/login" className="text-cyan-glow/80 underline decoration-dotted underline-offset-4 hover:text-cyan-glow">
-              Set up or unlock a wallet
-            </Link>
-            .
-          </p>
+          <div className="mt-3">
+            <p className="text-sm leading-6 text-platinum/70">
+              This browser holds no wallet. A board belongs to an address, so there is nothing to load yet.{" "}
+              <Link href="/login" className="text-cyan-glow/80 underline decoration-dotted underline-offset-4 hover:text-cyan-glow">
+                Set up or unlock a wallet
+              </Link>
+              .
+            </p>
+            {/* Shown before a wallet exists, because "what is this game" is a fair question to ask first. It is
+                decorative on purpose: the tiles are hidden from assistive technology so nobody is read three tiles
+                they cannot play, and the caption says where the real board comes from. */}
+            <figure className="mt-4 max-w-xl">
+              <div aria-hidden="true">
+                <GridBoard level={EXAMPLE_LEVEL} turns={freshTurns(EXAMPLE_LEVEL)} onTurn={() => {}} disabled />
+              </div>
+              <figcaption className="mt-2 font-mono text-[10px] uppercase tracking-[0.12em] text-platinum-muted">
+                Example board · today&apos;s boards arrive from the service for your address
+              </figcaption>
+            </figure>
+          </div>
         ) : null}
 
         {walletAddress && !unlocked ? (

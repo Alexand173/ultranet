@@ -3,12 +3,14 @@ package cc.ultranet.ultraverse.ui.games
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import cc.ultranet.ultraverse.data.AdminGamesApi
 import cc.ultranet.ultraverse.data.AppChainGateway
 import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.OwnedGame
 import cc.ultranet.ultraverse.data.PoolSnapshot
-import cc.ultranet.ultraverse.data.UltraNetGamesApi
+import cc.ultranet.ultraverse.wallet.GameIdentityProof
 import cc.ultranet.ultraverse.wallet.GameIdentityRequest
+import cc.ultranet.ultraverse.wallet.PoolFundingProof
 import cc.ultranet.ultraverse.wallet.PoolFundingRequest
 import cc.ultranet.ultraverse.wallet.WalletController
 
@@ -19,6 +21,15 @@ internal sealed interface AdminOutcome {
 
     /** The service refused a proof it was able to read; [code] is its own word for why. */
     data class Refused(val message: String, val code: String? = null) : AdminOutcome
+
+    /**
+     * Signed, but not delivered: the request timed out or the network dropped, so the outcome is unknown.
+     *
+     * Deliberately not a [Refused]. A refusal means the service read the proof and said no; this means the service
+     * may never have heard of it — and for a funding claim that difference is the entire message, because the claim
+     * may already have landed. The safe next step is to re-read the pool, not to sign again.
+     */
+    data class Unsent(val message: String) : AdminOutcome
 
     /**
      * Nothing was signed. A locked wallet, an owner mismatch, an unreadable catalog — the distinction matters to the
@@ -38,6 +49,40 @@ internal data class AdminRoles(
 )
 
 /**
+ * The two proofs the owner's actions need, and the wallet's own reason when it declined to make one — as an
+ * interface so [GamesAdmin]'s decisions can be tested without a keystore.
+ *
+ * [ControllerAdminSigner] is the only implementation in the app: the wallet stays the only place a key is used, and
+ * nothing here can read a seed.
+ */
+internal interface AdminSigner {
+    suspend fun signPoolFunding(request: PoolFundingRequest, chainOwner: String): PoolFundingProof?
+
+    suspend fun signIdentity(
+        request: GameIdentityRequest,
+        chainOwner: String,
+        listingOwner: String,
+    ): GameIdentityProof?
+
+    /** Set by the wallet when it signed nothing: locked, or a role it could not prove. */
+    val lastError: String?
+}
+
+/** [WalletController] as an [AdminSigner]. */
+internal class ControllerAdminSigner(private val controller: WalletController) : AdminSigner {
+    override suspend fun signPoolFunding(request: PoolFundingRequest, chainOwner: String): PoolFundingProof? =
+        controller.signPoolFundingProof(request, chainOwner)
+
+    override suspend fun signIdentity(
+        request: GameIdentityRequest,
+        chainOwner: String,
+        listingOwner: String,
+    ): GameIdentityProof? = controller.signGameIdentityProof(request, chainOwner, listingOwner)
+
+    override val lastError: String? get() = controller.state.error
+}
+
+/**
  * The owner's side of the built-in games: the chain owner and listing registrant reads, the identity link, and a
  * pool funding claim that is only offered once the link is confirmed.
  *
@@ -55,8 +100,8 @@ internal data class AdminRoles(
  * refusal on the first claim, which is shown verbatim rather than guessed at.
  */
 internal class GamesAdmin(
-    private val controller: WalletController,
-    private val gamesApi: UltraNetGamesApi,
+    private val signer: AdminSigner,
+    private val gamesApi: AdminGamesApi,
     private val appChainApi: AppChainGateway,
 ) {
     var roles by mutableStateOf(AdminRoles())
@@ -123,7 +168,7 @@ internal class GamesAdmin(
             ?: return AdminOutcome.Unsigned(
                 "The chain's owner is unknown, so this wallet cannot prove it may link the listing. Reload to try again.",
             )
-        val proof = controller.signGameIdentityProof(
+        val proof = signer.signIdentity(
             request = GameIdentityRequest(
                 chainId = chess.chainId ?: CHESS_CHAIN_ID,
                 listingId = chess.gameId,
@@ -131,7 +176,7 @@ internal class GamesAdmin(
             ),
             chainOwner = owner,
             listingOwner = registrant,
-        ) ?: return AdminOutcome.Unsigned(controller.state.error ?: "The wallet signed nothing.")
+        ) ?: return AdminOutcome.Unsigned(signer.lastError ?: "The wallet signed nothing.")
 
         return when (val answer = gamesApi.linkGameIdentity(proof)) {
             is GamesResult.Ok -> {
@@ -146,7 +191,8 @@ internal class GamesAdmin(
                 }
             }
             is GamesResult.Refused -> AdminOutcome.Refused(answer.message, answer.code)
-            is GamesResult.Unavailable -> AdminOutcome.Refused(answer.message)
+            // A timeout is not a refusal: the service may have taken the request, so this is "unknown", not "no".
+            is GamesResult.Unavailable -> AdminOutcome.Unsent(answer.message)
         }
     }
 
@@ -173,8 +219,8 @@ internal class GamesAdmin(
             gameId = runtimeIdFor(game),
             txHash = txHash.trim(),
         )
-        val proof = controller.signPoolFundingProof(request, owner)
-            ?: return AdminOutcome.Unsigned(controller.state.error ?: "The wallet signed nothing.")
+        val proof = signer.signPoolFunding(request, owner)
+            ?: return AdminOutcome.Unsigned(signer.lastError ?: "The wallet signed nothing.")
 
         return when (val answer = gamesApi.claimPoolFunding(request.gameId, proof)) {
             is GamesResult.Ok -> {
@@ -186,7 +232,8 @@ internal class GamesAdmin(
                 )
             }
             is GamesResult.Refused -> AdminOutcome.Refused(answer.message, answer.code)
-            is GamesResult.Unavailable -> AdminOutcome.Refused(answer.message)
+            // A timeout is not a refusal: the service may have taken the request, so this is "unknown", not "no".
+            is GamesResult.Unavailable -> AdminOutcome.Unsent(answer.message)
         }
     }
 

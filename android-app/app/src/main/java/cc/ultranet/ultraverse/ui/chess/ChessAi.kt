@@ -32,6 +32,17 @@ internal object ChessAi {
     )
 
     /**
+     * Whether the computer owes a reply on this board.
+     *
+     * Asked twice for one reply, because the answer can change between the two. Once before the search starts, so
+     * no search is spent on a board that is not the computer's turn; and once when the move comes back, because the
+     * game can end while it is thinking — a resignation lands, a draw is agreed, the mode is switched. A reply
+     * computed for a board that no longer exists is dropped rather than played.
+     */
+    fun shouldReply(sideToMove: Side, outcome: ChessOutcome): Boolean =
+        outcome == ChessOutcome.Ongoing && sideToMove == Side.Black
+
+    /**
      * The move to play, or null when the position is already over.
      *
      * [budgetMillis] bounds the clock; [maxDepth] bounds the work; [rng] only breaks ties among

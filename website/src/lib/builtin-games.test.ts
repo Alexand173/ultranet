@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   BUILTIN_GAMES,
   builtinGameForCatalogId,
+  builtinGameForRegistryId,
   isRegistryGameId,
   runtimePath,
   verifierTargetGameId,
@@ -49,21 +50,25 @@ describe("verifierTargetGameId", () => {
     ).toBeNull();
   });
 
-  it("files UltraChess under its runtime registry identity, not its catalog id", () => {
+  it("resolves UltraChess by its runtime registry identity, without filing an approval for it", () => {
+    // The service reads chess's approvals by `530bc94d…` (`approved_verifier_for("chess")`), and the owner files
+    // them under that id with `p32-chess-submit.py`. This site's portal files Grid's alone: a chess submission
+    // through Step 8 would write a row nothing reads, so it answers `null` instead of a plausible id.
+    expect(builtinGameForRegistryId("530bc94d06453de7d659cf0c5ca53487")?.internal).toBe("chess");
     expect(
       verifierTargetGameId({
         name: "UltraChess",
         adapterRef: null,
         chainId: 3,
       }),
-    ).toBe("530bc94d06453de7d659cf0c5ca53487");
+    ).toBeNull();
     expect(
       verifierTargetGameId({
         name: "UltraChess",
         adapterRef: "chess",
         chainId: 3,
       }),
-    ).toBe("530bc94d06453de7d659cf0c5ca53487");
+    ).toBeNull();
     expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid", "chess"]);
   });
 
@@ -83,6 +88,10 @@ describe("verifierTargetGameId", () => {
         chainId: 1,
       }),
     ).toBeNull();
+    // Chess is a built-in *page* this site plays, but not a verifier the portal files: those are two different
+    // claims, and the second one is still Grid's alone.
+    expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid", "chess"]);
+    expect(BUILTIN_GAMES.filter((entry) => entry.verifierMapped).map((entry) => entry.internal)).toEqual(["grid"]);
   });
 
   it("ships the declaration the chess package was proved against", () => {
@@ -150,11 +159,21 @@ describe("the listing this site plays", () => {
     expect(runtimePath("9".repeat(32))).toBeNull();
   });
 
-  it("gives UltraChess no web play route, though the listing is a known game", () => {
-    const CHESS_CATALOG_ID = "3ad5f0381149fa50cf608fa87c4e5b48";
-    expect(builtinGameForCatalogId(CHESS_CATALOG_ID)?.internal).toBe("chess");
-    expect(builtinGameForCatalogId(CHESS_CATALOG_ID)?.playable).toBe(false);
-    expect(runtimePath(CHESS_CATALOG_ID)).toBeNull();
+  /**
+   * Chess is on AppChain 3 and has its own listing, so the same two names have to resolve to it and no other. A
+   * chess row under Grid's chain would file an approval where nothing reads it.
+   */
+  it("links the Ultra Chess listing to the chess engine identity on AppChain 3", () => {
+    const CHESS_LISTING = "3ad5f0381149fa50cf608fa87c4e5b48";
+    const chess = builtinGameForCatalogId(CHESS_LISTING);
+    expect(chess?.internal).toBe("chess");
+    expect(chess?.registryGameId).toBe("530bc94d06453de7d659cf0c5ca53487");
+    expect(chess?.chainId).toBe(3);
+    // The desktop client draws a chess board at that path, so the listing is playable here as well as on the phone.
+    expect(runtimePath(CHESS_LISTING)).toBe(`/games/${CHESS_LISTING}/play`);
+    // The two listings are different games, so neither resolves through the other.
+    expect(builtinGameForCatalogId(CATALOG_ID)?.internal).toBe("grid");
+    expect(builtinGameForCatalogId(CHESS_LISTING)?.internal).not.toBe("grid");
   });
 
   it("leaves UltraGrid playable, exactly as it was", () => {

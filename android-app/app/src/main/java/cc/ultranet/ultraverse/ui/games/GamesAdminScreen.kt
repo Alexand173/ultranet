@@ -376,6 +376,16 @@ private fun OutcomeBlock(outcome: AdminOutcome) {
             title = "The service refused it",
             modifier = Modifier.testTag("admin-outcome"),
         )
+        // Signed and sent, but the answer never arrived. The claim may have landed, so the next step is to re-read
+        // the pool — not to sign again, which is why this is its own message and not "the service refused it".
+        is AdminOutcome.Unsent -> ToolInlineMessage(
+            text = "${outcome.message} The request may have reached the service before the connection failed. " +
+                "Re-read the pool before signing again: a second claim of the same transaction hash is refused by " +
+                "name rather than counted twice.",
+            isError = true,
+            title = "Outcome unknown",
+            modifier = Modifier.testTag("admin-outcome"),
+        )
         // Not an error: nothing was signed, and saying so is the point.
         is AdminOutcome.Unsigned -> ToolInlineMessage(
             text = outcome.message,
