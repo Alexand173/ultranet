@@ -42,6 +42,27 @@ export interface CatalogGameRecord {
   endpointDetail: string | null;
 }
 
+/**
+ * A game's reward pool, as `GET /api/games/pools/{game_id}` reports it.
+ *
+ * Eight columns, not five: `available` is the remainder after the two network-fee columns as well as the four an
+ * owner expects, so a page that hid the fees would show books that do not add up. Every field is a count of base
+ * units, never a formatted amount.
+ */
+export interface PoolViewRecord {
+  gameId: string;
+  funded: number;
+  reserved: number;
+  paid: number;
+  withdrawn: number;
+  /** Network fees held for payouts not yet confirmed. Paid by the pool, never by the platform. */
+  feesReserved: number;
+  /** Network fees of confirmed payouts. */
+  feesPaid: number;
+  /** funded − reserved − paid − withdrawn − fees_reserved − fees_paid: the only money a reward may use. */
+  available: number;
+}
+
 export interface AuditEntryRecord {
   seq: number;
   gameId: string;
@@ -138,7 +159,42 @@ export function duplicateChainNames(chains: ReadonlyArray<{ name: string }>): st
   return [...seen.entries()].filter(([, count]) => count > 1).map(([name]) => name);
 }
 
-// --- the twelve steps -----------------------------------------------------------------------------
+/**
+ * What a refused funding claim means, in a sentence a developer can act on.
+ *
+ * Pure, so every branch is testable without a service. The case this exists for is `game_id_conflict`: a hash
+ * that already funded a pool is `GamesError::Conflict`, which the service codes `game_id_conflict` because that
+ * variant is shared with a real id clash. Passed through raw it sends an owner to look at their game id — the one
+ * thing such a refusal is not about.
+ *
+ * `not_found` is the other two-in-one: the same code covers "no such game" (a listing id where the service wanted
+ * the runtime row) and "the ledger has no such transaction" (a hash that has not confirmed). They are told apart
+ * by what the service said, not by guessing.
+ */
+export function poolClaimRefusal(message: string, code: string, poolGameId: string | null): string {
+  switch (code) {
+    case "game_id_conflict":
+      return "That transaction has already been claimed for this pool. A hash funds a pool once, so nothing was added.";
+    case "not_found":
+      return /transaction/i.test(message)
+        ? "The ledger has no transaction with that hash yet. A transfer becomes claimable once it is confirmed."
+        : `The games service knows no game by that id (${poolGameId ?? "none"}). A pool is filed under the game's runtime id, not the listing id.`;
+    case "invalid_request":
+      return /confirm/i.test(message)
+        ? "That transaction is still pending. A claim is only accepted once the ledger shows it confirmed."
+        : message;
+    case "forbidden":
+      return "That transaction is not a transfer from this wallet to the payout address. The ledger checks both parties, so a transfer sent from or to another address cannot fund this pool.";
+    case "chain_unavailable":
+      return "The ledger could not be read, so nothing was claimed and nothing was recorded.";
+    case "proof_invalid":
+      return "The signature was outside the window the service accepts. This device's clock is probably more than five minutes off; correct it and claim again.";
+    default:
+      return message;
+  }
+}
+
+// --- the thirteen steps ---------------------------------------------------------------------------
 
 export type PortalStepId =
   | "wallet"
@@ -152,6 +208,7 @@ export type PortalStepId =
   | "tests"
   | "anchoring"
   | "publish"
+  | "pool"
   | "monitor";
 
 export type PortalStepKind = "action" | "reference" | "status";
@@ -166,8 +223,8 @@ export interface PortalStepDefinition {
 }
 
 /**
- * The approved flow. Twelve steps, and it is this list that decides the navigation — nothing derives a step name
- * from a count, so adding a thirteenth here would be a visible edit rather than an arithmetic accident.
+ * The approved flow. Thirteen steps, and it is this list that decides the navigation — nothing derives a step name
+ * from a count, so adding a fourteenth here would be a visible edit rather than an arithmetic accident.
  */
 export const PORTAL_STEPS: readonly PortalStepDefinition[] = [
   { id: "wallet", number: 1, title: "Wallet", purpose: "Unlock the browser-held key and sign in.", kind: "action" },
@@ -181,7 +238,11 @@ export const PORTAL_STEPS: readonly PortalStepDefinition[] = [
   { id: "tests", number: 9, title: "Tests", purpose: "The vectors that were published, and the verifier's status.", kind: "status" },
   { id: "anchoring", number: 10, title: "Anchoring", purpose: "What anchoring is doing for this chain, and what this page can change.", kind: "status" },
   { id: "publish", number: 11, title: "Publish", purpose: "Offer the game to players, or withdraw it.", kind: "action" },
-  { id: "monitor", number: 12, title: "Monitor", purpose: "The game's real state, its audit trail and its public listing.", kind: "status" },
+  // Money comes after publication, not before: a pool funds a game players can already reach, and the step that
+  // records a transfer has nothing to record for a listing nobody can see. Monitor stays last, because it reports
+  // the state everything before it produced.
+  { id: "pool", number: 12, title: "Reward pool", purpose: "Record the transfer that funds this game's rewards.", kind: "action" },
+  { id: "monitor", number: 13, title: "Monitor", purpose: "The game's real state, its audit trail and its public listing.", kind: "status" },
 ];
 
 export function stepById(id: PortalStepId): PortalStepDefinition {
@@ -212,6 +273,12 @@ export interface PortalFacts {
   configured: boolean;
   verifier: VerifierVersionRecord | null;
   published: boolean;
+  /**
+   * Whether the pool holds anything: true, false once it was read, or null while it has not been. Null is not
+   * "unfunded" — a read that failed must not turn into "you have paid nothing", which is the same mistake as
+   * reading a refused catalog as "no games".
+   */
+  poolFunded: boolean | null;
   /**
    * The catalog could not be read. Without this the model cannot tell "this game does not exist" from "nobody
    * asked the service" — and it said the first, which is a statement about the developer's game made out of a
@@ -287,12 +354,31 @@ export function stepStates(facts: PortalFacts): Record<PortalStepId, StepState> 
         ? { status: "complete", reason: "In the public catalog." }
         : { status: "pending", reason: "Publish when the game is ready to be played." };
 
+  states.pool = !facts.sessionLive
+    ? // The pool itself is public, but the game record it belongs to is the owner's read: without a session the
+      // page knows neither the game nor its runtime id, and "register the game first" would be a statement about
+      // the developer's catalog made out of a missing sign-in.
+      { status: "blocked", reason: "Sign in first: this game's record, and with it the id its pool is filed under, is read with the wallet session." }
+    : !facts.game
+      ? { status: "blocked", reason: "Register the game first." }
+      : !facts.configured
+      ? { status: "blocked", reason: "Declare hosting and the ULTRA model first: a pool pays what the game declares." }
+      : facts.game.tokenModel === "none"
+        ? // Nothing to fund, and nothing to wait for. A `pending` here would make `nextActionableStep` offer
+          // funding forever to a game that declares no ULTRA — an action whose only correct response is none.
+          { status: "reference", reason: "This game declares no ULTRA, so it needs no pool." }
+        : facts.poolFunded === null
+          ? { status: "blocked", reason: "The pool has not been read yet, so whether it holds anything is unknown." }
+          : facts.poolFunded
+            ? { status: "complete", reason: "The service counts a deposit in this game's pool." }
+            : { status: "pending", reason: "Send a transfer, then claim its hash here." };
+
   states.monitor = !facts.game
     ? { status: "blocked", reason: "Register the game first." }
     : { status: "complete", reason: "Read from the catalog, the audit trail and the public listing." };
 
   if (facts.catalogUnreadable) {
-    for (const id of ["game", "hosting", "token", "verifier", "tests", "publish", "monitor"] as const) {
+    for (const id of ["game", "hosting", "token", "verifier", "tests", "publish", "pool", "monitor"] as const) {
       // A step waiting on a record we never read is blocked by the read, not "pending" on the developer.
       if (states[id].status === "blocked" || states[id].status === "pending") {
         states[id] = { status: "blocked", reason: unreadable };

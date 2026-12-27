@@ -4,16 +4,22 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { fetchAppChainOverview } from "@/lib/appchains";
 import type { AppChainSummary } from "@/lib/appchains.types";
 import { providerSigner, type GameAdminSigner } from "@/lib/games-admin-signing";
-import { verifierTargetGameId } from "@/lib/builtin-games";
+import { builtinGameForCatalogId, verifierTargetGameId } from "@/lib/builtin-games";
 import {
   fetchCatalogGame,
   fetchChainGames,
   fetchGameHistory,
+  fetchPool,
   fetchVerifierVersions,
   hasConfiguration,
   latestVerifier,
 } from "@/lib/games-portal";
-import type { AuditEntryRecord, CatalogGameRecord, VerifierVersionRecord } from "@/lib/games-portal.types";
+import type {
+  AuditEntryRecord,
+  CatalogGameRecord,
+  PoolViewRecord,
+  VerifierVersionRecord,
+} from "@/lib/games-portal.types";
 import {
   logoutGamesSession,
   requestGamesChallenge,
@@ -74,6 +80,21 @@ export interface PortalContextValue {
    * step may say a game does not exist: "nobody has told this page who you are" is not "you have nothing".
    */
   catalogUnauthenticated: boolean;
+  /**
+   * The id this game's pool is filed under, and why it cannot be named when it cannot be.
+   *
+   * A built-in game's pool lives under its runtime identity, not the listing it is published as, and the service
+   * resolves a pool path through the catalog — so the wrong id is not a type error, it is a `404 no such game`
+   * that reads as "this game has no pool". `poolIdProblem` is that case, said out loud.
+   */
+  poolGameId: string | null;
+  poolIdProblem: string | null;
+  pool: PoolViewRecord | null;
+  poolLoading: boolean;
+  poolError: string | null;
+  reloadPool: () => void;
+  /** Take the pool a write returned: a claim's reply is the pool after the deposit. */
+  adoptPool: (view: PoolViewRecord) => void;
   reload: () => Promise<void>;
   adoptGame: (game: CatalogGameRecord) => void;
   adoptVerifier: (verifier: VerifierVersionRecord) => void;
@@ -113,6 +134,10 @@ export function PortalProvider({
   const [game, setGame] = useState<CatalogGameRecord | null>(null);
   const [history, setHistory] = useState<AuditEntryRecord[]>([]);
   const [versions, setVersions] = useState<VerifierVersionRecord[]>([]);
+  const [pool, setPool] = useState<PoolViewRecord | null>(null);
+  const [poolLoading, setPoolLoading] = useState(false);
+  const [poolError, setPoolError] = useState<string | null>(null);
+  const [poolReloadToken, setPoolReloadToken] = useState(0);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogUnauthenticated, setCatalogUnauthenticated] = useState(false);
@@ -332,6 +357,62 @@ export function PortalProvider({
     return () => controller.abort();
   }, [gameId, reloadToken, sessionToken, endSession]);
 
+  /**
+   * Which id the pool read asks about.
+   *
+   * `verifierTargetGameId` returns `null` when a built-in's record carries a chain its table does not name, and
+   * falling back to the catalog id in that case would ask about a row the pool never uses: the answer would be
+   * `404 no such game`, which the page would have to show as "no pool yet". The mismatch is a fact worth saying.
+   */
+  const poolTarget = useMemo<{ id: string | null; problem: string | null }>(() => {
+    if (!game) return { id: null, problem: null };
+    const builtin = builtinGameForCatalogId(game.gameId);
+    if (!builtin) return { id: game.gameId, problem: null };
+    const runtimeId = verifierTargetGameId(game);
+    if (runtimeId) return { id: runtimeId, problem: null };
+    return {
+      id: null,
+      problem: `The catalog record says chain ${game.chainId ?? "not reported"}, but ${builtin.label} is filed on chain #${builtin.chainId} under ${builtin.registryGameId}. This page cannot name the pool to read from that record.`,
+    };
+  }, [game]);
+
+  const poolGameId = poolTarget.id;
+
+  // The pool is public, so this read never carries the session and never expires with it — but it is still a read
+  // that can fail, and `poolError` is what the step shows instead of an empty set of books. `reloadToken` is a
+  // dependency so adopting a game (which bumps it) re-reads the pool the record now belongs to.
+  useEffect(() => {
+    if (poolTarget.problem) {
+      setPool(null);
+      setPoolLoading(false);
+      setPoolError(poolTarget.problem);
+      return;
+    }
+    if (!poolGameId) {
+      setPool(null);
+      setPoolLoading(false);
+      setPoolError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setPoolLoading(true);
+    fetchPool(poolGameId, controller.signal)
+      .then((view) => {
+        if (controller.signal.aborted) return;
+        setPool(view);
+        setPoolError(null);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setPool(null);
+        setPoolError(error instanceof Error ? error.message : "The pool could not be read.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPoolLoading(false);
+      });
+    return () => controller.abort();
+  }, [poolGameId, poolTarget.problem, reloadToken, poolReloadToken]);
+
   const selectChain = useCallback(
     (next: number | null) => {
       setChainId(next);
@@ -354,6 +435,22 @@ export function PortalProvider({
 
   const reload = useCallback(async () => {
     setReloadToken((token) => token + 1);
+  }, []);
+
+  /** Re-read one pool without re-reading the catalog: a claim changes money, not the record. */
+  const reloadPool = useCallback(() => {
+    setPoolReloadToken((token) => token + 1);
+  }, []);
+
+  /**
+   * The pool a write returned, taken as it stands.
+   *
+   * A claim answers with the row the service now keeps, so re-reading would ask the same question twice and could
+   * answer it from a later moment than the one the developer is reading about.
+   */
+  const adoptPool = useCallback((view: PoolViewRecord) => {
+    setPool(view);
+    setPoolError(null);
   }, []);
 
   const adoptGame = useCallback(
@@ -432,6 +529,13 @@ export function PortalProvider({
       catalogLoading,
       catalogError,
       catalogUnauthenticated,
+      poolGameId,
+      poolIdProblem: poolTarget.problem,
+      pool,
+      poolLoading,
+      poolError,
+      reloadPool,
+      adoptPool,
       reload,
       adoptGame,
       adoptVerifier,
@@ -453,6 +557,13 @@ export function PortalProvider({
       history,
       ownsChain,
       ownershipNote,
+      pool,
+      poolError,
+      poolGameId,
+      poolLoading,
+      poolTarget.problem,
+      reloadPool,
+      adoptPool,
       phase,
       reload,
       selectChain,

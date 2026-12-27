@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildConfigureDeploymentBody,
+  buildPoolFundingBody,
   buildPublishGameBody,
   buildRegisterGameBody,
   buildUpdateGameBody,
@@ -129,6 +130,82 @@ describe("catalog bodies", () => {
     await buildRegisterGameBody(signer, { chainId: 7, name: "N", description: "", timestamp: WHEN });
     await buildRegisterGameBody(signer, { chainId: 7, name: "N", description: "", timestamp: WHEN });
     expect(sha3Hex(digests[0])).not.toBe(sha3Hex(digests[1]));
+  });
+});
+
+/**
+ * A claim is a signature over a transaction hash, so a mismatch here is not a 400 a developer can see — it is a
+ * transfer that reached the payout address and a pool that stays at zero. The pinned digest below was computed
+ * from `catalog::admin_digest` in `src/games/catalog.rs`, by transcribing its encoder field for field
+ * (raw domain, lp(action), u32le(chain_id), lp of game_id/name/description/status/nonce, u64le(timestamp)) and
+ * hashing the result, against the same inputs used in the test.
+ */
+describe("pool funding", () => {
+  const TX = "ab".repeat(32);
+  /**
+   * The digest as it is signed. `sha3Hex` hashes its argument, so using it on a digest would compare the hash of a
+   * hash — true for every digest, and therefore a pin that can never fail.
+   */
+  const digestHex = (bytes: Uint8Array): string =>
+    Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  it("claims with exactly the fields `deny_unknown_fields` accepts", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: TX, nonce: NONCE, timestamp: WHEN });
+
+    expect(Object.keys(body).sort()).toEqual(["nonce", "public_key", "signature", "timestamp", "tx_hash"].sort());
+    expect(body.tx_hash).toBe(TX);
+  });
+
+  it("signs the service's own bytes: the tx hash as name, description and status empty", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: TX, nonce: NONCE, timestamp: WHEN });
+
+    expect(digests).toHaveLength(1);
+    expect(digestHex(digests[0])).toBe("5f93b5958ae7eb8d4e8580b82379a1e7ba4d8dbd20e3cb8a523f55f6a9444022");
+  });
+
+  it("trims the hash before signing, because the field is the hash itself", async () => {
+    const { signer, digests } = recordingSigner();
+    const body = await buildPoolFundingBody(signer, {
+      chainId: 7,
+      gameId: GAME,
+      txHash: `  ${TX}\n`,
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    expect(body.tx_hash).toBe(TX);
+    // The unpadded string must sign the same bytes, or the hash that reached the ledger is not the hash the
+    // service authorizes.
+    expect(digestHex(digests[0])).toBe("5f93b5958ae7eb8d4e8580b82379a1e7ba4d8dbd20e3cb8a523f55f6a9444022");
+  });
+
+  it("refuses a malformed hash before the wallet is asked to sign", async () => {
+    const rejected: [string, string][] = [
+      ["uppercase", "AB".repeat(32)],
+      ["too short", "ab".repeat(31)],
+      ["too long", "ab".repeat(33)],
+      ["not hex", "zz".repeat(32)],
+      ["empty", ""],
+    ];
+    for (const [why, txHash] of rejected) {
+      const { signer, digests } = recordingSigner();
+      await expect(
+        buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash, nonce: NONCE, timestamp: WHEN }),
+        why,
+      ).rejects.toThrow("Transaction hash must be 64 lowercase hexadecimal characters.");
+      // Nothing was signed: a proof is only made for a value the service would accept.
+      expect(digests, why).toHaveLength(0);
+    }
+  });
+
+  it("cannot be replayed as a different deposit, and two deposits cannot share a proof", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: TX, nonce: NONCE, timestamp: WHEN });
+    await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: "cd".repeat(32), nonce: NONCE, timestamp: WHEN });
+    await buildPublishGameBody(signer, { chainId: 7, gameId: GAME, published: true, nonce: NONCE, timestamp: WHEN });
+
+    expect(new Set(digests.map((digest) => sha3Hex(digest))).size).toBe(3);
   });
 });
 

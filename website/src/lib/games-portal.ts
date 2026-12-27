@@ -4,6 +4,7 @@ import type {
   AuditEntryRecord,
   CatalogGameRecord,
   GameStatus,
+  PoolViewRecord,
   TestVectorRecord,
   ValidationScheme,
   VerifierStatus,
@@ -162,6 +163,39 @@ export function normalizeTestVector(value: unknown): TestVectorRecord | null {
   };
 }
 
+/**
+ * A reward pool, or `null` when it cannot be shown.
+ *
+ * All eight columns or nothing. `available` is what an owner funds against, and the service computes it as
+ * `funded - reserved - paid - withdrawn - fees_reserved - fees_paid`; a column this reader defaulted to zero would
+ * print a balance the ledger never agreed to. `pool` answers an empty pool with a row of zeros, so a zero here is
+ * always a number the service sent.
+ */
+export function normalizePool(value: unknown): PoolViewRecord | null {
+  if (!isRecord(value)) return null;
+  const gameId = readText(value.game_id);
+  if (!GAME_ID_PATTERN.test(gameId)) return null;
+  const funded = readInteger(value.funded);
+  const reserved = readInteger(value.reserved);
+  const paid = readInteger(value.paid);
+  const withdrawn = readInteger(value.withdrawn);
+  const feesReserved = readInteger(value.fees_reserved);
+  const feesPaid = readInteger(value.fees_paid);
+  const available = readInteger(value.available);
+  const columns = [funded, reserved, paid, withdrawn, feesReserved, feesPaid, available];
+  if (columns.some((amount) => amount === null)) return null;
+  return {
+    gameId,
+    funded: funded as number,
+    reserved: reserved as number,
+    paid: paid as number,
+    withdrawn: withdrawn as number,
+    feesReserved: feesReserved as number,
+    feesPaid: feesPaid as number,
+    available: available as number,
+  };
+}
+
 function rows<T>(payload: unknown, key: string, normalize: (value: unknown) => T | null, what: string): T[] {
   if (!isRecord(payload) || !Array.isArray(payload[key])) {
     throw new GamesApiError(`The games service returned no ${what} array.`, 502, "unreadable_response");
@@ -256,6 +290,20 @@ export function hasConfiguration(history: AuditEntryRecord[]): boolean {
   return history.some((entry) => entry.action === "configure");
 }
 
+/**
+ * One game's reward pool.
+ *
+ * No session: `pool_status` is public, because the books a player's reward rests on are not a secret. The id is a
+ * *catalog* row — the service resolves the path through `catalog_game` before it reads a pool — so a built-in game
+ * must be asked about by its runtime id, not by the listing id it is published under.
+ */
+export async function fetchPool(gameId: string, signal?: AbortSignal): Promise<PoolViewRecord> {
+  const payload = await gamesGet(`/api/games/pools/${encodeURIComponent(gameId)}`, { signal });
+  const pool = normalizePool(payload);
+  if (!pool) throw new GamesApiError("The games service returned a pool that cannot be shown.", 502, "unreadable_response");
+  return pool;
+}
+
 // --- writes ---------------------------------------------------------------------------------------
 
 /**
@@ -291,13 +339,27 @@ export async function setPublished(gameId: string, body: unknown, signal?: Abort
   return game;
 }
 
+/**
+ * Claim one confirmed L1 transfer as a deposit into a game's pool.
+ *
+ * The reply is the pool as it stands *after* the deposit, so a caller renders the service's numbers rather than
+ * adding the amount it sent to the number it last read. Owner-proof authorisation only — no session token — and
+ * the service still checks the ledger: the hash must be a confirmed transfer from the signing wallet to the
+ * payout address, and it funds one pool once.
+ */
+export async function claimPoolFunding(gameId: string, body: unknown, signal?: AbortSignal): Promise<PoolViewRecord> {
+  const payload = await gamesPost(`/api/games/pools/${encodeURIComponent(gameId)}/funding`, body, { signal });
+  const pool = normalizePool(payload);
+  if (!pool) throw new GamesApiError("The claim was accepted but the reply cannot be read.", 502, "unreadable_response");
+  return pool;
+}
+
 export async function submitVerifier(body: unknown, signal?: AbortSignal): Promise<VerifierVersionRecord> {
   const payload = await gamesPost("/api/games/verifiers", body, { signal });
   const verifier = normalizeVerifierVersion(payload);
   if (!verifier) throw new GamesApiError("The submission was accepted but the reply cannot be read.", 502, "unreadable_response");
   return verifier;
 }
-
 /**
  * The portal's query string after `updates`, keeping every key it did not touch.
  *

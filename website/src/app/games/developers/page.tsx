@@ -5,7 +5,7 @@ import DevelopersPortal from "@/components/games/portal/DevelopersPortal";
 export const metadata: Metadata = {
   title: "Developer Portal | UltraNet games",
   description:
-    "Publish a game on UltraNet in twelve steps: connect the browser-held wallet, choose the AppChain you own, register the listing, declare hosting and ULTRA usage, submit a verifier, publish and monitor. Every change is signed in your browser by the chain owner.",
+    "Publish a game on UltraNet in thirteen steps: connect the browser-held wallet, choose the AppChain you own, register the listing, declare hosting and ULTRA usage, submit a verifier, publish, fund the reward pool and monitor. Every change is signed in your browser by the chain owner.",
 };
 
 /**
@@ -22,7 +22,7 @@ export default function GamesDevelopersPage() {
           <h1 className="mt-3 font-space-grotesk text-4xl font-bold uppercase tracking-tight text-platinum sm:text-5xl">
             Publish a game on UltraNet
           </h1>
-          <p className="mt-4 max-w-3xl text-base leading-7 text-platinum/70">Loading the twelve steps.</p>
+          <p className="mt-4 max-w-3xl text-base leading-7 text-platinum/70">Loading the thirteen steps.</p>
         </main>
       }
     >
