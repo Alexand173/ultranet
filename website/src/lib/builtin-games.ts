@@ -32,6 +32,26 @@ export interface BuiltinGame {
    * come and go, and the game is still `internal`. Used only to recognise the published page as one this site plays.
    */
   readonly catalogGameId: string;
+  /**
+   * Whether this site plays the game at `/games/<catalog id>/play`.
+   *
+   * Chess is in this table for its verifier identity only: it is played on the phone, so it has no web route.
+   * Without this flag, listing it here would open a play page for a board this site cannot draw.
+   */
+  readonly playable: boolean;
+  /**
+   * The declaration the game's verifier package was proved against, so Step 8 starts on those numbers rather
+   * than on generic ones. Absent where the shipped row's values are not known here.
+   */
+  readonly verifierDefaults?: {
+    readonly fuel: number;
+    readonly memoryPages: number;
+    readonly maxInputBytes: number;
+    readonly maxRunMs: number;
+    readonly abiVersion: number;
+    readonly inputSchema: string;
+    readonly outputSchema: string;
+  };
 }
 
 export const BUILTIN_GAMES: readonly BuiltinGame[] = [
@@ -41,6 +61,27 @@ export const BUILTIN_GAMES: readonly BuiltinGame[] = [
     registryGameId: "7a358592d71c98b2d4682f4fda79ebbe",
     chainId: 1,
     catalogGameId: "b32ac38661adf4ef7ed5c39213a03af1",
+    playable: true,
+  },
+  {
+    // Two identities, one game. The catalog id names the listing; the registry id is what
+    // `identity::registry_game_id("chess")` derives and what `approved_verifier_for("chess")` looks up, so a
+    // verifier filed under the listing would exist and nothing would ever read it.
+    internal: "chess",
+    label: "UltraChess",
+    registryGameId: "530bc94d06453de7d659cf0c5ca53487",
+    chainId: 3,
+    catalogGameId: "3ad5f0381149fa50cf608fa87c4e5b48",
+    playable: false,
+    verifierDefaults: {
+      fuel: 5_000_000,
+      memoryPages: 16,
+      maxInputBytes: 4_096,
+      maxRunMs: 2_000,
+      abiVersion: 1,
+      inputSchema: "result/v1",
+      outputSchema: "judgement/v1",
+    },
   },
 ];
 
@@ -54,6 +95,11 @@ export function builtinGameForCatalogId(gameId: string): BuiltinGame | null {
   return BUILTIN_GAMES.find((entry) => entry.catalogGameId === gameId) ?? null;
 }
 
+/** The built-in game a verifier's `game_id` names, or `null` when no entry carries it. */
+export function builtinGameForRegistryId(id: string): BuiltinGame | null {
+  return BUILTIN_GAMES.find((entry) => entry.registryGameId === id) ?? null;
+}
+
 /**
  * Where this site plays that built-in game, or `null` when it does not play it.
  *
@@ -61,7 +107,8 @@ export function builtinGameForCatalogId(gameId: string): BuiltinGame | null {
  * anywhere else to play it.
  */
 export function runtimePath(gameId: string): string | null {
-  return builtinGameForCatalogId(gameId) === null ? null : `/games/${gameId}/play`;
+  const game = builtinGameForCatalogId(gameId);
+  return game === null || !game.playable ? null : `/games/${gameId}/play`;
 }
 
 /** The catalog fields this decision needs. `CatalogGameRecord` satisfies it. */

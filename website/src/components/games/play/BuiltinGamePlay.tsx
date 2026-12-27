@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Lock, RotateCcw, ShieldAlert, ShieldCheck, Send } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
 import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
 import { providerSigner } from "@/lib/games-admin-signing";
+import { fetchVerifierVersions, latestVerifier } from "@/lib/games-portal";
 import {
   buildAnswerRequest,
   dayProgress,
@@ -52,6 +53,17 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
   const builtin = builtinGameForCatalogId(gameId);
   const unlocked = sessionState === "unlocked";
 
+  /**
+   * The registry's own answer about this game's module.
+   *
+   * The strip under the title used to state "verifier not approved" as fixed text, which said the same thing
+   * whatever the registry held. It is read from `GET /api/games/verifiers/{registry id}` instead: a warning that
+   * cannot go away is not information, and one that never appears would be worse.
+   */
+  const [verifier, setVerifier] = useState<
+    { status: string; moduleHash: string } | null | undefined
+  >(undefined);
+
   /** The live session, minted with the site's existing challenge when this page does not already hold one. */
   const ensureSession = useCallback(async (): Promise<GamesSession> => {
     if (session && walletAddress && session.address.toLowerCase() === walletAddress.toLowerCase()) return session;
@@ -63,6 +75,25 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
     setSession(live);
     return live;
   }, [session, signer, walletAddress]);
+
+  useEffect(() => {
+    if (!builtin) return;
+    let live = true;
+    fetchVerifierVersions(builtin.registryGameId)
+      .then((versions) => {
+        if (!live) return;
+        // The service does not promise an order, and an approval applies to the highest version — the same rule
+        // the portal's step 8 and step 9 use. Taking `versions[0]` showed a revoked v1 beside an approved v2.
+        const latest = latestVerifier(versions);
+        setVerifier(latest ? { status: latest.status, moduleHash: latest.moduleHash } : null);
+      })
+      .catch(() => {
+        if (live) setVerifier(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [builtin]);
 
   const reasonOf = (problem: unknown, fallback: string): string =>
     isGamesApiError(problem)
@@ -206,15 +237,35 @@ export default function BuiltinGamePlay({ gameId }: { gameId: string }) {
       </dl>
 
       <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 border border-platinum/10 px-5 py-3 font-mono text-[11px]">
-        <span className="flex items-center gap-2 text-platinum/80">
-          <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-          WASM verifier not approved
-        </span>
-        <span className="flex items-center gap-2 text-platinum/80">
-          <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
-          Results judged by the UltraNet engine
-        </span>
-        <span className="text-platinum-muted">Free to play — no entry, no rewards</span>
+        {verifier === undefined ? (
+          <span className="text-platinum-muted">Reading verifier status…</span>
+        ) : verifier === null ? (
+          <span className="flex items-center gap-2 text-platinum-muted">
+            <ShieldAlert className="h-3.5 w-3.5 text-amber-300/70" aria-hidden="true" />
+            Verifier status could not be read
+          </span>
+        ) : verifier.status === "approved" ? (
+          <>
+            <span className="flex items-center gap-2 text-platinum/80">
+              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow" aria-hidden="true" />
+              WASM verifier approved
+            </span>
+            <span className="break-all text-platinum-muted">
+              module {verifier.moduleHash.slice(0, 16)}…
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="flex items-center gap-2 text-platinum/80">
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+              WASM verifier not approved ({verifier.status})
+            </span>
+            <span className="flex items-center gap-2 text-platinum/80">
+              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
+              Results judged by the UltraNet engine
+            </span>
+          </>
+        )}
       </div>
 
       <section aria-labelledby="play-board" className="mt-6 border border-platinum/10 bg-ink-black p-5">

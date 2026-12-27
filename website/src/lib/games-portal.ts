@@ -360,6 +360,9 @@ export async function submitVerifier(body: unknown, signal?: AbortSignal): Promi
   if (!verifier) throw new GamesApiError("The submission was accepted but the reply cannot be read.", 502, "unreadable_response");
   return verifier;
 }
+export async function linkChessIdentity(body: unknown, signal?: AbortSignal) {
+  return gamesPost("/api/games/identities", body, { signal });
+}
 /**
  * The portal's query string after `updates`, keeping every key it did not touch.
  *

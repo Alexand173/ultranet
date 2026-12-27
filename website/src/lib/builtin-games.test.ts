@@ -49,22 +49,53 @@ describe("verifierTargetGameId", () => {
     ).toBeNull();
   });
 
-  it("maps UltraGrid only: UltraChess and every other game keep their own id", () => {
+  it("files UltraChess under its runtime registry identity, not its catalog id", () => {
     expect(
       verifierTargetGameId({
         name: "UltraChess",
         adapterRef: null,
         chainId: 3,
       }),
-    ).toBeNull();
+    ).toBe("530bc94d06453de7d659cf0c5ca53487");
     expect(
       verifierTargetGameId({
         name: "UltraChess",
         adapterRef: "chess",
         chainId: 3,
       }),
+    ).toBe("530bc94d06453de7d659cf0c5ca53487");
+    expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid", "chess"]);
+  });
+
+  it("keeps the chess listing and the chess verifier identity apart", () => {
+    const chess = BUILTIN_GAMES.find((entry) => entry.internal === "chess");
+    expect(chess?.catalogGameId).toBe("3ad5f0381149fa50cf608fa87c4e5b48");
+    expect(chess?.registryGameId).toBe("530bc94d06453de7d659cf0c5ca53487");
+    expect(chess?.chainId).toBe(3);
+    expect(chess?.registryGameId).not.toBe(chess?.catalogGameId);
+  });
+
+  it("refuses the chess mapping on the wrong chain, because the submission signs its chain", () => {
+    expect(
+      verifierTargetGameId({
+        name: "UltraChess",
+        adapterRef: "chess",
+        chainId: 1,
+      }),
     ).toBeNull();
-    expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid"]);
+  });
+
+  it("ships the declaration the chess package was proved against", () => {
+    const chess = BUILTIN_GAMES.find((entry) => entry.internal === "chess");
+    expect(chess?.verifierDefaults).toEqual({
+      fuel: 5_000_000,
+      memoryPages: 16,
+      maxInputBytes: 4_096,
+      maxRunMs: 2_000,
+      abiVersion: 1,
+      inputSchema: "result/v1",
+      outputSchema: "judgement/v1",
+    });
   });
 
   it("refuses the mapping on another chain, because the submission signs its chain", () => {
@@ -117,5 +148,20 @@ describe("the listing this site plays", () => {
   it("gives the play page's path for that listing and nothing else", () => {
     expect(runtimePath(CATALOG_ID)).toBe(`/games/${CATALOG_ID}/play`);
     expect(runtimePath("9".repeat(32))).toBeNull();
+  });
+
+  it("gives UltraChess no web play route, though the listing is a known game", () => {
+    const CHESS_CATALOG_ID = "3ad5f0381149fa50cf608fa87c4e5b48";
+    expect(builtinGameForCatalogId(CHESS_CATALOG_ID)?.internal).toBe("chess");
+    expect(builtinGameForCatalogId(CHESS_CATALOG_ID)?.playable).toBe(false);
+    expect(runtimePath(CHESS_CATALOG_ID)).toBeNull();
+  });
+
+  it("leaves UltraGrid playable, exactly as it was", () => {
+    const grid = BUILTIN_GAMES.find((entry) => entry.internal === "grid");
+    expect(grid?.playable).toBe(true);
+    expect(grid?.registryGameId).toBe("7a358592d71c98b2d4682f4fda79ebbe");
+    expect(grid?.catalogGameId).toBe(CATALOG_ID);
+    expect(runtimePath(CATALOG_ID)).toBe(`/games/${CATALOG_ID}/play`);
   });
 });
