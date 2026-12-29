@@ -14,6 +14,7 @@ import {
   TextInput,
 } from "@/components/games/portal/PortalUi";
 import { useSubmit } from "@/components/games/portal/use-submit";
+import PolicyStep from "@/components/games/portal/steps/PolicyStep";
 import { hashProblem } from "@/lib/games-admin";
 import { buildPoolFundingBody, proofTimestampProblem } from "@/lib/games-admin-signing";
 import { claimPoolFunding } from "@/lib/games-portal";
@@ -253,6 +254,9 @@ export default function PoolStep() {
         reward is paid only once the owner proposes a policy <em>and</em> an operator approves it, and neither of
         those is signed here.
       </Callout>
+
+      {/* The other half of this step: funded above, promised below. A policy is filed under the same runtime id. */}
+      <PolicyStep />
     </div>
   );
 }

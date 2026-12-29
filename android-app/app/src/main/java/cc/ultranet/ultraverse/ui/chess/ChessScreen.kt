@@ -1,5 +1,6 @@
 package cc.ultranet.ultraverse.ui.chess
 
+import cc.ultranet.ultraverse.ui.games.PlayGates
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -346,7 +347,7 @@ internal fun ChessScreen(
                 lastTo = lastTo,
                 mode = mode,
                 forcedCapture = forcedCapture,
-                enabled = outcome == ChessOutcome.Ongoing && !thinking && position.sideToMove == Side.White,
+                enabled = PlayGates.chessBoardEnabled(outcome, thinking, position.sideToMove, resigning),
                 onSquare = { square ->
                     val alreadySelected = selected
                     if (alreadySelected == null) {
@@ -399,15 +400,18 @@ internal fun ChessScreen(
                             selected = null
                         }
                     },
-                    enabled = history.isNotEmpty() && !thinking,
+                    enabled = history.isNotEmpty() && !thinking && !resigning,
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("Undo", fontSize = 13.sp, maxLines = 1) }
                 OutlinedButton(
-                    onClick = { startGame(mode) },
+                    // A second Random request while the first is in flight would race it: both reset the board, and
+                    // the one that answers last wins. Disabled, and guarded again in the handler.
+                    onClick = { if (PlayGates.newGameEnabled(requestingStart)) startGame(mode) },
+                    enabled = PlayGates.newGameEnabled(requestingStart),
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text("New game", fontSize = 13.sp, maxLines = 1) }
+                ) { Text(if (requestingStart) "Starting…" else "New game", fontSize = 13.sp, maxLines = 1) }
             }
             // Resigning is a signed statement, so it is offered only when there is a game to resign and a
             // host that can sign it. A game that is already over cannot be resigned — the service refuses a

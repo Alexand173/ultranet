@@ -5,6 +5,7 @@ import {
   latestVerifier,
   normalizeAuditEntry,
   normalizeCatalogGame,
+  normalizePolicyRow,
   normalizePool,
   normalizeTestVector,
   normalizeVerifierVersion,
@@ -444,6 +445,60 @@ describe("reading a reward pool", () => {
     const empty = { ...POOL, funded: 0, reserved: 0, paid: 0, withdrawn: 0, fees_reserved: 0, fees_paid: 0, available: 0 };
     expect(normalizePool(empty)?.funded).toBe(0);
     expect(normalizePool(empty)?.available).toBe(0);
+  });
+});
+
+/**
+ * A policy row is the only evidence a proposal exists: the service has no route that reads one back, so the reply
+ * to the proposal is all an operator ever sees. Dropping a field it cannot read, rather than defaulting it, is what
+ * keeps a version number from being invented.
+ */
+const POLICY = {
+  game_id: GAME_ID,
+  version: 1,
+  reward_units: 30,
+  eligible_outcomes: "win",
+  per_player_per_day: 1,
+  per_game_per_day: 500,
+  effective_from: 0,
+  policy_hash: "ab".repeat(32),
+  proposed_by: "cd".repeat(32),
+  proposed_at: 1_764_000_000,
+  status: "proposed",
+  decided_by: null,
+  decided_at: null,
+  decision_note: null,
+};
+
+describe("reading a reward policy", () => {
+  it("keeps the version, the status and every term the row carries", () => {
+    expect(normalizePolicyRow(POLICY)).toEqual({
+      gameId: GAME_ID,
+      version: 1,
+      rewardUnits: 30,
+      eligibleOutcomes: "win",
+      perPlayerPerDay: 1,
+      perGamePerDay: 500,
+      effectiveFrom: 0,
+      policyHash: "ab".repeat(32),
+      proposedBy: "cd".repeat(32),
+      proposedAt: 1_764_000_000,
+      status: "proposed",
+      decidedBy: null,
+      decidedAt: null,
+      decisionNote: null,
+    });
+  });
+
+  it("refuses a row with no version or no status, because those are what a decision route names", () => {
+    const noVersion: Record<string, unknown> = { ...POLICY };
+    delete noVersion.version;
+    expect(normalizePolicyRow(noVersion)).toBeNull();
+    expect(normalizePolicyRow({ ...POLICY, version: 0 })).toBeNull();
+    expect(normalizePolicyRow({ ...POLICY, status: "" })).toBeNull();
+    expect(normalizePolicyRow({ ...POLICY, reward_units: "thirty" })).toBeNull();
+    expect(normalizePolicyRow({ ...POLICY, game_id: "not-a-game" })).toBeNull();
+    expect(normalizePolicyRow("not an object")).toBeNull();
   });
 });
 

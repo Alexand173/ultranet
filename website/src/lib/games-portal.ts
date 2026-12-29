@@ -4,6 +4,7 @@ import type {
   AuditEntryRecord,
   CatalogGameRecord,
   GameStatus,
+  PolicyRowRecord,
   PoolViewRecord,
   TestVectorRecord,
   ValidationScheme,
@@ -196,6 +197,46 @@ export function normalizePool(value: unknown): PoolViewRecord | null {
   };
 }
 
+/**
+ * A reward policy row, or `null` when it cannot be shown.
+ *
+ * Stricter than the pool reader in one place: `version` and `status` are required, because they are the only
+ * evidence a proposal exists and where it stands. A row with terms but no version is a row the operator would read
+ * as "proposed" while nothing was stored under a number the decision route can name.
+ */
+export function normalizePolicyRow(value: unknown): PolicyRowRecord | null {
+  if (!isRecord(value)) return null;
+  const gameId = readText(value.game_id);
+  const policyHash = readText(value.policy_hash);
+  const status = readText(value.status);
+  const version = readInteger(value.version);
+  const rewardUnits = readInteger(value.reward_units);
+  const perPlayerPerDay = readInteger(value.per_player_per_day);
+  const perGamePerDay = readInteger(value.per_game_per_day);
+  const effectiveFrom = readInteger(value.effective_from);
+  const proposedAt = readInteger(value.proposed_at);
+  if (!GAME_ID_PATTERN.test(gameId) || policyHash.length === 0 || status.length === 0) return null;
+  if (version === null || version < 1) return null;
+  const terms = [rewardUnits, perPlayerPerDay, perGamePerDay, effectiveFrom, proposedAt];
+  if (terms.some((term) => term === null)) return null;
+  return {
+    gameId,
+    version,
+    rewardUnits: rewardUnits as number,
+    eligibleOutcomes: readText(value.eligible_outcomes),
+    perPlayerPerDay: perPlayerPerDay as number,
+    perGamePerDay: perGamePerDay as number,
+    effectiveFrom: effectiveFrom as number,
+    policyHash,
+    proposedBy: readText(value.proposed_by),
+    proposedAt: proposedAt as number,
+    status,
+    decidedBy: readNullableText(value.decided_by),
+    decidedAt: readInteger(value.decided_at),
+    decisionNote: readNullableText(value.decision_note),
+  };
+}
+
 function rows<T>(payload: unknown, key: string, normalize: (value: unknown) => T | null, what: string): T[] {
   if (!isRecord(payload) || !Array.isArray(payload[key])) {
     throw new GamesApiError(`The games service returned no ${what} array.`, 502, "unreadable_response");
@@ -352,6 +393,23 @@ export async function claimPoolFunding(gameId: string, body: unknown, signal?: A
   const pool = normalizePool(payload);
   if (!pool) throw new GamesApiError("The claim was accepted but the reply cannot be read.", 502, "unreadable_response");
   return pool;
+}
+
+/**
+ * Propose a reward policy for a game. Owner-signed, and inert.
+ *
+ * The reply is the stored row at `status: "proposed"`, so rendering it shows the version number the operator will
+ * decide on rather than an acknowledgement. Nothing in this call can make the policy pay: approval is a separate
+ * route that takes the deployment's operator token and has no CORS preflight, so it cannot be reached from here.
+ *
+ * The id in the path must be the game's **runtime** identity — the same rule as the pool itself, since the service
+ * re-digests the id it is given and keys the policy by it.
+ */
+export async function proposePoolPolicy(gameId: string, body: unknown, signal?: AbortSignal): Promise<PolicyRowRecord> {
+  const payload = await gamesPost(`/api/games/pools/${encodeURIComponent(gameId)}/policy`, body, { signal });
+  const policy = normalizePolicyRow(payload);
+  if (!policy) throw new GamesApiError("The proposal was accepted but the reply cannot be read.", 502, "unreadable_response");
+  return policy;
 }
 
 export async function submitVerifier(body: unknown, signal?: AbortSignal): Promise<VerifierVersionRecord> {

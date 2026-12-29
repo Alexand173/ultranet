@@ -63,6 +63,35 @@ export interface PoolViewRecord {
   available: number;
 }
 
+/**
+ * A game's reward policy, as `POST /api/games/pools/{game_id}/policy` returns it.
+ *
+ * `PolicyRow` in `src/games/pools.rs`, camelCased. This is the **only** way to see a policy: the service has no GET
+ * route for one, so the reply to a proposal and the reply to a decision are the whole surface. `status` is kept as
+ * the service's own word rather than a union — `proposed`, `approved` and `rejected` are what it writes today, and a
+ * page that dropped an unfamiliar fourth would hide a state the operator has to act on.
+ *
+ * Every amount is a count of base units, never a formatted sum.
+ */
+export interface PolicyRowRecord {
+  gameId: string;
+  /** 1 for the first policy a game ever proposes; terms are never edited, so a change is a new version. */
+  version: number;
+  rewardUnits: number;
+  /** `win`, `tie` or `win,tie` — the literal the service accepted, shown rather than reinterpreted. */
+  eligibleOutcomes: string;
+  perPlayerPerDay: number;
+  perGamePerDay: number;
+  effectiveFrom: number;
+  policyHash: string;
+  proposedBy: string;
+  proposedAt: number;
+  status: string;
+  decidedBy: string | null;
+  decidedAt: number | null;
+  decisionNote: string | null;
+}
+
 export interface AuditEntryRecord {
   seq: number;
   gameId: string;

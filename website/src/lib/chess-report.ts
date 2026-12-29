@@ -19,6 +19,43 @@ import { gamesPost, isRecord } from "@/lib/games-transport";
 export const CHESS_RESULT_PATH = "/api/games/chess/results";
 /** The service's published floor for a reported game (`GAMES_CHESS_MIN_PLIES`, default 10). */
 export const MIN_CHESS_PLIES = 10;
+
+/**
+ * Whether this finished game may be reported **now**.
+ *
+ * A refusal and a retry are different things, and the page used to confuse them: a rejection cleared the "already
+ * started" flag, the effect re-ran because the in-flight flag had changed, and the same game was posted again — for
+ * as long as the service kept refusing it. A refusal about a specific game (`game_id_conflict`, a rewards wallet the
+ * service will not pay, a floor it applies) does not become true on a retry, so `refused` is terminal here and an
+ * explicit retry is the only way past it.
+ *
+ * Everything else is a precondition that can legitimately change while the page is open — the session arrives, the
+ * wallet unlocks — which is why they are read on every run rather than remembered.
+ */
+export function shouldSendReport(state: {
+  /** The game is still being played. */
+  readonly ongoing: boolean;
+  /** The finished game is a win for White, the only result the service records. */
+  readonly whiteWon: boolean;
+  readonly plies: number;
+  readonly signedIn: boolean;
+  /** The session's address is the wallet's: a result may only be filed by the key that played. */
+  readonly addressMatches: boolean;
+  /** A submission was already started for this game. */
+  readonly started: boolean;
+  readonly inFlight: boolean;
+  readonly reported: boolean;
+  /** The service's own sentence for a refusal that a retry cannot fix. */
+  readonly refused: string | null;
+}): boolean {
+  if (state.ongoing || !state.whiteWon) return false;
+  if (!state.signedIn || !state.addressMatches) return false;
+  if (state.plies < MIN_CHESS_PLIES) return false;
+  // Terminal, and checked before the "started" flag: a refusal is remembered as a refusal, not as a re-runnable gap.
+  if (state.refused !== null) return false;
+  if (state.started || state.inFlight || state.reported) return false;
+  return true;
+}
 /** `game_id` is the game's own id, not the registry identity of Ultra Chess. */
 const GAME_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 const ADDRESS_PATTERN = /^[0-9a-f]{64}$/;

@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildConfigureDeploymentBody,
   buildPoolFundingBody,
+  buildPoolPolicyBody,
   buildPublishGameBody,
   buildRegisterGameBody,
   buildUpdateGameBody,
   buildVerifierSubmitBody,
+  policySummary,
+  policyTermsProblem,
   proofTimestampProblem,
   providerSigner,
   verifierCommitmentHex,
@@ -204,6 +207,133 @@ describe("pool funding", () => {
     await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: TX, nonce: NONCE, timestamp: WHEN });
     await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: "cd".repeat(32), nonce: NONCE, timestamp: WHEN });
     await buildPublishGameBody(signer, { chainId: 7, gameId: GAME, published: true, nonce: NONCE, timestamp: WHEN });
+
+    expect(new Set(digests.map((digest) => sha3Hex(digest))).size).toBe(3);
+  });
+});
+
+/**
+ * A proposal signs a pipe-joined summary, so a formatting slip is invisible in the UI and fatal at the service: a
+ * digest built from `30|win|1|500|0` is the *only* one `policy_propose` accepts for those terms, and anything else
+ * comes back `proof_invalid` — the same code a wrong key produces.
+ *
+ * The pinned values were computed twice, independently: once by transcribing `catalog::admin_digest` here, once by
+ * running `scripts/pool-admin-sign.py`'s own `admin_digest`/`summary_of` over the same inputs. Two transcriptions
+ * that agree are evidence; one transcription pinning itself is not.
+ */
+describe("reward policy proposals", () => {
+  const TERMS = {
+    rewardUnits: 30,
+    eligibleOutcomes: "win" as const,
+    perPlayerPerDay: 1,
+    perGamePerDay: 500,
+    effectiveFrom: 0,
+  };
+  const RUNTIME = "7a358592d71c98b2d4682f4fda79ebbe";
+  const digestHex = (bytes: Uint8Array): string =>
+    Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  it("proposes with exactly the nine fields `deny_unknown_fields` accepts", async () => {
+    const { signer } = recordingSigner();
+    const body = await buildPoolPolicyBody(signer, {
+      chainId: 7,
+      gameId: GAME,
+      terms: TERMS,
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        "eligible_outcomes",
+        "effective_from",
+        "nonce",
+        "per_game_per_day",
+        "per_player_per_day",
+        "public_key",
+        "reward_units",
+        "signature",
+        "timestamp",
+      ].sort(),
+    );
+    expect(body.reward_units).toBe(30);
+    expect(body.per_game_per_day).toBe(500);
+    expect(body.effective_from).toBe(0);
+  });
+
+  it("signs the service's own bytes: the terms summary as name, description and status empty", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildPoolPolicyBody(signer, { chainId: 7, gameId: GAME, terms: TERMS, nonce: NONCE, timestamp: WHEN });
+
+    expect(digests).toHaveLength(1);
+    expect(digestHex(digests[0])).toBe("2038c3679c36c403aaf9d985d0501d957b5b6ddb5a4ccf10658a8464f233bbb3");
+  });
+
+  it("signs the runtime id and chain 1 for the Grid pool as it is deployed", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildPoolPolicyBody(signer, { chainId: 1, gameId: RUNTIME, terms: TERMS, nonce: NONCE, timestamp: WHEN });
+
+    expect(digestHex(digests[0])).toBe("c28e33a818d84a734ae1a489908d79f570fc368288fbe084f1804f0bc03988ef");
+  });
+
+  it("writes the summary plainly: decimals joined by pipes, with no grouping or padding", () => {
+    expect(policySummary(TERMS)).toBe("30|win|1|500|0");
+    expect(policySummary({ ...TERMS, eligibleOutcomes: "tie" })).toBe("30|tie|1|500|0");
+    expect(policySummary({ ...TERMS, eligibleOutcomes: "win,tie" })).toBe("30|win,tie|1|500|0");
+    expect(policySummary({ ...TERMS, rewardUnits: 1000, perGamePerDay: 10000 })).toBe("1000|win|1|10000|0");
+    // The default is 0 rather than "now": an omitted effective time must not make the two sides disagree.
+    expect(policySummary({ rewardUnits: 30, eligibleOutcomes: "win", perPlayerPerDay: 1, perGamePerDay: 500 })).toBe(
+      "30|win|1|500|0",
+    );
+  });
+
+  it("names the limit that was crossed, in the service's own numbers", () => {
+    expect(policyTermsProblem(TERMS)).toBeNull();
+    expect(policyTermsProblem({ ...TERMS, rewardUnits: 1001 })).toBe("The reward must be 1 to 1000 base units.");
+    expect(policyTermsProblem({ ...TERMS, perPlayerPerDay: 11 })).toBe("Rewards per player per day must be 1 to 10.");
+    expect(policyTermsProblem({ ...TERMS, perGamePerDay: 10_001 })).toBe(
+      "Rewards per game per day must be 1 to 10000.",
+    );
+    expect(policyTermsProblem({ ...TERMS, rewardUnits: Number.NaN })).toContain("whole number");
+  });
+
+  it("refuses terms the platform ceilings exclude, before the wallet is asked to sign", async () => {
+    const rejected: [string, Record<string, unknown>][] = [
+      ["zero units", { rewardUnits: 0 }],
+      ["units above 1000", { rewardUnits: 1001 }],
+      ["fractional units", { rewardUnits: 30.5 }],
+      ["zero per player", { perPlayerPerDay: 0 }],
+      ["per player above 10", { perPlayerPerDay: 11 }],
+      ["zero per game", { perGamePerDay: 0 }],
+      ["per game above 10000", { perGamePerDay: 10_001 }],
+    ];
+    for (const [why, override] of rejected) {
+      const { signer, digests } = recordingSigner();
+      await expect(
+        buildPoolPolicyBody(signer, {
+          chainId: 7,
+          gameId: GAME,
+          terms: { ...TERMS, ...(override as object) } as typeof TERMS,
+          nonce: NONCE,
+          timestamp: WHEN,
+        }),
+        why,
+      ).rejects.toThrow();
+      expect(digests, why).toHaveLength(0);
+    }
+  });
+
+  it("cannot be replayed as a funding claim, and two versions cannot share a proof", async () => {
+    const { signer, digests } = recordingSigner();
+    await buildPoolPolicyBody(signer, { chainId: 7, gameId: GAME, terms: TERMS, nonce: NONCE, timestamp: WHEN });
+    await buildPoolPolicyBody(signer, {
+      chainId: 7,
+      gameId: GAME,
+      terms: { ...TERMS, rewardUnits: 31 },
+      nonce: NONCE,
+      timestamp: WHEN,
+    });
+    await buildPoolFundingBody(signer, { chainId: 7, gameId: GAME, txHash: "ab".repeat(32), nonce: NONCE, timestamp: WHEN });
 
     expect(new Set(digests.map((digest) => sha3Hex(digest))).size).toBe(3);
   });

@@ -74,7 +74,10 @@ GAMES = {
         "reward_units": 30,
         "eligible_outcomes": "win",
         "per_player_per_day": 1,
-        "per_game_per_day": 2000,
+        # 500, not 2000: at 30 units a reward this is a 15,000-units-a-day ceiling, which covers the funded
+        # 500,000 for about thirty-three days. At 2000 it would be 60,000 a day and the pool would be gone in
+        # roughly eight. The portal's `PolicyStep` proposes the same numbers, and a test pins the two together.
+        "per_game_per_day": 500,
         "effective_from": 0,
     },
     "chess": {

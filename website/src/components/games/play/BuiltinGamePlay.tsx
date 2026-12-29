@@ -290,7 +290,8 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
             </span>
           </>
         )}
-        {/* Play against the engine carries no stake; a Human-vs-Human match is where a player risks units. */}
+        {/* Nothing on this page can record a result or move units, so nothing here costs any: the fee badge states
+            that, and this comment used to claim an engine opponent the Grid page has never had. */}
         <span className="text-platinum-muted">No entry fee</span>
       </div>
 

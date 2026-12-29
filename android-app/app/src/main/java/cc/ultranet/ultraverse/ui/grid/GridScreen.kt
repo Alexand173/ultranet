@@ -51,6 +51,7 @@ import cc.ultranet.ultraverse.data.AnswerTurn
 import cc.ultranet.ultraverse.data.RecordedLevel
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.games.GamesSigner
+import cc.ultranet.ultraverse.ui.games.PlayGates
 import cc.ultranet.ultraverse.ui.games.RewardNote
 import cc.ultranet.ultraverse.ui.games.fetchRecordedLevels
 import cc.ultranet.ultraverse.ui.games.submitGridReward
@@ -104,7 +105,9 @@ internal fun GridScreen(
     val loader: suspend () -> GridDay =
         dayLoader ?: { loadGridDay(address = walletAddress, salt = practiceSalts.salt()) }
     var day by remember { mutableStateOf<GridDay?>(null) }
-    LaunchedEffect(Unit) { day = loader() }
+    // Keyed on the wallet, not on `Unit`: an address that arrives after this screen opened is a different set of
+    // boards, and a practice set must not be left standing in for the player's day once one exists.
+    LaunchedEffect(PlayGates.gridReloadKey(walletAddress)) { day = loader() }
 
     // Generating ten puzzles is a few dozen hashes: cheap, but not something to do on the UI thread.
     val puzzles by produceState<List<Puzzle>?>(initialValue = null, day) {

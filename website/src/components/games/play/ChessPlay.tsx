@@ -20,9 +20,17 @@ import {
   MIN_CHESS_PLIES,
   newChessGameId,
   reportChessResult,
+  shouldSendReport,
   type ChessResultReport,
 } from "@/lib/chess-report";
 import { requestChessStart, type ChessStart } from "@/lib/chess-start";
+import {
+  chooseMove,
+  engineOwesReply,
+  replyIsCurrent,
+  aiPlays,
+  type Opponent,
+} from "@/lib/chess-ai";
 import {
   MODE_RULES,
   PLAY_MODES,
@@ -40,6 +48,7 @@ import {
   newGame,
   parseFen,
   playMove,
+  positionKey,
   START_FEN,
   takesPiece,
   VARIANT_ANTI,
@@ -109,6 +118,16 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const [selected, setSelected] = useState<number | null>(null);
   const [promotion, setPromotion] = useState<{ from: number; to: number } | null>(null);
 
+  /** Who is across the board. The computer plays Black; the visitor plays White. */
+  const [opponent, setOpponent] = useState<Opponent>("computer");
+  /** True while a search is running. The board takes no input then, so a human cannot move for the computer. */
+  const [thinking, setThinking] = useState(false);
+  /**
+   * A refusal the service will keep giving. Set once and never cleared by a re-render, so a refused report is not
+   * re-posted on a loop; the panel offers an explicit retry instead.
+   */
+  const [reportRefused, setReportRefused] = useState<string | null>(null);
+
   const [start, setStart] = useState<ChessStart | null>(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
@@ -118,6 +137,24 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const [reporting, setReporting] = useState(false);
   const [sentPayload, setSentPayload] = useState<string | null>(null);
   const reportStarted = useRef(false);
+  /**
+   * The board as it is *now*, for a search that started on an earlier one.
+   *
+   * A ref rather than a dependency: the reply effect must not re-run because the position moved under it — it has to
+   * compare against the board the search was launched on and drop an answer that no longer applies.
+   */
+  const gameRef = useRef<ChessGame>(game);
+  gameRef.current = game;
+  /** One number per search. A reply whose number is stale belongs to a board that is gone. */
+  const searchId = useRef(0);
+  /**
+   * The last board a search was started for.
+   *
+   * `thinking` is state, so the reply effect re-runs when it is cleared — normally on a board whose turn is White's,
+   * which returns immediately. This makes the remaining case safe too: if a search ever answered "no move" on a board
+   * the outcome still calls ongoing, the same position is not searched twice in a loop.
+   */
+  const searchedKey = useRef<string | null>(null);
   // One id per game: the listing id this page is opened with is the same for every game, and the service treats
   // `game_id` as unique — a second game under it is a duplicate, another wallet's is a conflict.
   const gameReportId = useRef<string>(newChessGameId());
@@ -139,14 +176,59 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const forced = useMemo(() => captureIsForced(game.position), [game]);
   const finished = outcome.kind !== "ongoing";
 
+  /**
+   * The computer's reply.
+   *
+   * One effect, keyed on the board: when it is the computer's turn and the ruleset has an opponent, a search starts,
+   * and the answer is applied only if it still belongs to this board. Two things would go wrong without that check —
+   * an undo or a new game during the search would have its answer played onto a different position, and two searches
+   * for one move (a re-render, a double click) would play two replies.
+   *
+   * `searchId` is what makes "still belongs here" cheap: every new board increments it, so a reply from an older
+   * search fails the identity test before the position is even compared. `replyIsCurrent` then covers the case the
+   * number cannot — one board that reached the same id through a different route is impossible, but a *stale* answer
+   * for an unchanged board is not, and a mate resigned mid-search must not be played.
+   */
+  useEffect(() => {
+    if (!engineOwesReply({ opponent, mode: gameMode, game, ongoing: outcome.kind === "ongoing", thinking })) return;
+    const startedAt = game.position;
+    const key = String(positionKey(startedAt));
+    if (searchedKey.current === key) return;
+    searchedKey.current = key;
+    const id = ++searchId.current;
+    setThinking(true);
+    void chooseMove(game, gameMode)
+      .then((reply) => {
+        if (searchId.current !== id) return;
+        const current = gameRef.current;
+        if (reply === null || !replyIsCurrent(startedAt, current.position)) return;
+        const next = playMove(current, reply);
+        if (next !== null) {
+          setGame(next);
+          setSelected(null);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (searchId.current === id) setThinking(false);
+      });
+  }, [game, gameMode, opponent, outcome, thinking]);
+
   const begin = useCallback((next: PlayMode, position?: Position) => {
     if (next === "random" && position === undefined) return;
+    // Any search in flight belongs to the board being replaced.
+    searchId.current += 1;
+    setThinking(false);
+    // A ruleset with no browser opponent cannot keep one: this is the moment the ruleset becomes the game's own, and
+    // the control below is disabled with a reason rather than left pointing at an opponent that will not move.
+    if (!aiPlays(next)) setOpponent("two");
     setGameMode(next);
     setGame(newGame(next === "anti" ? ANTI_START : position));
     setSelected(null);
     setPromotion(null);
     setReport(null);
     setReportError(null);
+    setReportRefused(null);
     setReporting(false);
     setSentPayload(null);
     reportStarted.current = false;
@@ -207,6 +289,9 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   const chooseMode = useCallback(
     (next: PlayMode) => {
       setMode(next);
+      // The opponent is a property of the game being played, not of the ruleset picked for the next one: a board with
+      // moves on it keeps its opponent until `begin` replaces it, which is where a ruleset without a computer
+      // opponent actually takes effect.
       const untouched = game.moves.length === 0;
       const mayRestart = untouched || finished;
       if (next === "classic" || next === "anti") {
@@ -248,12 +333,23 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   useEffect(() => {
     // A win is a win in whatever vocabulary its ruleset ends in: a mate in Classic and Random, and in Anti-Chess the
     // opponent having lost every piece or having no move left. A mate-only test would have filed no anti win at all.
-    if (outcome.kind !== "mate" && outcome.kind !== "anti-win") return;
-    if (outcome.winner !== WHITE) return;
+    const whiteWon = (outcome.kind === "mate" || outcome.kind === "anti-win") && outcome.winner === WHITE;
+    const send = shouldSendReport({
+      ongoing: outcome.kind === "ongoing",
+      whiteWon,
+      plies: game.moves.length,
+      signedIn: session !== null && sessionAddress !== null,
+      addressMatches:
+        sessionAddress !== null && sessionAddress.toLowerCase() === (walletAddress ?? "").toLowerCase(),
+      started: reportStarted.current,
+      inFlight: reporting,
+      reported: report !== null,
+      refused: reportRefused,
+    });
+    if (!send) return;
+    // `shouldSendReport` already refused both of these; repeating the test here is what lets the compiler see that the
+    // session and its address are real values rather than a promise made by a function in another module.
     if (session === null || sessionAddress === null) return;
-    if (sessionAddress.toLowerCase() !== (walletAddress ?? "").toLowerCase()) return;
-    if (game.moves.length < MIN_CHESS_PLIES) return;
-    if (reportStarted.current || reporting || report !== null) return;
 
     reportStarted.current = true;
     setReporting(true);
@@ -280,20 +376,30 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
       })
         .then((answered) => setReport(answered))
         .catch((error: unknown) => {
-          reportStarted.current = false;
-          setReportError(describeFailure(error));
+          // A refusal is terminal for this game: `reportStarted` stays false so an explicit retry can run, but
+          // `reportRefused` is what stops the effect from re-posting the same game on its own.
+          const message = describeFailure(error);
+          setReportRefused(message);
+          setReportError(message);
         })
         .finally(() => setReporting(false));
     } catch (error) {
-      reportStarted.current = false;
+      const message = describeFailure(error);
+      setReportRefused(message);
       setReporting(false);
-      setReportError(describeFailure(error));
+      setReportError(message);
     }
-  }, [game, outcome, session, sessionAddress, walletAddress, reporting, report, gameId, gameMode]);
+  }, [game, outcome, session, sessionAddress, walletAddress, reporting, report, reportRefused, gameId, gameMode]);
 
   const onSquare = useCallback(
     (square: number) => {
       if (outcome.kind !== "ongoing" || promotion !== null) return;
+      // While the computer is thinking the board takes nothing: a human move made in that window would be a second
+      // move on a board the search is already answering for.
+      if (thinking) return;
+      // Against the computer the visitor is White, so Black's turn is not theirs to play — the same rule the Android
+      // board applies, stated here rather than inferred from whose piece was clicked.
+      if (opponent === "computer" && game.position.sideToMove !== WHITE) return;
       if (selected !== null) {
         const candidates = moves.filter((candidate) => candidate.from === selected && candidate.to === square);
         if (candidates.length > 1) {
@@ -312,7 +418,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
       const piece = game.position.squares[square];
       setSelected(piece !== 0 && colourOf(piece) === game.position.sideToMove ? square : null);
     },
-    [game, outcome, promotion, selected, moves],
+    [game, outcome, promotion, selected, moves, thinking, opponent],
   );
 
   const commitPromotion = useCallback(
@@ -338,8 +444,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
           Ultra Chess
         </h1>
         <p className="mt-3 max-w-2xl text-sm leading-7 text-platinum/60">
-          Classic, Random and Anti-Chess. Both sides are played on this board; the games service replays every move
-          and files the result.
+          Classic, Random and Anti-Chess. Play the computer — you are White — or take both sides on this board. The
+          games service replays every move and files the result.
         </p>
       </div>
 
@@ -352,7 +458,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
             lastMove={lastMove}
             inCheck={!finished && isInCheck(game.position)}
             forced={!finished && forced}
-            disabled={finished}
+            // Locked when the game is over, while the computer is thinking, and — against the computer — on its turn.
+            disabled={finished || thinking || (opponent === "computer" && game.position.sideToMove !== WHITE)}
             onSquare={onSquare}
           />
 
@@ -393,7 +500,8 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
             aria-live="polite"
             className="mt-5 font-mono text-xs leading-6 tracking-[0.06em] text-platinum/80"
           >
-            {status}
+            {thinking ? "The computer is choosing a reply…" : status}
+            {opponent === "computer" && !finished && !thinking ? " You are White." : ""}
           </p>
         </div>
 
@@ -451,6 +559,47 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                 ) : null}
               </div>
             )}
+          </Strip>
+
+          {/* Who is across the board. Stated before the ruleset, because it changes who may touch the pieces: against
+              the computer the visitor is White and Black's turn is not theirs to play. */}
+          <Strip label="Opponent">
+            <div role="radiogroup" aria-label="Who plays Black" className="grid grid-cols-2 gap-px bg-platinum/10">
+              {(
+                [
+                  ["computer", "Computer · you are White"],
+                  ["two", "Two players"],
+                ] as const
+              ).map(([candidate, label]) => {
+                const active = opponent === candidate;
+                const unavailable = candidate === "computer" && !aiPlays(gameMode);
+                return (
+                  <button
+                    key={candidate}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    aria-disabled={unavailable}
+                    disabled={unavailable}
+                    onClick={() => setOpponent(candidate)}
+                    className={[
+                      "min-h-11 bg-ink-black px-2 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors",
+                      "border-b-2",
+                      "focus:outline-none focus:ring-2 focus:ring-cyan-glow focus:ring-offset-2 focus:ring-offset-ink-black",
+                      active ? "border-cyan-glow text-cyan-glow" : "border-transparent text-platinum-muted hover:text-platinum",
+                      unavailable ? "cursor-not-allowed opacity-40 hover:text-platinum-muted" : "",
+                    ].join(" ")}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-3 text-xs leading-5 text-platinum-muted">
+              {aiPlays(gameMode)
+                ? "The computer answers every move you make. Its search runs in this browser, on the same rules the board uses, so it cannot offer a move the referee would refuse."
+                : "Anti-Chess has no computer opponent here: the browser engine plays Classic and Random. Take both sides on this board instead."}
+            </p>
           </Strip>
 
           <Strip label="Mode">
@@ -575,6 +724,12 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
               signedIn={session !== null}
               plies={game.moves.length}
               payloadHex={sentPayload}
+              refused={reportRefused}
+              onRetry={() => {
+                // The one way past a terminal refusal: a person decides to send it again. Nothing retries on its own.
+                setReportRefused(null);
+                setReportError(null);
+              }}
             />
           </Strip>
         </div>
@@ -715,9 +870,22 @@ interface ReportPanelProps {
   readonly signedIn: boolean;
   readonly plies: number;
   readonly payloadHex: string | null;
+  /** The service's sentence for a refusal a retry cannot fix. While set, nothing is sent automatically. */
+  readonly refused: string | null;
+  readonly onRetry: () => void;
 }
 
-function ReportPanel({ outcome, report, reportError, reporting, signedIn, plies, payloadHex }: ReportPanelProps) {
+function ReportPanel({
+  outcome,
+  report,
+  reportError,
+  reporting,
+  signedIn,
+  plies,
+  payloadHex,
+  refused,
+  onRetry,
+}: ReportPanelProps) {
   if (outcome.kind === "ongoing") {
     return <p className="text-xs leading-5 text-platinum-muted">Nothing to report. The game is still being played.</p>;
   }
@@ -776,6 +944,26 @@ function ReportPanel({ outcome, report, reportError, reporting, signedIn, plies,
       <p className="text-xs leading-5 text-platinum-muted">
         Sign in above to report this game. Nothing is sent while no session exists.
       </p>
+    );
+  }
+  if (refused !== null) {
+    return (
+      <div className="space-y-2" data-testid="chess-report-refused">
+        <p className="text-xs leading-5 text-platinum-muted">
+          The service refused this result. It is not being sent again on its own: a refusal about this game does not
+          change because the page asked twice.
+        </p>
+        <p role="alert" className="border border-amber-300/40 px-3 py-2 text-xs leading-5 text-amber-200/90">
+          {refused}
+        </p>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="inline-flex min-h-11 items-center border border-platinum/20 px-4 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum transition-colors hover:border-cyan-glow hover:text-cyan-glow focus:outline-none focus:ring-2 focus:ring-cyan-glow"
+        >
+          Try this game again
+        </button>
+      </div>
     );
   }
   return (
