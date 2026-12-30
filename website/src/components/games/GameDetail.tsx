@@ -236,12 +236,16 @@ export default function GameDetail({ gameId }: GameDetailProps) {
             <span className="text-platinum-muted">hosting not reported</span>
           )}
           <span className="flex items-center gap-1.5 text-platinum/75">
-            {game.resultsVerified ? (
+            {verificationCopy(game).ok ? (
               <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
             ) : (
               <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {game.resultsVerified ? "results verified" : "results not verified"}
+            {verificationCopy(game).ok
+              ? game.runtime?.verification === "native"
+                ? "verified natively"
+                : "results verified"
+              : "results not verified"}
           </span>
         </div>
 
