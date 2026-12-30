@@ -137,6 +137,20 @@ export function runtimeRewardTerms(runtime: GameRuntimeStatus, unitLabel: string
   return `${rewards.units} base units for ${outcomes ? `an eligible ${outcomes} (${unitLabel})` : unitLabel}, up to ${playerLimit} and ${gameLimit} per UTC day.`;
 }
 
+/**
+ * Why no terms are shown, in the player's words.
+ *
+ * Two different states must not share a sentence. A policy that exists but is switched off (a rollback leaves
+ * exactly that) is not "no policy published", and telling a player nothing is published would be false. The wording
+ * matches {@link runtimeRewardLabel} so a card and the page beneath it cannot contradict each other.
+ */
+export function runtimeRewardAbsence(runtime: GameRuntimeStatus): string {
+  if (runtime.rewards.source === "policy") {
+    return "ULTRA rewards are declared for this game but disabled on this deployment, so no reward is paid until an operator enables them.";
+  }
+  return "No approved reward policy is published for this game on this deployment, so no reward is promised.";
+}
+
 export function hostingLabel(hosting: GameHostingModel): string {
   switch (hosting) {
     case "ultranet_hosted":

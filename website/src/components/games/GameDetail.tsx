@@ -21,6 +21,7 @@ import {
   endpointStatusLabel,
   fetchGame,
   formatPublishedDate,
+  runtimeRewardAbsence,
   runtimeRewardTerms,
 } from "@/lib/games";
 import type { GameEconomics, GameSummary } from "@/lib/games.types";
@@ -377,8 +378,7 @@ export default function GameDetail({ gameId }: GameDetailProps) {
                   builtinGameForCatalogId(game.gameId)?.internal === "grid"
                     ? "a completed 10-board set"
                     : "an eligible result",
-                ) ??
-                  "No approved reward policy is published for this game on this deployment, so no reward is promised."}
+                ) ?? runtimeRewardAbsence(game.runtime)}
               </p>
             ) : (
               <p className="mt-2 text-sm leading-6 text-platinum/70">{catalogEconomicsSummary(economics)}</p>

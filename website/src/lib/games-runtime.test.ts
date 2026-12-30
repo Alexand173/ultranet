@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeGame, runtimeRewardLabel, runtimeRewardTerms } from "@/lib/games";
+import { normalizeGame, runtimeRewardAbsence, runtimeRewardLabel, runtimeRewardTerms } from "@/lib/games";
 import type { GameEconomics, GameRuntimeStatus } from "@/lib/games.types";
 
 /**
@@ -137,5 +137,48 @@ describe("the reward copy", () => {
     expect(runtimeRewardLabel(status)).toContain("disabled on this deployment");
     expect(runtimeRewardLabel(status)).not.toContain("base units per eligible result");
     expect(runtimeRewardTerms(status, "a completed set")).toBeNull();
+  });
+
+  it("says a declared-but-disabled rail is switched off, not that no policy exists", () => {
+    // The state a rollback leaves behind: the policy row still exists, the game's flag is off. Saying "no policy is
+    // published" here would be false, and it is the sentence a player would read while the pool is still funded.
+    const declared = {
+      gameId: RUNTIME,
+      chainId: 1,
+      verification: "native" as const,
+      verified: true,
+      rewards: {
+        enabled: false,
+        units: 30,
+        eligible: "win",
+        perPlayerPerDay: 1,
+        perGamePerDay: 500,
+        policyVersion: 1,
+        source: "policy" as const,
+      },
+      pool: null,
+    };
+    expect(runtimeRewardAbsence(declared)).toContain("disabled on this deployment");
+    expect(runtimeRewardAbsence(declared)).not.toContain("No approved reward policy");
+  });
+
+  it("says no policy is published when the runtime has none", () => {
+    const none = {
+      gameId: RUNTIME,
+      chainId: 1,
+      verification: "native" as const,
+      verified: true,
+      rewards: {
+        enabled: false,
+        units: 0,
+        eligible: "",
+        perPlayerPerDay: 0,
+        perGamePerDay: 0,
+        policyVersion: null,
+        source: "platform" as const,
+      },
+      pool: null,
+    };
+    expect(runtimeRewardAbsence(none)).toContain("No approved reward policy");
   });
 });
