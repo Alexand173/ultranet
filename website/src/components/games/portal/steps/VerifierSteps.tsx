@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { usePortal } from "@/components/games/portal/portal-context";
 import {
   Button,
@@ -15,7 +15,7 @@ import {
   TextArea,
   TextInput,
 } from "@/components/games/portal/PortalUi";
-import { verifierTargetGameId } from "@/lib/builtin-games";
+import { builtinGameForRegistryId, verifierTargetGameId } from "@/lib/builtin-games";
 import {
   MAX_VERIFIER_SUBMIT_BODY_BYTES,
   VECTOR_TEMPLATE,
@@ -66,6 +66,12 @@ function VerifierSubmitStep() {
   const portal = usePortal();
   const game = portal.game;
 
+  // A built-in game is filed under its derived registry identity, so an approval lands where the checkpoint
+  // code and the runtime look for it. A catalog game keeps its own id. Computed before the guard below so
+  // the form's defaults can follow the same answer.
+  const verifierTarget = game ? verifierTargetGameId(game) ?? game.gameId : null;
+  const shipped = verifierTarget ? builtinGameForRegistryId(verifierTarget)?.verifierDefaults ?? null : null;
+
   const [version, setVersion] = useState(() => String((portal.verifier?.version ?? 0) + 1));
   const [moduleHash, setModuleHash] = useState("");
   const [abiVersion, setAbiVersion] = useState("1");
@@ -80,6 +86,21 @@ function VerifierSubmitStep() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; code: string } | null>(null);
   const [done, setDone] = useState<string | null>(null);
+
+  // Start on the declaration the package was proved against. Seeded once, and only into fields the
+  // operator has not typed in yet: an effect that re-ran would overwrite a correction.
+  const seeded = useRef(false);
+  useEffect(() => {
+    if (seeded.current || !shipped) return;
+    seeded.current = true;
+    setAbiVersion(String(shipped.abiVersion));
+    setInputSchema(shipped.inputSchema);
+    setOutputSchema(shipped.outputSchema);
+    setFuel(String(shipped.fuel));
+    setMemoryPages(String(shipped.memoryPages));
+    setMaxInputBytes(String(shipped.maxInputBytes));
+    setMaxRunMs(String(shipped.maxRunMs));
+  }, [shipped]);
 
   const limits = useMemo(
     () => ({
@@ -122,9 +143,8 @@ function VerifierSubmitStep() {
     );
   }
 
-  // A built-in game is filed under its derived registry identity, so that an approval lands where the
-  // checkpoint code and the grid producer look for it. A catalog game keeps its own id.
-  const verifierTarget = verifierTargetGameId(game) ?? game.gameId;
+  // Narrowed for the rest of the step: the guard above proves the game exists, so the target is a string.
+  const targetId = verifierTarget ?? game.gameId;
 
   const commit = () => {
     setBusy(true);
@@ -151,7 +171,7 @@ function VerifierSubmitStep() {
         });
 
         const body = await buildVerifierSubmitBody(portal.signer, {
-          gameId: verifierTarget,
+          gameId: targetId,
           chainId: game.chainId ?? portal.chain!.id,
           version: Number(version),
           moduleHash: moduleHash.trim().toLowerCase(),
@@ -213,8 +233,8 @@ function VerifierSubmitStep() {
         }
       >
         <p className="mb-5 font-mono text-[11px] leading-6 text-platinum-muted">
-          Filed under <span className="break-all text-platinum">{verifierTarget}</span>
-          {verifierTarget !== game.gameId && (
+          Filed under <span className="break-all text-platinum">{targetId}</span>
+          {targetId !== game.gameId && (
             <>
               {" "}
               — the engine identity of {game.name}, because a built-in game is named by its engine rather than by

@@ -2440,6 +2440,14 @@ impl GamesStore {
                             tracing::debug!(reason = %nothing, match_id = %input.match_id, "no PvP charge for this finish");
                         }
                     }
+                } else {
+                    // A draw, or a match against a machine: nobody is charged, so both held stakes return. Without
+                    // this branch the money stays `held` after the match is over — the loss is silent, and it lasts
+                    // until the expiry worker reaches the row.
+                    let released = stakes_release_match(tx, &input.match_id)?;
+                    if released > 0 {
+                        tracing::debug!(match_id = %input.match_id, released, "released stakes for a finish that charges nobody");
+                    }
                 }
                 Ok(RecordedSignedEvent {
                     outcome: input.outcome.clone(),
@@ -2869,6 +2877,19 @@ fn stake_claim(
         // A draw charges nobody, and neither does an outcome this service does not use to decide a winner.
         _ => None,
     })
+}
+
+/// Release every stake still held for one match, inside the caller's transaction.
+///
+/// [`stake_claim`] answers `None` when nobody owes anything: a draw has no loser, and a match against a machine
+/// names no wallet. Nothing is collected in that case, so the stakes that were held for the match have to go back.
+/// Left `held`, a player's own units stay locked behind a game that is already over, until the expiry worker
+/// happens to look — and that worker releases on a timer, not on the result.
+fn stakes_release_match(tx: &rusqlite::Transaction<'_>, match_id: &str) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        "UPDATE match_stakes SET state = 'released' WHERE match_id = ?1 AND state = 'held'",
+        params![match_id],
+    )?)
 }
 
 /// Claim the loser's stake for one finish, inside the caller's transaction.

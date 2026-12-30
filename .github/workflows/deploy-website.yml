@@ -102,6 +102,10 @@ jobs:
 
       - name: Build website
         working-directory: website
+        env:
+          # Embedded at build time, like every NEXT_PUBLIC_* value, so it has to be present here and not only on
+          # the host. Unset is safe: the portal omits the destination and names the payout address in words.
+          NEXT_PUBLIC_GAMES_PAYOUT_ADDRESS: ${{ vars.GAMES_PAYOUT_ADDRESS }}
         run: npm run build
 
       - name: Verify generated whitepaper asset

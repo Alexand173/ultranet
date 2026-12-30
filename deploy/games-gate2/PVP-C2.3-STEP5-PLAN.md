@@ -216,5 +216,3 @@ commit-a, push-a, merge-a i deploy-a.
 - Zapažanje bez popravke: `failed` red nosi `attempts = 0` iako nosi razlog pokušaja. Ili worker ne broji prvi
   pokušaj, ili se neuspeh upisuje pre nego što se pokušaj evidentira. Nije dirano — menja `match_payouts`, ne ovaj
   korak.
-
-

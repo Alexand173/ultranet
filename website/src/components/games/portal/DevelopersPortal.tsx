@@ -8,6 +8,7 @@ import { PortalProvider, usePortal } from "@/components/games/portal/portal-cont
 import { Panel, StatusGlyph, StatusLabel } from "@/components/games/portal/PortalUi";
 import IdentitySteps from "@/components/games/portal/steps/IdentitySteps";
 import CatalogSteps from "@/components/games/portal/steps/CatalogSteps";
+import PoolStep from "@/components/games/portal/steps/PoolStep";
 import ReferenceSteps from "@/components/games/portal/steps/ReferenceSteps";
 import VerifierSteps from "@/components/games/portal/steps/VerifierSteps";
 import MonitorStep from "@/components/games/portal/steps/MonitorStep";
@@ -23,7 +24,7 @@ import {
 } from "@/lib/games-portal.types";
 
 /**
- * The developer portal shell: twelve steps, one panel at a time, and a navigation rail that says where you are and
+ * The developer portal shell: thirteen steps, one panel at a time, and a navigation rail that says where you are and
  * what is stopping you.
  *
  * The step lives in the query string (`?step=hosting&chain=1&game=…`), so a reload keeps the developer where they
@@ -112,6 +113,9 @@ function PortalBody({ step, onSelectStep }: { step: PortalStepId; onSelectStep: 
       configured: portal.configured,
       verifier: portal.verifier,
       published: portal.game !== null && portal.game.publishedAt !== null,
+      // Read, not remembered: a claim that was refused leaves the pool at whatever the service still holds, and
+      // a pool this page could not read reports `null` rather than "nothing funded".
+      poolFunded: portal.pool === null ? null : portal.pool.funded > 0,
       catalogUnreadable: portal.catalogError !== null && portal.game === null,
     }),
     [
@@ -121,6 +125,7 @@ function PortalBody({ step, onSelectStep }: { step: PortalStepId; onSelectStep: 
       portal.game,
       portal.ownsChain,
       portal.phase,
+      portal.pool,
       portal.verifier,
       portal.walletAddress,
     ],
@@ -146,9 +151,9 @@ function PortalBody({ step, onSelectStep }: { step: PortalStepId; onSelectStep: 
           Publish a game on UltraNet
         </h1>
         <p className="mt-4 max-w-3xl text-base leading-7 text-platinum/70">
-          Twelve steps, from the key in your browser to a listing players can see. Every change to a game is
-          signed here, by the key that owns its AppChain, and checked against the ledger by the service. UltraNet
-          never holds your key and never signs for you.
+          Thirteen steps, from the key in your browser to a listing players can see and a pool that pays for it.
+          Every change to a game is signed here, by the key that owns its AppChain, and checked against the ledger
+          by the service. UltraNet never holds your key and never signs for you.
         </p>
         <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-2 font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
           <span>
@@ -245,6 +250,8 @@ function StepBody({ step }: { step: PortalStepId }) {
     case "token":
     case "publish":
       return <CatalogSteps step={step} />;
+    case "pool":
+      return <PoolStep />;
     case "sdk":
     case "events":
     case "anchoring":

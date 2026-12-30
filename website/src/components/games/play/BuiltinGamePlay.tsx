@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Lock, RotateCcw, ShieldAlert, ShieldCheck, Send } from "lucide-react";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import ChessPlay from "@/components/games/play/ChessPlay";
@@ -9,7 +9,9 @@ import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
 import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
 import { providerSigner } from "@/lib/games-admin-signing";
+import { fetchVerifierVersions, latestVerifier } from "@/lib/games-portal";
 import {
+  EXAMPLE_LEVEL,
   buildAnswerRequest,
   dayProgress,
   freshTurns,
@@ -67,6 +69,17 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
   const builtin = builtinGameForCatalogId(gameId);
   const unlocked = sessionState === "unlocked";
 
+  /**
+   * The registry's own answer about this game's module.
+   *
+   * The strip under the title used to state "verifier not approved" as fixed text, which said the same thing
+   * whatever the registry held. It is read from `GET /api/games/verifiers/{registry id}` instead: a warning that
+   * cannot go away is not information, and one that never appears would be worse.
+   */
+  const [verifier, setVerifier] = useState<
+    { status: string; moduleHash: string } | null | undefined
+  >(undefined);
+
   /** The live session, minted with the site's existing challenge when this page does not already hold one. */
   const ensureSession = useCallback(async (): Promise<GamesSession> => {
     if (session && walletAddress && session.address.toLowerCase() === walletAddress.toLowerCase()) return session;
@@ -78,6 +91,25 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
     setSession(live);
     return live;
   }, [session, signer, walletAddress]);
+
+  useEffect(() => {
+    if (!builtin) return;
+    let live = true;
+    fetchVerifierVersions(builtin.registryGameId)
+      .then((versions) => {
+        if (!live) return;
+        // The service does not promise an order, and an approval applies to the highest version — the same rule
+        // the portal's step 8 and step 9 use. Taking `versions[0]` showed a revoked v1 beside an approved v2.
+        const latest = latestVerifier(versions);
+        setVerifier(latest ? { status: latest.status, moduleHash: latest.moduleHash } : null);
+      })
+      .catch(() => {
+        if (live) setVerifier(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [builtin]);
 
   const reasonOf = (problem: unknown, fallback: string): string =>
     isGamesApiError(problem)
@@ -205,31 +237,62 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
         judges every answer — this page draws what it is given and sends what the player does.
       </p>
 
-      <dl className="mt-6 grid gap-2 border border-platinum/10 bg-ink-black px-5 py-4 font-mono text-[11px] sm:grid-cols-3">
-        <div>
-          <dt className="text-platinum-muted">Catalog game</dt>
-          <dd className="mt-1 break-all text-platinum/85">{builtin.catalogGameId}</dd>
-        </div>
-        <div>
-          <dt className="text-platinum-muted">Engine identity</dt>
-          <dd className="mt-1 break-all text-platinum/85">{builtin.registryGameId}</dd>
-        </div>
-        <div>
-          <dt className="text-platinum-muted">AppChain</dt>
-          <dd className="mt-1 text-platinum/85">#{builtin.chainId}</dd>
-        </div>
-      </dl>
+      {/* The ids are for support and for comparing a page against the service, not for a player deciding to play.
+          They stay on the page and out of the way: a disclosure costs one click and reads as detail, not headline. */}
+      <details className="mt-6 border border-platinum/10 bg-ink-black px-5 py-3">
+        <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-[0.16em] text-platinum-muted hover:text-cyan-glow">
+          Identifiers
+        </summary>
+        <dl className="mt-3 grid gap-2 font-mono text-[11px] sm:grid-cols-3">
+          <div>
+            <dt className="text-platinum-muted">Catalog game</dt>
+            <dd className="mt-1 break-all text-platinum/85">{builtin.catalogGameId}</dd>
+          </div>
+          <div>
+            <dt className="text-platinum-muted">Runtime game</dt>
+            <dd className="mt-1 break-all text-platinum/85">{builtin.registryGameId}</dd>
+          </div>
+          <div>
+            <dt className="text-platinum-muted">AppChain</dt>
+            <dd className="mt-1 text-platinum/85">#{builtin.chainId}</dd>
+          </div>
+        </dl>
+      </details>
 
       <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 border border-platinum/10 px-5 py-3 font-mono text-[11px]">
-        <span className="flex items-center gap-2 text-platinum/80">
-          <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-          WASM verifier not approved
-        </span>
-        <span className="flex items-center gap-2 text-platinum/80">
-          <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
-          Results judged by the UltraNet engine
-        </span>
-        <span className="text-platinum-muted">Free to play — no entry, no rewards</span>
+        {verifier === undefined ? (
+          <span className="text-platinum-muted">Reading verifier status…</span>
+        ) : verifier === null ? (
+          // An unreadable status is not an approval: a player is told prizes are not on, not which read failed.
+          <span className="flex items-center gap-2 text-platinum-muted">
+            <ShieldAlert className="h-3.5 w-3.5 text-amber-300/70" aria-hidden="true" />
+            Prizes not enabled yet
+          </span>
+        ) : verifier.status === "approved" ? (
+          <>
+            <span className="flex items-center gap-2 text-platinum/80">
+              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow" aria-hidden="true" />
+              Prizes enabled
+            </span>
+            <span className="break-all text-platinum-muted">
+              module {verifier.moduleHash.slice(0, 16)}…
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="flex items-center gap-2 text-platinum/80">
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+              Prizes not enabled yet
+            </span>
+            <span className="flex items-center gap-2 text-platinum/80">
+              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
+              Results judged by the UltraNet engine
+            </span>
+          </>
+        )}
+        {/* Nothing on this page can record a result or move units, so nothing here costs any: the fee badge states
+            that, and this comment used to claim an engine opponent the Grid page has never had. */}
+        <span className="text-platinum-muted">No entry fee</span>
       </div>
 
       <section aria-labelledby="play-board" className="mt-6 border border-platinum/10 bg-ink-black p-5">
@@ -238,13 +301,26 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
         </h2>
 
         {!walletAddress ? (
-          <p className="mt-3 text-sm leading-6 text-platinum/70">
-            This browser holds no wallet. A board belongs to an address, so there is nothing to load yet.{" "}
-            <Link href="/login" className="text-cyan-glow/80 underline decoration-dotted underline-offset-4 hover:text-cyan-glow">
-              Set up or unlock a wallet
-            </Link>
-            .
-          </p>
+          <div className="mt-3">
+            <p className="text-sm leading-6 text-platinum/70">
+              This browser holds no wallet. A board belongs to an address, so there is nothing to load yet.{" "}
+              <Link href="/login" className="text-cyan-glow/80 underline decoration-dotted underline-offset-4 hover:text-cyan-glow">
+                Set up or unlock a wallet
+              </Link>
+              .
+            </p>
+            {/* Shown before a wallet exists, because "what is this game" is a fair question to ask first. It is
+                decorative on purpose: the tiles are hidden from assistive technology so nobody is read three tiles
+                they cannot play, and the caption says where the real board comes from. */}
+            <figure className="mt-4 max-w-xl">
+              <div aria-hidden="true">
+                <GridBoard level={EXAMPLE_LEVEL} turns={freshTurns(EXAMPLE_LEVEL)} onTurn={() => {}} disabled />
+              </div>
+              <figcaption className="mt-2 font-mono text-[10px] uppercase tracking-[0.12em] text-platinum-muted">
+                Example board · today&apos;s boards arrive from the service for your address
+              </figcaption>
+            </figure>
+          </div>
         ) : null}
 
         {walletAddress && !unlocked ? (

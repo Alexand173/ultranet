@@ -119,11 +119,16 @@ impl Policy {
                 // The referee's verdict counts only once the registry has approved that module on this chain.
                 verification: Verification::AdapterRegistry,
                 reward_units: 100,
-                rewarded_per_address_per_day: 3,
-                // The review's recommended ceiling for the game nobody can verify (§6, P1), not V2's
-                // 2,000. Turning chess on should give the exposure that was argued for, not ten times it
-                // because a second line was left out.
-                rewarded_per_day: 200,
+                // Ten a day: the approved economic decision, and exactly `MAX_REWARDED_PER_ADDRESS_PER_DAY`, so it
+                // is the most this figure may be. A pool-paid game is limited by its approved pool policy rather
+                // than by this number (`decide` answers an AdapterRegistry game before the counters), so this is
+                // what the status output and the legacy balance path report — it has to agree with the policy.
+                rewarded_per_address_per_day: 10,
+                // Twenty a day, not 200: the approved game-wide limit is 2,000 base units, and at 100 units a win
+                // that is twenty rewards. The 200 was the review's ceiling for a game nobody could verify (§6, P1);
+                // with a verifier and a funded pool as the binding limit, this states the decided number instead of
+                // ten times it. Note what twenty means: two players who each take their ten exhaust the day.
+                rewarded_per_day: 20,
                 pays: false,
                 // Nothing: chess pays per result, so it has no completion to bound.
                 completion_ceiling_units: 0,
@@ -515,11 +520,15 @@ mod tests {
             "the platform's ceiling on what one finished day may promise"
         );
         assert_eq!(policy.chess.reward_units, 100, "R4: the standard reward");
-        assert_eq!(policy.chess.rewarded_per_address_per_day, 3);
+        assert_eq!(
+            policy.chess.rewarded_per_address_per_day,
+            crate::games::config::MAX_REWARDED_PER_ADDRESS_PER_DAY,
+            "the approved ten a day, which is also the platform's ceiling on it"
+        );
         assert_eq!(policy.grid.rewarded_per_day, 2_000);
         assert_eq!(
-            policy.chess.rewarded_per_day, 200,
-            "chess's ceiling is the reviewed one, so switching it on cannot multiply the exposure"
+            policy.chess.rewarded_per_day, 20,
+            "2,000 base units a day at 100 a win: the approved game-wide limit, not ten times it"
         );
         assert_eq!(policy.rewarded_global_per_day, 20_000);
         assert_eq!(policy.withdraw_min_units, 100);
@@ -924,12 +933,13 @@ mod tests {
         // it is turned on. Reporting a prize it would not pay would be the lie here.
         assert!(!policy.chess.pays);
         assert_eq!(format_units(grid_max), "0.000030");
-        // If P1 is revisited, the ceiling on one address is 30 + 300 = 330 units and no more.
+        // If P1 is revisited, the ceiling on one address is 30 + 1,000 = 1,030 units and no more: ten chess wins
+        // at 100 units is the approved daily limit for a player, and it is still a token sum (0.001030 `$ULTRA`).
         let paying = policy.with_chess_paying();
         let chess_max =
             paying.chess.reward_units * paying.chess.rewarded_per_address_per_day as u64;
-        assert_eq!(chess_max, 300);
-        assert_eq!(format_units(grid_max + chess_max), "0.000330");
+        assert_eq!(chess_max, 1_000);
+        assert_eq!(format_units(grid_max + chess_max), "0.001030");
     }
 
     #[test]

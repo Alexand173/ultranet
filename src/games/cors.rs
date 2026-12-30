@@ -56,7 +56,6 @@ use actix_web::{
             HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
             ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, VARY,
         },
-        Method,
     },
     web, HttpRequest, HttpResponse,
 };
@@ -321,6 +320,8 @@ pub async fn preflight_session(request: HttpRequest) -> HttpResponse {
 mod tests {
     use super::*;
     use actix_web::{
+        // Only the preflight tests name a method directly; the module itself sends the answer as a string.
+        http::Method,
         test::{call_service, init_service, TestRequest},
         App,
     };

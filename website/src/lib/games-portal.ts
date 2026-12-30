@@ -4,6 +4,8 @@ import type {
   AuditEntryRecord,
   CatalogGameRecord,
   GameStatus,
+  PolicyRowRecord,
+  PoolViewRecord,
   TestVectorRecord,
   ValidationScheme,
   VerifierStatus,
@@ -162,6 +164,79 @@ export function normalizeTestVector(value: unknown): TestVectorRecord | null {
   };
 }
 
+/**
+ * A reward pool, or `null` when it cannot be shown.
+ *
+ * All eight columns or nothing. `available` is what an owner funds against, and the service computes it as
+ * `funded - reserved - paid - withdrawn - fees_reserved - fees_paid`; a column this reader defaulted to zero would
+ * print a balance the ledger never agreed to. `pool` answers an empty pool with a row of zeros, so a zero here is
+ * always a number the service sent.
+ */
+export function normalizePool(value: unknown): PoolViewRecord | null {
+  if (!isRecord(value)) return null;
+  const gameId = readText(value.game_id);
+  if (!GAME_ID_PATTERN.test(gameId)) return null;
+  const funded = readInteger(value.funded);
+  const reserved = readInteger(value.reserved);
+  const paid = readInteger(value.paid);
+  const withdrawn = readInteger(value.withdrawn);
+  const feesReserved = readInteger(value.fees_reserved);
+  const feesPaid = readInteger(value.fees_paid);
+  const available = readInteger(value.available);
+  const columns = [funded, reserved, paid, withdrawn, feesReserved, feesPaid, available];
+  if (columns.some((amount) => amount === null)) return null;
+  return {
+    gameId,
+    funded: funded as number,
+    reserved: reserved as number,
+    paid: paid as number,
+    withdrawn: withdrawn as number,
+    feesReserved: feesReserved as number,
+    feesPaid: feesPaid as number,
+    available: available as number,
+  };
+}
+
+/**
+ * A reward policy row, or `null` when it cannot be shown.
+ *
+ * Stricter than the pool reader in one place: `version` and `status` are required, because they are the only
+ * evidence a proposal exists and where it stands. A row with terms but no version is a row the operator would read
+ * as "proposed" while nothing was stored under a number the decision route can name.
+ */
+export function normalizePolicyRow(value: unknown): PolicyRowRecord | null {
+  if (!isRecord(value)) return null;
+  const gameId = readText(value.game_id);
+  const policyHash = readText(value.policy_hash);
+  const status = readText(value.status);
+  const version = readInteger(value.version);
+  const rewardUnits = readInteger(value.reward_units);
+  const perPlayerPerDay = readInteger(value.per_player_per_day);
+  const perGamePerDay = readInteger(value.per_game_per_day);
+  const effectiveFrom = readInteger(value.effective_from);
+  const proposedAt = readInteger(value.proposed_at);
+  if (!GAME_ID_PATTERN.test(gameId) || policyHash.length === 0 || status.length === 0) return null;
+  if (version === null || version < 1) return null;
+  const terms = [rewardUnits, perPlayerPerDay, perGamePerDay, effectiveFrom, proposedAt];
+  if (terms.some((term) => term === null)) return null;
+  return {
+    gameId,
+    version,
+    rewardUnits: rewardUnits as number,
+    eligibleOutcomes: readText(value.eligible_outcomes),
+    perPlayerPerDay: perPlayerPerDay as number,
+    perGamePerDay: perGamePerDay as number,
+    effectiveFrom: effectiveFrom as number,
+    policyHash,
+    proposedBy: readText(value.proposed_by),
+    proposedAt: proposedAt as number,
+    status,
+    decidedBy: readNullableText(value.decided_by),
+    decidedAt: readInteger(value.decided_at),
+    decisionNote: readNullableText(value.decision_note),
+  };
+}
+
 function rows<T>(payload: unknown, key: string, normalize: (value: unknown) => T | null, what: string): T[] {
   if (!isRecord(payload) || !Array.isArray(payload[key])) {
     throw new GamesApiError(`The games service returned no ${what} array.`, 502, "unreadable_response");
@@ -256,6 +331,20 @@ export function hasConfiguration(history: AuditEntryRecord[]): boolean {
   return history.some((entry) => entry.action === "configure");
 }
 
+/**
+ * One game's reward pool.
+ *
+ * No session: `pool_status` is public, because the books a player's reward rests on are not a secret. The id is a
+ * *catalog* row — the service resolves the path through `catalog_game` before it reads a pool — so a built-in game
+ * must be asked about by its runtime id, not by the listing id it is published under.
+ */
+export async function fetchPool(gameId: string, signal?: AbortSignal): Promise<PoolViewRecord> {
+  const payload = await gamesGet(`/api/games/pools/${encodeURIComponent(gameId)}`, { signal });
+  const pool = normalizePool(payload);
+  if (!pool) throw new GamesApiError("The games service returned a pool that cannot be shown.", 502, "unreadable_response");
+  return pool;
+}
+
 // --- writes ---------------------------------------------------------------------------------------
 
 /**
@@ -291,13 +380,47 @@ export async function setPublished(gameId: string, body: unknown, signal?: Abort
   return game;
 }
 
+/**
+ * Claim one confirmed L1 transfer as a deposit into a game's pool.
+ *
+ * The reply is the pool as it stands *after* the deposit, so a caller renders the service's numbers rather than
+ * adding the amount it sent to the number it last read. Owner-proof authorisation only — no session token — and
+ * the service still checks the ledger: the hash must be a confirmed transfer from the signing wallet to the
+ * payout address, and it funds one pool once.
+ */
+export async function claimPoolFunding(gameId: string, body: unknown, signal?: AbortSignal): Promise<PoolViewRecord> {
+  const payload = await gamesPost(`/api/games/pools/${encodeURIComponent(gameId)}/funding`, body, { signal });
+  const pool = normalizePool(payload);
+  if (!pool) throw new GamesApiError("The claim was accepted but the reply cannot be read.", 502, "unreadable_response");
+  return pool;
+}
+
+/**
+ * Propose a reward policy for a game. Owner-signed, and inert.
+ *
+ * The reply is the stored row at `status: "proposed"`, so rendering it shows the version number the operator will
+ * decide on rather than an acknowledgement. Nothing in this call can make the policy pay: approval is a separate
+ * route that takes the deployment's operator token and has no CORS preflight, so it cannot be reached from here.
+ *
+ * The id in the path must be the game's **runtime** identity — the same rule as the pool itself, since the service
+ * re-digests the id it is given and keys the policy by it.
+ */
+export async function proposePoolPolicy(gameId: string, body: unknown, signal?: AbortSignal): Promise<PolicyRowRecord> {
+  const payload = await gamesPost(`/api/games/pools/${encodeURIComponent(gameId)}/policy`, body, { signal });
+  const policy = normalizePolicyRow(payload);
+  if (!policy) throw new GamesApiError("The proposal was accepted but the reply cannot be read.", 502, "unreadable_response");
+  return policy;
+}
+
 export async function submitVerifier(body: unknown, signal?: AbortSignal): Promise<VerifierVersionRecord> {
   const payload = await gamesPost("/api/games/verifiers", body, { signal });
   const verifier = normalizeVerifierVersion(payload);
   if (!verifier) throw new GamesApiError("The submission was accepted but the reply cannot be read.", 502, "unreadable_response");
   return verifier;
 }
-
+export async function linkChessIdentity(body: unknown, signal?: AbortSignal) {
+  return gamesPost("/api/games/identities", body, { signal });
+}
 /**
  * The portal's query string after `updates`, keeping every key it did not touch.
  *

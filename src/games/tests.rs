@@ -9224,7 +9224,7 @@ mod reward_pools {
         (game, keys)
     }
 
-    /// Approve what Chess pays: 100 units for a verified win, at most three a day per player.
+    /// Approve what Chess pays: 100 units for a verified win, at most ten a day per player.
     pub(super) async fn approve_chess_policy(h: &Harness, game: &CatalogGame, keys: &QuantumKeyPair) {
         let row = propose(h, keys, game, terms(100)).await.unwrap();
         h.service
@@ -10527,7 +10527,7 @@ mod reward_pools {
                 .collect();
             handles.into_iter().map(|handle| handle.join().unwrap()).collect()
         });
-        // The per-player limit also applies (3 a day), so count what the funds alone allow with distinct players.
+        // The per-player limit also applies, so count what the funds alone allow with distinct players.
         let granted = outcomes.iter().filter(|r| r.is_ok()).count();
         let pool = h.service.pool(&game.game_id).unwrap();
         assert_eq!(pool.reserved, 100 * granted as u64, "what was reserved is exactly what was granted");
@@ -11206,6 +11206,121 @@ mod reward_pools {
             store.match_charge("audit-settled-000").unwrap().expect("the settled charge").state,
             "settled",
         );
+    }
+
+    /// A finished game that charges nobody — a draw — returns both stakes.
+    ///
+    /// The alternative is a silent loss: the match is `settled`, both players see a result, and both stakes stay
+    /// `held` until the expiry worker happens to reach them. The release has to be in the transaction that settles
+    /// the match, which is what this asserts.
+    #[tokio::test]
+    async fn a_draw_releases_both_stakes_and_charges_nobody() {
+        use crate::games::matches::StakeBinding;
+        use sha3::Digest;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let store = h.service.store();
+        let bytes = br#"{"signed":"transfer"}"#;
+        let envelope = hex::encode(bytes);
+        let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
+        for (payer, payee) in [(w.clone(), b.clone()), (b.clone(), w.clone())] {
+            let binding = StakeBinding {
+                match_id: &match_id,
+                payer: &payer,
+                payee: &payee,
+                amount_units: 100,
+                nonce: "0123456789abcdef",
+                expires_at: now + 3_600,
+                envelope_hash,
+            };
+            store.stake_hold(&binding, &envelope, now).expect("both sides staked");
+            assert_eq!(
+                store.stake_of(&match_id, &payer).unwrap().expect("the row").state,
+                "held",
+                "a live stake is held, not taken"
+            );
+        }
+
+        let input = crate::games::store::SignedEventInput {
+            game: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+            chain_id: 3,
+            match_id: match_id.clone(),
+            kind: "draw_agreed".to_string(),
+            state_commitment: [0u8; 32],
+            payload: Vec::new(),
+            board_outcome: 0,
+            outcome: "draw".to_string(),
+            digest: [0u8; 32],
+            nonce: "0123456789abcdef".to_string(),
+            timestamp: now,
+            proofs: "[]".to_string(),
+        };
+        store.record_signed_event(&input, now).expect("a draw settles the match");
+
+        for payer in [&w, &b] {
+            assert_eq!(
+                store.stake_of(&match_id, payer).unwrap().expect("the row").state,
+                "released",
+                "a draw returns the stake in the transaction that settles the match"
+            );
+        }
+        assert!(
+            store.match_charge(&match_id).unwrap().is_none(),
+            "a draw has no loser, so no charge is queued against a winner"
+        );
+    }
+
+    /// Two moves for one ply cannot both be stored.
+    ///
+    /// This is the atomic half of the ply guarantee: the service decides *whose* ply it is, and the table decides
+    /// that one ply holds one move, whatever the two requests' timing. A resend of the same move is not an error —
+    /// a lost answer must not cost a player their move — while a different move for that ply is refused.
+    #[tokio::test]
+    async fn two_different_moves_for_one_ply_leave_one_row() {
+        fn move_for<'a>(
+            match_id: &'a str,
+            by: &'a str,
+            mv: &'a str,
+            now: u64,
+        ) -> crate::games::store::MoveInput<'a> {
+            crate::games::store::MoveInput {
+                game: crate::games::identity::CHESS_REGISTRY_ID,
+                match_id,
+                ply: 1,
+                by_address: by,
+                mv,
+                nonce: "0123456789abcdef",
+                timestamp: now,
+                signature: "00",
+                public_key: "00",
+            }
+        }
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, _b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let store = h.service.store();
+
+        store
+            .move_append(&move_for(&match_id, &w, "e2e4", now), now)
+            .expect("the first move for ply 1 is stored");
+        store
+            .move_append(&move_for(&match_id, &w, "e2e4", now), now)
+            .expect("the same move again changes nothing");
+        assert!(
+            store.move_append(&move_for(&match_id, &w, "d2d4", now), now).is_err(),
+            "a different move for a stored ply is refused, not kept beside it"
+        );
+
+        let moves = store
+            .moves_of(crate::games::identity::CHESS_REGISTRY_ID, &match_id)
+            .expect("the transcript reads back");
+        assert_eq!(moves.len(), 1, "one ply has one move");
+        assert_eq!(moves[0].mv, "e2e4", "the row that won is the one both players build on");
     }
 
     /// What a lobby reads, and what a client may gate a game on: the declaration's own terms (so a joiner who
@@ -18684,8 +18799,15 @@ mod chess_starts {
         let next = h.service.issue_chess_start(A).unwrap();
 
         assert_ne!(first.day, next.day, "the day rolled over in UTC");
-        assert_ne!(first.fen, next.fen, "a new day is a new position, not yesterday's");
-        assert!(!next.reused, "the first ask of the new day issues it");
+        // What the protocol promises is that the new day is *issued*, not that its position happens to differ: the
+        // back rank's distinct deals number 8!/(2!·2!) = 10,080, so two issues coincide about once in ten thousand
+        // games. Asserting otherwise made this test fail roughly that often — for a repeat that is a fair deal, not
+        // a fault. `reused` is the fact that says yesterday's row was not handed back.
+        assert!(!next.reused, "the first ask of the new day issues it, rather than reusing yesterday's");
+        assert_ne!(
+            first.issued_at, next.issued_at,
+            "the two issues carry their own times, so the new day's row is a new row"
+        );
     }
 
     #[test]

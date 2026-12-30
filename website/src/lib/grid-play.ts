@@ -224,6 +224,37 @@ export function freshTurns(level: GridLevel): number[] {
 }
 
 /**
+ * A board for the page to draw when this browser has no wallet yet.
+ *
+ * It is a picture, not a served board: UltraGrid's day belongs to an address, so a visitor cannot be shown a real
+ * one without signing in. Three tiles — a terminal at each end and one bend — which is what the game looks like. The
+ * page labels it "example", and nothing here is submitted or counted.
+ */
+export const EXAMPLE_LEVEL: GridLevel = {
+  level: 0,
+  width: 3,
+  height: 1,
+  source: 0,
+  target: 2,
+  par: 2,
+  cells: [
+    { kind: TILE_TERMINAL, orientation: 0, period: 1, arms: [15, 15, 15, 15] },
+    {
+      kind: TILE_BEND,
+      orientation: 0,
+      period: 4,
+      arms: [
+        OPEN_NORTH | OPEN_EAST,
+        OPEN_EAST | OPEN_SOUTH,
+        OPEN_SOUTH | OPEN_WEST,
+        OPEN_WEST | OPEN_NORTH,
+      ],
+    },
+    { kind: TILE_TERMINAL, orientation: 0, period: 1, arms: [15, 15, 15, 15] },
+  ],
+};
+
+/**
  * One quarter turn clockwise on `index`, modulo that tile's period.
  *
  * A tile whose period is one is returned untouched rather than counted: the service would net four turns on it to

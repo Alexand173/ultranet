@@ -1,5 +1,6 @@
 package cc.ultranet.ultraverse.ui.chess
 
+import cc.ultranet.ultraverse.ui.games.PlayGates
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -257,16 +258,24 @@ internal fun ChessScreen(
         onPlayerWin(ChessWin(gameId = gameId, mode = mode, plies = moves.size, payloadHex = payload))
     }
 
-    // The computer only ever moves when it is its turn and the game is still running; keying on the
-    // position means each of its replies is scheduled exactly once.
-    LaunchedEffect(position, mode) {
-        if (position.sideToMove != Side.Black || outcome != ChessOutcome.Ongoing) return@LaunchedEffect
+    // The computer replies once per player move, and only while the game is running.
+    //
+    // `outcome` is a key as well as a condition: a resignation or a draw that arrives mid-search cancels this
+    // effect. The `finally` is what keeps `thinking` from staying true — a leaked `thinking` disables the board for
+    // the rest of the game, which looks like a frozen app rather than a finished one.
+    LaunchedEffect(position, mode, outcome) {
+        if (!ChessAi.shouldReply(position.sideToMove, outcome)) return@LaunchedEffect
         thinking = true
-        val move = withContext(Dispatchers.Default) {
-            ChessAi.chooseMove(position, mode, budgetMillis = AI_BUDGET_MILLIS, rng = Random.Default)
+        try {
+            val move = withContext(Dispatchers.Default) {
+                ChessAi.chooseMove(position, mode, budgetMillis = AI_BUDGET_MILLIS, rng = Random.Default)
+            }
+            // Asked again: the search ran while the game could end, and an answer for a board that is gone is not
+            // played. That half is what a gate read once at launch cannot cover.
+            if (move != null && ChessAi.shouldReply(position.sideToMove, outcome)) play(move)
+        } finally {
+            thinking = false
         }
-        thinking = false
-        if (move != null) play(move)
     }
 
     Column(modifier = modifier.fillMaxSize().background(UltraVerseColors.background)) {
@@ -338,7 +347,7 @@ internal fun ChessScreen(
                 lastTo = lastTo,
                 mode = mode,
                 forcedCapture = forcedCapture,
-                enabled = outcome == ChessOutcome.Ongoing && !thinking && position.sideToMove == Side.White,
+                enabled = PlayGates.chessBoardEnabled(outcome, thinking, position.sideToMove, resigning),
                 onSquare = { square ->
                     val alreadySelected = selected
                     if (alreadySelected == null) {
@@ -391,15 +400,18 @@ internal fun ChessScreen(
                             selected = null
                         }
                     },
-                    enabled = history.isNotEmpty() && !thinking,
+                    enabled = history.isNotEmpty() && !thinking && !resigning,
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("Undo", fontSize = 13.sp, maxLines = 1) }
                 OutlinedButton(
-                    onClick = { startGame(mode) },
+                    // A second Random request while the first is in flight would race it: both reset the board, and
+                    // the one that answers last wins. Disabled, and guarded again in the handler.
+                    onClick = { if (PlayGates.newGameEnabled(requestingStart)) startGame(mode) },
+                    enabled = PlayGates.newGameEnabled(requestingStart),
                     modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text("New game", fontSize = 13.sp, maxLines = 1) }
+                ) { Text(if (requestingStart) "Starting…" else "New game", fontSize = 13.sp, maxLines = 1) }
             }
             // Resigning is a signed statement, so it is offered only when there is a game to resign and a
             // host that can sign it. A game that is already over cannot be resigned — the service refuses a

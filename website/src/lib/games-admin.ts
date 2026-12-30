@@ -7,8 +7,8 @@ import { hexToBytes } from "@/lib/wallet-crypto";
  *
  * Every function here is a transcription of the service's own code, not a description of it:
  *
- *   src/games/catalog.rs   `admin_digest` (v1: register, update, status) and `config_digest` (v2: configure,
- *                          publish), `check_endpoint`, `check_nonce`, `clean_label`
+ *   src/games/catalog.rs   `admin_digest` (v1: register, update, status, pool-fund) and `config_digest` (v2:
+ *                          configure, publish), `check_endpoint`, `check_nonce`, `clean_label`
  *   src/games/verifier.rs  `submit_digest`, the vector commitment, `validate_submission`
  *
  * The reason this file exists at all is that a signature is only useful if both sides agree byte for byte, and
@@ -46,6 +46,27 @@ export const MAX_SCHEMA_CHARS = 64;
 export const MAX_VERIFIER_SUBMIT_BODY_BYTES = 2 * 1024 * 1024 + 64 * 1024;
 
 export const GAME_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+/**
+ * The platform's ceilings on what a reward policy may promise: `check_platform_limits` in `src/games/pools.rs` and
+ * the `MAX_*` constants in `src/games/config.rs`.
+ *
+ * Duplicated here so an impossible proposal is refused before a signature exists, quoting the same numbers the
+ * service would. The Grid **completion** ceiling is deliberately absent: it is deployment configuration
+ * (`GAMES_GRID_COMPLETION_REWARD_UNITS`, unset in production, so 30 by default), it can change without a rebuild,
+ * and only the service knows its value — a copy here would go stale and start blaming the wrong limit.
+ */
+export const MAX_REWARD_UNITS = 1_000;
+export const MAX_REWARDED_PER_PLAYER_PER_DAY = 10;
+export const MAX_REWARDED_PER_GAME_PER_DAY = 10_000;
+
+/**
+ * The three literals `pools.rs::check_platform_limits` accepts. Closed on purpose: the summary string joins its
+ * fields with `|`, and `win,tie` already contains a comma, so free text here would be a way to smuggle a separator
+ * into the very string that is signed.
+ */
+export const POLICY_OUTCOMES = ["win", "tie", "win,tie"] as const;
+export type PolicyOutcome = (typeof POLICY_OUTCOMES)[number];
 const NONCE_PATTERN = /^[0-9a-f]{16,64}$/;
 const HEX_32 = /^[0-9a-f]{64}$/;
 
@@ -111,13 +132,20 @@ function appendHex32(target: number[], value: string, what: string): void {
 
 /**
  * The v1 digest. Register, update and status — the three actions whose fields were already fixed when the
- * domain was introduced.
+ * domain was introduced — plus the two pool actions, which reuse the same shape rather than claiming a v2 of
+ * their own:
+ *
+ * * `pool-fund` signs the transaction hash as `name` and hashes `""` for the description and the status
+ *   (`authorize_admin(ACTION_FUND, …, tx_hash, "", "")` in `src/games/pools.rs`);
+ * * `policy-propose` signs the pipe-joined terms summary as `name`, with the same two empty fields
+ *   (`authorize_admin(ACTION_POLICY_PROPOSE, …, &summary, "", "")`, where `summary` is
+ *   `format!("{}|{}|{}|{}|{}", reward_units, eligible_outcomes, per_player_per_day, per_game_per_day, effective_from)`).
  *
  * SHA3-256("UltraNet/game-admin/v1" || lp(action) || u32le(chain_id) || lp(game_id) || lp(name) ||
  *         lp(description) || lp(status) || lp(nonce) || u64le(timestamp))
  */
 export function buildAdminDigest(params: {
-  action: "register" | "update" | "status";
+  action: "register" | "update" | "status" | "pool-fund" | "policy-propose";
   chainId: number;
   gameId: string;
   name: string;

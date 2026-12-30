@@ -32,9 +32,9 @@ import {
   buildUpdateGameBody,
   proofTimestampProblem,
 } from "@/lib/games-admin-signing";
+import { useSubmit } from "@/components/games/portal/use-submit";
 import { configureDeployment, registerGame, setPublished, updateGame } from "@/lib/games-portal";
 import type { PortalStepId } from "@/lib/games-portal.types";
-import { isGamesApiError } from "@/lib/games-transport";
 
 /**
  * Steps 3, 4, 7 and 11: the four signed operations that create and configure a listing.
@@ -54,32 +54,6 @@ export default function CatalogSteps({ step }: { step: Extract<PortalStepId, "ga
     default:
       return <PublishStep />;
   }
-}
-
-/** The two states every signed step needs, kept together so no step forgets one. */
-function useSubmit() {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ message: string; code: string } | null>(null);
-  const [done, setDone] = useState<string | null>(null);
-
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    setDone(null);
-    try {
-      await action();
-    } catch (problem) {
-      setError(
-        isGamesApiError(problem)
-          ? { message: problem.message, code: problem.code }
-          : { message: problem instanceof Error ? problem.message : "The change could not be made.", code: "local" },
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return { busy, error, setError, done, setDone, run };
 }
 
 function NoGameYet() {

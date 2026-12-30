@@ -36,6 +36,7 @@ import cc.ultranet.ultraverse.data.GamesResult
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.ui.games.reportChessResult
+import cc.ultranet.ultraverse.ui.games.PlayGates
 import cc.ultranet.ultraverse.ui.games.resignChessGame
 import cc.ultranet.ultraverse.wallet.WalletController
 import kotlinx.coroutines.delay
@@ -101,8 +102,16 @@ internal fun PvpBoardScreen(
 
     // The same transcript, read twice: as a position to draw, and as the moves a resignation has to carry so the
     // payload says which game it ends.
-    val played = remember(report?.moves) { ChessUci.movesOf(report?.moves ?: emptyList()) }
-    val position = remember(played) { played?.let { moves -> moves.fold(ChessPosition.standard()) { at, move -> ChessRules.apply(at, move) } } }
+    // Only a transcript the service has verified is drawn. An unverified one is a claim by one side, and a board built
+    // from it would offer moves against a position nobody has refereed — `GamesApi` says to treat it as no state.
+    val verified = report?.verified == true
+    val played = remember(report?.moves, verified) { if (verified) ChessUci.movesOf(report?.moves ?: emptyList()) else null }
+    val position = remember(played, verified) {
+        PlayGates.boardFromTranscript(
+            verified,
+            played?.let { moves -> moves.fold(ChessPosition.standard()) { at, move -> ChessRules.apply(at, move) } },
+        )
+    }
     val legalMoves = remember(position) {
         if (position == null) emptyList() else ChessRules.legalMoves(position, ChessMode.Classic)
     }
@@ -254,6 +263,15 @@ internal fun PvpBoardScreen(
             )
         }
 
+        if (report != null && !verified) {
+            Text(
+                text = "This transcript is not verified, so the board is not drawn. A position neither side's referee " +
+                    "has accepted is not a game state, and playing from it would offer moves the service refuses.",
+                color = UltraVerseColors.dim,
+                fontSize = 11.sp,
+            )
+        }
+
         if (position != null) {
             ChessBoard(
                 position = position,
@@ -351,7 +369,9 @@ internal fun PvpBoardScreen(
                     modifier = Modifier.testTag("pvp-report-note"),
                 )
             }
-            if (!finished && !resigned && !reported) {
+            // Resigning carries the transcript, so it is offered only for one the service verified: an unverified
+            // transcript would sign a game that does not exist as far as the referee is concerned.
+            if (!finished && !resigned && !reported && position != null) {
                 TextButton(
                     onClick = { confirmingResign = true },
                     enabled = !busy,

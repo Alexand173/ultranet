@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import cc.ultranet.ultraverse.wallet.GameIdentityProof
+import cc.ultranet.ultraverse.wallet.PoolFundingProof
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -176,13 +178,139 @@ internal fun chessResultBody(
         if (payloadHex != null) put("payload", payloadHex)
     }
 
+/**
+ * A game's reward pool, as `GET /api/games/pools/{game_id}` reports it.
+ *
+ * The service **flattens** the pool into the envelope — `{success, game_id, funded, reserved, …}` — so every column
+ * is read from the top level. The website's `normalizePool` reads the same keys; a client that expected a nested
+ * `{pool: …}` object would parse a perfectly good answer as unreadable, or worse, as zero.
+ */
+internal data class PoolSnapshot(
+    val gameId: String,
+    val funded: Long,
+    val reserved: Long,
+    val paid: Long,
+    val withdrawn: Long,
+    val feesReserved: Long,
+    val feesPaid: Long,
+    val available: Long,
+)
+
+/**
+ * One game on a chain this wallet owns, from the owner view of the catalog.
+ *
+ * [createdBy] is the address that registered the listing, and `/catalog` is the only place the service publishes
+ * it: the public `/explore` view omits it on purpose. It is null when a build predates the field, which the link
+ * action treats as *unknown* and refuses — comparing against an empty string would let an unknown registrant pass.
+ */
+internal data class OwnedGame(
+    val gameId: String,
+    val chainId: Int?,
+    val name: String,
+    val createdBy: String?,
+    val status: String,
+)
+
+/**
+ * The four owner-side calls the administration layer depends on, as an interface so the decisions above it can be
+ * tested without a server. [UltraNetGamesApi] is the only implementation in the app; the tests use fakes, which is
+ * the only way to exercise "a timeout must not read as a refusal" without an outage.
+ */
+internal interface AdminGamesApi {
+    suspend fun pool(gameId: String): GamesResult<PoolSnapshot>
+
+    suspend fun ownedCatalog(): GamesResult<List<OwnedGame>>
+
+    suspend fun claimPoolFunding(gameId: String, proof: PoolFundingProof): GamesResult<PoolSnapshot>
+
+    suspend fun linkGameIdentity(proof: GameIdentityProof): GamesResult<Boolean>
+}
+
+/**
+ * The body of `POST /api/games/pools/{game_id}/funding`.
+ *
+ * The service's struct is `deny_unknown_fields`, so this key set is exact: one extra key is a 400 and one missing
+ * key is a 400. Built from the proof's own fields rather than from screen state, so what is sent is what was signed.
+ */
+internal fun poolFundingBody(
+    txHash: String,
+    nonce: String,
+    timestamp: Long,
+    publicKeyHex: String,
+    signatureHex: String,
+): JSONObject = JSONObject()
+    .put("tx_hash", txHash)
+    .put("nonce", nonce)
+    .put("timestamp", timestamp)
+    .put("public_key", publicKeyHex)
+    .put("signature", signatureHex)
+
+/** The body of `POST /api/games/identities`, with the same exactness and the same reason. */
+internal fun identityLinkBody(
+    listingId: String,
+    runtimeId: String,
+    chainId: Int,
+    nonce: String,
+    timestamp: Long,
+    publicKeyHex: String,
+    signatureHex: String,
+): JSONObject = JSONObject()
+    .put("listing_id", listingId)
+    .put("runtime_id", runtimeId)
+    .put("chain_id", chainId)
+    .put("nonce", nonce)
+    .put("timestamp", timestamp)
+    .put("public_key", publicKeyHex)
+    .put("signature", signatureHex)
+
+/**
+ * Read a pool. Every column must be present: a missing `available` is not zero available, and a screen that showed
+ * it as zero would tell the owner their game holds nothing.
+ */
+internal fun parsePool(json: JSONObject): PoolSnapshot = PoolSnapshot(
+    gameId = json.getString("game_id"),
+    funded = json.getLong("funded"),
+    reserved = json.getLong("reserved"),
+    paid = json.getLong("paid"),
+    withdrawn = json.getLong("withdrawn"),
+    feesReserved = json.getLong("fees_reserved"),
+    feesPaid = json.getLong("fees_paid"),
+    available = json.getLong("available"),
+)
+
+/** `POST /identities` answers `{success: true, created: bool}`; a repeat link is refused, not repeated. */
+internal fun parseCreated(json: JSONObject): Boolean = json.optBoolean("created", false)
+
+/**
+ * Read the owner view of the catalog. A row without an id is dropped rather than shown as a game with no name, and
+ * `created_by` stays null when absent so the callers can tell "unknown" from "nobody".
+ */
+internal fun parseOwnedCatalog(json: JSONObject): List<OwnedGame> {
+    val rows = json.optJSONArray("games") ?: return emptyList()
+    return (0 until rows.length()).mapNotNull { index ->
+        val row = rows.optJSONObject(index) ?: return@mapNotNull null
+        val gameId = row.optString("game_id").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        OwnedGame(
+            gameId = gameId,
+            chainId = if (row.has("chain_id") && !row.isNull("chain_id")) row.optInt("chain_id") else null,
+            name = row.optString("name"),
+            createdBy = if (row.has("created_by") && !row.isNull("created_by")) {
+                row.optString("created_by").takeIf { it.isNotEmpty() }
+            } else {
+                null
+            },
+            status = row.optString("status"),
+        )
+    }
+}
+
 internal class UltraNetGamesApi(
     private val baseUrl: String = GAMES_API_BASE_URL,
     private val connectTimeoutMillis: Int = 10_000,
     private val readTimeoutMillis: Int = 20_000,
     /** The wallet's session, if it has one; the token rides on every request. */
     val session: GamesSession = GamesSession(),
-) {
+) : AdminGamesApi {
     suspend fun submitGridAnswer(
         address: String,
         date: String,
@@ -465,6 +593,56 @@ internal class UltraNetGamesApi(
         call("POST", "/withdraw", JSONObject().put("address", address), ::parsePayout)
 
     suspend fun payout(id: String): GamesResult<PayoutReport> = call("GET", "/payouts/$id", null, ::parsePayout)
+
+    // --- the owner's side of a game ---------------------------------------------------------------
+    //
+    // Two reads the administration screen needs and the two owner-signed writes. The writes take the proof the
+    // wallet produced and build the body from its fields alone. `data` importing `wallet`'s proof types is
+    // deliberate: the proof is the wire contract of these endpoints, and passing its fields separately is how a
+    // caller ends up signing one thing and sending another.
+
+    /** A game's pool. Public — no session, and nothing here moves money. */
+    override suspend fun pool(gameId: String): GamesResult<PoolSnapshot> =
+        call("GET", "/pools/$gameId", null, ::parsePool)
+
+    /**
+     * Claim one confirmed transfer for one game's pool, signed by the chain's current owner.
+     *
+     * The service resolves the id through the identity link before it judges the claim, so a listing's pool is read
+     * under its runtime. A listing with no link is funded under itself, which is why the admin screen makes the link
+     * come first.
+     */
+    override suspend fun claimPoolFunding(gameId: String, proof: PoolFundingProof): GamesResult<PoolSnapshot> = call(
+        "POST",
+        "/pools/$gameId/funding",
+        poolFundingBody(proof.txHash, proof.nonce, proof.timestamp, proof.publicKeyHex, proof.signatureHex),
+        ::parsePool,
+    )
+
+    /** Link the chess listing to its built-in runtime. One pair, chain 3, once — the service accepts no other. */
+    override suspend fun linkGameIdentity(proof: GameIdentityProof): GamesResult<Boolean> = call(
+        "POST",
+        "/identities",
+        identityLinkBody(
+            proof.listingId,
+            proof.runtimeId,
+            proof.chainId,
+            proof.nonce,
+            proof.timestamp,
+            proof.publicKeyHex,
+            proof.signatureHex,
+        ),
+        ::parseCreated,
+    )
+
+    /**
+     * The owner view of the catalog: every game on a chain this wallet owns, unpublished included.
+     *
+     * The session's own address is the authority here — a `chain_id` argument filters rows and proves nothing — so
+     * none is sent, and the answer is the only place a listing's registrant is published.
+     */
+    override suspend fun ownedCatalog(): GamesResult<List<OwnedGame>> =
+        call("GET", "/catalog", null, ::parseOwnedCatalog)
 
     /**
      * The levels of [date] this wallet's board already has a recorded win for.

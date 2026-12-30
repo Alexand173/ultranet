@@ -1,4 +1,5 @@
 import { signDilithium5 } from "@/lib/dilithium-wasm";
+import { sha3_256 } from "@noble/hashes/sha3.js";
 import {
   buildAdminDigest,
   buildConfigDigest,
@@ -6,8 +7,13 @@ import {
   buildVerifierVectorsDigest,
   freshNonce,
   gamesTimestamp,
+  MAX_REWARD_UNITS,
+  MAX_REWARDED_PER_GAME_PER_DAY,
+  MAX_REWARDED_PER_PLAYER_PER_DAY,
+  POLICY_OUTCOMES,
   PROOF_WINDOW_SECONDS,
   type FieldProblem,
+  type PolicyOutcome,
   type VerifierClass,
   type VerifierVectorCommitment,
 } from "@/lib/games-admin";
@@ -270,6 +276,169 @@ export async function buildPublishGameBody(
   return { published: input.published, ...proof };
 }
 
+// --- pools ----------------------------------------------------------------------------------------
+
+export interface PoolFundingBody extends GameAdminProof {
+  tx_hash: string;
+}
+
+/**
+ * `POST /api/games/pools/{game_id}/funding`.
+ *
+ * The transaction hash is signed as the v1 `name` field, because that is the field `pool_fund` hands to
+ * `authorize_admin`; description and status are hashed empty, exactly as the service hashes them. This builder
+ * sends no transaction and turns on no payout: it prepares the proof that an already-unlocked wallet signs, and
+ * the claim is only accepted once the ledger shows that confirmed transfer from the owner to the payout address.
+ */
+export async function buildPoolFundingBody(
+  signer: GameAdminSigner,
+  input: {
+    chainId: number;
+    gameId: string;
+    txHash: string;
+    nonce?: string;
+    timestamp?: number;
+  },
+): Promise<PoolFundingBody> {
+  const txHash = input.txHash.trim();
+  if (!/^[0-9a-f]{64}$/.test(txHash)) {
+    throw new Error("Transaction hash must be 64 lowercase hexadecimal characters.");
+  }
+  const nonce = input.nonce ?? freshNonce();
+  const timestamp = input.timestamp ?? gamesTimestamp();
+  const digest = buildAdminDigest({
+    action: "pool-fund",
+    chainId: input.chainId,
+    gameId: input.gameId,
+    name: txHash,
+    description: "",
+    status: "",
+    nonce,
+    timestamp,
+  });
+  const proof = await seal(signer, digest, nonce, timestamp);
+  return { tx_hash: txHash, ...proof };
+}
+
+// --- reward policies ------------------------------------------------------------------------------
+
+/**
+ * The exact `name` string `policy_propose` formats in `src/games/pools.rs`:
+ *
+ * ```rust
+ * let summary = format!("{}|{}|{}|{}|{}", terms.reward_units, terms.eligible_outcomes,
+ *                       terms.per_player_per_day, terms.per_game_per_day, terms.effective_from);
+ * ```
+ *
+ * Plain decimal, no grouping, no spaces. This string is signed byte for byte and lives in the v1 `name` slot — the
+ * one `pool-fund` fills with a transaction hash. A thousands separator or a trailing space produces a digest the
+ * service answers `proof_invalid` to, which is the same code it gives for a wrong key: the operator would chase a
+ * key problem that does not exist, so the format is pinned by a test rather than trusted.
+ */
+export interface PolicyTermsInput {
+  rewardUnits: number;
+  eligibleOutcomes: PolicyOutcome;
+  perPlayerPerDay: number;
+  perGamePerDay: number;
+  /** Unix seconds, or 0 for "from the approval onwards". The service makes a policy active at the later of the two. */
+  effectiveFrom?: number;
+}
+
+export function policySummary(terms: PolicyTermsInput): string {
+  return [
+    terms.rewardUnits,
+    terms.eligibleOutcomes,
+    terms.perPlayerPerDay,
+    terms.perGamePerDay,
+    terms.effectiveFrom ?? 0,
+  ].join("|");
+}
+
+/**
+ * Why these terms cannot be proposed, or `null` when they can — the checks `pools.rs::check_platform_limits`
+ * makes, run before the wallet is asked for anything so the developer is told which limit they crossed instead of
+ * receiving the service's `invalid_request` for a body they cannot see.
+ */
+export function policyTermsProblem(terms: PolicyTermsInput): FieldProblem {
+  const numbers: [string, number][] = [
+    ["reward", terms.rewardUnits],
+    ["rewards per player per day", terms.perPlayerPerDay],
+    ["rewards per game per day", terms.perGamePerDay],
+    ["the effective time", terms.effectiveFrom ?? 0],
+  ];
+  for (const [what, value] of numbers) {
+    if (!Number.isSafeInteger(value) || value < 0) return `The ${what} must be a whole number that is not negative.`;
+  }
+  if (terms.rewardUnits < 1 || terms.rewardUnits > MAX_REWARD_UNITS) {
+    return `The reward must be 1 to ${MAX_REWARD_UNITS} base units.`;
+  }
+  if (terms.perPlayerPerDay < 1 || terms.perPlayerPerDay > MAX_REWARDED_PER_PLAYER_PER_DAY) {
+    return `Rewards per player per day must be 1 to ${MAX_REWARDED_PER_PLAYER_PER_DAY}.`;
+  }
+  if (terms.perGamePerDay < 1 || terms.perGamePerDay > MAX_REWARDED_PER_GAME_PER_DAY) {
+    return `Rewards per game per day must be 1 to ${MAX_REWARDED_PER_GAME_PER_DAY}.`;
+  }
+  if (!POLICY_OUTCOMES.includes(terms.eligibleOutcomes)) {
+    return "Eligible outcomes must be win, tie or win,tie.";
+  }
+  return null;
+}
+
+export interface PoolPolicyBody extends GameAdminProof {
+  reward_units: number;
+  eligible_outcomes: string;
+  per_player_per_day: number;
+  per_game_per_day: number;
+  effective_from: number;
+}
+
+/**
+ * `POST /api/games/pools/{game_id}/policy`.
+ *
+ * The nine fields `PoolPolicyBody` declares in `src/games/api.rs` — five terms plus the four proof fields — because
+ * the struct is `deny_unknown_fields`: an extra key is a 400 and a missing one is a 400, and both read as
+ * "invalid_request".
+ *
+ * A proposal pays nothing. The row is stored as `proposed`, and `promised_reward` answers only while an **operator**
+ * has approved it — an authority this page does not have and cannot obtain, so nothing here can turn a policy on.
+ */
+export async function buildPoolPolicyBody(
+  signer: GameAdminSigner,
+  input: { chainId: number; gameId: string; terms: PolicyTermsInput; nonce?: string; timestamp?: number },
+): Promise<PoolPolicyBody> {
+  const gameId = input.gameId.trim();
+  if (!/^[0-9a-f]{32}$/.test(gameId)) {
+    throw new Error("The pool's game id must be 32 lowercase hexadecimal characters.");
+  }
+  const problem = policyTermsProblem(input.terms);
+  if (problem) throw new Error(problem);
+
+  const effectiveFrom = input.terms.effectiveFrom ?? 0;
+  const nonce = input.nonce ?? freshNonce();
+  const timestamp = input.timestamp ?? gamesTimestamp();
+  const digest = buildAdminDigest({
+    action: "policy-propose",
+    chainId: input.chainId,
+    gameId,
+    // The terms summary is the v1 `name`; description and status are hashed empty, exactly as `policy_propose`
+    // passes them to `authorize_admin`.
+    name: policySummary({ ...input.terms, effectiveFrom }),
+    description: "",
+    status: "",
+    nonce,
+    timestamp,
+  });
+  const proof = await seal(signer, digest, nonce, timestamp);
+  return {
+    reward_units: input.terms.rewardUnits,
+    eligible_outcomes: input.terms.eligibleOutcomes,
+    per_player_per_day: input.terms.perPlayerPerDay,
+    per_game_per_day: input.terms.perGamePerDay,
+    effective_from: effectiveFrom,
+    ...proof,
+  };
+}
+
 // --- verifiers ------------------------------------------------------------------------------------
 
 export interface VerifierVectorBody {
@@ -372,4 +541,59 @@ export async function buildVerifierSubmitBody(
 /** The commitment alone, for showing what a submission will sign before the wallet is asked to sign it. */
 export function verifierCommitmentHex(vectors: VerifierVectorCommitment[]): string {
   return bytesToHex(buildVerifierVectorsDigest(vectors));
+}
+const CHESS_LISTING_ID = "3ad5f0381149fa50cf608fa87c4e5b48";
+const CHESS_RUNTIME_ID = "530bc94d06453de7d659cf0c5ca53487";
+
+function appendU32LE(out: number[], value: number) {
+  out.push(value & 255, (value >>> 8) & 255, (value >>> 16) & 255, (value >>> 24) & 255);
+}
+
+function appendU64LE(out: number[], value: number) {
+  let n = BigInt(value);
+  for (let i = 0; i < 8; i++) {
+    out.push(Number(n & 255n));
+    n >>= 8n;
+  }
+}
+
+function appendLP(out: number[], value: string) {
+  const bytes = new TextEncoder().encode(value);
+  appendU32LE(out, bytes.length);
+  out.push(...bytes);
+}
+
+/**
+ * A string written raw, with no length prefix.
+ *
+ * The domain separator is the one field `identity_digest` hashes this way: `hasher.update(IDENTITY_DOMAIN
+ * .as_bytes())`, before the length-prefixed listing, runtime and nonce. Prefixing it here as well would sign a
+ * digest the service never computes, and every proof would be refused as invalid.
+ */
+function appendRaw(out: number[], value: string) {
+  out.push(...new TextEncoder().encode(value));
+}
+
+export async function buildChessIdentityBody(signer: GameAdminSigner) {
+  const nonce = freshNonce();
+  const timestamp = gamesTimestamp();
+  const preimage: number[] = [];
+
+  appendRaw(preimage, "UltraNet/game-identity/v1");
+  appendLP(preimage, CHESS_LISTING_ID);
+  appendLP(preimage, CHESS_RUNTIME_ID);
+  appendLP(preimage, nonce);
+  appendU32LE(preimage, 3);
+  appendU64LE(preimage, timestamp);
+
+  const digest = sha3_256(new Uint8Array(preimage));
+
+  const proof = await seal(signer, digest, nonce, timestamp);
+
+  return {
+    listing_id: CHESS_LISTING_ID,
+    runtime_id: CHESS_RUNTIME_ID,
+    chain_id: 3,
+    ...proof,
+  };
 }

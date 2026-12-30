@@ -1008,6 +1008,39 @@ impl GamesStore {
         if approved_by == existing.submitted_by {
             return Err(VerifierError::SelfApproval);
         }
+        // A native game has no module for anyone to approve. Its judge is the engine in this binary, and the
+        // catalog row carries that engine's own identity so a reservation can compare it against the result the
+        // engine judged. `link_game` writes `adapter_ref` from the module hash, so approving one here would
+        // replace that identity — and every completion the engine judges would stop matching the row, which is a
+        // reward refused as `NotVerified` for a game that pays from its pool. Refused before any vector runs, and
+        // the row is read inside this transaction: a game with no catalog row yet keeps the documented ordering,
+        // where an approval may precede registration.
+        //
+        // Both rows this game answers to — the built-in runtime and, when the owner registered it separately,
+        // their listing — are resolved here so the guard and the write below read one map.
+        let links = super::store::identity_links_in(&tx)
+            .map_err(|error| VerifierError::Invalid(error.to_string()))?;
+        let group = identity::group_of(&existing.game_id, &links);
+        let native_judge: Option<String> = tx
+            .query_row(
+                "SELECT verification_kind FROM platform_games
+                  WHERE game_id IN (?1, COALESCE(?2, ?1)) AND verification_kind = ?3 LIMIT 1",
+                params![
+                    group.runtime,
+                    group.listing,
+                    super::catalog::VERIFICATION_NATIVE
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if native_judge.is_some() {
+            return Err(VerifierError::Invalid(
+                "this game is judged by the engine in this service, and its catalog row carries that engine's \
+                 identity. Approving a module here would replace the identity every result the engine judges \
+                 presents, so each one would be recorded and never reserved."
+                    .into(),
+            ));
+        }
         let vectors = read_vectors(&tx, verifier_id)?;
         if vectors.is_empty() {
             return Err(VerifierError::NoTestVectors);
@@ -1035,11 +1068,7 @@ impl GamesStore {
                 wanted: VerifierStatus::Approved,
             });
         }
-        // Both rows this game answers to — the built-in runtime and, when the owner registered it separately,
-        // their listing — resolved inside this transaction so the write below cannot see a half-changed map.
-        let links = super::store::identity_links_in(&tx)
-            .map_err(|error| VerifierError::Invalid(error.to_string()))?;
-        let group = identity::group_of(&existing.game_id, &links);
+        // The group resolved above, from the same read as the guard: the write below cannot see a half-changed map.
         link_game(&tx, &group, &existing.module_hash, existing.version, stamp)?;
         tx.commit()?;
         drop(guard);
@@ -1721,6 +1750,131 @@ mod tests {
             by_internal
         );
         assert_eq!(store.verifiers_all().unwrap().len(), 1);
+    }
+
+    /// A game the engine judges cannot be given a module, because approving one would move the identity its
+    /// results are compared against.
+    ///
+    /// UltraGrid's catalog row is `verification_kind = native` and carries `native_engine_ref(...)`, and every
+    /// completion it records presents that same identity, which `pools::reserve_in` compares with the row before
+    /// it promises anything. `link_game` writes `adapter_ref` from the module hash, so an approval here would
+    /// leave the engine's results matching nothing: recorded, never reserved, on a game that pays from its pool.
+    /// The test is the smallest proof of that: the refusal names the judge, and the row is byte-identical after.
+    #[test]
+    fn a_verifier_is_not_approved_for_a_game_the_engine_judges() {
+        use crate::games::adapters::{
+            native_engine_ref, GRID_ENGINE_DOMAIN, GRID_ENGINE_REVISION, GRID_VERIFIER,
+        };
+        use crate::games::catalog::VERIFICATION_NATIVE;
+
+        let store = store();
+        // Exactly what the service writes when it opens: the built-in row, native, with the engine's identity.
+        let reference = native_engine_ref(GRID_ENGINE_DOMAIN, GRID_ENGINE_REVISION);
+        store
+            .ensure_builtin_game(
+                GRID_REGISTRY_ID,
+                1,
+                "UltraGrid",
+                VERIFICATION_NATIVE,
+                &reference,
+                1_764_000_000,
+            )
+            .unwrap();
+        let before = store
+            .catalog_game(GRID_REGISTRY_ID)
+            .unwrap()
+            .expect("the built-in row exists");
+
+        // The shipped module with vectors measured from it, so the guard is the only reason left to refuse:
+        // the hash matches and the approver is not the submitter.
+        let mut grid = submission(1, GRID_VERIFIER);
+        grid.game_id = GRID_REGISTRY_ID.to_string();
+        grid.vectors =
+            crate::games::testkit::vectors_from_module(GRID_VERIFIER, &[("a-empty", &[])]);
+        let submitted = store.verifier_submit(&grid, 1_764_000_000).unwrap();
+        assert_eq!(submitted.module_hash, sha3(GRID_VERIFIER));
+
+        let refusal = store.verifier_approve(
+            &submitted.verifier_id,
+            GRID_VERIFIER,
+            OPERATOR,
+            1_764_000_200,
+        );
+        match refusal {
+            Err(VerifierError::Invalid(message)) => {
+                assert!(
+                    message.contains("engine"),
+                    "the refusal has to name the judge that owns the identity: {message}"
+                );
+            }
+            other => panic!("a native game's verifier must not be approved: {other:?}"),
+        }
+
+        // Nothing moved: not the identity the pool compares, not the version, not the row's status.
+        let after = store
+            .catalog_game(GRID_REGISTRY_ID)
+            .unwrap()
+            .expect("the row is still there");
+        assert_eq!(
+            after.adapter_ref, before.adapter_ref,
+            "the judge's identity is the engine's and must not be replaced by a module hash"
+        );
+        assert_eq!(after.adapter_version, before.adapter_version);
+        assert_eq!(after.validation_scheme, before.validation_scheme);
+        assert_eq!(
+            store
+                .verifier(&submitted.verifier_id)
+                .unwrap()
+                .expect("the submitted row")
+                .status,
+            VerifierStatus::Submitted,
+            "a refused approval leaves the row submitted rather than half-approved"
+        );
+        assert!(
+            store
+                .approved_verifier_for(GRID_REGISTRY_ID)
+                .unwrap()
+                .is_none(),
+            "and nothing is authorised to judge it"
+        );
+    }
+
+    /// The contrast that proves the guard is narrow: the same module, the same operator, and a game that is
+    /// judged by a module still approves — only the native kind is refused.
+    #[test]
+    fn the_same_module_still_approves_for_a_game_a_module_judges() {
+        use crate::games::catalog::VERIFICATION_ADAPTER;
+
+        let store = store();
+        let judged = [0x11u8; 32];
+        store
+            .ensure_builtin_game(
+                GRID_REGISTRY_ID,
+                1,
+                "UltraGrid",
+                VERIFICATION_ADAPTER,
+                &judged,
+                1_764_000_000,
+            )
+            .unwrap();
+
+        // Filed under the same id as the row, or the promotion below would land on no row at all.
+        let mut sub = submission(1, module());
+        sub.game_id = GRID_REGISTRY_ID.to_string();
+        let submitted = store.verifier_submit(&sub, 1_764_000_000).unwrap();
+        let approved = store
+            .verifier_approve(&submitted.verifier_id, module(), OPERATOR, 1_764_000_200)
+            .unwrap();
+        assert_eq!(approved.status, VerifierStatus::Approved);
+        // And the promotion landed, because that is what approval is for on an adapter game.
+        let row = store
+            .catalog_game(GRID_REGISTRY_ID)
+            .unwrap()
+            .expect("the row");
+        assert_eq!(
+            row.adapter_ref.as_deref(),
+            Some(hex::encode(sha3(module())).as_str())
+        );
     }
 
     /// Both names are one identity. Submitting the same module and version under the canonical id after

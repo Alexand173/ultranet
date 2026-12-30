@@ -48,4 +48,23 @@ describe("muted text contrast floor", () => {
     expect(stylesheet).toMatch(/--color-platinum-muted:\s*#82878C/i);
     expect(stylesheet).toContain("--color-ink-black: #010B13");
   });
+
+  /**
+   * The two cases above only see Tailwind classes and the token file, so an SVG stroke written as a hex literal is
+   * invisible to them — which is how the grid board drifted from `text-amber-300` to `#fbbf24` without a failure.
+   * The board is the one place in the site that paints colours outside a class, so it is checked as source.
+   */
+  it("draws the grid board from the palette tokens", () => {
+    const board = readFileSync(path.join(SRC_ROOT, "components", "games", "play", "GridBoard.tsx"), "utf8");
+
+    expect(
+      board.match(/#[0-9a-fA-F]{6}\b/g) ?? [],
+      "write var(--color-…) in the board's SVG instead of a hex literal, so the palette stays the only source",
+    ).toEqual([]);
+
+    // One gradient per board instance: a module-level id is duplicated as soon as two boards render, and
+    // `url(#id)` then resolves to the first definition, painting the second board with the first board's colours.
+    expect(board).toMatch(/useId\(\)/);
+    expect(board).not.toMatch(/^const FLOW_ID/m);
+  });
 });

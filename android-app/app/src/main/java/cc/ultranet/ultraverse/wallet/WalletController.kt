@@ -35,6 +35,11 @@ internal class WalletController(
     // fake. The default implementation re-reads the configured node on every call, so pointing the
     // app at another node takes effect without rebuilding this controller.
     private val appChainApi: AppChainGateway = ConfiguredAppChainGateway(context),
+    // A proof is valid for five minutes around the *service's* clock, and an operator reading a confirmation on
+    // this screen can take longer than that. So the nonce and the timestamp are generated inside the signing call
+    // rather than handed in by the screen, where they would be captured when the form opened.
+    private val nonceSource: () -> String = AdminProofSigner::freshNonce,
+    private val clockSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
 ) {
     private val appContext = context.applicationContext
     private val store = EncryptedWalletStore(appContext)
@@ -900,6 +905,178 @@ internal class WalletController(
             null
         } finally {
             state = state.copy(isBusy = false)
+        }
+    }
+
+    /**
+     * Signs a `pool-fund` claim: a transfer to the games payout address already happened, and this is the chain
+     * owner saying so. The service reads the ledger before it believes the claim, so a signature authorises a
+     * statement rather than a payment — and it enables no payout.
+     *
+     * [chainOwner] is the address `/api/appchain/overview` reported for the chain, read immediately before this
+     * call. Checking it here costs no round trip and names the reason; the service checks the ledger itself, and
+     * answers `ProofInvalid` for a wrong owner, a stale timestamp and a malformed nonce alike.
+     *
+     * The nonce and the timestamp are generated here and returned inside the proof, so the body the caller builds
+     * carries the values that were signed and cannot be older than this call.
+     */
+    suspend fun signPoolFundingProof(request: PoolFundingRequest, chainOwner: String): PoolFundingProof? {
+        state = state.copy(isBusy = true, error = null)
+        return try {
+            check(activeSeed != null) { "Unlock the local wallet before signing the claim." }
+            val generation = operationGeneration
+            // Trimmed, not lowercased: an uppercase hash is a different string than the one the ledger holds, and
+            // rewriting it would hide the paste that produced it.
+            val claim = request.copy(txHash = request.txHash.trim())
+            val nonce = nonceSource()
+            val timestamp = clockSeconds()
+            val preimage = AdminProofSigner.poolFundingPreimage(claim, nonce, timestamp)
+            val proof = try {
+                withVerifiedOwner(
+                    chainOwner = chainOwner,
+                    listingOwner = null,
+                    chainLabel = "AppChain #${claim.chainId}",
+                    subject = "record this deposit",
+                ) { seed, publicKeyHex ->
+                    val digest = AdminProofSigner.digest(preimage)
+                    try {
+                        val signature = NativeDilithium.sign(seed, digest)
+                        try {
+                            PoolFundingProof(
+                                chainId = claim.chainId,
+                                gameId = claim.gameId,
+                                txHash = claim.txHash,
+                                nonce = nonce,
+                                timestamp = timestamp,
+                                publicKeyHex = publicKeyHex,
+                                signatureHex = GameEventSigner.toHex(signature),
+                            )
+                        } finally {
+                            signature.fill(0)
+                        }
+                    } finally {
+                        digest.fill(0)
+                    }
+                }
+            } finally {
+                preimage.fill(0)
+            }
+            if (generation != operationGeneration) {
+                throw IllegalStateException("The wallet was locked before the deposit could be signed.")
+            }
+            recordInteraction()
+            proof
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            state = state.copy(error = error.message ?: "The deposit claim could not be signed locally.")
+            null
+        } finally {
+            state = state.copy(isBusy = false)
+        }
+    }
+
+    /**
+     * Signs the link from the chess listing to its built-in runtime.
+     *
+     * The service requires two roles of the signing address, and both are checked here before a signature exists:
+     * [chainOwner], the ledger's current owner, and [listingOwner], the address that registered the listing. They
+     * are one wallet today. A refusal here says which of the two this wallet is not; the service's answer is a
+     * single `Forbidden` naming one of them, and the other would have to be guessed.
+     */
+    suspend fun signGameIdentityProof(
+        request: GameIdentityRequest,
+        chainOwner: String,
+        listingOwner: String,
+    ): GameIdentityProof? {
+        state = state.copy(isBusy = true, error = null)
+        return try {
+            check(activeSeed != null) { "Unlock the local wallet before signing the link." }
+            val generation = operationGeneration
+            val nonce = nonceSource()
+            val timestamp = clockSeconds()
+            val preimage = AdminProofSigner.gameIdentityPreimage(request, nonce, timestamp)
+            val proof = try {
+                withVerifiedOwner(
+                    chainOwner = chainOwner,
+                    listingOwner = listingOwner,
+                    chainLabel = "AppChain #${request.chainId}",
+                    subject = "link this listing",
+                ) { seed, publicKeyHex ->
+                    val digest = AdminProofSigner.digest(preimage)
+                    try {
+                        val signature = NativeDilithium.sign(seed, digest)
+                        try {
+                            GameIdentityProof(
+                                chainId = request.chainId,
+                                listingId = request.listingId,
+                                runtimeId = request.runtimeId,
+                                nonce = nonce,
+                                timestamp = timestamp,
+                                publicKeyHex = publicKeyHex,
+                                signatureHex = GameEventSigner.toHex(signature),
+                            )
+                        } finally {
+                            signature.fill(0)
+                        }
+                    } finally {
+                        digest.fill(0)
+                    }
+                }
+            } finally {
+                preimage.fill(0)
+            }
+            if (generation != operationGeneration) {
+                throw IllegalStateException("The wallet was locked before the link could be signed.")
+            }
+            recordInteraction()
+            proof
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            state = state.copy(error = error.message ?: "The identity link could not be signed locally.")
+            null
+        } finally {
+            state = state.copy(isBusy = false)
+        }
+    }
+
+    /**
+     * The one place an administrative proof's key use happens: the seed is copied, the address is derived from it,
+     * the service's two roles are checked against that address, the caller signs, and every buffer is wiped. It
+     * throws; the caller records the message into [state] and answers null, as every other signer here does.
+     *
+     * Nothing is sent and nothing is recorded — the caller decides whether a submission happens.
+     */
+    private suspend fun <T> withVerifiedOwner(
+        chainOwner: String,
+        listingOwner: String?,
+        chainLabel: String,
+        subject: String,
+        block: suspend (seed: ByteArray, publicKeyHex: String) -> T,
+    ): T {
+        val seed = activeSeed?.copyOf() ?: throw IllegalStateException("The wallet is locked.")
+        return try {
+            withContext(Dispatchers.Default) {
+                val publicKey = NativeDilithium.publicKey(seed)
+                try {
+                    val publicKeyHex = GameEventSigner.toHex(publicKey)
+                    // The address is derived from the key, exactly as the node derives it: the app never claims an
+                    // identity it holds no key for, and the service derives it again rather than believing this.
+                    val addressBytes = NativeDilithium.sha3_256(publicKey)
+                    val address = try {
+                        GameEventSigner.toHex(addressBytes)
+                    } finally {
+                        addressBytes.fill(0)
+                    }
+                    AdminProofSigner.requireOwnerRoles(address, chainOwner, listingOwner, chainLabel, subject)
+                    block(seed, publicKeyHex)
+                } finally {
+                    publicKey.fill(0)
+                }
+            }
+        } finally {
+            seed.fill(0)
         }
     }
 
