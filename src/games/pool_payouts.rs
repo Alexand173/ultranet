@@ -479,12 +479,19 @@ impl GamesService {
         }
         let now = self.now();
         self.store().pool_enqueue_pending(now)?;
+        // The operator's pause is about moving money, not about keeping the promise. Credits reserved while payments
+        // are paused are still queued above, so the backlog stays visible and the day the player earned stays on the
+        // books; what stops is the signature. Nothing signed means nothing carries a `signed_at`, so a payout held
+        // this way cannot be timed out the moment an operator resumes — `signed_at` starts at signing, not at queueing.
+        // A freeze is the stronger lever: it refuses the reservation itself, so no new obligation is created at all.
+        let paused = !self.store().state()?.paying;
         let Some(payout) = self.store().pool_next_open_payout()? else {
             return Ok(false);
         };
         match payout.state.as_str() {
+            "queued" if paused => return Ok(false),
             "queued" => self.pool_sign_and_submit(&payout, now).await?,
-            "signed" | "submitted" => self.pool_poll_or_resubmit(&payout, now).await?,
+            "signed" | "submitted" => self.pool_poll_or_resubmit(&payout, now, paused).await?,
             _ => {}
         }
         Ok(true)
@@ -645,7 +652,7 @@ impl GamesService {
         }
     }
 
-    async fn pool_poll_or_resubmit(&self, payout: &PoolPayout, now: u64) -> Result<(), GamesError> {
+    async fn pool_poll_or_resubmit(&self, payout: &PoolPayout, now: u64, paused: bool) -> Result<(), GamesError> {
         let (Some(json), Some(hash_hex)) = (&payout.envelope, &payout.tx_hash) else {
             self.freeze_pools("a signed payout is missing its envelope or hash");
             return Ok(());
@@ -667,16 +674,26 @@ impl GamesService {
                 Ok(())
             }
             Ok(_) => {
-                if timed_out {
+                // While payments are paused the clock is not the operator's: a payout that is merely slow is not
+                // evidence of a fault, so nothing is frozen on time alone until they resume.
+                if timed_out && !paused {
                     self.freeze_pools("a payout was not confirmed in time; an operator must check it against the chain");
                 }
                 Ok(())
             }
             Err(NodeClientError::Unavailable) => {
-                self.store().pool_payout_record_attempt(&payout.payout_id, Some("node unavailable while checking"), now)?;
+                if !paused {
+                    self.store().pool_payout_record_attempt(&payout.payout_id, Some("node unavailable while checking"), now)?;
+                }
                 Ok(())
             }
             Err(_) => {
+                if paused {
+                    // The node does not know it, and the identical bytes would be sent again. While payments are
+                    // paused that is the operator's call, not the worker's; the stored envelope keeps until they
+                    // resume. Nothing is frozen on a timeout the pause caused.
+                    return Ok(());
+                }
                 if timed_out {
                     self.freeze_pools("a payout could not be found on the node in time; an operator must check it");
                     return Ok(());

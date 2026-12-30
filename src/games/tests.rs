@@ -12559,6 +12559,62 @@ mod reward_pools {
     }
 
     #[tokio::test]
+    async fn the_kill_switch_holds_a_queued_pool_payout_without_signing_anything() {
+        let h = harness(Options::default());
+        let (game, credit, payout) = queued_reward(&h, 7, 1_000).await;
+        // The operator pauses payments. The pools are not frozen: a pause and a freeze are different levers.
+        h.service
+            .store()
+            .lock()
+            .unwrap()
+            .execute("UPDATE service_state SET paying = 0, reason = 'operator pause' WHERE id = 1", rusqlite::params![])
+            .unwrap();
+        assert!(h.service.store().pools_frozen().unwrap().is_none(), "a pause is not a freeze");
+        assert!(!h.service.process_pool_payout_once().await.unwrap(), "the worker did nothing");
+        let held = h.service.store().pool_payout(&payout.payout_id).unwrap().unwrap();
+        assert_eq!(held.state, "queued", "the payout waits, it is not failed");
+        assert_eq!((held.attempts, held.envelope, held.tx_hash, held.signed_at), (0, None, None, None));
+        assert!(h.node.submissions.lock().unwrap().is_empty(), "nothing was signed or sent");
+        // The promise survives the pause: the credit is still reserved and the day still counts.
+        assert_eq!(h.service.store().pool_credit(&credit.credit_id).unwrap().unwrap().state, "reserved");
+        let pool = h.service.pool(&game.game_id).unwrap();
+        assert_eq!((pool.reserved, pool.paid, pool.available), (100, 0, 899));
+        // Resuming sends exactly the payout that was waiting — the pause consumed nothing.
+        h.service
+            .store()
+            .lock()
+            .unwrap()
+            .execute("UPDATE service_state SET paying = 1, reason = NULL WHERE id = 1", rusqlite::params![])
+            .unwrap();
+        assert!(h.service.process_pool_payout_once().await.unwrap());
+        let sent = h.service.store().pool_payout(&payout.payout_id).unwrap().unwrap();
+        assert_eq!(sent.state, "submitted");
+        assert_eq!(h.node.submissions.lock().unwrap().len(), 1, "one signature, after the operator agreed");
+    }
+
+    #[tokio::test]
+    async fn a_payout_already_sent_is_still_settled_while_payments_are_paused() {
+        let h = harness(Options::default());
+        let (game, credit, payout) = queued_reward(&h, 7, 1_000).await;
+        assert!(h.service.process_pool_payout_once().await.unwrap());
+        let sent = h.service.store().pool_payout(&payout.payout_id).unwrap().unwrap();
+        assert_eq!(sent.state, "submitted");
+        // Paused after the money left. Recording the confirmation is bookkeeping, not a payment, so it still lands.
+        h.service
+            .store()
+            .lock()
+            .unwrap()
+            .execute("UPDATE service_state SET paying = 0, reason = 'operator pause' WHERE id = 1", rusqlite::params![])
+            .unwrap();
+        confirm_on_node(&h, &sent);
+        assert!(h.service.process_pool_payout_once().await.unwrap());
+        let pool = h.service.pool(&game.game_id).unwrap();
+        assert_eq!((pool.reserved, pool.paid, pool.fees_paid, pool.available), (0, 100, 1, 899));
+        assert_eq!(h.service.store().pool_credit(&credit.credit_id).unwrap().unwrap().state, "paid");
+        assert_eq!(h.node.submissions.lock().unwrap().len(), 1, "the pause signed nothing new");
+    }
+
+    #[tokio::test]
     async fn a_node_answering_about_a_different_transaction_freezes_the_pools() {
         let h = harness(Options::default());
         let (_, _, _) = queued_reward(&h, 7, 1_000).await;
