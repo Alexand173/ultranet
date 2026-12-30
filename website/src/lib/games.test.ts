@@ -43,6 +43,7 @@ function game(overrides: Partial<GameSummary> = {}): GameSummary {
     endpointStatus: "unknown",
     endpointCheckedAt: null,
     endpointSource: "unknown",
+    runtime: null,
     ...overrides,
   };
 }

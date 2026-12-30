@@ -20,6 +20,8 @@ function game(overrides: Partial<GameSummary> = {}): GameSummary {
   return {
     gameId: "0".repeat(32),
     chainId: 3,
+    // Not a built-in game: no runtime block, so the declared fields are the whole truth for it.
+    runtime: null,
     name: "Test game",
     description: "A game the tests play with.",
     category: "strategy",

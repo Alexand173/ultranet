@@ -73,6 +73,44 @@ pub const CHESS_REGISTRY_ID: &str = "530bc94d06453de7d659cf0c5ca53487";
 /// runtime takes this listing and no other, and a request naming anything else is refused.
 pub const CHESS_LISTING_ID: &str = "3ad5f0381149fa50cf608fa87c4e5b48";
 
+/// The listing UltraGrid was published under. Like chess's, it names a catalog entry, not a runtime: the game is
+/// `GAME_GRID` and it executes as `GRID_REGISTRY_ID`. It lives here — not only in the browser — so the service, and
+/// not a frontend constant, is what tells a public page which runtime it is describing.
+pub const GRID_LISTING_ID: &str = "b32ac38661adf4ef7ed5c39213a03af1";
+
+/// The runtime a public catalog listing actually executes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListingRuntime {
+    /// The service's internal name: `GAME_GRID` or `GAME_CHESS`.
+    pub internal: &'static str,
+    /// The registry id the runtime row, the pool, the reward policy and the judge are all filed under.
+    pub registry_id: &'static str,
+    /// `native` for a game this service judges itself, `adapter` for one judged by an approved module. It is the
+    /// same value `ensure_builtin_games` writes into the runtime row, so the two cannot disagree.
+    pub verification: &'static str,
+}
+
+/// The runtime behind a published listing, or `None` for an ordinary catalog game.
+///
+/// Nothing is inferred: an id that is not in this table is a game this deployment does not run, and its page must
+/// fall back to what its own row declares. Matching on a name, a chain or a slug would let a rename or a second row
+/// on the same chain claim a runtime it does not have.
+pub fn listing_runtime(listing_id: &str) -> Option<ListingRuntime> {
+    match listing_id {
+        GRID_LISTING_ID => Some(ListingRuntime {
+            internal: GAME_GRID,
+            registry_id: GRID_REGISTRY_ID,
+            verification: "native",
+        }),
+        CHESS_LISTING_ID => Some(ListingRuntime {
+            internal: GAME_CHESS,
+            registry_id: CHESS_REGISTRY_ID,
+            verification: "adapter",
+        }),
+        _ => None,
+    }
+}
+
 /// The verifier-registry identity of `game`, or `None` when this game may not have one.
 ///
 /// Accepts an internal game id (`"grid"`) and returns the canonical registry id; accepts a canonical id and

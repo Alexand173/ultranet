@@ -12615,6 +12615,51 @@ mod reward_pools {
     }
 
     #[tokio::test]
+    async fn a_published_listing_reports_the_runtime_it_actually_runs_on() {
+        let h = harness(Options::default());
+        h.service.ensure_builtin_games().unwrap();
+        let grid = h
+            .service
+            .listing_runtime_status(crate::games::identity::GRID_LISTING_ID)
+            .expect("grid's listing resolves to a runtime");
+        assert_eq!(grid.game_id, crate::games::identity::GRID_REGISTRY_ID);
+        assert_ne!(grid.game_id, crate::games::identity::GRID_LISTING_ID, "the listing id is not the runtime id");
+        assert_eq!(grid.chain_id, h.service.policy().grid.chain_id);
+        // A native game is verified by this build's engine, not by a row in `verifier_registry`.
+        assert_eq!((grid.verification.as_str(), grid.verified), ("native", true));
+        // The only pool a Grid reward can come out of is the runtime's, never the listing's.
+        if let Some(pool) = &grid.pool {
+            assert_eq!(pool.game_id, crate::games::identity::GRID_REGISTRY_ID);
+            assert_ne!(pool.game_id, crate::games::identity::GRID_LISTING_ID);
+        }
+        // A fresh harness has no approved policy, so nothing is promised whatever the flag says.
+        assert_eq!(
+            (grid.rewards.enabled, grid.rewards.source.as_str(), grid.rewards.units),
+            (false, "platform", 0)
+        );
+
+        let chess = h
+            .service
+            .listing_runtime_status(crate::games::identity::CHESS_LISTING_ID)
+            .expect("chess's listing resolves to a runtime");
+        assert_eq!(chess.game_id, crate::games::identity::CHESS_REGISTRY_ID);
+        assert_eq!(chess.chain_id, h.service.policy().chess.chain_id);
+        assert_eq!(chess.verification, "adapter", "chess is judged by an approved module");
+        assert!(!chess.rewards.enabled, "chess is record-only on this deployment");
+
+        assert!(
+            h.service.listing_runtime_status("00000000000000000000000000000000").is_none(),
+            "an unknown listing invents no runtime"
+        );
+
+        // What a page receives carries totals and no internal reference material.
+        let payload = serde_json::to_string(&grid).unwrap();
+        for leaked in ["adapter_ref", "proposed_by", "decided_by", "policy_hash", "endpoint", "created_by"] {
+            assert!(!payload.contains(leaked), "the public runtime leaked {leaked}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_node_answering_about_a_different_transaction_freezes_the_pools() {
         let h = harness(Options::default());
         let (_, _, _) = queued_reward(&h, 7, 1_000).await;

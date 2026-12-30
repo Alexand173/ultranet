@@ -6,6 +6,9 @@ import {
   type GameEndpointStatus,
   type GameEconomics,
   type GameHostingModel,
+  type GameRuntimePool,
+  type GameRuntimeRewards,
+  type GameRuntimeStatus,
   type GameSummary,
   type GameTokenModel,
 } from "@/lib/games.types";
@@ -54,6 +57,84 @@ function readHosting(value: unknown): GameHostingModel {
 
 function readTokenModel(value: unknown): GameTokenModel {
   return value === "none" || value === "entry" || value === "reward" || value === "entry_and_reward" ? value : "unknown";
+}
+
+function readRuntimeRewards(value: unknown): GameRuntimeRewards | null {
+  if (!isRecord(value)) return null;
+  const units = readInteger(value.units);
+  const perPlayerPerDay = readInteger(value.per_player_per_day);
+  const perGamePerDay = readInteger(value.per_game_per_day);
+  // Terms a page cannot read are not terms: half a policy would be rendered as a promise.
+  if (units === null || perPlayerPerDay === null || perGamePerDay === null) return null;
+  return {
+    enabled: readBoolean(value.enabled),
+    units,
+    eligible: typeof value.eligible === "string" ? value.eligible : "",
+    perPlayerPerDay,
+    perGamePerDay,
+    policyVersion: readInteger(value.policy_version),
+    source: value.source === "policy" ? "policy" : "platform",
+  };
+}
+
+function readRuntimePool(value: unknown): GameRuntimePool | null {
+  if (!isRecord(value)) return null;
+  const gameId = typeof value.game_id === "string" ? value.game_id : "";
+  if (!GAME_ID_PATTERN.test(gameId)) return null;
+  const funded = readInteger(value.funded);
+  const reserved = readInteger(value.reserved);
+  const paid = readInteger(value.paid);
+  const available = readInteger(value.available);
+  if (funded === null || reserved === null || paid === null || available === null) return null;
+  return { gameId, funded, reserved, paid, available };
+}
+
+/**
+ * The runtime behind a listing, or `null` when the service did not send one.
+ *
+ * An unreadable block is dropped rather than half-trusted: a page that showed "rewards enabled" from a body it
+ * could not parse would be making the claim the block exists to prevent.
+ */
+function readRuntime(value: unknown): GameRuntimeStatus | null {
+  if (!isRecord(value)) return null;
+  const gameId = typeof value.game_id === "string" ? value.game_id : "";
+  if (!GAME_ID_PATTERN.test(gameId)) return null;
+  const chainId = readInteger(value.chain_id);
+  if (chainId === null) return null;
+  const verification = value.verification === "native" ? "native" : value.verification === "adapter" ? "adapter" : null;
+  if (verification === null) return null;
+  const rewards = readRuntimeRewards(value.rewards);
+  if (rewards === null) return null;
+  return { gameId, chainId, verification, verified: readBoolean(value.verified), rewards, pool: readRuntimePool(value.pool) };
+}
+
+/** What the runtime's reward state means in one line, for the card and the detail page. */
+export function runtimeRewardLabel(runtime: GameRuntimeStatus): string {
+  if (runtime.rewards.enabled && runtime.rewards.source === "policy") {
+    return `Free to enter · ${runtime.rewards.units} base units per eligible result`;
+  }
+  if (runtime.rewards.source === "policy") return "Free to enter · ULTRA rewards declared, disabled on this deployment";
+  // No approved policy at all: the rail is not merely declared-but-off, it is not enabled on this deployment.
+  return "Free to enter · ULTRA rewards not enabled on this deployment";
+}
+
+/**
+ * The terms the approved policy enforces, in the player's words, or `null` when there are none to show.
+ *
+ * `unitLabel` comes from the caller because only the page knows what one eligible result is called for that game
+ * ("a completed 10-board set" for Grid). The numbers never do: they are the service's.
+ */
+export function runtimeRewardTerms(runtime: GameRuntimeStatus, unitLabel: string): string | null {
+  const rewards = runtime.rewards;
+  if (!rewards.enabled || rewards.source !== "policy") return null;
+  const outcomes = rewards.eligible
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean)
+    .join(" or ");
+  const playerLimit = `${rewards.perPlayerPerDay} per player`;
+  const gameLimit = `${rewards.perGamePerDay} per game`;
+  return `${rewards.units} base units for ${outcomes ? `an eligible ${outcomes} (${unitLabel})` : unitLabel}, up to ${playerLimit} and ${gameLimit} per UTC day.`;
 }
 
 export function hostingLabel(hosting: GameHostingModel): string {
@@ -183,6 +264,7 @@ export function normalizeGame(value: unknown, economics: GameEconomics): GameSum
   const category = typeof value.category === "string" && value.category.trim() ? value.category.trim() : "other";
   const hosting = readHosting(value.hosting_model);
   const token = readTokenModel(value.token_model);
+  const runtime = readRuntime(value.runtime);
   return {
     gameId,
     chainId: readInteger(value.chain_id),
@@ -193,7 +275,10 @@ export function normalizeGame(value: unknown, economics: GameEconomics): GameSum
     hosting,
     hostingLabel: hostingLabel(hosting),
     token,
-    tokenLabel: tokenLabel(token, economics),
+    // A built-in game's ULTRA state is its runtime's, not its listing's declared model: the row says what the
+    // catalog advertises, the runtime says what is switched on. Falling back to the declaration is correct only
+    // for a game this deployment does not run.
+    tokenLabel: runtime ? runtimeRewardLabel(runtime) : tokenLabel(token, economics),
     // The endpoint is only meaningful for an owner-hosted game; showing one on a game we host ourselves
     // would send players somewhere the platform does not control for no reason.
     endpoint: hosting === "owner_hosted" ? readEndpoint(value.endpoint) : null,
@@ -204,6 +289,7 @@ export function normalizeGame(value: unknown, economics: GameEconomics): GameSum
     endpointStatus: readEndpointStatus(value.endpoint_status),
     endpointCheckedAt: readInteger(value.endpoint_checked_at),
     endpointSource: readEndpointSource(value.endpoint_source),
+    runtime,
   };
 }
 

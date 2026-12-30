@@ -22,6 +22,20 @@ interface GameCardProps {
  */
 export default function GameCard({ game, variant = "grid" }: GameCardProps) {
   const HostingIcon = game.hosting === "owner_hosted" ? Server : Cpu;
+  // The listing's declared scheme is the fallback. A built-in game's runtime is the authority, because a native
+  // game is judged by this build's engine and never by a verifier row.
+  const verified = game.runtime ? game.runtime.verified : game.resultsVerified;
+  const verificationText = game.runtime
+    ? game.runtime.verified
+      ? game.runtime.verification === "native"
+        ? "Verified natively"
+        : "Results verified"
+      : game.runtime.verification === "native"
+        ? "Engine identity differs"
+        : "Verifier not approved"
+    : game.resultsVerified
+      ? "Results verified"
+      : "Not independently verified";
   const unreachable =
     game.hosting === "owner_hosted" &&
     (game.endpointStatus === "unavailable" ||
@@ -73,7 +87,13 @@ export default function GameCard({ game, variant = "grid" }: GameCardProps) {
               <span aria-hidden="true" className="font-mono text-[10px] text-cyan-glow/60">
                 $ULTRA
               </span>
-              <span className={game.token === "none" ? "truncate text-platinum/60" : "truncate text-platinum/85"}>
+              <span
+                className={
+                  game.token === "none" && !game.runtime?.rewards.enabled
+                    ? "truncate text-platinum/60"
+                    : "truncate text-platinum/85"
+                }
+              >
                 {game.tokenLabel}
               </span>
             </dd>
@@ -81,14 +101,12 @@ export default function GameCard({ game, variant = "grid" }: GameCardProps) {
           <div>
             <dt className="sr-only">Verification</dt>
             <dd className="flex items-center gap-2 text-platinum-muted">
-              {game.resultsVerified ? (
+              {verified ? (
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-cyan-glow/70" aria-hidden="true" />
               ) : (
                 <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               )}
-              <span className="truncate">
-                {game.resultsVerified ? "Results verified" : "Not independently verified"}
-              </span>
+              <span className="truncate">{verificationText}</span>
             </dd>
           </div>
         </dl>
