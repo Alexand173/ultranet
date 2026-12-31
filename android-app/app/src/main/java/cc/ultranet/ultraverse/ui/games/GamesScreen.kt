@@ -53,7 +53,9 @@ import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.data.categoryLabel
 import cc.ultranet.ultraverse.data.hostingLabel
 import cc.ultranet.ultraverse.data.launchVerdict
-import cc.ultranet.ultraverse.data.tokenLabel
+import cc.ultranet.ultraverse.data.poolLabel
+import cc.ultranet.ultraverse.data.tokenLabelFor
+import cc.ultranet.ultraverse.data.verificationLabel
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
 import cc.ultranet.ultraverse.ui.tool.ToolActionRow
 import cc.ultranet.ultraverse.ui.tool.ToolSectionLabel
@@ -504,15 +506,13 @@ private fun gameRowDescription(
     verdict: LaunchVerdict,
 ): String {
     val parts = mutableListOf(categoryLabel(game.category), hostingLabel(game.hosting))
-    game.chainId?.let { parts.add("AppChain #$it") }
-    parts.add(
-        tokenLabel(
-            tokenModel = game.tokenModel,
-            entryPaymentsEnabled = snapshot.entryPaymentsEnabled,
-            rewardsEnabled = snapshot.rewardsEnabled,
-        ),
-    )
-    if (game.resultsVerified) parts.add("results verified")
+    // The runtime's own chain, when there is one: the listing's chain is where the catalog row was filed, and for a
+    // built-in game the pool and the judge live on the runtime's.
+    (game.runtime?.chainId ?: game.chainId)?.let { parts.add("AppChain #$it") }
+    // The same three facts the website shows on the card: what ULTRA does, who judges it, and what is available.
+    parts.add(tokenLabelFor(game, snapshot))
+    parts.add(verificationLabel(game))
+    game.runtime?.pool?.let { parts.add(poolLabel(it)) }
     if (verdict is LaunchVerdict.NotOffered) parts.add(verdict.reason)
     return parts.joinToString(" · ")
 }

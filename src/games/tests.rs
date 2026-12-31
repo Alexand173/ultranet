@@ -12647,6 +12647,20 @@ mod reward_pools {
         assert_eq!(chess.verification, "adapter", "chess is judged by an approved module");
         assert!(!chess.rewards.enabled, "chess is record-only on this deployment");
 
+        // The name and the noun travel with the runtime, so neither client has to keep a listing-id table: the
+        // website deleted its copy and the phone reads the same fields.
+        assert_eq!(
+            (grid.game.as_str(), grid.unit.as_str()),
+            (crate::games::rules::GAME_GRID, crate::games::identity::GRID_UNIT_LABEL)
+        );
+        assert_eq!(
+            (chess.game.as_str(), chess.unit.as_str()),
+            (crate::games::rules::GAME_CHESS, crate::games::identity::CHESS_UNIT_LABEL)
+        );
+        // No approved policy means no terms for either game, whatever their flags say.
+        assert!(grid.terms.is_none(), "a game nobody approved a policy for promises nothing");
+        assert!(chess.terms.is_none());
+
         assert!(
             h.service.listing_runtime_status("00000000000000000000000000000000").is_none(),
             "an unknown listing invents no runtime"
@@ -12657,6 +12671,46 @@ mod reward_pools {
         for leaked in ["adapter_ref", "proposed_by", "decided_by", "policy_hash", "endpoint", "created_by"] {
             assert!(!payload.contains(leaked), "the public runtime leaked {leaked}");
         }
+    }
+
+    /// The sentence a player reads is composed by the service, so the website and the phone cannot disagree
+    /// about one approved policy. Pinned here rather than in a client for that reason.
+    #[test]
+    fn the_runtime_block_words_the_approved_terms_once() {
+        use crate::games::catalog::{runtime_terms, RuntimeRewards};
+
+        let paying = RuntimeRewards {
+            enabled: true,
+            units: 30,
+            eligible: "win".into(),
+            per_player_per_day: 1,
+            per_game_per_day: 500,
+            policy_version: Some(1),
+            source: "policy".into(),
+        };
+        assert_eq!(
+            runtime_terms(&paying, crate::games::identity::GRID_UNIT_LABEL).unwrap(),
+            "30 base units for an eligible win (a completed 10-board set), up to 1 per player and 500 per game \
+             per UTC day."
+        );
+
+        // Two different states, both with no terms: switched off, and never approved. `source` is what tells them
+        // apart, which is why the client must not read `None` as "no policy published".
+        let disabled = RuntimeRewards { enabled: false, ..paying.clone() };
+        assert!(runtime_terms(&disabled, "an eligible result").is_none());
+
+        let unapproved = RuntimeRewards { source: "platform".into(), ..paying.clone() };
+        assert!(runtime_terms(&unapproved, "an eligible result").is_none());
+
+        // An empty outcome list still reads as a sentence rather than a gap.
+        let nameless = RuntimeRewards { eligible: String::new(), ..paying };
+        assert_eq!(
+            runtime_terms(&nameless, crate::games::identity::CHESS_UNIT_LABEL).unwrap(),
+            format!(
+                "30 base units for {}, up to 1 per player and 500 per game per UTC day.",
+                crate::games::identity::CHESS_UNIT_LABEL
+            )
+        );
     }
 
     #[tokio::test]

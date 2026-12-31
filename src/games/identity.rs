@@ -78,6 +78,16 @@ pub const CHESS_LISTING_ID: &str = "3ad5f0381149fa50cf608fa87c4e5b48";
 /// not a frontend constant, is what tells a public page which runtime it is describing.
 pub const GRID_LISTING_ID: &str = "b32ac38661adf4ef7ed5c39213a03af1";
 
+/// The noun a player is told one eligible result is, per game.
+///
+/// It lives here, not in a client, because both clients describe the same approved policy: the website used to
+/// keep its own listing-id-to-label table and the phone would have needed a second copy of it. One table in the
+/// service means the sentence a player reads cannot depend on which client they opened.
+pub const GRID_UNIT_LABEL: &str = "a completed 10-board set";
+/// Chess pays per win, so the sentence already says "an eligible win": repeating "an eligible result" in the
+/// parenthesis would say it twice. This names what makes the win eligible instead.
+pub const CHESS_UNIT_LABEL: &str = "a win judged by the approved referee";
+
 /// The runtime a public catalog listing actually executes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListingRuntime {
@@ -88,6 +98,8 @@ pub struct ListingRuntime {
     /// `native` for a game this service judges itself, `adapter` for one judged by an approved module. It is the
     /// same value `ensure_builtin_games` writes into the runtime row, so the two cannot disagree.
     pub verification: &'static str,
+    /// What one eligible result is called for this game; see [`GRID_UNIT_LABEL`].
+    pub unit: &'static str,
 }
 
 /// The runtime behind a published listing, or `None` for an ordinary catalog game.
@@ -101,11 +113,13 @@ pub fn listing_runtime(listing_id: &str) -> Option<ListingRuntime> {
             internal: GAME_GRID,
             registry_id: GRID_REGISTRY_ID,
             verification: "native",
+            unit: GRID_UNIT_LABEL,
         }),
         CHESS_LISTING_ID => Some(ListingRuntime {
             internal: GAME_CHESS,
             registry_id: CHESS_REGISTRY_ID,
             verification: "adapter",
+            unit: CHESS_UNIT_LABEL,
         }),
         _ => None,
     }

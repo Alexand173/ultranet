@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import GameCover from "@/components/games/GameCover";
 import PlayGate from "@/components/games/PlayGate";
-import { builtinGameForCatalogId } from "@/lib/builtin-games";
 import { internalLaunchPath } from "@/lib/games-play";
 import {
   GamesRequestError,
@@ -373,12 +372,7 @@ export default function GameDetail({ gameId }: GameDetailProps) {
             <p className="mt-3 font-space-grotesk text-lg font-bold text-platinum">{game.tokenLabel}</p>
             {game.runtime ? (
               <p className="mt-2 text-sm leading-6 text-platinum/80">
-                {runtimeRewardTerms(
-                  game.runtime,
-                  builtinGameForCatalogId(game.gameId)?.internal === "grid"
-                    ? "a completed 10-board set"
-                    : "an eligible result",
-                ) ?? runtimeRewardAbsence(game.runtime)}
+                {game.runtime.terms ?? runtimeRewardTerms(game.runtime) ?? runtimeRewardAbsence(game.runtime)}
               </p>
             ) : (
               <p className="mt-2 text-sm leading-6 text-platinum/70">{catalogEconomicsSummary(economics)}</p>

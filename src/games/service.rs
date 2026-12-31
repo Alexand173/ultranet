@@ -1854,12 +1854,19 @@ impl GamesService {
             paid: pool.paid,
             available: pool.available,
         });
+        // The sentence, composed once here so the website and the phone cannot word one approved policy
+        // differently. A game whose policy is switched off has no terms: its state is "declared, disabled", which
+        // is a different fact from "no policy", and `rewards.source` carries which of the two it is.
+        let terms = crate::games::catalog::runtime_terms(&rewards, runtime.unit);
         Some(crate::games::catalog::RuntimeStatus {
             game_id: runtime.registry_id.to_string(),
+            game: runtime.internal.to_string(),
+            unit: runtime.unit.to_string(),
             chain_id: policy.chain_id,
             verification: runtime.verification.to_string(),
             verified,
             rewards,
+            terms,
             pool,
         })
     }

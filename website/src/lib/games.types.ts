@@ -84,11 +84,23 @@ export interface GameRuntimePool {
  */
 export interface GameRuntimeStatus {
   gameId: string;
+  /**
+   * The service's own name for the game (`grid`, `chess`). It travels with the runtime so a page never has to
+   * map a listing id to a game by hand — the table that did that is gone.
+   */
+  game: string;
+  /** What one eligible result is called for this game, in the service's words. */
+  unit: string;
   chainId: number;
   /** `native` — this service judges the game itself; `adapter` — an approved module does. */
   verification: "native" | "adapter";
   verified: boolean;
   rewards: GameRuntimeRewards;
+  /**
+   * The approved terms in the player's words, composed by the service. `null` when nothing is being paid —
+   * `rewards.source` says whether that is a policy switched off or no policy at all.
+   */
+  terms: string | null;
   pool: GameRuntimePool | null;
 }
 

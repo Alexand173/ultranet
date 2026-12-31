@@ -34,9 +34,14 @@ function listing(overrides: Record<string, unknown> = {}): Record<string, unknow
 function runtime(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     game_id: RUNTIME,
+    game: "grid",
+    unit: "a completed 10-board set",
     chain_id: 1,
     verification: "native",
     verified: true,
+    // The service composes the sentence; the page prints it as it arrives.
+    terms:
+      "30 base units for an eligible win (a completed 10-board set), up to 1 per player and 500 per game per UTC day.",
     rewards: {
       enabled: true,
       units: 30,
@@ -86,18 +91,47 @@ describe("a listing's runtime", () => {
 });
 
 describe("the reward copy", () => {
-  it("states the approved terms in the service's numbers", () => {
+  it("prints the sentence the service composed, and composes the same one without it", () => {
     const status = normalizeGame(listing({ runtime: runtime() }), ECONOMICS)?.runtime as GameRuntimeStatus;
-    const terms = runtimeRewardTerms(status, "a completed 10-board set");
-    expect(terms).toContain("30 base units");
-    expect(terms).toContain("1 per player");
-    expect(terms).toContain("500 per game");
-    expect(terms).toContain("10-board set");
+    // The page prints the service's own sentence, so the website and the phone cannot word one policy differently.
+    expect(status.terms).toContain("30 base units");
+    expect(status.terms).toContain("1 per player");
+    expect(status.terms).toContain("500 per game");
+    expect(status.terms).toContain("10-board set");
+    // Against a service build that predates the field, the page composes the same sentence from `runtime.unit`,
+    // which is the whole point of the noun travelling with the data.
+    expect(runtimeRewardTerms({ ...status, terms: null })).toBe(status.terms);
+  });
+
+  it("keeps the game's own noun, so no page needs a label table", () => {
+    const grid = normalizeGame(listing({ runtime: runtime() }), ECONOMICS)?.runtime;
+    const chess = normalizeGame(
+      listing({
+        game_id: "3ad5f0381149fa50cf608fa87c4e5b48",
+        runtime: runtime({ game: "chess", unit: "an eligible result", verification: "adapter" }),
+      }),
+      ECONOMICS,
+    )?.runtime;
+    expect(grid?.game).toBe("grid");
+    expect(grid?.unit).toBe("a completed 10-board set");
+    expect(chess?.game).toBe("chess");
+    expect(chess?.unit).toBe("an eligible result");
+  });
+
+  it("drops a runtime that arrives without its game or its unit", () => {
+    for (const missing of [{ game: undefined }, { unit: undefined }, { game: "" }, { unit: "  " }]) {
+      const game = normalizeGame(listing({ runtime: runtime(missing) }), ECONOMICS);
+      expect(game?.runtime).toBeNull();
+      expect(game?.tokenLabel).toBe("Free to play");
+    }
   });
 
   it("says nothing about terms when no approved policy exists", () => {
     const status = {
       gameId: RUNTIME,
+      game: "grid",
+      unit: "a completed 10-board set",
+      terms: null,
       chainId: 1,
       verification: "native" as const,
       verified: true,
@@ -112,7 +146,7 @@ describe("the reward copy", () => {
       },
       pool: null,
     };
-    expect(runtimeRewardTerms(status, "a completed set")).toBeNull();
+    expect(runtimeRewardTerms(status)).toBeNull();
     expect(runtimeRewardLabel(status)).toContain("not enabled");
     expect(runtimeRewardLabel(status)).not.toContain("base units");
   });
@@ -120,6 +154,9 @@ describe("the reward copy", () => {
   it("reports a declared-but-disabled reward rail as disabled, never as paying", () => {
     const status = {
       gameId: RUNTIME,
+      game: "grid",
+      unit: "a completed 10-board set",
+      terms: null,
       chainId: 1,
       verification: "native" as const,
       verified: true,
@@ -136,7 +173,7 @@ describe("the reward copy", () => {
     };
     expect(runtimeRewardLabel(status)).toContain("disabled on this deployment");
     expect(runtimeRewardLabel(status)).not.toContain("base units per eligible result");
-    expect(runtimeRewardTerms(status, "a completed set")).toBeNull();
+    expect(runtimeRewardTerms(status)).toBeNull();
   });
 
   it("says a declared-but-disabled rail is switched off, not that no policy exists", () => {
@@ -144,6 +181,9 @@ describe("the reward copy", () => {
     // published" here would be false, and it is the sentence a player would read while the pool is still funded.
     const declared = {
       gameId: RUNTIME,
+      game: "grid",
+      unit: "a completed 10-board set",
+      terms: null,
       chainId: 1,
       verification: "native" as const,
       verified: true,
@@ -165,6 +205,9 @@ describe("the reward copy", () => {
   it("says no policy is published when the runtime has none", () => {
     const none = {
       gameId: RUNTIME,
+      game: "grid",
+      unit: "a completed 10-board set",
+      terms: null,
       chainId: 1,
       verification: "native" as const,
       verified: true,

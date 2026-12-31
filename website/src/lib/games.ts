@@ -99,13 +99,29 @@ function readRuntime(value: unknown): GameRuntimeStatus | null {
   if (!isRecord(value)) return null;
   const gameId = typeof value.game_id === "string" ? value.game_id : "";
   if (!GAME_ID_PATTERN.test(gameId)) return null;
+  // The name and the noun are required, not optional niceties: they are what stopped this page describing one
+  // game with another's words. A block without them is dropped, and the declared model is used instead.
+  const game = typeof value.game === "string" ? value.game.trim() : "";
+  const unit = typeof value.unit === "string" ? value.unit.trim() : "";
+  if (!game || !unit) return null;
   const chainId = readInteger(value.chain_id);
   if (chainId === null) return null;
   const verification = value.verification === "native" ? "native" : value.verification === "adapter" ? "adapter" : null;
   if (verification === null) return null;
   const rewards = readRuntimeRewards(value.rewards);
   if (rewards === null) return null;
-  return { gameId, chainId, verification, verified: readBoolean(value.verified), rewards, pool: readRuntimePool(value.pool) };
+  const terms = typeof value.terms === "string" && value.terms.trim() ? value.terms.trim() : null;
+  return {
+    gameId,
+    game,
+    unit,
+    chainId,
+    verification,
+    verified: readBoolean(value.verified),
+    rewards,
+    terms,
+    pool: readRuntimePool(value.pool),
+  };
 }
 
 /** What the runtime's reward state means in one line, for the card and the detail page. */
@@ -121,10 +137,11 @@ export function runtimeRewardLabel(runtime: GameRuntimeStatus): string {
 /**
  * The terms the approved policy enforces, in the player's words, or `null` when there are none to show.
  *
- * `unitLabel` comes from the caller because only the page knows what one eligible result is called for that game
- * ("a completed 10-board set" for Grid). The numbers never do: they are the service's.
+ * This is the fallback for a payload that carries no `terms` sentence. The service composes that sentence now, so
+ * the page normally prints it verbatim; this stays because a page must not go blank against a service build that
+ * predates the field. The noun comes from the runtime (`runtime.unit`), never from a table kept here.
  */
-export function runtimeRewardTerms(runtime: GameRuntimeStatus, unitLabel: string): string | null {
+export function runtimeRewardTerms(runtime: GameRuntimeStatus): string | null {
   const rewards = runtime.rewards;
   if (!rewards.enabled || rewards.source !== "policy") return null;
   const outcomes = rewards.eligible
@@ -134,7 +151,7 @@ export function runtimeRewardTerms(runtime: GameRuntimeStatus, unitLabel: string
     .join(" or ");
   const playerLimit = `${rewards.perPlayerPerDay} per player`;
   const gameLimit = `${rewards.perGamePerDay} per game`;
-  return `${rewards.units} base units for ${outcomes ? `an eligible ${outcomes} (${unitLabel})` : unitLabel}, up to ${playerLimit} and ${gameLimit} per UTC day.`;
+  return `${rewards.units} base units for ${outcomes ? `an eligible ${outcomes} (${runtime.unit})` : runtime.unit}, up to ${playerLimit} and ${gameLimit} per UTC day.`;
 }
 
 /**

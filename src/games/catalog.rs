@@ -280,6 +280,34 @@ pub struct RuntimeRewards {
     pub source: String,
 }
 
+/// The approved terms in the player's words, or `None` when there is nothing to state.
+///
+/// Composed here, once, so both clients print the same sentence about the same policy: the website used to build
+/// it from its own table and the phone would have needed a second copy. `None` deliberately covers two different
+/// states — a policy that is switched off, and no policy at all — and `RuntimeRewards::source` is what tells them
+/// apart, so a client must not read `None` as "no policy is published".
+pub fn runtime_terms(rewards: &RuntimeRewards, unit: &str) -> Option<String> {
+    if !rewards.enabled || rewards.source != "policy" {
+        return None;
+    }
+    let outcomes = rewards
+        .eligible
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let subject = if outcomes.is_empty() {
+        unit.to_string()
+    } else {
+        format!("an eligible {outcomes} ({unit})")
+    };
+    Some(format!(
+        "{} base units for {subject}, up to {} per player and {} per game per UTC day.",
+        rewards.units, rewards.per_player_per_day, rewards.per_game_per_day
+    ))
+}
+
 /// What the runtime's pool holds. Totals only: no addresses, no hashes, no signer material.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RuntimePool {
@@ -300,6 +328,12 @@ pub struct RuntimePool {
 pub struct RuntimeStatus {
     /// The registry id: this is an execution identity, and it is not the listing's id.
     pub game_id: String,
+    /// The service's own name for the game (`grid`, `chess`). Published so a client never has to map a listing
+    /// id to a game by hand.
+    pub game: String,
+    /// What one eligible result is called for this game, so both clients print one sentence rather than each
+    /// keeping a table.
+    pub unit: String,
     pub chain_id: u32,
     /// `native` (this service judges it) or `adapter` (an approved module does).
     pub verification: String,
@@ -307,6 +341,10 @@ pub struct RuntimeStatus {
     /// approved verifier exists for the runtime id.
     pub verified: bool,
     pub rewards: RuntimeRewards,
+    /// The approved terms in the player's words, composed once here. Absent means nothing is paid, and the
+    /// reason is `rewards.source`: a policy that is switched off is not a missing policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms: Option<String>,
     pub pool: Option<RuntimePool>,
 }
 

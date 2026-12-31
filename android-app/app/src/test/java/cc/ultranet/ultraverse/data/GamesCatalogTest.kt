@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -322,7 +323,148 @@ class GamesCatalogTest {
         assertEquals("Free to play", tokenLabel("none", false, false))
         assertEquals("ULTRA usage not reported", tokenLabel("unknown", true, true))
     }
+
+    // --- the runtime behind a listing ---------------------------------------------------------------
+
+    private fun rewardsBlock(
+        enabled: Boolean = true,
+        source: String = "policy",
+        units: Long = 30,
+    ): JSONObject = JSONObject()
+        .put("enabled", enabled)
+        .put("units", units)
+        .put("eligible", "win")
+        .put("per_player_per_day", 1)
+        .put("per_game_per_day", 500)
+        .put("policy_version", 1)
+        .put("source", source)
+
+    private fun runtimeBlock(
+        game: String = "grid",
+        unit: String = "a completed 10-board set",
+        verification: String = "native",
+        verified: Boolean = true,
+        rewards: JSONObject = rewardsBlock(),
+        pool: JSONObject? = JSONObject()
+            .put("game_id", idB)
+            .put("funded", 500_000)
+            .put("reserved", 0)
+            .put("paid", 0)
+            .put("available", 500_000),
+        terms: String? = TERMS,
+    ): JSONObject = JSONObject()
+        .put("game_id", idB)
+        .put("game", game)
+        .put("unit", unit)
+        .put("chain_id", 1)
+        .put("verification", verification)
+        .put("verified", verified)
+        .put("rewards", rewards)
+        .apply {
+            pool?.let { put("pool", it) }
+            terms?.let { put("terms", it) }
+        }
+
+    private fun listingWith(runtime: JSONObject?): CatalogGame = firstGame(
+        envelope(
+            ownerHosted()
+                .put("results_verified", false)
+                .apply { runtime?.let { put("runtime", it) } },
+        ),
+    )
+
+    @Test
+    fun `the runtime is read as its own object and keeps its own id`() {
+        val game = listingWith(runtimeBlock())
+        val runtime = game.runtime
+        assertTrue("the block is read, not dropped", runtime != null)
+        assertEquals("the runtime id, not the listing id", idB, runtime!!.gameId)
+        assertNotEquals(game.gameId, runtime.gameId)
+        assertEquals("grid", runtime.game)
+        assertEquals("a completed 10-board set", runtime.unit)
+        assertEquals("native", runtime.verification)
+        assertTrue(runtime.verified)
+        assertEquals(30L, runtime.rewards.units)
+        assertEquals(1L, runtime.rewards.perPlayerPerDay)
+        assertEquals(500L, runtime.rewards.perGamePerDay)
+        assertEquals("policy", runtime.rewards.source)
+        assertEquals(500_000L, runtime.pool?.available)
+        assertEquals(TERMS, runtime.terms)
+    }
+
+    @Test
+    fun `the runtime's reward state replaces the model the listing declares`() {
+        // The row declares `token_model: reward` while the deployment flag says rewards are off. The runtime is what
+        // pays, so its state is the one shown — reading only the row is how a paying game read as "not enabled".
+        val snapshot = readable(envelope(ownerHosted().put("runtime", runtimeBlock())))
+        val game = snapshot.games.single()
+        assertFalse("the deployment flag is still off in this fixture", snapshot.rewardsEnabled)
+        assertEquals("Free to enter · 30 base units per eligible result", tokenLabelFor(game, snapshot))
+    }
+
+    @Test
+    fun `a declared-but-disabled rail is stated as disabled, and a missing policy as missing`() {
+        val disabled = listingWith(
+            runtimeBlock(rewards = rewardsBlock(enabled = false)),
+        )
+        assertEquals(
+            "Free to enter · ULTRA rewards declared, disabled on this deployment",
+            runtimeTokenLabel(disabled.runtime!!),
+        )
+        val none = listingWith(
+            runtimeBlock(rewards = rewardsBlock(enabled = false, source = "platform", units = 0)),
+        )
+        assertEquals("Free to enter · ULTRA rewards not enabled on this deployment", runtimeTokenLabel(none.runtime!!))
+    }
+
+    @Test
+    fun `verification comes from the runtime, not from the declared scheme`() {
+        // The listing says results are not verified; the runtime says the engine judges this game.
+        val native = listingWith(runtimeBlock())
+        assertFalse("the row itself reports no verifier", native.resultsVerified)
+        assertEquals("verified natively", verificationLabel(native))
+
+        val adapter = listingWith(runtimeBlock(game = "chess", unit = "an eligible result", verification = "adapter"))
+        assertEquals("results verified", verificationLabel(adapter))
+
+        val unapproved = listingWith(runtimeBlock(verification = "adapter", verified = false))
+        assertEquals("verifier not approved", verificationLabel(unapproved))
+
+        val drift = listingWith(runtimeBlock(verified = false))
+        assertEquals("engine identity differs", verificationLabel(drift))
+    }
+
+    @Test
+    fun `a game the service does not run falls back to what its row declares`() {
+        val plain = listingWith(null)
+        assertNull(plain.runtime)
+        assertEquals("not independently verified", verificationLabel(plain))
+    }
+
+    @Test
+    fun `the pool line states available against funded, grouped as the website groups it`() {
+        val pool = listingWith(runtimeBlock()).runtime!!.pool!!
+        assertEquals("500,000 of 500,000 available", poolLabel(pool))
+    }
+
+    @Test
+    fun `a runtime without its game or unit, or without readable terms, is dropped`() {
+        for (broken in listOf(
+            runtimeBlock(game = ""),
+            runtimeBlock(unit = "   "),
+            runtimeBlock(rewards = JSONObject().put("enabled", true).put("source", "policy")),
+            runtimeBlock(verification = "something_new"),
+        )) {
+            val game = listingWith(broken)
+            assertNull("half a block is not terms", game.runtime)
+            // The declared model is used instead, which for this fixture is the reward model with rewards off.
+            assertEquals("not independently verified", verificationLabel(game))
+        }
+    }
 }
+
+private const val TERMS =
+    "30 base units for an eligible win (a completed 10-board set), up to 1 per player and 500 per game per UTC day."
 
 /** The shipped native map is empty; tests pass their own so the rule can be exercised both ways. */
 private object NativeGameScreensForTest {
