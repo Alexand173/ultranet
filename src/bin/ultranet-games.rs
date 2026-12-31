@@ -79,13 +79,14 @@ async fn main() {
         "verifier-approve" => verifier_approve(&args[1..]),
         "verifier-revoke" => verifier_revoke(&args[1..]),
         "pool-audit" => pool_audit().await,
+        "pools-freeze" => pools_freeze(&args[1..]).await,
         "pools-unfreeze" => pools_unfreeze(&args[1..]).await,
         "checkpoint-policy" => checkpoint_policy(&args[1..]),
         "checkpoint-list" => checkpoint_list(&args[1..]),
         "checkpoint-build" => checkpoint_build().await,
         "checkpoint-resolve" => checkpoint_resolve(&args[1..]),
         _ => Err("use serve, check-config, status, audit, pool-audit, catalog-history, disable, enable, \
-                  payouts, payout-resolve, pools-unfreeze, close-day, backup, verifier-list, \
+                  payouts, payout-resolve, pools-freeze, pools-unfreeze, close-day, backup, verifier-list, \
                   verifier-approve, verifier-revoke, checkpoint-policy, checkpoint-list, checkpoint-build or \
                   checkpoint-resolve"
             .into()),
@@ -846,6 +847,29 @@ async fn pool_audit() -> Result<(), String> {
         println!("PROBLEM: {issue}");
     }
     std::process::exit(1);
+}
+
+/// Stop the pools harder than a payment pause: a freeze refuses the reservation itself, so no new obligation is
+/// created, and the worker signs nothing. It is the operator's answer to "this must not move until I have looked".
+///
+/// The reason is required and the operator is echoed, but `pool_state` holds only `frozen` and `reason`, so unlike
+/// `pools-unfreeze` the actor is not written into the audit — the incident record must carry the command instead.
+async fn pools_freeze(args: &[String]) -> Result<(), String> {
+    let reason = flag(args, "--reason").ok_or("pools-freeze needs --reason \"why payments must stop\"")?;
+    let operator = flag(args, "--operator").ok_or("pools-freeze needs --operator <64-hex address>")?;
+    let store = open_store()?;
+    if let Some(previous) = store.pools_frozen().map_err(|e| e.to_string())? {
+        return Err(format!("the pools are already frozen ({previous}); nothing was changed"));
+    }
+    store
+        .pools_set_frozen(true, Some(&reason))
+        .map_err(|e| e.to_string())?;
+    println!("froze the pools: {reason}");
+    println!(
+        "recorded as pools-freeze by {operator}; no credit is reserved and no payout is signed until an operator \
+         runs pools-unfreeze"
+    );
+    Ok(())
 }
 
 /// Lift a freeze, deliberately and on the record.

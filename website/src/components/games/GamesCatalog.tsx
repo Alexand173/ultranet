@@ -44,6 +44,27 @@ function shelfMembers(games: GameSummary[], collection: GameCollection, now: num
   return games.filter((game) => inCollection(game, collection, now)).slice(0, SHELF_COUNT);
 }
 
+/**
+ * What the comparison panel says about verification.
+ *
+ * A built-in game's runtime is the authority — a native game is judged by this build's engine and never by a
+ * verifier row — and the listing's declared scheme is the fallback for a game this deployment does not run.
+ */
+function previewVerification(game: GameSummary): { ok: boolean; text: string } {
+  if (game.runtime) {
+    return game.runtime.verified
+      ? {
+          ok: true,
+          text: game.runtime.verification === "native" ? "Verified natively" : "Results verified",
+        }
+      : {
+          ok: false,
+          text: game.runtime.verification === "native" ? "Engine identity differs" : "Verifier not approved",
+        };
+  }
+  return { ok: game.resultsVerified, text: game.resultsVerified ? "Results verified" : "Not verified" };
+}
+
 function collectionLabel(collection: GameCollection): string {
   return COLLECTIONS.find((entry) => entry.id === collection)?.label ?? "All games";
 }
@@ -446,12 +467,12 @@ export default function GamesCatalog() {
                 <div>
                   <dt className="sr-only">Verification</dt>
                   <dd className="flex items-center gap-2 text-platinum/75">
-                    {preview.resultsVerified ? (
+                    {previewVerification(preview).ok ? (
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-cyan-glow/70" aria-hidden="true" />
                     ) : (
                       <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-platinum-muted" aria-hidden="true" />
                     )}
-                    <span className="truncate">{preview.resultsVerified ? "Results verified" : "Not verified"}</span>
+                    <span className="truncate">{previewVerification(preview).text}</span>
                   </dd>
                 </div>
                 <div className="col-span-2">

@@ -264,6 +264,52 @@ pub struct CatalogGame {
     pub endpoint_detail: Option<String>,
 }
 
+/// The reward terms a runtime actually enforces, read from the approved policy rather than from the env caps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuntimeRewards {
+    /// True only when the game's flag is on *and* an approved policy exists. Without a policy nothing can be
+    /// reserved, so a flag alone promises nothing and must not be presented as if it did.
+    pub enabled: bool,
+    pub units: u64,
+    /// The eligible outcomes the policy names, as it names them (`win`, `tie`, `win,tie`).
+    pub eligible: String,
+    pub per_player_per_day: u32,
+    pub per_game_per_day: u64,
+    pub policy_version: Option<u32>,
+    /// `policy` when the terms come from an approved policy, `platform` when there is none to show.
+    pub source: String,
+}
+
+/// What the runtime's pool holds. Totals only: no addresses, no hashes, no signer material.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuntimePool {
+    pub game_id: String,
+    pub funded: u64,
+    pub reserved: u64,
+    pub paid: u64,
+    pub available: u64,
+}
+
+/// What a published listing's **runtime** actually is, as opposed to what the listing declares.
+///
+/// A listing states a token model and a validation scheme. A built-in game's execution identity, its judge, its
+/// approved reward policy and its pool live on a different row, under a different id. A page that reads only the
+/// listing can therefore be exactly right about the catalog and wrong about the game — which is the defect this
+/// field exists to remove.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuntimeStatus {
+    /// The registry id: this is an execution identity, and it is not the listing's id.
+    pub game_id: String,
+    pub chain_id: u32,
+    /// `native` (this service judges it) or `adapter` (an approved module does).
+    pub verification: String,
+    /// For a native game, the runtime's pinned identity matches this build's engine. For an adapter game, an
+    /// approved verifier exists for the runtime id.
+    pub verified: bool,
+    pub rewards: RuntimeRewards,
+    pub pool: Option<RuntimePool>,
+}
+
 /// What a player may see about a published game. Deliberately narrower than `CatalogGame`: no
 /// registrant, no adapter reference, no policy reference. A catalog page needs none of them, and an
 /// internal identifier in a public payload is a leak waiting to matter.
@@ -287,6 +333,10 @@ pub struct PublicGame {
     /// When that was last observed, and by whom (`probe` or `announcement`).
     pub endpoint_checked_at: Option<u64>,
     pub endpoint_source: Option<String>,
+    /// The runtime behind this listing, when this deployment runs the game. Absent for an ordinary catalog
+    /// game, whose own row is the whole truth about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeStatus>,
 }
 
 impl CatalogGame {
@@ -324,6 +374,8 @@ impl CatalogGame {
             endpoint_status: self.endpoint_status,
             endpoint_checked_at: self.endpoint_checked_at,
             endpoint_source: self.endpoint_source.clone(),
+            // The service decides this, with the store in hand; a row cannot know its own runtime.
+            runtime: None,
         })
     }
 }

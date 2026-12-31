@@ -47,6 +47,49 @@ export interface GameSummary {
   /** Unix seconds of that observation; null while nothing has been observed. */
   endpointCheckedAt: number | null;
   endpointSource: GameEndpointSource;
+  /**
+   * The runtime this listing actually executes on, when this deployment runs the game. `null` for an ordinary
+   * catalog game, whose own row is the whole truth. Present for a built-in game, and authoritative: the listing
+   * states what the catalog declares, this states what is running.
+   */
+  runtime: GameRuntimeStatus | null;
+}
+
+/** The reward terms the runtime enforces, read from its approved policy rather than from the env caps. */
+export interface GameRuntimeRewards {
+  /** True only when the game's flag is on and an approved policy exists: a flag alone reserves nothing. */
+  enabled: boolean;
+  units: number;
+  /** The eligible outcomes, as the policy names them. */
+  eligible: string;
+  perPlayerPerDay: number;
+  perGamePerDay: number;
+  policyVersion: number | null;
+  /** `policy` when the terms come from an approved policy, `platform` when there is none to show. */
+  source: "policy" | "platform";
+}
+
+/** The runtime's pool totals. No addresses, no hashes, no signer material. */
+export interface GameRuntimePool {
+  gameId: string;
+  funded: number;
+  reserved: number;
+  paid: number;
+  available: number;
+}
+
+/**
+ * The execution identity behind a listing: the id the runtime, the judge, the policy and the pool are filed
+ * under. It is deliberately not the listing's id, and a page must not substitute one for the other.
+ */
+export interface GameRuntimeStatus {
+  gameId: string;
+  chainId: number;
+  /** `native` — this service judges the game itself; `adapter` — an approved module does. */
+  verification: "native" | "adapter";
+  verified: boolean;
+  rewards: GameRuntimeRewards;
+  pool: GameRuntimePool | null;
 }
 
 /**

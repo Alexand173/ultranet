@@ -1397,11 +1397,29 @@ async fn catalog_approve_adapter(
     respond(service.platform_approve_adapter(&game_id, module_hash, body.adapter_version, &operator))
 }
 
-/// What this deployment actually does with ULTRA for catalog games. Both are false: entry payments and
-/// catalog rewards exist as architecture and are not enabled. A catalog page that implied otherwise would
-/// be misrepresenting the platform, so the flag travels with the data rather than being assumed by a UI.
+/// What this deployment does with ULTRA for **catalog** games it does not run itself. Both stay false: entry
+/// payments and catalog rewards exist as architecture and are not enabled, so the flag travels with the data
+/// rather than being assumed by a UI.
+///
+/// A built-in game is not described here, and must not be: its flag and its approved policy are per game, and
+/// they travel in that game's `runtime` block. Reading this block for one of those would publish the platform's
+/// default as the game's state, which is exactly the mistake that described a paying game as unable to pay.
 fn catalog_economics() -> Value {
     json!({ "entry_payments_enabled": false, "rewards_enabled": false })
+}
+
+/// Attach a listing's runtime to its public payload.
+///
+/// Additive: every field the catalog already published stays where it was, so an existing consumer keeps working,
+/// and a game this deployment does not run simply has no `runtime` key. The runtime is resolved from the compiled
+/// identity table and the store — never from the request — so a page cannot ask for a runtime it did not get.
+fn with_runtime(service: &GamesService, game: super::catalog::PublicGame) -> Value {
+    let runtime = service.listing_runtime_status(&game.game_id);
+    let mut value = serde_json::to_value(&game).unwrap_or(Value::Null);
+    if let (Some(runtime), Some(object)) = (runtime, value.as_object_mut()) {
+        object.insert("runtime".to_string(), serde_json::to_value(runtime).unwrap_or(Value::Null));
+    }
+    value
 }
 
 fn proof(nonce: String, timestamp: u64, public_key: String, signature: String) -> AdminProof {
@@ -1608,7 +1626,13 @@ async fn explore_list(
         respond(
             service
                 .catalog_published(query.category.as_deref(), query.q.as_deref())
-                .map(|games| json!({ "games": games, "economics": catalog_economics() })),
+                .map(|games| {
+                    let games: Vec<Value> = games
+                        .into_iter()
+                        .map(|game| with_runtime(service.as_ref(), game))
+                        .collect();
+                    json!({ "games": games, "economics": catalog_economics() })
+                }),
         ),
     )
 }
@@ -1627,7 +1651,7 @@ async fn explore_game(
         respond(
             game_id_or_404(id.into_inner())
                 .and_then(|id| service.catalog_published_game(&id))
-                .map(|game| json!({ "game": game, "economics": catalog_economics() })),
+                .map(|game| json!({ "game": with_runtime(service.as_ref(), game), "economics": catalog_economics() })),
         ),
     )
 }

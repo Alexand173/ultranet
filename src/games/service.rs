@@ -1790,6 +1790,80 @@ impl GamesService {
         self.known_game(game_id)
     }
 
+    /// The runtime a published catalog listing actually executes on, or `None` for an ordinary catalog game.
+    ///
+    /// This is the join the public pages were missing. A listing row states a token model and a validation scheme;
+    /// for a built-in game that is all it states, while the execution identity, the judge, the approved reward
+    /// policy and the pool all live under the runtime id. The mapping is compiled (`identity::listing_runtime`) and
+    /// never taken from a name, a slug, a chain id or anything a request supplies, so a renamed row or a second row
+    /// on the same chain cannot claim a runtime it does not have.
+    ///
+    /// The reward terms come from the approved policy — not from the env caps that `check-config` and
+    /// `/api/games/status` report, which are the platform's outer bounds and are looser than the policy.
+    pub fn listing_runtime_status(&self, listing_id: &str) -> Option<crate::games::catalog::RuntimeStatus> {
+        let runtime = crate::games::identity::listing_runtime(listing_id)?;
+        let game = self.store.catalog_game(runtime.registry_id).ok().flatten()?;
+        let policy = match runtime.internal {
+            crate::games::rules::GAME_GRID => &self.policy.grid,
+            crate::games::rules::GAME_CHESS => &self.policy.chess,
+            _ => return None,
+        };
+        // Two kinds of judge, and only one of them has a module. A native game is verified when the identity
+        // pinned on its row is this build's engine; asking `verifier_registry` about it would answer a question
+        // nobody asked, which is exactly how the page came to say a native game was unverified.
+        let verified = if runtime.verification == crate::games::catalog::VERIFICATION_NATIVE {
+            let engine = crate::games::adapters::native_engine_ref(
+                crate::games::adapters::GRID_ENGINE_DOMAIN,
+                crate::games::adapters::GRID_ENGINE_REVISION,
+            );
+            game.adapter_ref.as_deref() == Some(hex::encode(engine).as_str())
+        } else {
+            matches!(self.store.approved_verifier_for(runtime.registry_id), Ok(Some(_)))
+        };
+        let approved = self
+            .store
+            .policies(runtime.registry_id)
+            .ok()
+            .and_then(|rows| rows.into_iter().filter(|row| row.status == "approved").max_by_key(|row| row.version));
+        let rewards = match &approved {
+            Some(row) => crate::games::catalog::RuntimeRewards {
+                enabled: policy.pays,
+                units: row.reward_units,
+                eligible: row.eligible_outcomes.clone(),
+                per_player_per_day: row.per_player_per_day,
+                per_game_per_day: row.per_game_per_day,
+                policy_version: Some(row.version),
+                source: "policy".to_string(),
+            },
+            // No approved policy: nothing can be reserved whatever the flag says, so no terms are shown and the
+            // game is not presented as paying.
+            None => crate::games::catalog::RuntimeRewards {
+                enabled: false,
+                units: 0,
+                eligible: String::new(),
+                per_player_per_day: 0,
+                per_game_per_day: 0,
+                policy_version: None,
+                source: "platform".to_string(),
+            },
+        };
+        let pool = self.pool(runtime.registry_id).ok().map(|pool| crate::games::catalog::RuntimePool {
+            game_id: pool.game_id,
+            funded: pool.funded,
+            reserved: pool.reserved,
+            paid: pool.paid,
+            available: pool.available,
+        });
+        Some(crate::games::catalog::RuntimeStatus {
+            game_id: runtime.registry_id.to_string(),
+            chain_id: policy.chain_id,
+            verification: runtime.verification.to_string(),
+            verified,
+            rewards,
+            pool,
+        })
+    }
+
     pub fn catalog_history(&self, game_id: &str) -> Result<Vec<AuditEntry>, GamesError> {
         self.known_game(game_id)?;
         Ok(self.store.catalog_history(game_id)?)

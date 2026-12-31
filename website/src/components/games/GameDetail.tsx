@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import GameCover from "@/components/games/GameCover";
 import PlayGate from "@/components/games/PlayGate";
+import { builtinGameForCatalogId } from "@/lib/builtin-games";
 import { internalLaunchPath } from "@/lib/games-play";
 import {
   GamesRequestError,
@@ -20,6 +21,8 @@ import {
   endpointStatusLabel,
   fetchGame,
   formatPublishedDate,
+  runtimeRewardAbsence,
+  runtimeRewardTerms,
 } from "@/lib/games";
 import type { GameEconomics, GameSummary } from "@/lib/games.types";
 
@@ -31,6 +34,42 @@ type DetailState =
 
 interface GameDetailProps {
   gameId: string;
+}
+
+/**
+ * What to say about a game's verification.
+ *
+ * A runtime's own answer wins: the listing states what the catalog declares, and for a built-in game that
+ * declaration is a scheme, not a judge. Only a game this deployment does not run falls back to the row.
+ */
+function verificationCopy(game: GameSummary): { ok: boolean; text: string } {
+  if (game.runtime) {
+    if (game.runtime.verified) {
+      return {
+        ok: true,
+        text:
+          game.runtime.verification === "native"
+            ? "Verified at run time by this service's own engine. A native game has no module to approve, and none is required."
+            : "An approved deterministic module judges this game's results. It runs the same way on both hosting models.",
+      };
+    }
+    return {
+      ok: false,
+      text:
+        game.runtime.verification === "native"
+          ? "This deployment's engine identity differs from the one pinned on the game, so its results are not being verified."
+          : "No approved module judges this game yet, so its results are not being verified.",
+    };
+  }
+  return game.resultsVerified
+    ? {
+        ok: true,
+        text: "An approved deterministic module judges this game's results. It runs the same way on both hosting models.",
+      }
+    : {
+        ok: false,
+        text: "Not independently verified yet. This game cannot earn ULTRA rewards until its verifier is approved, whichever server it runs on.",
+      };
 }
 
 function formatObserved(at: number): string {
@@ -198,12 +237,16 @@ export default function GameDetail({ gameId }: GameDetailProps) {
             <span className="text-platinum-muted">hosting not reported</span>
           )}
           <span className="flex items-center gap-1.5 text-platinum/75">
-            {game.resultsVerified ? (
+            {verificationCopy(game).ok ? (
               <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
             ) : (
               <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {game.resultsVerified ? "results verified" : "results not verified"}
+            {verificationCopy(game).ok
+              ? game.runtime?.verification === "native"
+                ? "verified natively"
+                : "results verified"
+              : "results not verified"}
           </span>
         </div>
 
@@ -298,6 +341,28 @@ export default function GameDetail({ gameId }: GameDetailProps) {
                 <dt className="text-platinum-muted">Published</dt>
                 <dd className="text-platinum/85">{formatPublishedDate(game.publishedAt)}</dd>
               </div>
+              {/* Two ids, two meanings: the one above names the listing, this one names what runs it. */}
+              {game.runtime ? (
+                <>
+                  <div>
+                    <dt className="text-platinum-muted">Runtime id</dt>
+                    <dd className="mt-1 break-all text-platinum/85">{game.runtime.gameId}</dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-platinum-muted">Runtime AppChain</dt>
+                    <dd className="text-platinum/85">#{game.runtime.chainId}</dd>
+                  </div>
+                  {game.runtime.pool ? (
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-platinum-muted">Reward pool</dt>
+                      <dd className="text-platinum/85">
+                        {game.runtime.pool.available.toLocaleString("en-GB")} of{" "}
+                        {game.runtime.pool.funded.toLocaleString("en-GB")} available
+                      </dd>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
             </dl>
           </section>
 
@@ -306,11 +371,30 @@ export default function GameDetail({ gameId }: GameDetailProps) {
               $ULTRA
             </h2>
             <p className="mt-3 font-space-grotesk text-lg font-bold text-platinum">{game.tokenLabel}</p>
-            <p className="mt-2 text-sm leading-6 text-platinum/70">{catalogEconomicsSummary(economics)}</p>
-            <p className="mt-3 text-sm leading-6 text-platinum/60">
-              A game declares its token model; the deployment decides whether that model is switched on. Nothing
-              is charged and nothing is paid until the platform enables the flow.
-            </p>
+            {game.runtime ? (
+              <p className="mt-2 text-sm leading-6 text-platinum/80">
+                {runtimeRewardTerms(
+                  game.runtime,
+                  builtinGameForCatalogId(game.gameId)?.internal === "grid"
+                    ? "a completed 10-board set"
+                    : "an eligible result",
+                ) ?? runtimeRewardAbsence(game.runtime)}
+              </p>
+            ) : (
+              <p className="mt-2 text-sm leading-6 text-platinum/70">{catalogEconomicsSummary(economics)}</p>
+            )}
+            {game.runtime?.rewards.enabled ? (
+              <p className="mt-3 text-sm leading-6 text-platinum/60">
+                Entry is free: no ULTRA is charged to play. A reward is paid from this game&apos;s own funded pool when
+                an eligible result is verified, within the limits above. The reward rail being on is not a payment —
+                nothing is shown as paid until the ledger confirms it.
+              </p>
+            ) : (
+              <p className="mt-3 text-sm leading-6 text-platinum/60">
+                A game declares its token model; the deployment decides whether that model is switched on. Nothing
+                is charged and nothing is paid until the platform enables the flow.
+              </p>
+            )}
           </section>
 
           <section aria-labelledby="game-verification" className="border border-platinum/10 bg-ink-black p-5">
@@ -321,23 +405,12 @@ export default function GameDetail({ gameId }: GameDetailProps) {
               Result verification
             </h2>
             <div className="mt-3 flex items-start gap-2">
-              {game.resultsVerified ? (
-                <>
-                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-cyan-glow" aria-hidden="true" />
-                  <p className="text-sm leading-6 text-platinum/80">
-                    An approved deterministic module judges this game&apos;s results. It runs the same way on both
-                    hosting models.
-                  </p>
-                </>
+              {verificationCopy(game).ok ? (
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-cyan-glow" aria-hidden="true" />
               ) : (
-                <>
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
-                  <p className="text-sm leading-6 text-platinum/80">
-                    Not independently verified yet. This game cannot earn ULTRA rewards until its verifier is
-                    approved, whichever server it runs on.
-                  </p>
-                </>
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
               )}
+              <p className="text-sm leading-6 text-platinum/80">{verificationCopy(game).text}</p>
             </div>
           </section>
 
