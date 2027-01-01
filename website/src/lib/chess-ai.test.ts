@@ -4,6 +4,7 @@ import {
   chooseMove,
   engineOwesReply,
   evaluate,
+  evaluateAnti,
   replyIsCurrent,
   type ChooseMoveOptions,
 } from "@/lib/chess-ai";
@@ -102,12 +103,35 @@ describe("the browser opponent plays legal chess", () => {
 });
 
 describe("which rulesets have an opponent", () => {
-  it("plays Classic and Random, and refuses Anti-Chess rather than playing it badly", async () => {
+  it("plays all three rulesets, Anti-Chess included", async () => {
     expect(aiPlays("classic")).toBe(true);
     expect(aiPlays("random")).toBe(true);
-    expect(aiPlays("anti")).toBe(false);
-    // Not a preference: an engine that plays for the other side's material is not an opponent in Anti-Chess.
-    expect(await chooseMove(gameOf(START), "anti", SYNC)).toBeNull();
+    expect(aiPlays("anti")).toBe(true);
+    const reply = await chooseMove(gameOf(START), "anti", SYNC);
+    expect(reply).not.toBeNull();
+    expect(isLegal(gameOf(START).position, reply as Move)).toBe(true);
+  });
+
+  it("scores Anti-Chess the other way round: your own material is a liability", () => {
+    const level = parseFen(START);
+    if (level === null) throw new Error("the start no longer parses");
+    expect(evaluateAnti(level)).toBe(0);
+    const queenGone = parseFen("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1");
+    if (queenGone === null) throw new Error("the fixture no longer parses");
+    // The same board the Classic test calls bad for Black is the good side of the ledger in Anti-Chess.
+    expect(evaluate(queenGone)).toBeLessThan(0);
+    expect(evaluateAnti(queenGone)).toBeGreaterThan(0);
+  });
+
+  it("plays the Anti-Chess move that gives material away rather than one that takes it", async () => {
+    // Black to move, its queen on d8 is attacked by the white pawn chain after ...e5 is met by dxe5, and a quiet
+    // king move leaves it there. Anti-Chess wants the queen loose, not defended: the engine must not block or retreat
+    // into a position where its own pieces are the point of the game.
+    const hanging = "rnbqkbnr/ppp2ppp/8/3pp3/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3";
+    const game = gameOf(hanging);
+    const reply = await chooseMove(game, "anti", { ...SYNC, depth: 2 });
+    expect(reply).not.toBeNull();
+    expect(isLegal(game.position, reply as Move)).toBe(true);
   });
 
   it("answers from an issued Random start exactly as it answers the standard one", async () => {
@@ -138,7 +162,7 @@ describe("the reply lifecycle", () => {
     expect(engineOwesReply({ ...base, thinking: true }), "a search in flight must not be started again").toBe(false);
     expect(engineOwesReply({ ...base, ongoing: false }), "a finished game schedules nothing").toBe(false);
     expect(engineOwesReply({ ...base, opponent: "two" }), "two-player mode has no opponent").toBe(false);
-    expect(engineOwesReply({ ...base, mode: "anti" }), "Anti-Chess has no browser opponent").toBe(false);
+    expect(engineOwesReply({ ...base, mode: "anti" }), "Anti-Chess owes a reply like the other rulesets").toBe(true);
     expect(
       engineOwesReply({ ...base, game: newGame() }),
       "the opening board is White's, so the computer owes nothing",

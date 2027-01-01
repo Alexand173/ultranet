@@ -15525,6 +15525,115 @@ mod publication_gate {
         h.service.approve_verifier(id, module, OPERATOR).unwrap()
     }
 
+    /// A row written straight into the registry, so a state today's service refuses to create can be tested.
+    fn insert_approved_row(h: &Harness, verifier_id: &str, game_id: &str, module_hash: &[u8], version: u32) {
+        let now = h.service.now();
+        let guard = h.service.store().lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO verifier_registry
+                     (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
+                      input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
+                      submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, 'replay', 'chess.result', 'chess.verdict', 5000000, 2, 4096,
+                         50, 'approved', ?6, ?7, ?8, ?9, ?8, ?8)",
+                rusqlite::params![
+                    verifier_id,
+                    game_id,
+                    i64::from(CHAIN),
+                    i64::from(version),
+                    module_hash,
+                    "a".repeat(64),
+                    "b".repeat(64),
+                    (now - 100) as i64,
+                    [0u8; 32].as_slice(),
+                ],
+            )
+            .unwrap();
+    }
+
+    /// A verifier judges a runtime. Filed against the listing, the row resolves through the identity link and
+    /// authorises nothing, which is the production state of 2027-01-01 that made every chess win a claim.
+    #[tokio::test]
+    async fn a_verifier_is_submitted_against_the_runtime_not_the_listing() {
+        use crate::games::identity::{CHESS_LISTING_ID, CHESS_REGISTRY_ID};
+        let h = harness(Options::default());
+        let refused = h
+            .service
+            .submit_verifier(
+                submission(CHESS_LISTING_ID, 1, module()),
+                nonce(),
+                h.service.now(),
+                String::new(),
+                String::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("catalog listing id"), "{refused}");
+        assert!(refused.to_string().contains(CHESS_REGISTRY_ID), "{refused}");
+    }
+
+    /// An approval names the module that will judge the game. Naming a referee this build does not run mints an
+    /// approval that can never be honoured, so the submission is answered with the hash it would need.
+    #[tokio::test]
+    async fn a_superseded_referee_cannot_be_submitted_for_chess() {
+        use crate::games::identity::CHESS_REGISTRY_ID;
+        let h = harness(Options::default());
+        let refused = h
+            .service
+            .submit_verifier(
+                submission(CHESS_REGISTRY_ID, 1, module()),
+                nonce(),
+                h.service.now(),
+                String::new(),
+                String::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("this build runs referee"), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(&hex::encode(verifier::sha3(crate::games::adapters::CHESS_REFEREE))),
+            "{refused}"
+        );
+    }
+
+    /// Approval is the last moment a stale row can be stopped. Both states that authorise nothing — a listing
+    /// id, and a hash this build does not run — are refused with the value that would work.
+    #[tokio::test]
+    async fn a_listing_filed_or_superseded_row_cannot_be_approved() {
+        use crate::games::identity::{CHESS_LISTING_ID, CHESS_REGISTRY_ID};
+        let h = harness(Options::default());
+        let referee = crate::games::adapters::CHESS_REFEREE;
+        let expected = hex::encode(verifier::sha3(referee));
+
+        insert_approved_row(
+            &h,
+            &"aa".repeat(16),
+            CHESS_LISTING_ID,
+            verifier::sha3(referee).as_slice(),
+            2,
+        );
+        let listing_filed = h
+            .service
+            .approve_verifier(&"aa".repeat(16), referee, OPERATOR)
+            .unwrap_err();
+        assert!(listing_filed.to_string().contains("catalog listing id"), "{listing_filed}");
+        assert!(listing_filed.to_string().contains(CHESS_REGISTRY_ID), "{listing_filed}");
+
+        insert_approved_row(
+            &h,
+            &"bb".repeat(16),
+            CHESS_REGISTRY_ID,
+            verifier::sha3(module()).as_slice(),
+            1,
+        );
+        let stale = h.service.approve_verifier(&"bb".repeat(16), module(), OPERATOR).unwrap_err();
+        assert!(stale.to_string().contains("this build runs"), "{stale}");
+        assert!(stale.to_string().contains(&expected), "{stale}");
+    }
+
     /// Change the registry behind the catalog's back. This is the state a stale copy is in: the catalog
     /// still says `verified_adapter` and names an adapter, and the registry no longer agrees.
     fn change_registry_out_of_band(h: &Harness, verifier_id: &str, reason: &str) {
@@ -19132,6 +19241,36 @@ mod chess_verified {
         (view.verified, view.verifier_approved, view.verifier_matches_runtime)
     }
 
+    /// `verified` may only be true when an approval authorises the module this build runs.
+    ///
+    /// On 2027-01-01 chess reported `verified true` while every receipt was a claim: an approved row existed,
+    /// filed against the catalog listing id and naming a superseded referee. The two facts the status prints
+    /// are kept, but the one a client acts on now answers the same question the receipt path answers.
+    #[tokio::test]
+    async fn a_game_is_verified_only_when_the_approval_authorises_the_runtime() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        assert_eq!(
+            standing(&h, "chess"),
+            (false, false, false),
+            "nothing has been approved, so nothing judges chess"
+        );
+
+        let verifier_id = approve_chess_referee(&h, CHESS_CHAIN);
+        assert_eq!(
+            standing(&h, "chess"),
+            (true, true, true),
+            "the shipped referee, filed under the runtime id"
+        );
+
+        revoke(&h, &verifier_id);
+        assert_eq!(
+            standing(&h, "chess"),
+            (false, false, false),
+            "a withdrawn judgement stops the game being called verified"
+        );
+    }
+
     /// Give chess the money a rewarded result is paid from.
     async fn fund(h: &Harness) {
         let (game, keys) = super::reward_pools::fund_chess_pool(h, 1_000).await;
@@ -19200,8 +19339,12 @@ mod chess_verified {
         assert_eq!(receipt.reward_units, 0);
 
         let (capability, approved, matches) = standing(&h, GAME_CHESS);
-        assert!(capability && approved, "a verifier is approved, and the status says so");
-        assert!(!matches, "but it does not name the referee this build runs");
+        // The registry fact is still reported — a verifier *is* approved — but the fact a client acts on is not:
+        // `verified` follows the same predicate a receipt does, so it cannot claim a game is judged while the only
+        // approval names a module this build does not run.
+        assert!(approved, "a verifier is approved, and the status says so");
+        assert!(!capability, "an approval for another module does not make the game verified");
+        assert!(!matches, "and it does not name the referee this build runs");
     }
 
     #[tokio::test]

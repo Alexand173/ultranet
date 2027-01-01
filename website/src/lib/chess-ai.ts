@@ -44,13 +44,13 @@ export type Opponent = "computer" | "two";
 /**
  * Which rulesets the browser opponent plays.
  *
- * Classic and Random share a ruleset, so one evaluator covers both. Anti-Chess is deliberately excluded: it rewards
- * losing material, which is the inverse of every term in the evaluation below, and an engine that was merely
- * "not great" there would be shown as an opponent and then throw games. The page offers no computer opponent in
- * Anti-Chess instead of offering a bad one.
+ * All three. Anti-Chess is not Classic with a different tint — it rewards losing material and ends when a side
+ * cannot move — so it gets its own evaluation and its own terminal score rather than a shared one with a sign
+ * flipped late. Both are in this file, and both are asked of the same `legalMoves`, so the engine cannot offer a
+ * capture the ruleset does not force or a move the referee would refuse.
  */
 export function aiPlays(mode: PlayMode): boolean {
-  return mode === "classic" || mode === "random";
+  return mode === "classic" || mode === "random" || mode === "anti";
 }
 
 /** The side the computer plays. White is the visitor, in every mode. */
@@ -134,29 +134,61 @@ export function evaluate(position: Position): number {
   return score;
 }
 
+/**
+ * How good the position is for the side to move in Anti-Chess, in centipawns.
+ *
+ * The same material table, with the sign of your own pieces reversed: your pieces are what you are trying to lose,
+ * so holding a queen is the worst thing on the board. No central bonus — a square is worth nothing to a side that
+ * wants to be captured — and no separate term for mobility, because the ruleset already forbids skipping a capture,
+ * which makes `legalMoves` the whole of "what the rules will let me do next".
+ */
+export function evaluateAnti(position: Position): number {
+  const me = position.sideToMove;
+  let score = 0;
+  for (let square = 0; square < 64; square++) {
+    const pieceByte = pieceAt(position, square);
+    if (pieceByte === 0) continue;
+    const value = PIECE_VALUE[kindOf(pieceByte)] ?? 0;
+    score += colourOf(pieceByte) === me ? -value : value;
+  }
+  return score;
+}
+
 interface SearchContext {
   nodes: number;
   maxNodes: number;
   deadline: number;
   aborted: boolean;
   now: () => number;
+  /** Anti-Chess scores and ends differently, so the ruleset travels with the search rather than a flag. */
+  anti: boolean;
+}
+
+/** The leaf score for `position`, in the terms of the ruleset being played. */
+function leafScore(context: SearchContext, position: Position): number {
+  return context.anti ? evaluateAnti(position) : evaluate(position);
 }
 
 /** Negamax with alpha-beta pruning. Returns the score for `position.sideToMove`. */
 function search(position: Position, depth: number, alpha: number, beta: number, context: SearchContext): number {
   if (context.nodes >= context.maxNodes || context.now() >= context.deadline) {
     context.aborted = true;
-    return evaluate(position);
+    return leafScore(context, position);
   }
   context.nodes++;
 
   const moves = legalMoves(position);
   if (moves.length === 0) {
+    if (context.anti) {
+      // Anti-Chess ends the other way round: the side that cannot move has won, by having no pieces left or no legal
+      // move. `+MATE` is the whole of it, and the sooner it arrives the better, which is what `depth` encodes.
+      return MATE + depth;
+    }
     // No move and in check is mate: worse the sooner it arrives, which is what `depth` encodes. No move and no check
     // is stalemate, worth nothing.
     return isInCheck(position) ? -(MATE + depth) : 0;
   }
-  if (depth <= 0) return evaluate(position);
+  if (depth <= 0) return leafScore(context, position);
 
   let best = -Infinity;
   for (const move of moves) {
@@ -203,6 +235,7 @@ export async function chooseMove(game: ChessGame, mode: PlayMode, options: Choos
     deadline: now() + (options.budgetMs ?? 700),
     aborted: false,
     now,
+    anti: mode === "anti",
   };
 
   let best = moves[0];

@@ -37,6 +37,15 @@ internal data class UltraVersePalette(
     /** The chess plate: two tones that keep contrast in both appearances. */
     val boardLight: Color,
     val boardDark: Color,
+    /**
+     * The pieces. A piece's colour is the side that owns it and nothing else: white stays bone and black stays ink
+     * on either square, so the same glyph never means two different things depending on where it stands. The edge
+     * is the opposite tone, because a bone glyph on a light square would otherwise dissolve into it.
+     */
+    val boardPieceWhite: Color,
+    val boardPieceBlack: Color,
+    val boardPieceWhiteEdge: Color,
+    val boardPieceBlackEdge: Color,
     val heroGradient: List<Color>,
     val cardShadowAlpha: Float,
     val navDividerAlpha: Float,
@@ -61,6 +70,10 @@ private val DarkPalette = UltraVersePalette(
     unavailableStrong = Color(0xFFFF8894),
     boardLight = Color(0xFF1B4257),
     boardDark = Color(0xFF0B2334),
+    boardPieceWhite = Color(0xFFFBF9F4),
+    boardPieceBlack = Color(0xFF0A1219),
+    boardPieceWhiteEdge = Color(0xFF0A1219),
+    boardPieceBlackEdge = Color(0xFFF2F3F4),
     heroGradient = listOf(
         Color(0xFF103948).copy(alpha = 0.72f),
         Color(0xFF10172E).copy(alpha = 0.62f),
@@ -91,6 +104,12 @@ private val LightPalette = UltraVersePalette(
     unavailableStrong = Color(0xFFA32A36),
     boardLight = Color(0xFFF4FAFD),
     boardDark = Color(0xFFC7DCE6),
+    // The same two pieces in both appearances: the plate is light here, so a black piece needs no lightening to
+    // stay visible, and a white piece keeps its dark edge.
+    boardPieceWhite = Color(0xFFFBF9F4),
+    boardPieceBlack = Color(0xFF0A1219),
+    boardPieceWhiteEdge = Color(0xFF0A1219),
+    boardPieceBlackEdge = Color(0xFFF2F3F4),
     heroGradient = listOf(
         Color(0xFFE7F6F8),
         Color(0xFFF7FBFC),
@@ -121,6 +140,14 @@ internal object UltraVerseColors {
     val unavailableStrong: Color @Composable @ReadOnlyComposable get() = LocalUltraVersePalette.current.unavailableStrong
     val boardLight: Color @Composable @ReadOnlyComposable get() = LocalUltraVersePalette.current.boardLight
     val boardDark: Color @Composable @ReadOnlyComposable get() = LocalUltraVersePalette.current.boardDark
+    val boardPieceWhite: Color @Composable @ReadOnlyComposable
+        get() = LocalUltraVersePalette.current.boardPieceWhite
+    val boardPieceBlack: Color @Composable @ReadOnlyComposable
+        get() = LocalUltraVersePalette.current.boardPieceBlack
+    val boardPieceWhiteEdge: Color @Composable @ReadOnlyComposable
+        get() = LocalUltraVersePalette.current.boardPieceWhiteEdge
+    val boardPieceBlackEdge: Color @Composable @ReadOnlyComposable
+        get() = LocalUltraVersePalette.current.boardPieceBlackEdge
     val heroGradient: List<Color> @Composable @ReadOnlyComposable get() = LocalUltraVersePalette.current.heroGradient
     val cardShadowAlpha: Float @Composable @ReadOnlyComposable get() = LocalUltraVersePalette.current.cardShadowAlpha
     val navDividerAlpha: Float @Composable @ReadOnlyComposable get() = LocalUltraVersePalette.current.navDividerAlpha

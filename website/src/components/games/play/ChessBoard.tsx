@@ -28,6 +28,20 @@ import {
  * Squares are buttons, not divs: a player who cannot use a mouse can still play, with arrow keys moving between
  * squares and Enter or Space committing. The whole board is one `grid`, so a screen reader announces the file and
  * rank of the cell rather than a run of anonymous tiles.
+ *
+ * The marks are one language, and each state owns a shape rather than a tint of another state:
+ *
+ * | state | mark |
+ * | --- | --- |
+ * | selected | cyan frame and a wash over the square |
+ * | a quiet destination | a filled dot |
+ * | a capture | a ring around the piece |
+ * | the last move | a wash on the two squares it touched |
+ * | check | an amber frame and a glow under the king |
+ * | a forced capture | a hatched square, a dashed frame, and a struck cross |
+ *
+ * Colours belong to sides, not squares: a white piece is light and a black piece is dark whichever square it
+ * stands on, so the board never asks a player to remember that the same glyph means two different things.
  */
 
 const PIECE_GLYPHS: Readonly<Record<number, string>> = {
@@ -109,8 +123,8 @@ export default function ChessBoard({
   }, []);
 
   return (
-    <div className="flex gap-2">
-      <div aria-hidden="true" className="grid w-4 grid-rows-8 pb-5 font-mono text-[10px] text-platinum-muted">
+    <div className="flex w-full gap-1.5 sm:gap-2">
+      <div aria-hidden="true" className="grid w-4 grid-rows-8 pb-[1.375rem] font-mono text-[10px] text-platinum-muted">
         {RANKS.map((rank) => (
           <span key={rank} className="flex items-center justify-end pr-0.5">
             {rank}
@@ -124,7 +138,7 @@ export default function ChessBoard({
           aria-label="Chess board"
           aria-rowcount={8}
           aria-colcount={8}
-          className="grid grid-cols-8 border border-platinum/20"
+          className="grid grid-cols-8 overflow-hidden rounded-lg border border-platinum/15 shadow-none ring-1 ring-inset ring-ink-black/40"
         >
           {RANKS.map((rank) => (
             <div key={rank} role="row" className="contents">
@@ -241,36 +255,39 @@ function SquareButton({
         event.preventDefault();
       }}
       className={[
-        "relative flex h-full w-full items-center justify-center transition-colors",
-        light ? "bg-chess-light text-ink-black" : "bg-chess-dark text-platinum",
+        "relative flex h-full w-full items-center justify-center transition-colors duration-150",
+        light ? "bg-chess-light" : "bg-chess-dark",
         disabled ? "cursor-not-allowed" : "cursor-pointer",
         "focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-cyan-glow",
       ].join(" ")}
     >
       {/* A live instruction outranks a historical one: the last-move wash is not painted where the ruleset is
           telling the player what to do, because the two washes together read as a third colour nobody designed. */}
-      {touched && !hazard && !selected ? (
-        <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/15" />
+      {touched && !hazard && !selected && !checked ? (
+        <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/12" />
       ) : null}
       {selected ? (
-        <>
-          <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/[0.06]" />
-          <span aria-hidden="true" className="absolute inset-0 outline outline-2 -outline-offset-2 outline-cyan-glow" />
-        </>
+        <span
+          aria-hidden="true"
+          className="absolute inset-0 bg-cyan-glow/10 ring-2 ring-inset ring-cyan-glow"
+        />
       ) : null}
       {checked ? (
-        <span aria-hidden="true" className="absolute inset-0 outline outline-2 -outline-offset-2 outline-amber-300" />
+        <span
+          aria-hidden="true"
+          className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(252,211,77,0.35),transparent_70%)] ring-2 ring-inset ring-amber-300"
+        />
       ) : null}
-      {hazard ? <HazardMark /> : isTarget ? <TargetTicks /> : null}
+      {hazard ? <HazardMark /> : isTarget ? <TargetMark capture={target === "capture"} /> : null}
       {pieceByte !== 0 ? (
         <span
           aria-hidden="true"
           className={[
             "relative select-none leading-none",
-            "text-[clamp(1.35rem,4.4vw,2.85rem)]",
+            "text-[clamp(1.5rem,4.6vw,2.9rem)]",
             colour === WHITE
-              ? "text-platinum [text-shadow:0_0_2px_rgba(1,11,19,0.9),0_1px_0_rgba(1,11,19,0.9)]"
-              : "text-ink-black [text-shadow:0_0_2px_rgba(242,243,244,0.65)]",
+              ? "text-piece-white [-webkit-text-stroke:1px_var(--color-piece-white-edge)]"
+              : "text-piece-black [-webkit-text-stroke:1px_var(--color-piece-black-edge)]",
           ].join(" ")}
         >
           {PIECE_GLYPHS[kindOf(pieceByte)]}
@@ -281,34 +298,44 @@ function SquareButton({
 }
 
 /**
- * A destination the ruleset forces you to take.
+ * A destination: a dot where the square is empty, a ring where a piece stands on it.
  *
- * Three signals, and none of them is shared with the other two states: the board's only dashed frame, its only hatch,
- * and a struck cross. "You may take this" and "you must take this" are the same move in two different games, so a
- * tint would have been the one thing that could not carry the difference.
+ * The two shapes say "you may move here" and "you may take this" without relying on colour, and neither of them
+ * can be mistaken for the selected square's frame, which is drawn on the square rather than inside it.
  */
-function HazardMark() {
+function TargetMark({ capture }: { readonly capture: boolean }) {
+  if (capture) {
+    return (
+      <span
+        aria-hidden="true"
+        className="absolute inset-[6%] rounded-full ring-2 ring-cyan-glow/80"
+      />
+    );
+  }
   return (
-    <span aria-hidden="true" className="absolute inset-0">
-      <span className="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0px,transparent_4px,rgba(252,211,77,0.30)_4px,rgba(252,211,77,0.30)_5px)]" />
-      <span className="absolute inset-[2px] border-2 border-dashed border-amber-300" />
-      {/* On a chip, not a glyph: an × struck in amber over a dark square is the least legible of the three marks,
-          and the one that has to be read at a glance. */}
-      <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center bg-amber-300 font-mono text-[13px] font-bold leading-none text-ink-black">
-        ×
-      </span>
+    <span aria-hidden="true" className="absolute flex h-full w-full items-center justify-center">
+      <span className="h-[20%] w-[20%] rounded-full bg-cyan-glow/70" />
     </span>
   );
 }
 
-/** Four chamfered corner marks: the destination is drawn as an opening, not as a dot every square shares. */
-function TargetTicks() {
+/**
+ * A destination the ruleset forces you to take.
+ *
+ * Three signals, and none of them is shared with the other two states: the board's only hatch, its only dashed
+ * frame, and a struck cross. "You may take this" and "you must take this" are the same move in two different games,
+ * so a tint would have been the one thing that could not carry the difference.
+ */
+function HazardMark() {
   return (
     <span aria-hidden="true" className="absolute inset-0">
-      <span className="absolute left-1 top-1 h-2 w-2 border-l-2 border-t-2 border-cyan-glow" />
-      <span className="absolute right-1 top-1 h-2 w-2 border-r-2 border-t-2 border-cyan-glow" />
-      <span className="absolute bottom-1 left-1 h-2 w-2 border-b-2 border-l-2 border-cyan-glow" />
-      <span className="absolute bottom-1 right-1 h-2 w-2 border-b-2 border-r-2 border-cyan-glow" />
+      <span className="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0px,transparent_4px,rgba(252,211,77,0.28)_4px,rgba(252,211,77,0.28)_5px)]" />
+      <span className="absolute inset-[2px] rounded-sm border-2 border-dashed border-amber-300" />
+      {/* On a chip, not a glyph: an × struck in amber over a dark square is the least legible of the three marks,
+          and the one that has to be read at a glance. */}
+      <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-amber-300 font-mono text-[13px] font-bold leading-none text-ink-black">
+        ×
+      </span>
     </span>
   );
 }

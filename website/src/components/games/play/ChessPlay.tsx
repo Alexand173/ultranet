@@ -81,8 +81,10 @@ import {
  *
  * Two limits are stated rather than hidden:
  *
- * * Both sides are played on this board. There is no opponent process, so the finished game is a local record; the
- *   service replays it, and says the result is not `verified`, because no approved verifier judges chess.
+ * * The opponent is a search in this browser (`chess-ai.ts`), started only on the computer's turn and played on the
+ *   same rules module the board uses. A finished game is still a local record until the service replays it:
+ *   `verified` is the service's word, and only an approved verifier that authorises the referee this service runs
+ *   can give it.
  * * A Random game starts from the FEN the service issued to this wallet today. The client asks for it and validates
  *   it; it never shuffles a start of its own, because a position the service never issued is not a position the
  *   referee can bind the game to.

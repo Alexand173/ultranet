@@ -125,6 +125,16 @@ pub fn listing_runtime(listing_id: &str) -> Option<ListingRuntime> {
     }
 }
 
+/// Whether `id` is a catalog listing rather than the runtime it executes on.
+///
+/// A listing is a shopfront: a price model, a validation scheme, and the runtime those belong to. A verifier
+/// judges a runtime, so an approval filed against a listing is a row that `Verifier::authorises` can never
+/// accept — it compares the id exactly — and the game it appears to cover pays nothing. Submission asks this
+/// first, so the mistake is answered where it is made instead of silently costing every later result.
+pub fn is_listing_id(id: &str) -> bool {
+    listing_runtime(id).is_some()
+}
+
 /// The verifier-registry identity of `game`, or `None` when this game may not have one.
 ///
 /// Accepts an internal game id (`"grid"`) and returns the canonical registry id; accepts a canonical id and

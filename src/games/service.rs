@@ -1133,6 +1133,18 @@ struct ResultReceipt {
     reward_units: u64,
 }
 
+/// The verifier module this build ships for a game's runtime, when it ships one.
+///
+/// Only Ultra Chess is judged by a module here: Grid's engine is native, so no approval could add a proof Grid
+/// does not already produce. A game this binary does not execute — a registered catalog game, whose module runs
+/// elsewhere — answers `None`, because nothing about it can be checked against this build.
+fn shipped_verifier_module(game_id: &str) -> Option<&'static [u8]> {
+    if crate::games::identity::registry_game_id(GAME_CHESS) == Some(game_id) {
+        return Some(super::adapters::CHESS_REFEREE);
+    }
+    None
+}
+
 /// A 64-hex address as the 32 bytes a module takes as its player.
 fn player_bytes(address: &str) -> Result<[u8; 32], GamesError> {
     hex::decode(address)
@@ -2132,6 +2144,38 @@ impl GamesService {
         public_key: String,
         signature: String,
     ) -> Result<verifier::Verifier, GamesError> {
+        // A verifier judges a runtime, and a catalog listing is not one. The store accepts either id, which is
+        // how an approval ends up filed where nothing can use it: `Verifier::authorises` compares the id
+        // exactly, so a listing-filed row authorises no result of the runtime it names. Refused here, with the
+        // id to use instead, because this is the only moment the operator can still be told.
+        if let Some(listing) = crate::games::identity::listing_runtime(&submission.game_id) {
+            return Err(GamesError::Invalid(format!(
+                "{} is a catalog listing id; a verifier judges the runtime that listing executes on, so submit \
+                 under {}",
+                submission.game_id, listing.registry_id
+            )));
+        }
+        if !crate::games::identity::is_registry_game_id(&submission.game_id) {
+            return Err(GamesError::Invalid(
+                "a verifier is submitted for a game's 32-character registry id".into(),
+            ));
+        }
+        // The referee this build executes is the only module that can judge it. An approval naming any other
+        // hash is a submission that can never be honoured — the receipt path compares the approved hash with
+        // the bytes it runs — and refusing it here is what stops a shipped referee from drifting away from the
+        // module the registry believes in.
+        if let Some(shipped) = shipped_verifier_module(&submission.game_id) {
+            let expected = super::verifier::sha3(shipped);
+            if submission.module_hash != expected {
+                return Err(GamesError::Invalid(format!(
+                    "this build runs referee {} for {}; the submission names {}. Submit the module this build \
+                     executes",
+                    hex::encode(expected),
+                    submission.game_id,
+                    hex::encode(submission.module_hash)
+                )));
+            }
+        }
         // A submission body has a declared size, so the fields it carries have to be bounded as well, or "the
         // largest valid submission" would have no maximum and the body limit would refuse something the
         // registry calls valid. The nonce is the one variable-length field the registry does not already
@@ -2164,6 +2208,33 @@ impl GamesService {
         module: &[u8],
         operator: &str,
     ) -> Result<verifier::Verifier, GamesError> {
+        // The row may have been filed against a superseded referee, or against a listing. Approving it would
+        // mint an approval that authorises nothing, and the receipt path would keep recording wins as claims
+        // while the registry said otherwise. Both are answered with the ids that would work.
+        let existing = self
+            .store
+            .verifier(verifier_id)
+            .map_err(map_verifier_error)?
+            .ok_or_else(|| GamesError::Invalid("no verifier carries that id".into()))?;
+        if let Some(listing) = crate::games::identity::listing_runtime(&existing.game_id) {
+            return Err(GamesError::Invalid(format!(
+                "{} was submitted against a catalog listing id; this build judges {} and can authorise only \
+                 that id. Submit the module under {}",
+                verifier_id, listing.registry_id, listing.registry_id
+            )));
+        }
+        if let Some(shipped) = shipped_verifier_module(&existing.game_id) {
+            let expected = super::verifier::sha3(shipped);
+            if existing.module_hash != expected {
+                return Err(GamesError::Invalid(format!(
+                    "{} names referee {}, but this build runs {}. A superseded module authorises nothing: \
+                     submit the module this build executes and approve that",
+                    verifier_id,
+                    hex::encode(existing.module_hash),
+                    hex::encode(expected)
+                )));
+            }
+        }
         self.store
             .verifier_approve(verifier_id, module, operator, self.now())
             .map_err(map_verifier_error)
@@ -4235,7 +4306,14 @@ impl GamesService {
             // reproducible without asking anyone. Nothing here reads the registry: no row could add a proof
             // that already exists, nor take one away.
             rules::Verification::NativeEngine => Ok(true),
-            rules::Verification::AdapterRegistry => self.approved_verifier_available(policy),
+            // The same condition the receipt path applies, not a looser one. "An approved row exists" and "an
+            // approved row authorises the module this build runs" are different facts, and a game may only be
+            // called verified when results can actually be judged: the row's game id, chain, version and module
+            // hash all have to hold. Reporting the looser fact here is what let a chess approval naming a
+            // superseded referee stand in for a working one.
+            rules::Verification::AdapterRegistry => {
+                Ok(self.approved_referee(policy)?.is_some())
+            }
         }
     }
 

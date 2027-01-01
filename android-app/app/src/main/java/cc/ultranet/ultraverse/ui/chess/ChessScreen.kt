@@ -33,11 +33,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -617,9 +620,11 @@ private fun ModeStrip(mode: ChessMode, enabled: Boolean, onSelect: (ChessMode) -
 }
 
 /**
- * The plate itself. Squares alternate between the two navies; state is drawn as an inset ring for
- * the selected piece and a disc (or ring, when occupied) for each legal destination, so the board
- * never needs a legend.
+ * The plate itself, drawn with the same mark language as the website board: a frame for the square that is
+ * picked, a dot for a quiet destination, a ring for a capture, a wash on the two squares of the last move, a
+ * red frame under a king in check, and the hatch for a capture the ruleset forces. Colours belong to sides,
+ * never to squares, so a white piece is bone and a black piece is ink wherever it stands. Files and ranks are
+ * printed on a thin rail outside the plate, which is what makes a square nameable in both clients.
  */
 @Composable
 internal fun ChessBoard(
@@ -647,80 +652,154 @@ internal fun ChessBoard(
         position.squares.indexOfFirst { it == if (side == Side.White) 'K' else 'k' }.takeIf { it >= 0 }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
-        val squareSize = maxWidth / 8
-        val density = LocalDensity.current
-        val glyphSize = with(density) { (squareSize.toPx() * 0.66f).toSp() }
-        val glyphLineHeight = with(density) { (squareSize.toPx() * 0.78f).toSp() }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(RoundedCornerShape(10.dp))
-                .testTag("chess-board"),
-        ) {
-            for (rank in 0 until 8) {
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    for (file in 0 until 8) {
-                        val square = ChessPosition.square(file, rank)
-                        val dark = (file + rank) % 2 == 1
+    val rail = 14.dp
+    Column(modifier = Modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val squareSize = (maxWidth - rail) / 8
+            val density = LocalDensity.current
+            val glyphSize = with(density) { (squareSize.toPx() * 0.66f).toSp() }
+            val glyphLineHeight = with(density) { (squareSize.toPx() * 0.8f).toSp() }
+            Row {
+                Column(modifier = Modifier.width(rail).height(squareSize * 8)) {
+                    for (rank in 0 until 8) {
                         Box(
-                            modifier = Modifier
-                                .size(squareSize)
-                                .background(if (dark) UltraVerseColors.boardDark else UltraVerseColors.boardLight)
-                                .clickable(enabled = enabled, onClick = { onSquare(square) })
-                                .semantics {
-                                    contentDescription = squareDescription(position, square) +
-                                        when {
-                                            square !in destinations -> ""
-                                            forcedCapture -> ", must take"
-                                            else -> ", legal destination"
-                                        }
-                                },
+                            modifier = Modifier.height(squareSize).fillMaxWidth(),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (square == lastFrom || square == lastTo) {
-                                Box(Modifier.fillMaxSize().background(UltraVerseColors.gold.copy(alpha = 0.16f)))
-                            }
-                            if (square == selected) {
+                            Text(
+                                text = "${8 - rank}",
+                                color = UltraVerseColors.muted,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .width(squareSize * 8)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(
+                            1.dp,
+                            UltraVerseColors.outline.copy(alpha = 0.7f),
+                            RoundedCornerShape(12.dp),
+                        )
+                        .testTag("chess-board"),
+                ) {
+                    for (rank in 0 until 8) {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            for (file in 0 until 8) {
+                                val square = ChessPosition.square(file, rank)
+                                val dark = (file + rank) % 2 == 1
                                 Box(
-                                    Modifier
-                                        .fillMaxSize()
-                                        .border(2.dp, UltraVerseColors.cyan, RoundedCornerShape(2.dp)),
-                                )
-                            }
-                            if (square == checkedKing) {
-                                Box(
-                                    Modifier
-                                        .fillMaxSize()
-                                        .border(2.dp, UltraVerseColors.unavailableStrong, RoundedCornerShape(2.dp)),
-                                )
-                            }
-                            val piece = position.pieceAt(square)
-                            if (piece != ' ') {
-                                Text(
-                                    text = glyph(piece),
-                                    color = if (piece.isUpperCase()) UltraVerseColors.ink else UltraVerseColors.dim,
-                                    fontSize = glyphSize,
-                                    fontFamily = FontFamily.Serif,
-                                    lineHeight = glyphLineHeight,
-                                )
-                            }
-                            if (square in destinations && piece == ' ') {
-                                Box(
-                                    Modifier
-                                        .size(squareSize * 0.22f)
-                                        .background(destinationColour.copy(alpha = 0.55f), CircleShape),
-                                )
-                            }
-                            if (square in destinations && piece != ' ') {
-                                Box(
-                                    Modifier
-                                        .size(squareSize * 0.86f)
-                                        .border(3.dp, destinationColour.copy(alpha = 0.7f), CircleShape),
-                                )
+                                    modifier = Modifier
+                                        .size(squareSize)
+                                        .background(
+                                            if (dark) UltraVerseColors.boardDark
+                                            else UltraVerseColors.boardLight,
+                                        )
+                                        .clickable(enabled = enabled, onClick = { onSquare(square) })
+                                        .semantics {
+                                            contentDescription = squareDescription(position, square) +
+                                                when {
+                                                    square !in destinations -> ""
+                                                    forcedCapture -> ", must take"
+                                                    else -> ", legal destination"
+                                                }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (square == lastFrom || square == lastTo) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .background(UltraVerseColors.gold.copy(alpha = 0.12f)),
+                                        )
+                                    }
+                                    if (square == selected) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .background(UltraVerseColors.cyan.copy(alpha = 0.10f)),
+                                        )
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .border(2.dp, UltraVerseColors.cyan, RoundedCornerShape(2.dp)),
+                                        )
+                                    }
+                                    if (square == checkedKing) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .background(
+                                                    UltraVerseColors.unavailableStrong.copy(alpha = 0.18f),
+                                                ),
+                                        )
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .border(
+                                                    2.dp,
+                                                    UltraVerseColors.unavailableStrong,
+                                                    RoundedCornerShape(2.dp),
+                                                ),
+                                        )
+                                    }
+                                    val piece = position.pieceAt(square)
+                                    if (piece != ' ') {
+                                        val white = piece.isUpperCase()
+                                        Text(
+                                            text = glyph(piece),
+                                            color = if (white) UltraVerseColors.boardPieceWhite
+                                            else UltraVerseColors.boardPieceBlack,
+                                            fontSize = glyphSize,
+                                            fontFamily = FontFamily.Serif,
+                                            lineHeight = glyphLineHeight,
+                                            style = TextStyle(
+                                                shadow = Shadow(
+                                                    color = if (white) UltraVerseColors.boardPieceWhiteEdge
+                                                    else UltraVerseColors.boardPieceBlackEdge,
+                                                    offset = Offset(0.8f, 0.8f),
+                                                    blurRadius = 2f,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                    if (square in destinations && piece == ' ') {
+                                        Box(
+                                            Modifier
+                                                .size(squareSize * 0.22f)
+                                                .background(destinationColour.copy(alpha = 0.6f), CircleShape),
+                                        )
+                                    }
+                                    if (square in destinations && piece != ' ') {
+                                        Box(
+                                            Modifier
+                                                .size(squareSize * 0.86f)
+                                                .border(3.dp, destinationColour.copy(alpha = 0.75f), CircleShape),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = rail, top = 4.dp),
+        ) {
+            for (file in 0 until 8) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = ('a' + file).toString(),
+                        color = UltraVerseColors.muted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
             }
         }
