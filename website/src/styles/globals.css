@@ -15,14 +15,14 @@
   --color-cyan-glow: #0FFFFF;
   /* The two tones of the chess board: warm bone against a deep teal that belongs to this product's cyan family, so
      the plate is colourful without importing wood, cream or a second palette. */
-  --color-chess-light: #EBE3D2;
-  --color-chess-dark: #2C4A5A;
+  --color-chess-light: #F1E9D8;
+  --color-chess-dark: #1F4A5E;
   /* A piece's colour is the side that owns it, never the square it stands on: white pieces stay bone and black
      pieces stay ink across the whole board. The edge is drawn in the opposite tone, because a bone glyph on a light
      square would otherwise dissolve — and the two sides are drawn from two different glyph sets as well, so the
      difference survives at phone size without relying on colour at all. */
-  --color-piece-white: #FCFAF4;
-  --color-piece-black: #09121A;
+  --color-piece-white: #FFFDF7;
+  --color-piece-black: #050B11;
   --color-piece-white-edge: #09121A;
   --color-piece-black-edge: #F2F3F4;
   /* The board's state colours, one meaning each: cyan is what the player is doing, violet is a piece that may be

@@ -48,18 +48,14 @@ import {
  * | a compelled capture | hatch, dashed frame, struck cross | amber |
  */
 
-/** White: the outline set. A hollow silhouette, filled bone, contoured in ink. */
-const WHITE_GLYPHS: Readonly<Record<number, string>> = {
-  [PAWN]: "♙",
-  [KNIGHT]: "♘",
-  [BISHOP]: "♗",
-  [ROOK]: "♖",
-  [QUEEN]: "♕",
-  [KING]: "♔",
-};
-
-/** Black: the solid set. The same pieces, filled. */
-const BLACK_GLYPHS: Readonly<Record<number, string>> = {
+/**
+ * One silhouette per piece, drawn solid.
+ *
+ * A hollow outline glyph reads as an empty square at phone size, and the board has to answer "whose piece is this"
+ * before anything else. So both sides share this set and the side is carried by fill and contour: bone body with an
+ * ink edge, ink body with a bone edge. Two solid inks, never one outline and one solid.
+ */
+const PIECE_GLYPHS: Readonly<Record<number, string>> = {
   [PAWN]: "♟",
   [KNIGHT]: "♞",
   [BISHOP]: "♝",
@@ -311,13 +307,13 @@ function SquareButton({
           aria-hidden="true"
           className={[
             "relative select-none leading-none",
-            "text-[clamp(1.55rem,4.7vw,2.95rem)]",
+            "text-[clamp(1.7rem,5vw,3.1rem)]",
             colour === WHITE
-              ? "text-piece-white [-webkit-text-stroke:1.1px_var(--color-piece-white-edge)]"
-              : "text-piece-black [-webkit-text-stroke:1px_var(--color-piece-black-edge)]",
+              ? "text-piece-white [-webkit-text-stroke:1.4px_var(--color-piece-white-edge)]"
+              : "text-piece-black [-webkit-text-stroke:1.2px_var(--color-piece-black-edge)]",
           ].join(" ")}
         >
-          {colour === WHITE ? WHITE_GLYPHS[kindOf(pieceByte)] : BLACK_GLYPHS[kindOf(pieceByte)]}
+          {PIECE_GLYPHS[kindOf(pieceByte)]}
         </span>
       ) : null}
     </button>
