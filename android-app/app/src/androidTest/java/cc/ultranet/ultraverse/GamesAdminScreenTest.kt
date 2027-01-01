@@ -79,6 +79,7 @@ class GamesAdminScreenTest {
                     onReload = {},
                     onLink = {},
                     onClaim = {},
+                    onOpenVerifier = {},
                 )
             }
         }

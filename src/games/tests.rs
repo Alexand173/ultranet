@@ -19338,6 +19338,21 @@ mod chess_verified {
 
     /// Approve a verifier for chess on `chain` whose recorded module is `module_hash`.
     fn approve(h: &Harness, chain: u32, tag: u8, module_hash: &[u8; 32]) -> String {
+        approve_declaring(h, chain, tag, module_hash, "result/v1")
+    }
+
+    /// The same row, declaring whichever `input_schema` the caller names.
+    ///
+    /// The column is stored and echoed, and no result path reads it — see
+    /// `a_result_v1_payload_is_judged_by_a_verifier_that_declares_result_v2`. The parameter exists so a test can hold a
+    /// row that declares what the shipped chess package declares rather than what an older fixture assumed.
+    fn approve_declaring(
+        h: &Harness,
+        chain: u32,
+        tag: u8,
+        module_hash: &[u8; 32],
+        input_schema: &str,
+    ) -> String {
         let verifier_id = hex::encode([tag; 16]);
         let now = h.service.now() as i64;
         let guard = h.service.store().lock().unwrap();
@@ -19347,7 +19362,7 @@ mod chess_verified {
                      (verifier_id, game_id, chain_id, version, module_hash, abi_version, verifier_class,
                       input_schema, output_schema, fuel, memory_pages, max_input_bytes, max_run_ms, status,
                       submitted_by, approved_by, approved_at, test_vectors_hash, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', 'result/v1', 'judgement/v1', 5000000, 16, 4096, 2000,
+                 VALUES (?1, ?2, ?3, 1, ?4, 1, 'replay', ?10, 'judgement/v1', 5000000, 16, 4096, 2000,
                          'approved', ?5, ?6, ?7, ?8, ?9, ?9)",
                 rusqlite::params![
                     verifier_id,
@@ -19359,6 +19374,7 @@ mod chess_verified {
                     now - 60,
                     [0u8; 32].as_slice(),
                     now,
+                    input_schema,
                 ],
             )
             .expect("the fixture writes a registry row the store can read back");
@@ -19369,6 +19385,12 @@ mod chess_verified {
     fn approve_shipped_referee(h: &Harness, chain: u32, tag: u8) -> String {
         let module_hash = crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE);
         approve(h, chain, tag, &module_hash)
+    }
+
+    /// Approve the shipped referee under the schema its own package declares, which is what production will hold.
+    fn approve_shipped_referee_declaring(h: &Harness, chain: u32, tag: u8, input_schema: &str) -> String {
+        let module_hash = crate::games::verifier::sha3(crate::games::adapters::CHESS_REFEREE);
+        approve_declaring(h, chain, tag, &module_hash, input_schema)
     }
 
     fn revoke(h: &Harness, verifier_id: &str) {
@@ -19455,6 +19477,52 @@ mod chess_verified {
         let (capability, approved, matches) = standing(&h, GAME_CHESS);
         assert!(capability, "the capability follows the approval");
         assert!(approved && matches, "and both named facts are true of one row");
+    }
+
+    /// The row that judges chess declares `result/v2`; the website and the phone report `result/v1`.
+    ///
+    /// Nothing on the result path compares a payload's version with the approved row's `input_schema`. The row is
+    /// matched on game, chain, version and module hash (`approved_referee`), and the payload is judged by the referee
+    /// from its own header (`chess_layout`, which reads v1 and v2). That is deliberate — the shipped referee accepts
+    /// both, and nineteen of the twenty-four vectors the approval executes are v1 — but until this test it was an
+    /// assumption the activation rested on rather than a fact the suite held: the older fixture approved every row as
+    /// `result/v1`, so the case production creates was never exercised.
+    ///
+    /// It matters because it is the difference between every win the already-shipped clients send being judged and
+    /// paid, and all of them arriving as claims. The signed-event route is the exception and stays one: it refuses a
+    /// v2 payload by name, because it carries no mode (see `docs/chess-referee-v2-payload-compatibility.md`).
+    #[tokio::test]
+    async fn a_result_v1_payload_is_judged_by_a_verifier_that_declares_result_v2() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        let verifier_id = approve_shipped_referee_declaring(&h, CHESS_CHAIN, 0x26, "result/v2");
+
+        // The row is what the submission files: approved, under the runtime id, naming the shipped referee, declaring
+        // the schema that referee's own package declares.
+        let row = h
+            .service
+            .store()
+            .verifier(&verifier_id)
+            .expect("the registry reads")
+            .expect("the fixture's row is stored");
+        assert_eq!(row.input_schema, "result/v2", "the row declares v2, as the package does");
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true), "and it authorises the runtime");
+
+        // The report carries v1, which is what `ChessScreen` sends and what the phone sends.
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(hex::encode(mate_payload()));
+        let receipt = h
+            .service
+            .submit_chess_result(request, None)
+            .await
+            .expect("a judged win is recorded");
+
+        assert!(
+            receipt.verified,
+            "a result/v1 payload under a result/v2-declaring row is judged, not filed as a claim"
+        );
+        assert_eq!(receipt.outcome, Some("rewarded"), "and the approved policy pays it");
+        assert_eq!(receipt.reward_units, 100, "one win pays the documented amount");
     }
 
     #[tokio::test]

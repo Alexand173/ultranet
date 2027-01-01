@@ -270,7 +270,10 @@ def main() -> int:
             answer = json.loads(text)
         except json.JSONDecodeError:
             answer = None
-        verifier_id = answer.get("verifier", {}).get("id") if isinstance(answer, dict) else None
+        # The register answers the row flat, with `verifier_id` at the top level — not nested under `verifier`, and
+        # with `class` rather than `verifier_class`. Reading it the old way printed no next step at all, which is the
+        # one moment an operator needs the id.
+        verifier_id = answer.get("verifier_id") if isinstance(answer, dict) else None
         if 200 <= status < 300 and verifier_id:
             # The host CLI is the approval path: the operator token is deliberately not on the wire here.
             print("\nnext: approve it from the host, with an address that is not the submitter's —")

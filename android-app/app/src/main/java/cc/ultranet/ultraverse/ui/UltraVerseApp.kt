@@ -59,6 +59,7 @@ import cc.ultranet.ultraverse.ui.chess.PvpDestination
 import cc.ultranet.ultraverse.data.UltraNetGamesApi
 import cc.ultranet.ultraverse.wallet.ScreenOffLock
 import cc.ultranet.ultraverse.data.ConfiguredAppChainGateway
+import cc.ultranet.ultraverse.ui.games.ChessVerifierScreen
 import cc.ultranet.ultraverse.ui.games.ControllerAdminSigner
 import cc.ultranet.ultraverse.ui.games.GamesAdmin
 import cc.ultranet.ultraverse.ui.games.GamesAdminScreen
@@ -101,7 +102,7 @@ import cc.ultranet.ultraverse.wallet.faucetAmountLabel
 import kotlinx.coroutines.launch
 
 /** Top-level native destinations. Every supported catalog entry maps to one of these. */
-private enum class HomeSection { Apps, Wallet, Pay, Contacts, Profile, AppChains, Registry, Validator, Mining, Games, GamesAdmin, Chess, ChessPvp, Grid }
+private enum class HomeSection { Apps, Wallet, Pay, Contacts, Profile, AppChains, Registry, Validator, Mining, Games, GamesAdmin, ChessVerifier, Chess, ChessPvp, Grid }
 
 /** How often the unlocked-session timer is checked. Cheap next to the socket work around it. */
 private const val IDLE_LOCK_POLL_MILLIS = 30_000L
@@ -441,6 +442,17 @@ internal fun UltraVerseApp(
                 modifier = Modifier.padding(scaffoldPadding),
                 walletAddress = controller.state.storedWallet?.address,
                 walletUnlocked = controller.state.unlocked,
+                onOpenVerifier = { section = HomeSection.ChessVerifier },
+            )
+
+            // The one signature that cannot be made anywhere else: the key that owns AppChain #3 lives in this
+            // phone's wallet, so the referee submission is signed here and filed only when its owner says so.
+            HomeSection.ChessVerifier -> ChessVerifierScreen(
+                controller = controller,
+                gamesApi = gamesApi,
+                onBack = { section = HomeSection.GamesAdmin },
+                onOpenWallet = { openWallet() },
+                modifier = Modifier.padding(scaffoldPadding),
             )
 
             // Back from a game returns to the directory it was opened from, not to the catalogue.

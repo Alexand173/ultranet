@@ -282,6 +282,21 @@ internal fun parsePool(json: JSONObject): PoolSnapshot = PoolSnapshot(
 internal fun parseCreated(json: JSONObject): Boolean = json.optBoolean("created", false)
 
 /**
+ * A verifier the registry accepted: its id and the status it now holds.
+ *
+ * The register answers the row flat, with `verifier_id` at the top level — not nested under `verifier`, and with
+ * `class` rather than `verifier_class`. Reading it wrong is silent: the submission lands and the app reports a
+ * failure, which is exactly the state where someone files the same version a second time and gets a 409.
+ */
+internal data class SubmittedVerifier(val verifierId: String, val status: String)
+
+/** Read an accepted submission. The id is required: without it there is nothing to approve. */
+internal fun parseSubmittedVerifier(json: JSONObject): SubmittedVerifier = SubmittedVerifier(
+    verifierId = json.getString("verifier_id"),
+    status = json.optString("status", "submitted"),
+)
+
+/**
  * Read the owner view of the catalog. A row without an id is dropped rather than shown as a game with no name, and
  * `created_by` stays null when absent so the callers can tell "unknown" from "nobody".
  */
@@ -643,6 +658,16 @@ internal class UltraNetGamesApi(
      */
     override suspend fun ownedCatalog(): GamesResult<List<OwnedGame>> =
         call("GET", "/catalog", null, ::parseOwnedCatalog)
+
+    /**
+     * Submit a referee for the registry, signed by the chain's owner.
+     *
+     * The body is built by `verifierSubmitBody` from the package and the signature alone, and the service refuses
+     * both an unknown field and a missing one. No session is required: the proof is the authority, and the service
+     * derives the submitting address from the public key rather than believing anything this app says about itself.
+     */
+    suspend fun submitVerifier(body: JSONObject): GamesResult<SubmittedVerifier> =
+        call("POST", "/verifiers", body, ::parseSubmittedVerifier)
 
     /**
      * The levels of [date] this wallet's board already has a recorded win for.

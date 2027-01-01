@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Savings
 import androidx.compose.material3.AlertDialog
@@ -34,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.ultranet.ultraverse.ui.theme.UltraVerseColors
+import cc.ultranet.ultraverse.ui.tool.ToolActionRow
 import cc.ultranet.ultraverse.ui.tool.ToolFact
 import cc.ultranet.ultraverse.ui.tool.ToolInlineMessage
 import cc.ultranet.ultraverse.ui.tool.ToolPrimaryAction
@@ -65,6 +67,11 @@ internal fun GamesAdminScreen(
     walletAddress: String? = null,
     walletUnlocked: Boolean = false,
     chainId: Int = GamesAdmin.CHESS_CHAIN_ID,
+    /**
+     * Opens the referee submission. It leaves this screen because it is a different kind of act: nothing here moves
+     * money or links an identity, and the submission signs a package and files it with the registry.
+     */
+    onOpenVerifier: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -101,6 +108,7 @@ internal fun GamesAdminScreen(
         onReload = { scope.launch { admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID) } },
         onLink = { confirming = AdminAction.Link },
         onClaim = { confirming = AdminAction.Claim },
+        onOpenVerifier = onOpenVerifier,
         modifier = modifier,
     )
 
@@ -157,6 +165,7 @@ internal fun GamesAdminBody(
     onReload: () -> Unit,
     onLink: () -> Unit,
     onClaim: () -> Unit,
+    onOpenVerifier: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val chess = roles.games.firstOrNull { it.gameId == GamesAdmin.CHESS_LISTING_ID }
@@ -268,6 +277,34 @@ internal fun GamesAdminBody(
                         modifier = Modifier.testTag("admin-claim-note"),
                     )
                 }
+            }
+
+            // The referee is a separate act from the two above: it signs the module this build runs and files it
+            // with the registry, where an operator approves it. Filing is not approval, so it is not offered here as
+            // if it were one of the owner's money actions.
+            Spacer(Modifier.height(12.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(UltraVerseColors.surface, RoundedCornerShape(16.dp))
+                    .padding(vertical = 4.dp)
+                    .testTag("admin-verifier-card"),
+            ) {
+                Text(
+                    text = "REFEREE",
+                    color = UltraVerseColors.cyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(start = 16.dp, top = 10.dp),
+                )
+                ToolActionRow(
+                    title = "Chess referee submission",
+                    description = "Sign the version 2 referee this build runs, then file it for approval.",
+                    icon = Icons.Outlined.Gavel,
+                    onClick = onOpenVerifier,
+                    modifier = Modifier.testTag("admin-open-verifier"),
+                )
             }
 
             if (outcome != null) {
