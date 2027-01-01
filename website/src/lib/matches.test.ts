@@ -1,0 +1,165 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  declareMatch,
+  matchMovePath,
+  matchMovesPath,
+  matchPath,
+  matchStartPath,
+  MatchError,
+  readMovesReport,
+  readMatchReport,
+  submitMatchMove,
+  type MatchDeclarationRequest,
+} from "@/lib/matches";
+import type { gamesPost } from "@/lib/games-transport";
+
+/**
+ * The wire, and what this client refuses to read from it.
+ *
+ * The two facts a PvP screen shows are the match's `state` and whether the service *verified* a transcript. A parser
+ * that defaulted either would turn "not confirmed" into "confirmed", so a missing field is an error here rather than
+ * a zero value.
+ */
+
+const GAME = "530bc94d06453de7d659cf0c5ca53487";
+const MATCH = "abcdef0123456789";
+
+const declaration: MatchDeclarationRequest = {
+  action: "create",
+  game_id: GAME,
+  chain_id: 3,
+  match_id: MATCH,
+  white: "1".repeat(64),
+  black: "2".repeat(64),
+  nonce: "abcdef0123456789",
+  timestamp: 1_800_000_000,
+  proof: { public_key: "aa", signature: "bb" },
+};
+
+const answer = {
+  success: true,
+  game: "chess",
+  match_id: MATCH,
+  chain_id: 3,
+  white: "1".repeat(64),
+  black: "2".repeat(64),
+  state: "active",
+  outcome: null,
+  stakes: { white: "held", black: null },
+};
+
+describe("the routes", () => {
+  it("are the service's own, by registry game and match id", () => {
+    expect(matchPath(GAME, MATCH)).toBe(`/api/games/matches/${GAME}/${MATCH}`);
+    expect(matchMovesPath(GAME, MATCH)).toBe(`/api/games/matches/${GAME}/${MATCH}/moves`);
+    expect(matchStartPath(GAME, MATCH)).toBe(`/api/games/matches/${GAME}/${MATCH}/start`);
+    expect(matchMovePath(GAME, MATCH)).toBe(`/api/games/matches/${GAME}/${MATCH}/move`);
+  });
+});
+
+describe("a declaration", () => {
+  it("posts the shape the service reads", async () => {
+    const post = vi.fn<typeof gamesPost>(async () => answer);
+    await declareMatch(declaration, post);
+    expect(post).toHaveBeenCalledTimes(1);
+    const [path, body] = post.mock.calls[0];
+    expect(path).toBe("/api/games/matches");
+    expect(body).toMatchObject({
+      action: "create",
+      game_id: GAME,
+      chain_id: 3,
+      match_id: MATCH,
+      white: "1".repeat(64),
+      black: "2".repeat(64),
+      proof: { public_key: "aa", signature: "bb" },
+    });
+  });
+
+  it("refuses locally what the service would refuse after a signature", async () => {
+    const post = vi.fn<typeof gamesPost>(async () => answer);
+    await expect(declareMatch({ ...declaration, black: declaration.white }, post)).rejects.toBeInstanceOf(MatchError);
+    await expect(declareMatch({ ...declaration, white: "not-an-address" }, post)).rejects.toBeInstanceOf(MatchError);
+    await expect(declareMatch({ ...declaration, match_id: "short" }, post)).rejects.toBeInstanceOf(MatchError);
+    await expect(declareMatch({ ...declaration, nonce: "ABCDEF0123456789" }, post)).rejects.toBeInstanceOf(MatchError);
+    await expect(
+      declareMatch({ ...declaration, proof: { public_key: "aa", signature: "ZZ" } }, post),
+    ).rejects.toBeInstanceOf(MatchError);
+    expect(post).not.toHaveBeenCalled();
+  });
+});
+
+describe("reading a match", () => {
+  it("takes the state the service named, with both stakes", () => {
+    const report = readMatchReport(answer);
+    expect(report.state).toBe("active");
+    expect(report.whiteStake).toBe("held");
+    expect(report.blackStake).toBeNull();
+    expect(report.white).toBe("1".repeat(64));
+  });
+
+  it("refuses a state it does not know rather than guessing one", () => {
+    expect(() => readMatchReport({ ...answer, state: "paused" })).toThrow(MatchError);
+    expect(() => readMatchReport({ ...answer, state: undefined })).toThrow(MatchError);
+  });
+});
+
+describe("reading a transcript", () => {
+  it("keeps the turn and the outcome only when the service verified it", () => {
+    const verified = readMovesReport({
+      match_id: MATCH,
+      plies: 2,
+      match_state: "playing",
+      moves: ["e2e4", "e7e5"],
+      verified: true,
+      turn: "white",
+      outcome: "ongoing",
+    });
+    expect(verified.verified).toBe(true);
+    expect(verified.turn).toBe("white");
+    expect(verified.outcome).toBe("ongoing");
+
+    const unverified = readMovesReport({
+      match_id: MATCH,
+      plies: 2,
+      match_state: "playing",
+      moves: ["e2e4", "e7e5"],
+      verified: false,
+      reason: "the referee refused this transcript",
+      turn: "white",
+      outcome: "white_wins",
+    });
+    expect(unverified.verified).toBe(false);
+    // An unverified answer carries no position: a board drawn from it would be somebody's claim.
+    expect(unverified.turn).toBeNull();
+    expect(unverified.outcome).toBeNull();
+    expect(unverified.reason).toContain("referee");
+  });
+
+  it("refuses a body without moves or with a turn it cannot read", () => {
+    expect(() => readMovesReport({ match_id: MATCH, plies: 0, verified: true })).toThrow(MatchError);
+    expect(() => readMovesReport({ match_id: MATCH, plies: 1, moves: [], verified: true, turn: "green" })).toThrow(
+      MatchError,
+    );
+  });
+});
+
+describe("a ply", () => {
+  it("names the match as well as the row's own path", async () => {
+    const post = vi.fn<typeof gamesPost>(async () => ({ success: true, match_id: MATCH, ply: 6, by: "white", plies: 6 }));
+    await submitMatchMove(
+      { gameId: GAME, chainId: 3, matchId: MATCH },
+      {
+        chain_id: 3,
+        ply: 6,
+        move: "d1h5",
+        nonce: "abcdef0123456789",
+        timestamp: 1_800_000_000,
+        proof: { public_key: "aa", signature: "bb" },
+      },
+      post,
+    );
+    const [path, body] = post.mock.calls[0];
+    expect(path).toBe(`/api/games/matches/${GAME}/${MATCH}/move`);
+    expect(body).toMatchObject({ game_id: GAME, match_id: MATCH, ply: 6, move: "d1h5" });
+  });
+});

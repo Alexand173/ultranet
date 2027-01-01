@@ -22,6 +22,15 @@ export const ULTRA_WALLET_SIGN_GAME_ADMIN = "ultranet_signGameAdmin" as const;
  * the wallet signed — and the payload is the digest alone, so a page cannot re-word what is being authorised.
  */
 export const ULTRA_WALLET_SIGN_MATCH_STAKE = "ultranet_signMatchStake" as const;
+/**
+ * Signs one 32-byte player-action digest: a match declaration, its acceptance, its start, a ply, or its result.
+ *
+ * The same shape as the two above it, and for the same reason: the payload is the digest and nothing else, so a
+ * page cannot re-word what a key is asked to authorise, and the answer carries no secret. A separate method from
+ * `ultranet_signGameAdmin` because it authorises a *player* action, not a game owner's catalogue change — one key
+ * may be both, and the desktop wallet should be able to tell the two prompts apart.
+ */
+export const ULTRA_WALLET_SIGN_GAME_EVENT = "ultranet_signGameEvent" as const;
 export const ULTRA_WALLET_SIGNING_ENVELOPE_VERSION = 2 as const;
 export const ULTRA_WALLET_TRANSACTION_VERSION = 1 as const;
 export const ULTRA_WALLET_AUTH_VERSION = 1 as const;
@@ -92,6 +101,16 @@ export interface UltraWalletSignMatchStakeRequest {
   params: SignMatchStakeParams;
 }
 
+export interface SignGameEventParams {
+  /** The 32 bytes `match-signing.ts` built for one player action. Bytes, not hex, so no encoding can drift. */
+  digest: JsonByteArray;
+}
+
+export interface UltraWalletSignGameEventRequest {
+  method: typeof ULTRA_WALLET_SIGN_GAME_EVENT;
+  params: SignGameEventParams;
+}
+
 /** What a game-administration signature is: a public key and a signature over one digest. Never a secret. */
 export interface GameAdminSignature {
   public_key: string;
@@ -154,7 +173,8 @@ export interface UltraWalletProvider {
       | UltraWalletSignAuthenticationChallengeRequest
       | UltraWalletSignTransactionRequest
       | UltraWalletSignGameAdminRequest
-      | UltraWalletSignMatchStakeRequest,
+      | UltraWalletSignMatchStakeRequest
+      | UltraWalletSignGameEventRequest,
   ): Promise<unknown>;
 }
 

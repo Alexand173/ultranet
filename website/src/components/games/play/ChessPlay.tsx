@@ -4,6 +4,7 @@ import { Loader2, LockKeyhole, RotateCcw } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ChessBoard from "@/components/games/play/ChessBoard";
+import ChessPvp from "@/components/games/play/ChessPvp";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import { providerSigner } from "@/lib/games-admin-signing";
 import { playErrorMessage } from "@/lib/games-play";
@@ -121,6 +122,14 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
 
   /** Who is across the board. The computer plays Black; the visitor plays White. */
   const [opponent, setOpponent] = useState<Opponent>("computer");
+  /**
+   * Whether the page is showing the match surface instead of this one.
+   *
+   * A match is a different game: two wallets, a service-owned transcript, and a signature per step — none of which
+   * this component's local board has any use for. Rather than thread a third opponent through every branch below,
+   * the page swaps which surface is visible and leaves this one mounted, so a solo game is still there on return.
+   */
+  const [pvp, setPvp] = useState(false);
   /** True while a search is running. The board takes no input then, so a human cannot move for the computer. */
   const [thinking, setThinking] = useState(false);
   /**
@@ -445,7 +454,14 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
         </p>
       </div>
 
-      <div className="grid gap-8 lg:grid-cols-[34rem_minmax(0,1fr)] lg:items-start lg:gap-12">
+      {pvp ? <ChessPvp gameId={gameId} onLeave={() => setPvp(false)} /> : null}
+
+      <div
+        className={[
+          "grid gap-8 lg:grid-cols-[34rem_minmax(0,1fr)] lg:items-start lg:gap-12",
+          pvp ? "hidden" : "",
+        ].join(" ")}
+      >
         <div className="w-full min-w-0 max-w-[34rem]">
           <ChessBoard
             position={game.position}
@@ -567,7 +583,7 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                   ["two", "Two players"],
                 ] as const
               ).map(([candidate, label]) => {
-                const active = opponent === candidate;
+                const active = !pvp && opponent === candidate;
                 const unavailable = candidate === "computer" && !aiPlays(gameMode);
                 return (
                   <button
@@ -577,7 +593,10 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                     aria-checked={active}
                     aria-disabled={unavailable}
                     disabled={unavailable}
-                    onClick={() => setOpponent(candidate)}
+                    onClick={() => {
+                      setPvp(false);
+                      setOpponent(candidate);
+                    }}
                     className={[
                       "min-h-11 bg-ink-black px-2 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors",
                       "border-b-2",
@@ -590,6 +609,22 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
                   </button>
                 );
               })}
+              {/* The third answer to "who plays Black": somebody else, on another wallet. Kept out of the two-column
+                  row because it is not a local opponent — it leads to a different surface, where both sides sign. */}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={pvp}
+                onClick={() => setPvp(true)}
+                className={[
+                  "col-span-2 min-h-11 bg-ink-black px-2 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors",
+                  "border-b-2",
+                  "focus:outline-none focus:ring-2 focus:ring-cyan-glow focus:ring-offset-2 focus:ring-offset-ink-black",
+                  pvp ? "border-cyan-glow text-cyan-glow" : "border-transparent text-platinum-muted hover:text-platinum",
+                ].join(" ")}
+              >
+                Play a person · create or join by code
+              </button>
             </div>
             <p className="mt-3 text-xs leading-5 text-platinum-muted">
               {aiPlays(gameMode)

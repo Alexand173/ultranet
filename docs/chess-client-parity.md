@@ -29,6 +29,7 @@ neighbouring state:
 | state | mark | website | Android |
 | --- | --- | --- | --- |
 | pieces | Staunton set, drawn on both | `ChessPieces.tsx` | `ChessPieces.kt` |
+| a person | code, stake, signed plies | `ChessPvp.tsx` | `PvpLobbyScreen`/`PvpBoardScreen` |
 | selected | cyan frame plus a wash | `ChessBoard.tsx` | `ChessBoard` composable |
 | quiet destination | filled dot | `TargetMark` | destination disc |
 | capture | ring around the piece | `TargetMark` | destination ring |
@@ -73,3 +74,26 @@ The opponent is a search in the client, never a source of truth: in Classic, Ran
 moves come out of `legalMoves`, and the finished game is reported to the service like any other. A local engine
 cannot make a result verified, and a client that printed its own verdict would be the bug this note exists to
 prevent.
+
+## Two players
+
+Both clients play the same match protocol — a declaration signed twice, a 100-unit stake each, a signed start, one
+signed ply per move, and one closing event. The website's surface is `ChessPvp.tsx`, reachable as the third option in
+the chess page's "who plays Black" group and as its own route `/games/<listing>/pvp`.
+
+| step | route | signed over | website | Android |
+| --- | --- | --- | --- | --- |
+| declare (create, White) | `POST /api/games/matches` `action=create` | `game-match/v1` | `matchDigest` | `matchPreimage` |
+| accept (join, Black) | same, `action=join` | `game-match/v1` | same digest, creator's ids read from the row | same |
+| stake each | `POST /matches/{g}/{m}/stake` | `match-stake/v1` over the transfer's bytes | `match-stake.ts` | `WalletController.signMatchStake` |
+| start | `POST /matches/{g}/{m}/start` | `game-start/v1` | `startDigest` | `startPreimage` |
+| a ply | `POST /matches/{g}/{m}/move` | `game-move/v1`, ply inside | `moveDigest` | `movePreimage` |
+| resign / result | `POST /api/games/events` | `game-event/v1` + `game-state/v1` | `eventDigest` | `eventPreimage` |
+
+The byte layouts are pinned from both sides: `match-signing.test.ts` asserts the digests `src/games/matches.rs` and
+`src/games/event.rs` pin, so a client that reorders a field fails a test rather than a signature.
+
+One deliberate difference in wording: the phone's "Host" tab is the one that *receives* a code and its "Join" tab is
+the one that creates the match. The website labels the actions instead — "Create a match" (you are White, you get the
+code) and "Join a match" (paste the code, you are Black) — because the protocol underneath is the same and either
+client can join the other's match.

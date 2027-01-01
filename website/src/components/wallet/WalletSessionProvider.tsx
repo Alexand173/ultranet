@@ -2,6 +2,8 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createLocalGameAdminProvider } from "@/lib/games-admin-signing";
+import { createLocalGameEventProvider } from "@/lib/match-signing";
+import { createLocalMatchStakeProvider } from "@/lib/match-stake";
 import { createLocalTransactionProvider } from "@/lib/transaction-signing";
 import { createLocalValidatorProvider } from "@/lib/validator-signing";
 import {
@@ -161,6 +163,15 @@ export default function WalletSessionProvider({ children }: { children: React.Re
           // of a portal session, and so nothing outside this provider ever holds the material itself.
           if (request.method === "ultranet_signGameAdmin") {
             return await createLocalGameAdminProvider(() => materialRef.current).request(request);
+          }
+          // A player action in a match: the declaration, its acceptance, the start, a ply, the result. One digest in,
+          // one proof out, and the same getter so a re-unlock mid-match does not end the flow.
+          if (request.method === "ultranet_signGameEvent") {
+            return await createLocalGameEventProvider(() => materialRef.current).request(request);
+          }
+          // The stake's binding: authority for the service to submit a transfer this wallet already signed.
+          if (request.method === "ultranet_signMatchStake") {
+            return await createLocalMatchStakeProvider(() => materialRef.current).request(request);
           }
           return await createLocalTransactionProvider(material).request(request);
         } finally {
