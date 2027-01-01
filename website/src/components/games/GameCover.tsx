@@ -1,5 +1,7 @@
 "use client";
 
+import Image from "next/image";
+
 import { coverSeed } from "@/lib/games";
 import type { GameSummary } from "@/lib/games.types";
 
@@ -236,6 +238,21 @@ function SeedPattern({ motif, palette }: { motif: Motif; palette: Palette }) {
   }
 }
 
+/**
+ * The artwork the two built-in games ship, by catalog listing id.
+ *
+ * The catalog contract carries no image URL, which is why everything below is drawn rather than sourced. These two
+ * are the exception and they are not exceptions in kind: the product ships the games, so it ships a picture of them.
+ * A real scene is what a player sees first, and an abstract motif for the two games on the front page read as "no
+ * artwork yet" — which is exactly what it was.
+ */
+const BUILTIN_ART: Readonly<Record<string, string>> = {
+  /** UltraChess listing — `identity::CHESS_LISTING_ID`. */
+  "3ad5f0381149fa50cf608fa87c4e5b48": "/games/ultra-chess.jpg",
+  /** UltraGrid listing — `identity::GRID_LISTING_ID`. */
+  "b32ac38661adf4ef7ed5c39213a03af1": "/games/ultra-grid.jpg",
+};
+
 interface GameCoverProps {
   game: Pick<GameSummary, "gameId" | "name" | "category">;
   /** `hero` fills a banner; `card` fills a 16:9 well; `thumb` fills the small rail slots. */
@@ -244,6 +261,29 @@ interface GameCoverProps {
 }
 
 export default function GameCover({ game, size = "card", className = "" }: GameCoverProps) {
+  const art = BUILTIN_ART[game.gameId];
+  if (art) {
+    return (
+      <div className={`relative overflow-hidden bg-ink-black ${className}`}>
+        <Image
+          src={art}
+          alt=""
+          aria-hidden="true"
+          fill
+          sizes="(max-width: 640px) 100vw, 640px"
+          className="object-cover"
+        />
+        {/* The same scrim the drawn covers carry, so a title laid over the hero stays legible on a photograph. */}
+        {size !== "thumb" ? (
+          <span
+            aria-hidden="true"
+            className="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-ink-black/90 to-transparent"
+          />
+        ) : null}
+      </div>
+    );
+  }
+
   const seed = coverSeed(game.gameId);
   const palette = paletteFor(seed);
   const motif = motifFor(game.category);

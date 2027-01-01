@@ -307,10 +307,10 @@ function SquareButton({
           aria-hidden="true"
           className={[
             "relative select-none leading-none",
-            "text-[clamp(1.7rem,5vw,3.1rem)]",
+            "text-[clamp(1.85rem,5.3vw,3.3rem)]",
             colour === WHITE
-              ? "text-piece-white [-webkit-text-stroke:1.4px_var(--color-piece-white-edge)]"
-              : "text-piece-black [-webkit-text-stroke:1.2px_var(--color-piece-black-edge)]",
+              ? "text-piece-white [-webkit-text-stroke:1.6px_var(--color-piece-white-edge)]"
+              : "text-piece-black [-webkit-text-stroke:1.4px_var(--color-piece-black-edge)]",
           ].join(" ")}
         >
           {PIECE_GLYPHS[kindOf(pieceByte)]}
