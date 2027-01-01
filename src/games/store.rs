@@ -709,10 +709,28 @@ impl GamesStore {
             outstanding_units: to_u64(owed)?,
             reserve_units: policy.payout_reserve_units,
         };
+        // A PvP win is paid by the loser's stake, so the pool must not pay for it as well: the same game would
+        // leave the pool 100 units lighter than the rules intend, and nothing in the pool's own books would look
+        // wrong. Asked here, inside the transaction that is about to reserve, so the answer cannot race a stake
+        // being written, and asked only for a win that names a match — an ordinary result has no stakes to find.
+        let staked = match input.match_id.as_deref() {
+            Some(match_id) => tx
+                .query_row(
+                    "SELECT 1 FROM match_stakes WHERE match_id = ?1 LIMIT 1",
+                    params![match_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some(),
+            None => false,
+        };
         // The kind is part of the rule, not a detail of the caller: a Grid level is answered before any limit or
         // solvency question is asked, because it is worth nothing whatever the day looks like.
         let verdict = rules::decide_win(policy, game, &counters, on_chain, &solvency, input.kind, judged);
         let (outcome, reward, reason) = match verdict {
+            // A staked match was already decided by two wallets and a referee; the money for it is the losing
+            // side's transfer, not a reservation. Verified, and worth nothing from the pool.
+            _ if staked => (Outcome::Recorded, 0, Some(RecordedReason::MatchWasStaked)),
             Verdict::Rewarded { units } => (Outcome::Rewarded, units, None),
             Verdict::Recorded(reason) => (Outcome::Recorded, 0, Some(reason)),
         };

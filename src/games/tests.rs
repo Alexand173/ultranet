@@ -17395,6 +17395,95 @@ async fn a_replayed_result_records_no_second_receipt_and_no_second_reward() {
     assert_eq!(Some(wins[0].id as u64), first.evidence_id);
 }
 
+/// A judged win in a **staked** match is verified and pays nothing from the pool.
+///
+/// The loser's 100 units are already the winner's payout, so a reservation on top would pay twice for one game —
+/// and it would never look wrong in the pool's own books, because the pool cannot see a match or a stake. Latent
+/// until now only because no approved referee judged a PvP result at all: approving one would have switched it on.
+#[tokio::test]
+async fn a_staked_match_is_verified_and_pays_from_the_stake_not_the_pool() {
+    use crate::games::event::EventKind;
+    use crate::games::identity::CHESS_REGISTRY_ID;
+    use crate::games::matches::StakeBinding;
+    use crate::games::rules::{GAME_CHESS, RecordedReason};
+    use sha3::Digest;
+    let h = harness(Options::default());
+    let (white, black) = (QuantumKeyPair::generate(), QuantumKeyPair::generate());
+    declare_played_match(&h, EVENT_MATCH, &white, &black, &scholar_mate_board()).await;
+    approve_chess_referee(&h, CHESS_CHAIN);
+    let (game, keys) = reward_pools::fund_chess_pool(&h, 1_000).await;
+    reward_pools::approve_chess_policy(&h, &game, &keys).await;
+
+    // Both sides stake, which is the whole difference from the unstaked result the test above asserts 100 for.
+    let now = h.service.now();
+    let bytes = br#"{"signed":"transfer"}"#;
+    let envelope = hex::encode(bytes);
+    let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
+    for (payer, payee) in [
+        (white.address(), black.address()),
+        (black.address(), white.address()),
+    ] {
+        let binding = StakeBinding {
+            match_id: EVENT_MATCH,
+            payer: &payer,
+            payee: &payee,
+            amount_units: 100,
+            nonce: "0123456789abcdef",
+            expires_at: now + 3_600,
+            envelope_hash,
+        };
+        h.service
+            .store()
+            .stake_hold(&binding, &envelope, now)
+            .expect("both sides staked");
+    }
+
+    let request = signed_event(
+        EventKind::Result,
+        0,
+        EVENT_MATCH,
+        &scholar_mate_board(),
+        &white,
+        &black,
+        "0123456789abcdef",
+        h.service.now(),
+    );
+    let response = h.service.submit_signed_event(request).await.expect("the board is a mate");
+
+    assert_eq!(response.outcome, "white_wins");
+    assert!(response.verified, "an approved referee judged it: verification is not what the stake changes");
+    assert_eq!(response.reward_units, 0, "the stake is the payout, so the pool pays nothing on top");
+
+    let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+    assert_eq!(wins.len(), 1);
+    assert!(wins[0].verified, "the receipt still says a verifier judged it");
+    assert_eq!(wins[0].reward_units, 0);
+    assert_eq!(
+        wins[0].reason,
+        Some(RecordedReason::MatchWasStaked),
+        "and it says why it paid nothing, rather than looking like a cap"
+    );
+
+    // The money that does move is the loser's transfer, queued by the same transaction.
+    let charge = h
+        .service
+        .store()
+        .match_charge(EVENT_MATCH)
+        .unwrap()
+        .expect("the loss is queued as a charge");
+    assert_eq!(charge.winner, white.address());
+    assert_eq!(charge.loser, black.address());
+    assert_eq!(
+        h.service.store().stake_of(EVENT_MATCH, &black.address()).unwrap().expect("the loser's row").state,
+        "charged"
+    );
+    assert_eq!(
+        h.service.store().stake_of(EVENT_MATCH, &white.address()).unwrap().expect("the winner's row").state,
+        "released"
+    );
+    let _ = CHESS_REGISTRY_ID;
+}
+
 #[tokio::test]
 async fn a_result_no_approved_verifier_judged_is_recorded_unverified_and_pays_nothing() {
     use crate::games::event::EventKind;

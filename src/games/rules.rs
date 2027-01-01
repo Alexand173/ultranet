@@ -225,6 +225,10 @@ pub enum RecordedReason {
     /// A result for a game whose verdicts only an approved module may give, and no module judged this one.
     /// A phone's report is recorded — it is a claim about a game somebody played — and it is worth nothing.
     Unverified,
+    /// A result that settles a match the two players staked. The loser's stake is the winner's payout, so the
+    /// pool would be paying a second time for one game. The receipt is verified and worth nothing here, which is
+    /// the difference between "nobody judged this" and "somebody already paid for it".
+    MatchWasStaked,
 }
 
 impl RecordedReason {
@@ -239,6 +243,7 @@ impl RecordedReason {
             RecordedReason::PoolLow => "pool_low",
             RecordedReason::LevelsDoNotPay => "levels_do_not_pay",
             RecordedReason::Unverified => "unverified",
+            RecordedReason::MatchWasStaked => "match_staked",
         }
     }
 
@@ -253,6 +258,7 @@ impl RecordedReason {
             "pool_low" => RecordedReason::PoolLow,
             "levels_do_not_pay" => RecordedReason::LevelsDoNotPay,
             "unverified" => RecordedReason::Unverified,
+            "match_staked" => RecordedReason::MatchWasStaked,
             _ => return None,
         })
     }
@@ -278,6 +284,9 @@ impl RecordedReason {
             }
             RecordedReason::Unverified => {
                 "This game pays only for results a verifier judged. This result was recorded without one."
+            }
+            RecordedReason::MatchWasStaked => {
+                "This match was staked: the loser's 100 units are the winner's payout, so the pool pays nothing on top. This win is recorded."
             }
         }
     }
