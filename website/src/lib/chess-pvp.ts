@@ -177,6 +177,20 @@ export function colourOfPlayer(match: MatchReport, address: string): MatchColour
   return null;
 }
 
+/**
+ * Whether this wallet opening `match` has an acceptance to sign, rather than a match to re-open.
+ *
+ * A declaration names both wallets, so the wallet that is about to accept is *already* `black` in the row it read.
+ * "This wallet is a player" is therefore not the same question as "there is nothing left to sign": a `pending`
+ * match with this wallet as Black is exactly the state that needs a signature to leave. Answering the first
+ * question in place of the second left every match waiting for an acceptance nobody was asked to send.
+ *
+ * The creator (`white`) is always reopening, and so is anybody opening a match that is no longer `pending`.
+ */
+export function needsAcceptance(match: MatchReport, address: string): boolean {
+  return match.state === "pending" && colourOfPlayer(match, address) === "black";
+}
+
 /** Whether both sides have staked, which is the one thing a start needs. */
 export function bothStakesHeld(match: MatchReport): boolean {
   return match.whiteStake === "held" && match.blackStake === "held";

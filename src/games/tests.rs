@@ -11273,6 +11273,70 @@ mod reward_pools {
         );
     }
 
+    /// A decided game charges the loser and **returns the winner's own stake**.
+    ///
+    /// Found by playing a two-wallet match against a local service rather than by reading: the loser's row went to
+    /// `charged` and the winner's stayed `held` for the rest of the day, so every read in between — the page, the
+    /// audit, an operator looking at a settled match — said the winner was still staking a game that was over. The
+    /// winner's units are their own money and there is nothing to collect from them, so they go back in the same
+    /// transaction that settles the match.
+    #[tokio::test]
+    async fn a_win_charges_the_loser_and_returns_the_winners_own_stake() {
+        use crate::games::matches::StakeBinding;
+        use sha3::Digest;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let match_id = register_active_chess_match(&h, &white, &black).await;
+        let (w, b) = (address_of(&white), address_of(&black));
+        let now = h.service.now();
+        let store = h.service.store();
+        let bytes = br#"{"signed":"transfer"}"#;
+        let envelope = hex::encode(bytes);
+        let envelope_hash: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
+        for (payer, payee) in [(w.clone(), b.clone()), (b.clone(), w.clone())] {
+            let binding = StakeBinding {
+                match_id: &match_id,
+                payer: &payer,
+                payee: &payee,
+                amount_units: 100,
+                nonce: "0123456789abcdef",
+                expires_at: now + 3_600,
+                envelope_hash,
+            };
+            store.stake_hold(&binding, &envelope, now).expect("both sides staked");
+        }
+
+        let input = crate::games::store::SignedEventInput {
+            game: crate::games::identity::CHESS_REGISTRY_ID.to_string(),
+            chain_id: 3,
+            match_id: match_id.clone(),
+            kind: "result".to_string(),
+            state_commitment: [0u8; 32],
+            payload: Vec::new(),
+            board_outcome: 1,
+            outcome: "white_wins".to_string(),
+            digest: [0u8; 32],
+            nonce: "0123456789abcdef".to_string(),
+            timestamp: now,
+            proofs: "[]".to_string(),
+        };
+        store.record_signed_event(&input, now).expect("the win settles the match");
+
+        assert_eq!(
+            store.stake_of(&match_id, &b).unwrap().expect("the loser's row").state,
+            "charged",
+            "the loser's stake is the winner's payout"
+        );
+        assert_eq!(
+            store.stake_of(&match_id, &w).unwrap().expect("the winner's row").state,
+            "released",
+            "the winner's own stake goes back in the transaction that settles the match"
+        );
+        let charge = store.match_charge(&match_id).unwrap().expect("a charge is queued");
+        assert_eq!((charge.winner.as_str(), charge.loser.as_str()), (w.as_str(), b.as_str()));
+        assert_eq!(charge.state, "queued");
+    }
+
     /// Two moves for one ply cannot both be stored.
     ///
     /// This is the atomic half of the ply guarantee: the service decides *whose* ply it is, and the table decides

@@ -8,6 +8,7 @@ import {
   MatchError,
   readMovesReport,
   readMatchReport,
+  startMatch,
   submitMatchMove,
   type MatchDeclarationRequest,
 } from "@/lib/matches";
@@ -143,23 +144,56 @@ describe("reading a transcript", () => {
   });
 });
 
+// The service's `MoveRequest` and `MatchStartRequest` both take the game and the match from the path and both say
+// `deny_unknown_fields`. Repeating those two ids in the body is not a harmless extra: it is refused as
+// "the request body is not the JSON this route accepts", with no field named, and the match never leaves its lobby.
 describe("a ply", () => {
-  it("names the match as well as the row's own path", async () => {
+  const ply = {
+    chain_id: 3,
+    ply: 6,
+    move: "d1h5",
+    nonce: "abcdef0123456789",
+    timestamp: 1_800_000_000,
+    proof: { public_key: "aa", signature: "bb" },
+  };
+
+  it("travels in a body that carries nothing the route did not ask for", async () => {
     const post = vi.fn<typeof gamesPost>(async () => ({ success: true, match_id: MATCH, ply: 6, by: "white", plies: 6 }));
-    await submitMatchMove(
-      { gameId: GAME, chainId: 3, matchId: MATCH },
-      {
-        chain_id: 3,
-        ply: 6,
-        move: "d1h5",
-        nonce: "abcdef0123456789",
-        timestamp: 1_800_000_000,
-        proof: { public_key: "aa", signature: "bb" },
-      },
-      post,
-    );
+    await submitMatchMove({ gameId: GAME, chainId: 3, matchId: MATCH }, ply, post);
     const [path, body] = post.mock.calls[0];
     expect(path).toBe(`/api/games/matches/${GAME}/${MATCH}/move`);
-    expect(body).toMatchObject({ game_id: GAME, match_id: MATCH, ply: 6, move: "d1h5" });
+    expect(body).toEqual(ply);
+    expect(body).not.toHaveProperty("game_id");
+    expect(body).not.toHaveProperty("match_id");
+  });
+});
+
+describe("a start", () => {
+  const start = {
+    chain_id: 3,
+    nonce: "abcdef0123456789",
+    timestamp: 1_800_000_000,
+    proof: { public_key: "aa", signature: "bb" },
+  };
+
+  it("travels in a body that carries nothing the route did not ask for", async () => {
+    const post = vi.fn<typeof gamesPost>(async () => ({
+      success: true,
+      game: GAME,
+      match_id: MATCH,
+      chain_id: 3,
+      white: "1".repeat(64),
+      black: "2".repeat(64),
+      state: "playing",
+      outcome: null,
+      white_stake: "held",
+      black_stake: "held",
+    }));
+    await startMatch({ gameId: GAME, chainId: 3, matchId: MATCH }, start, post);
+    const [path, body] = post.mock.calls[0];
+    expect(path).toBe(`/api/games/matches/${GAME}/${MATCH}/start`);
+    expect(body).toEqual(start);
+    expect(body).not.toHaveProperty("game_id");
+    expect(body).not.toHaveProperty("match_id");
   });
 });

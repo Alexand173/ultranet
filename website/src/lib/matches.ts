@@ -263,11 +263,10 @@ export async function submitMatchMove(
   body: MatchMoveRequest,
   post: typeof gamesPost = gamesPost,
 ): Promise<{ matchId: string; ply: number; by: string; plies: number }> {
-  const answer = await post(matchMovePath(identity.gameId, identity.matchId), {
-    ...body,
-    game_id: identity.gameId,
-    match_id: identity.matchId,
-  });
+  // The game and the match are in the path, and `MoveRequest` refuses unknown fields: repeating them in the body is
+  // answered with "the request body is not the JSON this route accepts", which says nothing about which field was
+  // wrong.
+  const answer = await post(matchMovePath(identity.gameId, identity.matchId), body);
   if (!isRecord(answer)) throw new MatchError("The games service returned a body this client cannot read.");
   return {
     matchId: optionalText(answer.match_id) ?? identity.matchId,
@@ -282,13 +281,9 @@ export async function startMatch(
   body: MatchStartRequest,
   post: typeof gamesPost = gamesPost,
 ): Promise<MatchReport> {
-  return readMatchReport(
-    await post(matchStartPath(identity.gameId, identity.matchId), {
-      ...body,
-      game_id: identity.gameId,
-      match_id: identity.matchId,
-    }),
-  );
+  // As for a ply: `MatchStartRequest` carries the signature and nothing about the match, which the path already
+  // names, and it refuses unknown fields.
+  return readMatchReport(await post(matchStartPath(identity.gameId, identity.matchId), body));
 }
 
 /** Resign, agree a draw, or report the result — the only route that settles a match and moves the stake. */

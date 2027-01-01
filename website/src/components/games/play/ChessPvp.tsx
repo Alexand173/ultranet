@@ -12,6 +12,7 @@ import {
   bothStakesHeld,
   colourOfPlayer,
   formatMatchCode,
+  needsAcceptance,
   isFinished,
   isMatchCode,
   matchStateSentence,
@@ -285,8 +286,9 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
       const read = await readMatch({ gameId: CHESS_MATCH_GAME_ID, chainId: CHESS_MATCH_CHAIN_ID, matchId });
       const me = walletAddress.toLowerCase();
       const colour = colourOfPlayer(read, me);
-      if (colour !== null) {
-        // Already a player: this is a re-open, not an acceptance. The service would refuse a second join.
+      // A declaration names both wallets, so this wallet is already `black` in the row it just read. Being named is
+      // not the same as there being nothing to sign — see `needsAcceptance`.
+      if (colour !== null && !needsAcceptance(read, me)) {
         setMatch(read);
         setNote("That code is a match this wallet is already in. Opening it.");
         return;

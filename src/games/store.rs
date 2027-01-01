@@ -2434,7 +2434,18 @@ impl GamesStore {
                 // has no stake, and both are `None` rather than an error.
                 if let Some((winner, loser)) = stake_claim(tx, &input.game, &input.match_id, &input.outcome)? {
                     match charge_in_tx(tx, &input.match_id, &winner, &loser, now) {
-                        Ok(_) => {}
+                        Ok(_) => {
+                            // The loser's stake is now `charged`, and the **winner's** own stake is still `held`
+                            // against a game that is over. It is their own money and there is nothing to collect
+                            // from it, so it goes back in the same transaction — otherwise it stays locked until
+                            // the expiry worker reaches the row, up to a day later, and every read in between says
+                            // this player is still staking a finished match. The update only touches `held` rows,
+                            // so it cannot undo the charge written above.
+                            let released = stakes_release_match(tx, &input.match_id)?;
+                            if released > 0 {
+                                tracing::debug!(match_id = %input.match_id, released, "released the winner's own stake");
+                            }
+                        }
                         // Nothing to collect is not a failure of the result.
                         Err(nothing) => {
                             tracing::debug!(reason = %nothing, match_id = %input.match_id, "no PvP charge for this finish");

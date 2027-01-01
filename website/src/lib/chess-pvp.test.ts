@@ -9,6 +9,7 @@ import {
   isMatchCode,
   matchStateSentence,
   moveFromUci,
+  needsAcceptance,
   newMatchId,
   normaliseMatchCode,
   otherColour,
@@ -169,6 +170,22 @@ describe("who a wallet is in a match", () => {
     expect(colourOfPlayer(match(), BLACK_ADDRESS.toUpperCase())).toBe("black");
     expect(colourOfPlayer(match(), "3".repeat(64))).toBeNull();
     expect(colourOfPlayer(match(), "")).toBeNull();
+  });
+
+  // The bug this pins: the declaration names both wallets, so the wallet about to accept is already `black` in the
+  // row it read. Reading that as "already a player" is what left a created match `pending` for ever — the joiner
+  // was told the code was its own match and no acceptance was ever signed.
+  it("has an acceptance to sign when it is the named Black of a pending match", () => {
+    expect(needsAcceptance(match({ state: "pending" }), BLACK_ADDRESS)).toBe(true);
+    expect(needsAcceptance(match({ state: "pending" }), BLACK_ADDRESS.toUpperCase())).toBe(true);
+  });
+
+  it("has nothing to sign when it created the match or the match is already agreed", () => {
+    expect(needsAcceptance(match({ state: "pending" }), WHITE_ADDRESS)).toBe(false);
+    expect(needsAcceptance(match({ state: "active" }), BLACK_ADDRESS)).toBe(false);
+    expect(needsAcceptance(match({ state: "playing" }), BLACK_ADDRESS)).toBe(false);
+    expect(needsAcceptance(match({ state: "settled" }), BLACK_ADDRESS)).toBe(false);
+    expect(needsAcceptance(match({ state: "pending" }), "3".repeat(64))).toBe(false);
   });
 });
 
