@@ -68,7 +68,7 @@ private val DarkPalette = UltraVersePalette(
     supported = Color(0xFF51E08A),
     unavailable = Color(0xFFFF5869),
     unavailableStrong = Color(0xFFFF8894),
-    boardLight = Color(0xFF1B4257),
+    boardLight = Color(0xFF1F5468),
     boardDark = Color(0xFF0B2334),
     boardPieceWhite = Color(0xFFFBF9F4),
     boardPieceBlack = Color(0xFF0A1219),
@@ -103,7 +103,7 @@ private val LightPalette = UltraVersePalette(
     unavailable = Color(0xFFC13342),
     unavailableStrong = Color(0xFFA32A36),
     boardLight = Color(0xFFF4FAFD),
-    boardDark = Color(0xFFC7DCE6),
+    boardDark = Color(0xFFBCD6E2),
     // The same two pieces in both appearances: the plate is light here, so a black piece needs no lightening to
     // stay visible, and a white piece keeps its dark edge.
     boardPieceWhite = Color(0xFFFBF9F4),

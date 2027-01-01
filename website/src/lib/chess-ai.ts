@@ -10,7 +10,7 @@ import {
   colourOf,
   isInCheck,
   kindOf,
-  legalMoves,
+  playableMoves,
   pieceAt,
   positionKey,
   type ChessGame,
@@ -24,7 +24,8 @@ import type { PlayMode } from "@/lib/chess-ui";
  * The browser's chess opponent.
  *
  * A deterministic negamax with alpha-beta pruning, played on the **same** rules module the board uses: every move
- * it returns came out of `legalMoves`, so the engine cannot offer a move the referee would refuse. It has no opening
+ * it returns came out of `playableMoves`, so the engine cannot offer a move the referee would refuse — including
+ * a quiet move in a ruleset that compels a capture. It has no opening
  * book and no tablebase — it looks a few plies ahead and prefers material, which is enough to answer a human and
  * nothing more.
  *
@@ -46,7 +47,7 @@ export type Opponent = "computer" | "two";
  *
  * All three. Anti-Chess is not Classic with a different tint — it rewards losing material and ends when a side
  * cannot move — so it gets its own evaluation and its own terminal score rather than a shared one with a sign
- * flipped late. Both are in this file, and both are asked of the same `legalMoves`, so the engine cannot offer a
+ * flipped late. Both are in this file, and both are asked of the same `playableMoves`, so the engine cannot offer a
  * capture the ruleset does not force or a move the referee would refuse.
  */
 export function aiPlays(mode: PlayMode): boolean {
@@ -140,7 +141,7 @@ export function evaluate(position: Position): number {
  * The same material table, with the sign of your own pieces reversed: your pieces are what you are trying to lose,
  * so holding a queen is the worst thing on the board. No central bonus — a square is worth nothing to a side that
  * wants to be captured — and no separate term for mobility, because the ruleset already forbids skipping a capture,
- * which makes `legalMoves` the whole of "what the rules will let me do next".
+ * which makes `playableMoves` the whole of "what the rules will let me do next".
  */
 export function evaluateAnti(position: Position): number {
   const me = position.sideToMove;
@@ -177,7 +178,7 @@ function search(position: Position, depth: number, alpha: number, beta: number, 
   }
   context.nodes++;
 
-  const moves = legalMoves(position);
+  const moves = playableMoves(position);
   if (moves.length === 0) {
     if (context.anti) {
       // Anti-Chess ends the other way round: the side that cannot move has won, by having no pieces left or no legal
@@ -221,7 +222,7 @@ export async function chooseMove(game: ChessGame, mode: PlayMode, options: Choos
   if (!aiPlays(mode)) return null;
 
   const root = game.position;
-  const moves = legalMoves(root);
+  const moves = playableMoves(root);
   if (moves.length === 0) return null;
   // A forced move needs no search, and returning it keeps a mate-in-one position from being scored instead of played.
   if (moves.length === 1) return moves[0];

@@ -919,6 +919,22 @@ export function capturesAvailable(position: Position): boolean {
 }
 
 /**
+ * The moves a player may actually make: legal chess, narrowed by the ruleset being played.
+ *
+ * In Anti-Chess a capture is compulsory, and `legalMoves` deliberately does not encode that — the referee refuses a
+ * move that skips a capture instead of generating a different one. So the legal list is not the playable list there,
+ * and anything that plays the game (the board's offered moves, the opponent's search) has to ask this function.
+ * Without it an engine can hand back a quiet move while a capture stands, and the game it produced is one the
+ * service refuses: the moves were legal chess, but not the game being played.
+ */
+export function playableMoves(position: Position): Move[] {
+  const legal = legalMoves(position);
+  if (position.variant !== VARIANT_ANTI) return legal;
+  const captures = legal.filter((move) => isCapture(position, move));
+  return captures.length > 0 ? captures : legal;
+}
+
+/**
  * Whether the position is dead: no sequence of legal moves can produce mate, so the game is drawn whatever the *
  * players do.
  *

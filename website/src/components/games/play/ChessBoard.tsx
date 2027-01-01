@@ -29,22 +29,37 @@ import {
  * squares and Enter or Space committing. The whole board is one `grid`, so a screen reader announces the file and
  * rank of the cell rather than a run of anonymous tiles.
  *
- * The marks are one language, and each state owns a shape rather than a tint of another state:
+ * Two inks, and they never mix:
  *
- * | state | mark |
- * | --- | --- |
- * | selected | cyan frame and a wash over the square |
- * | a quiet destination | a filled dot |
- * | a capture | a ring around the piece |
- * | the last move | a wash on the two squares it touched |
- * | check | an amber frame and a glow under the king |
- * | a forced capture | a hatched square, a dashed frame, and a struck cross |
+ * * The **plate** is pieces and nothing else — 64 squares in two tones, no state drawn into them permanently.
+ * * The **ink layer** is every mark: selection, destinations, the last move, check, a compelled capture.
  *
- * Colours belong to sides, not squares: a white piece is light and a black piece is dark whichever square it
- * stands on, so the board never asks a player to remember that the same glyph means two different things.
+ * A piece's side is double-encoded, which is what makes the board readable at phone size: White is drawn from the
+ * outline glyph set in bone with an ink contour, Black from the solid set in ink with a bone contour. The shapes
+ * differ, the fills differ, and neither depends on the square underneath.
+ *
+ * | state | mark | colour |
+ * | --- | --- | --- |
+ * | selected | frame plus a wash | cyan — what the player is doing |
+ * | a quiet destination | filled disc | cyan |
+ * | a capture | ring around the piece | violet — something to take |
+ * | the last move | tape under both squares | cyan, drawn as a line rather than two tinted tiles |
+ * | check | frame plus a wash under the king | amber — the rules speaking |
+ * | a compelled capture | hatch, dashed frame, struck cross | amber |
  */
 
-const PIECE_GLYPHS: Readonly<Record<number, string>> = {
+/** White: the outline set. A hollow silhouette, filled bone, contoured in ink. */
+const WHITE_GLYPHS: Readonly<Record<number, string>> = {
+  [PAWN]: "♙",
+  [KNIGHT]: "♘",
+  [BISHOP]: "♗",
+  [ROOK]: "♖",
+  [QUEEN]: "♕",
+  [KING]: "♔",
+};
+
+/** Black: the solid set. The same pieces, filled. */
+const BLACK_GLYPHS: Readonly<Record<number, string>> = {
   [PAWN]: "♟",
   [KNIGHT]: "♞",
   [BISHOP]: "♝",
@@ -124,7 +139,10 @@ export default function ChessBoard({
 
   return (
     <div className="flex w-full gap-1.5 sm:gap-2">
-      <div aria-hidden="true" className="grid w-4 grid-rows-8 pb-[1.375rem] font-mono text-[10px] text-platinum-muted">
+      <div
+        aria-hidden="true"
+        className="grid w-4 grid-rows-8 pb-[1.375rem] font-mono text-[10px] tracking-[0.06em] text-platinum-muted"
+      >
         {RANKS.map((rank) => (
           <span key={rank} className="flex items-center justify-end pr-0.5">
             {rank}
@@ -138,7 +156,7 @@ export default function ChessBoard({
           aria-label="Chess board"
           aria-rowcount={8}
           aria-colcount={8}
-          className="grid grid-cols-8 overflow-hidden rounded-lg border border-platinum/15 shadow-none ring-1 ring-inset ring-ink-black/40"
+          className="grid grid-cols-8 overflow-hidden rounded-xl border border-platinum/20 ring-1 ring-inset ring-ink-black/50"
         >
           {RANKS.map((rank) => (
             <div key={rank} role="row" className="contents">
@@ -171,7 +189,10 @@ export default function ChessBoard({
           ))}
         </div>
 
-        <div aria-hidden="true" className="grid grid-cols-8 pt-1.5 font-mono text-[10px] text-platinum-muted">
+        <div
+          aria-hidden="true"
+          className="grid grid-cols-8 pt-1.5 font-mono text-[10px] tracking-[0.06em] text-platinum-muted"
+        >
           {FILES.map((file) => (
             <span key={file} className="text-center">
               {file}
@@ -234,6 +255,10 @@ function SquareButton({
     .filter(Boolean)
     .join(", ");
 
+  // The last move is drawn as a tape along the square's inner edge: a line under the pieces reads as a direction,
+  // where a tint on both squares reads as two unrelated tiles.
+  const tapeOnTop = lastMove !== null && lastMove.to === square;
+
   return (
     <button
       type="button"
@@ -258,24 +283,26 @@ function SquareButton({
         "relative flex h-full w-full items-center justify-center transition-colors duration-150",
         light ? "bg-chess-light" : "bg-chess-dark",
         disabled ? "cursor-not-allowed" : "cursor-pointer",
-        "focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-cyan-glow",
+        "focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-board-action",
       ].join(" ")}
     >
-      {/* A live instruction outranks a historical one: the last-move wash is not painted where the ruleset is
-          telling the player what to do, because the two washes together read as a third colour nobody designed. */}
-      {touched && !hazard && !selected && !checked ? (
-        <span aria-hidden="true" className="absolute inset-0 bg-cyan-glow/12" />
-      ) : null}
-      {selected ? (
+      {/* The last move's tape, under every other mark: it is history, not an instruction. */}
+      {touched ? (
         <span
           aria-hidden="true"
-          className="absolute inset-0 bg-cyan-glow/10 ring-2 ring-inset ring-cyan-glow"
+          className={[
+            "absolute inset-x-0 bg-board-action/70",
+            tapeOnTop ? "bottom-0 h-[2px]" : "top-0 h-[2px]",
+          ].join(" ")}
         />
+      ) : null}
+      {selected ? (
+        <span aria-hidden="true" className="absolute inset-0 bg-board-action/12 ring-2 ring-inset ring-board-action" />
       ) : null}
       {checked ? (
         <span
           aria-hidden="true"
-          className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(252,211,77,0.35),transparent_70%)] ring-2 ring-inset ring-amber-300"
+          className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(252,211,77,0.34),transparent_72%)] ring-2 ring-inset ring-board-alert"
         />
       ) : null}
       {hazard ? <HazardMark /> : isTarget ? <TargetMark capture={target === "capture"} /> : null}
@@ -284,13 +311,13 @@ function SquareButton({
           aria-hidden="true"
           className={[
             "relative select-none leading-none",
-            "text-[clamp(1.5rem,4.6vw,2.9rem)]",
+            "text-[clamp(1.55rem,4.7vw,2.95rem)]",
             colour === WHITE
-              ? "text-piece-white [-webkit-text-stroke:1px_var(--color-piece-white-edge)]"
+              ? "text-piece-white [-webkit-text-stroke:1.1px_var(--color-piece-white-edge)]"
               : "text-piece-black [-webkit-text-stroke:1px_var(--color-piece-black-edge)]",
           ].join(" ")}
         >
-          {PIECE_GLYPHS[kindOf(pieceByte)]}
+          {colour === WHITE ? WHITE_GLYPHS[kindOf(pieceByte)] : BLACK_GLYPHS[kindOf(pieceByte)]}
         </span>
       ) : null}
     </button>
@@ -298,23 +325,23 @@ function SquareButton({
 }
 
 /**
- * A destination: a dot where the square is empty, a ring where a piece stands on it.
+ * A destination: a cyan disc where the square is empty, a violet ring where a piece stands on it.
  *
- * The two shapes say "you may move here" and "you may take this" without relying on colour, and neither of them
- * can be mistaken for the selected square's frame, which is drawn on the square rather than inside it.
+ * Two shapes and two hues, so "you may move here" and "you may take this" are never told apart by brightness alone —
+ * which on a coloured plate is the one difference a phone in daylight loses first.
  */
 function TargetMark({ capture }: { readonly capture: boolean }) {
   if (capture) {
     return (
       <span
         aria-hidden="true"
-        className="absolute inset-[6%] rounded-full ring-2 ring-cyan-glow/80"
+        className="absolute inset-[6%] rounded-full ring-2 ring-board-capture"
       />
     );
   }
   return (
     <span aria-hidden="true" className="absolute flex h-full w-full items-center justify-center">
-      <span className="h-[20%] w-[20%] rounded-full bg-cyan-glow/70" />
+      <span className="h-[22%] w-[22%] rounded-full bg-board-action" />
     </span>
   );
 }
@@ -329,11 +356,11 @@ function TargetMark({ capture }: { readonly capture: boolean }) {
 function HazardMark() {
   return (
     <span aria-hidden="true" className="absolute inset-0">
-      <span className="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0px,transparent_4px,rgba(252,211,77,0.28)_4px,rgba(252,211,77,0.28)_5px)]" />
-      <span className="absolute inset-[2px] rounded-sm border-2 border-dashed border-amber-300" />
+      <span className="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0px,transparent_4px,rgba(252,211,77,0.30)_4px,rgba(252,211,77,0.30)_5px)]" />
+      <span className="absolute inset-[2px] rounded-sm border-2 border-dashed border-board-alert" />
       {/* On a chip, not a glyph: an × struck in amber over a dark square is the least legible of the three marks,
           and the one that has to be read at a glance. */}
-      <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-amber-300 font-mono text-[13px] font-bold leading-none text-ink-black">
+      <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-board-alert font-mono text-[13px] font-bold leading-none text-ink-black">
         ×
       </span>
     </span>

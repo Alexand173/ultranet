@@ -644,7 +644,6 @@ internal fun ChessBoard(
     // A destination the ruleset forces is drawn in the warning colour, not in the ordinary cyan: "you may take" and
     // "you must take" are the same move in two different games, and a mark that cannot tell them apart cannot be
     // played by.
-    val destinationColour = if (forcedCapture) UltraVerseColors.gold else UltraVerseColors.cyan
     val checkedKing = remember(position, mode) {
         if (!mode.kingIsRoyal) return@remember null
         val side = position.sideToMove
@@ -713,7 +712,18 @@ internal fun ChessBoard(
                                         Box(
                                             Modifier
                                                 .fillMaxSize()
-                                                .background(UltraVerseColors.gold.copy(alpha = 0.12f)),
+                                                .background(UltraVerseColors.cyan.copy(alpha = 0.10f)),
+                                        )
+                                        // The last move is a tape along the square's inner edge, not a tint: a line under the
+                                        // pieces reads as a direction, two tinted tiles read as unrelated.
+                                        Box(
+                                            Modifier
+                                                .align(
+                                                    if (square == lastTo) Alignment.BottomCenter else Alignment.TopCenter,
+                                                )
+                                                .fillMaxWidth()
+                                                .height(2.dp)
+                                                .background(UltraVerseColors.cyan.copy(alpha = 0.7f)),
                                         )
                                     }
                                     if (square == selected) {
@@ -769,15 +779,19 @@ internal fun ChessBoard(
                                     if (square in destinations && piece == ' ') {
                                         Box(
                                             Modifier
-                                                .size(squareSize * 0.22f)
-                                                .background(destinationColour.copy(alpha = 0.6f), CircleShape),
+                                                .size(squareSize * 0.24f)
+                                                .background(UltraVerseColors.cyan, CircleShape),
                                         )
                                     }
                                     if (square in destinations && piece != ' ') {
+                                        // A capture is violet, gold only when the ruleset compels it:
+                                        // "you may take" and "you must take" are different games.
+                                        val ring =
+                                            if (forcedCapture) UltraVerseColors.gold else UltraVerseColors.violet
                                         Box(
                                             Modifier
                                                 .size(squareSize * 0.86f)
-                                                .border(3.dp, destinationColour.copy(alpha = 0.75f), CircleShape),
+                                                .border(3.dp, ring.copy(alpha = 0.9f), CircleShape),
                                         )
                                     }
                                 }

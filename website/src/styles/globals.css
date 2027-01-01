@@ -13,17 +13,23 @@
      5.00:1 on a bg-platinum/5 row and 5.15:1 over the cyan hover wash. */
   --color-platinum-muted: #82878C;
   --color-cyan-glow: #0FFFFF;
-  /* The two tones of the chess board: a cool bone and a deep slate that stay apart at both ends of the theme, so a
-     piece is legible on either without a second palette. */
-  --color-chess-light: #E7E1D3;
-  --color-chess-dark: #26343F;
-  /* A piece's colour is the side that owns it, never the square it stands on: white pieces stay light and black
-     pieces stay dark across the whole board. The edge is drawn in the opposite tone, because a light glyph on a
-     light square would otherwise dissolve. */
-  --color-piece-white: #FBF9F4;
-  --color-piece-black: #0A1219;
-  --color-piece-white-edge: #0A1219;
+  /* The two tones of the chess board: warm bone against a deep teal that belongs to this product's cyan family, so
+     the plate is colourful without importing wood, cream or a second palette. */
+  --color-chess-light: #EBE3D2;
+  --color-chess-dark: #2C4A5A;
+  /* A piece's colour is the side that owns it, never the square it stands on: white pieces stay bone and black
+     pieces stay ink across the whole board. The edge is drawn in the opposite tone, because a bone glyph on a light
+     square would otherwise dissolve — and the two sides are drawn from two different glyph sets as well, so the
+     difference survives at phone size without relying on colour at all. */
+  --color-piece-white: #FCFAF4;
+  --color-piece-black: #09121A;
+  --color-piece-white-edge: #09121A;
   --color-piece-black-edge: #F2F3F4;
+  /* The board's state colours, one meaning each: cyan is what the player is doing, violet is a piece that may be
+     taken, amber is the rules speaking (check, or a capture the ruleset compels). */
+  --color-board-action: #0FFFFF;
+  --color-board-capture: #9B7BFF;
+  --color-board-alert: #FCD34D;
   --color-learn-canvas: #F8F8F7;
   --color-learn-ink: #101114;
   --color-learn-muted: #52606D;

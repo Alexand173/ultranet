@@ -44,13 +44,12 @@ import {
   colourOf,
   gameOutcome,
   isInCheck,
-  legalMoves,
+  playableMoves,
   newGame,
   parseFen,
   playMove,
   positionKey,
   START_FEN,
-  takesPiece,
   VARIANT_ANTI,
   squareName,
   WHITE,
@@ -165,16 +164,11 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
   /**
    * The moves the board offers: legal, and in a ruleset that forces captures, only the captures.
    *
-   * `legalMoves` answers what the pieces allow. Anti-Chess adds a rule on top — a capture that exists must be taken —
-   * and a board that offered the other moves would be offering moves the referee refuses. The filter is asked once,
-   * through `captureIsForced`, and the per-move test is the cheap one, so a position is not re-generated thirty times
-   * to draw one frame.
+   * `legalMoves` answers what the pieces allow; Anti-Chess adds a rule on top, and a board that offered the other
+   * moves would be offering moves the referee refuses. `playableMoves` is the one function that encodes both, and the
+   * opponent's search asks the same one — so the human's options and the computer's cannot diverge.
    */
-  const moves: readonly Move[] = useMemo(() => {
-    const position = game.position;
-    const legal = legalMoves(position);
-    return captureIsForced(position) ? legal.filter((move) => takesPiece(position, move)) : legal;
-  }, [game]);
+  const moves: readonly Move[] = useMemo(() => playableMoves(game.position), [game]);
   const forced = useMemo(() => captureIsForced(game.position), [game]);
   const finished = outcome.kind !== "ongoing";
 

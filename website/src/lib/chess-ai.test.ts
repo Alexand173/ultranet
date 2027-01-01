@@ -13,11 +13,15 @@ import {
   BLACK,
   WHITE,
   applyMove,
+  capturesAvailable,
   gameOutcome,
   legalMoves,
   newGame,
   parseFen,
   playMove,
+  playableMoves,
+  takesPiece,
+  VARIANT_ANTI,
   type ChessGame,
   type Move,
 } from "@/lib/chess-rules";
@@ -41,8 +45,8 @@ const MATE_IN_ONE = "7k/6pp/8/8/8/8/8/R6K w - - 0 1";
 /** A mid-game position with material on both sides, so a search has something to weigh. */
 const MIDDLEGAME = "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 6 5";
 
-function gameOf(fen: string): ChessGame {
-  const position = parseFen(fen);
+function gameOf(fen: string, variant: number = 0): ChessGame {
+  const position = parseFen(fen, variant as Parameters<typeof parseFen>[1]);
   if (position === null) throw new Error(`the fixture FEN no longer parses: ${fen}`);
   return newGame(position);
 }
@@ -123,15 +127,28 @@ describe("which rulesets have an opponent", () => {
     expect(evaluateAnti(queenGone)).toBeGreaterThan(0);
   });
 
-  it("plays the Anti-Chess move that gives material away rather than one that takes it", async () => {
-    // Black to move, its queen on d8 is attacked by the white pawn chain after ...e5 is met by dxe5, and a quiet
-    // king move leaves it there. Anti-Chess wants the queen loose, not defended: the engine must not block or retreat
-    // into a position where its own pieces are the point of the game.
-    const hanging = "rnbqkbnr/ppp2ppp/8/3pp3/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3";
-    const game = gameOf(hanging);
+  it("takes the capture Anti-Chess compels, instead of any of the quiet moves that are legal chess", async () => {
+    // Black to move with d5xe4 standing: legal chess offers a dozen quiet moves, and the ruleset compels exactly one
+    // kind. An engine that searched `legalMoves` would happily shuffle and produce a game the referee refuses.
+    const mustTake = "rnbqkbnr/ppp2ppp/8/3pp3/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3";
+    const game = gameOf(mustTake, VARIANT_ANTI);
+    expect(capturesAvailable(game.position), "the fixture no longer has a capture to compel").toBe(true);
     const reply = await chooseMove(game, "anti", { ...SYNC, depth: 2 });
     expect(reply).not.toBeNull();
     expect(isLegal(game.position, reply as Move)).toBe(true);
+    expect(takesPiece(game.position, reply as Move), "Anti-Chess must not shuffle while a capture stands").toBe(true);
+  });
+
+  it("offers only the compelled capture, and the whole list when nothing can be taken", () => {
+    const mustTake = gameOf("rnbqkbnr/ppp2ppp/8/3pp3/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3", VARIANT_ANTI);
+    const offered = playableMoves(mustTake.position);
+    expect(offered.length).toBeGreaterThan(0);
+    expect(offered.every((move) => takesPiece(mustTake.position, move))).toBe(true);
+
+    const opening = newGame();
+    expect(playableMoves(opening.position), "a ruleset without the rule is untouched").toEqual(
+      legalMoves(opening.position),
+    );
   });
 
   it("answers from an issued Random start exactly as it answers the standard one", async () => {
