@@ -449,8 +449,9 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
           Ultra Chess
         </h1>
         <p className="mt-3 max-w-2xl text-sm leading-7 text-platinum/60">
-          Classic, Random and Anti-Chess. Play the computer — you are White — or take both sides on this board. The
-          games service replays every move and files the result.
+          Classic, Random and Anti-Chess. Play the computer — you are White — take both sides on this board, or play a
+          person on another wallet, each side staking 100 base units. The games service replays every move and files
+          the result.
         </p>
       </div>
 

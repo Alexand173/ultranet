@@ -1,6 +1,8 @@
 "use client";
 
 import { Check, Copy, Loader2, LockKeyhole, RotateCcw } from "lucide-react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ChessBoard from "@/components/games/play/ChessBoard";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
@@ -95,12 +97,16 @@ const OWN_TURN_POLL_MS = 10_000;
 const ADDRESS_PATTERN = /^[0-9a-f]{64}$/;
 
 export interface ChessPvpProps {
-  /** Kept for reporting parity with the solo page; matches are filed under the runtime id. */
+  /**
+   * The listing the page was opened under: the address of the lobby's own page and nothing else. A match is filed
+   * under the runtime id (`CHESS_MATCH_GAME_ID`), so a listing id that disagreed with it could only ever build a
+   * link, never a request.
+   */
   readonly gameId: string;
   readonly onLeave: () => void;
 }
 
-export default function ChessPvp({ onLeave }: ChessPvpProps) {
+export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
   const { sessionState, walletAddress, localProvider } = useWalletSession();
 
   const [pane, setPane] = useState<"create" | "join">("create");
@@ -565,6 +571,9 @@ export default function ChessPvp({ onLeave }: ChessPvpProps) {
   // --- rendering -------------------------------------------------------------------------------
 
   const unlocked = sessionState === "unlocked" && localProvider !== null;
+  // The lobby is rendered in two places — under the board and at its own address — and only the first one needs to
+  // say that the second exists. A link to the page you are already on is noise.
+  const onOwnPage = (usePathname() ?? "").endsWith("/pvp");
   const stateSentence = match === null ? null : matchStateSentence(match, myColour);
   const offer = reportOffer(moves, match, myColour ?? "white");
   const winner = winnerOf(moves);
@@ -740,6 +749,18 @@ export default function ChessPvp({ onLeave }: ChessPvpProps) {
                       Join a match
                     </button>
                   </div>
+                )}
+                {onOwnPage ? null : (
+                  <p className="mt-4 border-t border-platinum/10 pt-3 text-xs leading-5 text-platinum-muted">
+                    The same match has{" "}
+                    <Link
+                      href={`/games/${gameId}/pvp`}
+                      className="text-cyan-glow underline decoration-cyan-glow/40 underline-offset-4 hover:decoration-cyan-glow focus:outline-none focus:ring-2 focus:ring-cyan-glow"
+                    >
+                      its own page
+                    </Link>
+                    , for a second screen or a link to send.
+                  </p>
                 )}
               </Strip>
             </>
