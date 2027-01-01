@@ -44,6 +44,13 @@ internal data class PvpBoardTarget(
     val matchId: String,
     val colour: String,
     val opponent: String,
+    /**
+     * The ruleset the match was declared under, from the row.
+     *
+     * It drives the moves the board offers, whether a check is highlighted, and the version of the payload the ending
+     * is filed with — so it cannot be a local default: the service refuses a payload whose ruleset is not the match's.
+     */
+    val mode: ChessMode = ChessMode.Classic,
 ) {
     companion object {
         /** The target for [match] as [address] plays it, or null when that wallet is not one of its players. */
@@ -52,9 +59,9 @@ internal data class PvpBoardTarget(
             // An answer whose players this app cannot read is not a match it may open: every event would have to
             // name an opponent, and an empty one is a refusal the service would only deliver later.
             address == match.white && match.black.isNotBlank() ->
-                PvpBoardTarget(match.matchId, "white", match.black)
+                PvpBoardTarget(match.matchId, "white", match.black, match.ruleset)
             address == match.black && match.white.isNotBlank() ->
-                PvpBoardTarget(match.matchId, "black", match.white)
+                PvpBoardTarget(match.matchId, "black", match.white, match.ruleset)
             else -> null
         }
     }

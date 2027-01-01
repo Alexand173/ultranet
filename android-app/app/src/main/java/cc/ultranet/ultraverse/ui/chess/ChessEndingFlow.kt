@@ -27,6 +27,8 @@ internal data class MatchDeclaration(
     val timestamp: Long,
     val publicKeyHex: String,
     val signatureHex: String,
+    /** The ruleset this declaration names, or null for Classic — which the `v1` message already says. */
+    val mode: String? = null,
 )
 
 /** One signed event on its way to the service. Kept separate from the declaration: they are two messages. */
@@ -202,7 +204,16 @@ internal class ChessEndingFlow(
         val (white, black) = players(snapshot, player)
         val nonce = newNonce()
         val timestamp = nowMillis() / 1_000L
-        val preimage = GameEventSigner.matchPreimage(gameId, chainId, snapshot.matchId, white, black, nonce, timestamp)
+        val preimage = GameEventSigner.matchPreimage(
+            gameId,
+            chainId,
+            snapshot.matchId,
+            white,
+            black,
+            nonce,
+            timestamp,
+            snapshot.mode.declared,
+        )
         val proof = sign(preimage) ?: return ChessResignOutcome.WalletLocked
         if (proof.address != player) {
             return ChessResignOutcome.Refused(
@@ -222,6 +233,9 @@ internal class ChessEndingFlow(
                 timestamp = timestamp,
                 publicKeyHex = proof.publicKeyHex,
                 signatureHex = proof.signatureHex,
+                // A game against the computer is declared under its own ruleset too: an Anti-Chess resignation has to be
+                // a v2 event, and the match it settles has to say anti.
+                mode = snapshot.mode.declared,
             ),
         )
         return when (result) {

@@ -35,8 +35,11 @@ use thiserror::Error;
 /// service; the built-in games need that distinction because UltraGrid has no module at all; 24 adds the
 /// identity link that binds Ultra Chess's catalog listing to the built-in runtime it is played on; 25 adds
 /// the Random start the service issued to a wallet for one UTC day — the position a Random game is played
-/// from, so that the client can no longer choose it.
-pub(crate) const SCHEMA_VERSION: i64 = 29;
+/// from, so that the client can no longer choose it; 26 adds the PvP stake; 27 the declaration's own nonce and
+/// timestamp; 28 `playing` among a match's states; 29 the table a PvP game's plies are kept in; 30 the `mode` a
+/// match is played under, which is what makes an Anti-Chess PvP game recordable at all — a match that does not name
+/// one is Classic, and every row that exists at the upgrade becomes exactly that.
+pub(crate) const SCHEMA_VERSION: i64 = 30;
 pub const UTC_DAY_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Error)]
@@ -1837,8 +1840,9 @@ impl GamesStore {
     pub fn insert_match(&self, input: &MatchInput, now: u64) -> Result<MatchRow, StoreError> {
         let connection = self.lock()?;
         let written = connection.execute(
-            "INSERT INTO matches (game, match_id, chain_id, white, black, creator, state, digest, \
-             created_at, activated_at, nonce, declared_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO matches (game, match_id, chain_id, white, black, creator, mode, state, digest, \
+             created_at, activated_at, nonce, declared_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 input.game,
                 input.match_id,
@@ -1846,6 +1850,7 @@ impl GamesStore {
                 input.white,
                 input.black,
                 input.creator,
+                input.mode.code(),
                 input.state.code(),
                 &input.digest[..],
                 to_i64(now)?,
@@ -1865,6 +1870,7 @@ impl GamesStore {
                 white: input.white.clone(),
                 black: input.black.clone(),
                 creator: input.creator.clone(),
+                mode: input.mode,
                 state: input.state,
                 outcome: None,
                 digest: input.digest,
@@ -1892,7 +1898,7 @@ impl GamesStore {
         let row = connection
             .query_row(
                 "SELECT chain_id, white, black, creator, state, outcome, digest, created_at, \
-                 activated_at, started_at, started_by, settled_at, nonce, declared_at \
+                 activated_at, started_at, started_by, settled_at, nonce, declared_at, mode \
                  FROM matches WHERE game = ?1 AND match_id = ?2",
                 params![game, match_id],
                 |row| {
@@ -1911,6 +1917,7 @@ impl GamesStore {
                         row.get::<_, Option<i64>>(11)?,
                         row.get::<_, Option<String>>(12)?,
                         row.get::<_, Option<i64>>(13)?,
+                        row.get::<_, String>(14)?,
                     ))
                 },
             )
@@ -1930,6 +1937,7 @@ impl GamesStore {
             settled_at,
             nonce,
             declared_at,
+            mode,
         )) = row
         else {
             return Ok(None);
@@ -1942,6 +1950,9 @@ impl GamesStore {
             white,
             black,
             creator,
+            mode: super::matches::PvpMode::parse(&mode).ok_or_else(|| {
+                StoreError::Malformed(format!("a match is played under an unknown mode: {mode}"))
+            })?,
             state: super::matches::MatchState::parse(&state)
                 .ok_or_else(|| StoreError::Malformed(format!("a match is in an unknown state: {state}")))?,
             outcome,
@@ -2581,7 +2592,14 @@ impl GamesStore {
         reward: u64,
         now: u64,
     ) -> Result<(), StoreError> {
-        if let Some(mut record) = verification {
+        // **A replay is answered with the row that already exists, and its verdict is not rewritten.** A duplicate is
+        // the same game reported again — by a retrying client, or by a player who has just seen a referee get approved
+        // — and the judgement in *that* request was not the judgement the row was written with. Binding it would
+        // rewrite history in two ways at once: the receipt's own `detail` says `judged_by: "none"`, so a `verified`
+        // column beside it would contradict the evidence it carries, and "recorded, unpaid" would stop being a fact an
+        // auditor can read. Money is not at risk either way (a `recorded` outcome reserves nothing), which is exactly
+        // why this has to be refused here rather than by the payout path noticing later.
+        if let Some(mut record) = verification.filter(|_| !recorded.duplicate) {
             // The id is the row this transaction just inserted, not anything a caller could name: a
             // verification cannot be bound to a result that does not exist, or to somebody else's.
             record.evidence_id = to_u64(recorded.win.id)?;
@@ -2765,6 +2783,9 @@ pub struct MatchInput {
     pub black: String,
     /// The wallet that signed the declaration first. Only the *other* player may accept it.
     pub creator: String,
+    /// The ruleset the declaration fixed. A declaration that names none is `Classic`, which is also the column's
+    /// default, so a row written before the mode existed reads as what it was.
+    pub mode: super::matches::PvpMode,
     /// `Active` when the other side has no wallet, `Pending` when it must still sign.
     pub state: super::matches::MatchState,
     pub digest: [u8; 32],
@@ -2783,6 +2804,9 @@ pub struct MatchRow {
     pub white: String,
     pub black: String,
     pub creator: String,
+    /// The ruleset this match is played under. Read from this row — never from a request — by the transcript, the
+    /// payload the referee is given, and the receipt.
+    pub mode: super::matches::PvpMode,
     pub state: super::matches::MatchState,
     /// The result an event decided, once one has. `None` until the match is settled.
     pub outcome: Option<String>,
@@ -3133,7 +3157,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Every schema step, in order. An older database runs the steps it lacks; a new one runs them all. Each step
     // is its own transaction and adds tables, columns and indexes only — never a row — so a database is plainly
     // at one version or the next.
-    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 28] = [
+    let steps: [(i64, fn(&Connection) -> Result<(), StoreError>); 29] = [
         (2, upgrade_to_registry),
         (3, upgrade_to_peer_usage),
         (4, upgrade_to_registry_anchors),
@@ -3162,6 +3186,7 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
         (27, upgrade_to_match_declaration_fields),
         (28, upgrade_to_match_playing),
         (29, upgrade_to_match_moves),
+        (30, upgrade_to_match_mode),
     ];
     match version {
         Some(SCHEMA_VERSION) => return Ok(()),
@@ -3612,6 +3637,37 @@ const MATCH_MOVES_SCHEMA: &str = "
 /// had and a newer one fails on the version check rather than writing a game nothing can read back.
 fn upgrade_to_match_moves(connection: &Connection) -> Result<(), StoreError> {
     upgrade_step(connection, MATCH_MOVES_SCHEMA, 29)
+}
+
+/// Schema 29 to 30: the ruleset a match is played under.
+///
+/// The column is additive and has a default, and the default is the truth: every match that exists at this moment
+/// was played as Classic, because a match had no way to say anything else. Nothing is rewritten, and a build without
+/// this step cannot open the database rather than reading rows it does not understand.
+///
+/// `CHECK (mode IN ('classic','anti'))` is on the column itself, so a mode this service does not know is refused by
+/// the database and not only by the caller that parsed it. Random is absent on purpose: a Random game is played from
+/// a position the service issues to one wallet, and a match carries no start.
+///
+/// The index exists for one question the operator has to answer before a rollback — "is any match still open?" — and
+/// it answers it by `(mode, state)` instead of scanning a table that grows with every game played.
+const MATCH_MODE_SCHEMA: &str = "
+    CREATE INDEX IF NOT EXISTS matches_by_mode ON matches (mode, state);
+";
+
+fn upgrade_to_match_mode(connection: &Connection) -> Result<(), StoreError> {
+    // The column addition is separate from the batch for the reason step 16 gives: `ALTER TABLE … ADD COLUMN` is
+    // the one DDL SQLite cannot repeat, so it is made re-runnable by looking first.
+    upgrade_step_with(connection, 30, |connection| {
+        add_column_if_missing(
+            connection,
+            "matches",
+            "mode",
+            "TEXT NOT NULL DEFAULT 'classic' CHECK (mode IN ('classic','anti'))",
+        )?;
+        connection.execute_batch(MATCH_MODE_SCHEMA)?;
+        Ok(())
+    })
 }
 
 /// Schema 15 to 16: one Grid board per address, and the day columns that name the derivation.
@@ -5066,6 +5122,105 @@ mod tests {
             Some(8),
             "re-running the step changed no row"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Schema 29 to 30 adds the ruleset a match is played under. Every match that exists at the upgrade was played
+    /// as Classic — a match had no way to say anything else — so the default is the truth and no row is rewritten.
+    ///
+    /// The check is on the column, not only in the caller: a mode this service does not play cannot be written by
+    /// anything, including a future code path that forgets to validate it.
+    #[test]
+    fn the_mode_step_reads_every_existing_match_as_classic_and_refuses_another_ruleset() {
+        let dir = std::env::temp_dir().join(format!("games-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("games.db");
+        {
+            // A database at 29: the table as schema 28 left it, with no `mode` column.
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     INSERT INTO meta (key, value) VALUES ('schema_version', '29');
+                     CREATE TABLE service_state (
+                         id INTEGER PRIMARY KEY CHECK (id = 1),
+                         accepting INTEGER NOT NULL,
+                         paying INTEGER NOT NULL,
+                         reason TEXT,
+                         updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO service_state (id, accepting, paying, reason, updated_at) VALUES (1, 1, 1, NULL, 0);
+                     CREATE TABLE matches (
+                         game TEXT NOT NULL,
+                         match_id TEXT NOT NULL,
+                         chain_id INTEGER NOT NULL CHECK (chain_id > 0),
+                         white TEXT NOT NULL,
+                         black TEXT NOT NULL,
+                         creator TEXT NOT NULL,
+                         state TEXT NOT NULL CHECK (state IN ('pending','active','playing','settled')),
+                         outcome TEXT,
+                         digest BLOB NOT NULL CHECK (length(digest) = 32),
+                         created_at INTEGER NOT NULL,
+                         activated_at INTEGER,
+                         started_at INTEGER,
+                         started_by TEXT,
+                         settled_at INTEGER,
+                         nonce TEXT,
+                         declared_at INTEGER,
+                         PRIMARY KEY (game, match_id),
+                         CHECK (white <> black)
+                     );
+                     CREATE INDEX matches_by_player ON matches (white, game, state);
+                     CREATE INDEX matches_by_opponent ON matches (black, game, state);
+                     INSERT INTO matches (game, match_id, chain_id, white, black, creator, state, outcome,
+                                          digest, created_at, activated_at, started_at, started_by, settled_at,
+                                          nonce, declared_at) VALUES
+                         ('g','m1',3,'aa','bb','aa','pending',NULL,zeroblob(32),5,NULL,NULL,NULL,NULL,'n1',5);
+                     INSERT INTO matches (game, match_id, chain_id, white, black, creator, state, outcome,
+                                          digest, created_at, activated_at, started_at, started_by, settled_at,
+                                          nonce, declared_at) VALUES
+                         ('g','m2',3,'aa','bb','aa','settled','white_wins',zeroblob(32),7,7,8,'aa',9,'n1',7);",
+                )
+                .unwrap();
+        }
+
+        let store = GamesStore::open(&path).expect("a schema 29 database upgrades to 30");
+        let pending = store.match_row("g", "m1").unwrap().expect("the pending match");
+        assert_eq!(
+            pending.mode,
+            super::super::matches::PvpMode::Classic,
+            "a match that never named a ruleset was played as Classic"
+        );
+        let settled = store.match_row("g", "m2").unwrap().expect("the settled match");
+        assert_eq!(settled.mode, super::super::matches::PvpMode::Classic);
+        assert_eq!(settled.outcome.as_deref(), Some("white_wins"), "and nothing else about it moved");
+
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute("UPDATE matches SET mode = 'anti' WHERE match_id = 'm1'", [])
+                .expect("a ruleset the service plays is a value the column admits");
+            assert!(
+                connection
+                    .execute("UPDATE matches SET mode = 'blitz' WHERE match_id = 'm1'", [])
+                    .is_err(),
+                "a ruleset this service does not play is refused by the database"
+            );
+            let index: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'matches_by_mode'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(index, 1, "the operator's open-match query has its index");
+            // The step is re-runnable: a second pass finds the column and does nothing.
+            super::upgrade_to_match_mode(&connection).expect("the step runs again");
+            super::upgrade_to_match_mode(&connection).expect("and again");
+        }
+        let unchanged = store.match_row("g", "m1").unwrap().unwrap();
+        assert_eq!(unchanged.mode, super::super::matches::PvpMode::Anti, "re-running the step changed no row");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

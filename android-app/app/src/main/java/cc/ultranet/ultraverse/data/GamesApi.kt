@@ -458,6 +458,7 @@ internal class UltraNetGamesApi(
         timestamp: Long,
         publicKeyHex: String,
         signatureHex: String,
+        mode: String? = null,
     ): GamesResult<MatchReport> {
         val body = JSONObject()
             .put("action", action)
@@ -466,6 +467,9 @@ internal class UltraNetGamesApi(
             .put("match_id", matchId)
             .put("white", white)
             .put("black", black)
+            // Absent for a Classic match, which is what the `v1` declaration already says: the service refuses an
+            // unknown field, so the ruleset is written only when the signature named one.
+            .apply { if (mode != null) put("mode", mode) }
             .put("nonce", nonce)
             .put("timestamp", timestamp)
             .put("proof", JSONObject().put("public_key", publicKeyHex).put("signature", signatureHex))
@@ -757,7 +761,19 @@ internal class UltraNetGamesApi(
         // Who plays which colour, from the declaration. Empty only for an answer this app cannot read.
         val white: String = "",
         val black: String = "",
+        /**
+         * The ruleset the match is played under: `classic` or `anti`.
+         *
+         * From the service, never chosen here — the board, the payload the referee is given and the receipt all have
+         * to be about the same game. A service that predates the field answers without it, and such a match could
+         * only have been Classic, which is what the default says.
+         */
+        val mode: String = "classic",
     ) {
+        /** The ruleset as this app's own enum. */
+        val ruleset: cc.ultranet.ultraverse.ui.chess.ChessMode
+            get() = cc.ultranet.ultraverse.ui.chess.ChessMode.fromWire(mode)
+
         /** Both players have staked and neither stake has been used: the only state a PvP game may start in. */
         val bothStakesHeld: Boolean get() = whiteStake == "held" && blackStake == "held"
     }
@@ -853,6 +869,7 @@ internal class UltraNetGamesApi(
             blackStake = stakes?.optString("black")?.takeIf { it.isNotEmpty() },
             white = json.optString("white"),
             black = json.optString("black"),
+            mode = json.optString("mode").takeIf { it.isNotEmpty() } ?: "classic",
         )
     }
 

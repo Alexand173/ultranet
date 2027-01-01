@@ -113,7 +113,9 @@ internal fun PvpBoardScreen(
         )
     }
     val legalMoves = remember(position) {
-        if (position == null) emptyList() else ChessRules.legalMoves(position, ChessMode.Classic)
+        // `legalMoves` narrows to a compulsory capture in Anti-Chess already, so this list is what the ruleset offers:
+        // offering the quiet moves too would be offering moves the service refuses.
+        if (position == null) emptyList() else ChessRules.legalMoves(position, target.mode)
     }
     val myTurn = report?.verified == true && report?.turn == myColour && !resigned && !reported
     val finished = report?.finished == true
@@ -126,7 +128,7 @@ internal fun PvpBoardScreen(
         startFen = null,
         moves = played ?: emptyList(),
         side = if (myColour == "white") Side.White else Side.Black,
-        mode = ChessMode.Classic,
+        mode = target.mode,
         opponent = target.opponent,
         declared = true,
     )
@@ -167,7 +169,7 @@ internal fun PvpBoardScreen(
     fun play(square: Int) {
         val current = position ?: return
         if (!myTurn || busy) return
-        val legal = ChessRules.legalMoves(current, ChessMode.Classic)
+        val legal = ChessRules.legalMoves(current, target.mode)
         val from = selected
         val chosen = if (from != null && from != square) {
             legal.firstOrNull { it.from == from && it.to == square }
@@ -280,8 +282,9 @@ internal fun PvpBoardScreen(
                 // The opponent's ply is the last thing that happened here; showing it is how a player follows the game.
                 lastFrom = played?.lastOrNull()?.from,
                 lastTo = played?.lastOrNull()?.to,
-                mode = ChessMode.Classic,
-                forcedCapture = false,
+                mode = target.mode,
+                // Anti-Chess says so on the board: the capture it forces is shown before the player picks a piece.
+                forcedCapture = ChessRules.captureIsCompulsory(position, legalMoves, target.mode),
                 enabled = myTurn && !busy,
                 onSquare = { play(it) },
             )

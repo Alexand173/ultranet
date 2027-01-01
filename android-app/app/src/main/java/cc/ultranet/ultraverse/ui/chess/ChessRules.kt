@@ -28,6 +28,37 @@ internal enum class ChessMode(val label: String) {
     val capturesAreCompulsory: Boolean get() = this == AntiChess
 
     /**
+     * The word the service stores for this ruleset.
+     *
+     * Random has a word too (a solo Random game reports `mode: "random"`), but a networked match cannot be played
+     * under it: a match carries no start position, and a Random game is played from one the service issues.
+     */
+    val wire: String
+        get() = when (this) {
+            Classic -> "classic"
+            Random -> "random"
+            AntiChess -> "anti"
+        }
+
+    /**
+     * The ruleset a **declaration** names, or null for Classic.
+     *
+     * Classic returns null on purpose: the `v1` declaration has no room for a ruleset and already means Classic, so a
+     * Classic match keeps the message every client has been taught to build. Anything else is named in the bytes.
+     */
+    val declared: String? get() = if (this == Classic) null else wire
+
+    companion object {
+        /** The ruleset a service answer names, or Classic for one that predates the field. */
+        fun fromWire(value: String?): ChessMode = when (value) {
+            null, "", "classic" -> Classic
+            "anti" -> AntiChess
+            "random" -> Random
+            else -> Classic
+        }
+    }
+
+    /**
      * Whether a pawn may become a king, which only Anti-Chess allows (B1.6).
      *
      * In the other two rulesets a king is royal, so a second one would be a position the rules cannot describe:

@@ -12,6 +12,7 @@ import cc.ultranet.ultraverse.wallet.SignedGameMessage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,6 +118,7 @@ class PvpLobbyFlowTest {
         assertEquals(1_797_000_123L, declaration.timestamp)
         assertEquals(host, declaration.white)
         assertEquals(me, declaration.black)
+        assertNull("a Classic acceptance names no ruleset", declaration.mode)
         assertEquals(
             GameEventSigner.toHex(
                 GameEventSigner.matchPreimage(
@@ -130,6 +132,71 @@ class PvpLobbyFlowTest {
                 ),
             ),
             recorder.preimages.single(),
+        )
+    }
+
+    /**
+     * Accepting an Anti-Chess match: the signature and the body have to be the same statement.
+     *
+     * The service rebuilds the message from the row and the request, so a `v2` signature in a body that named no
+     * ruleset is a signature over one statement attached to another — refused, and with a sentence about the ruleset
+     * that the player did not cause. This test pins both halves: the body names `anti` and the bytes are `v2`.
+     */
+    @Test
+    fun acceptingAnAntiMatchNamesTheRulesetInTheBodyAndInTheBytes() = runBlocking {
+        val recorder = Recorder()
+        recorder.read = GamesResult.Ok(
+            report(
+                state = "pending",
+                white = host,
+                black = me,
+                nonce = "aaaabbbbccccdddd",
+                timestamp = 1_797_000_123L,
+                mode = "anti",
+            ),
+        )
+        val outcome = flow(recorder).join("A1B2-C3D4-E5F6-0718")
+
+        assertTrue("$outcome", outcome is PvpLobbyOutcome.Joined)
+        val declaration = recorder.declaration!!
+        assertEquals("join", declaration.action)
+        assertEquals("the body names the ruleset the row does", "anti", declaration.mode)
+
+        // And the signature is over the second domain, with the ruleset between the players and the nonce.
+        val signed = recorder.preimages.single()
+        assertTrue(
+            "the acceptance is a v2 declaration: $signed",
+            signed.startsWith("556c7472614e65742f67616d652d6d617463682f7632"),
+        )
+        assertEquals(
+            GameEventSigner.toHex(
+                GameEventSigner.matchPreimage(
+                    gameId = CHESS_REGISTRY_ID,
+                    chainId = CHESS_CHAIN_ID,
+                    matchId = code,
+                    white = host,
+                    black = me,
+                    nonce = "aaaabbbbccccdddd",
+                    timestamp = 1_797_000_123L,
+                    mode = "anti",
+                ),
+            ),
+            signed,
+        )
+        // The two acceptances are different statements, not one with a spare field.
+        assertNotEquals(
+            GameEventSigner.toHex(
+                GameEventSigner.matchPreimage(
+                    gameId = CHESS_REGISTRY_ID,
+                    chainId = CHESS_CHAIN_ID,
+                    matchId = code,
+                    white = host,
+                    black = me,
+                    nonce = "aaaabbbbccccdddd",
+                    timestamp = 1_797_000_123L,
+                ),
+            ),
+            signed,
         )
     }
 
@@ -209,6 +276,7 @@ class PvpLobbyFlowTest {
             timestamp: Long? = 1_798_000_000L,
             whiteStake: String? = null,
             blackStake: String? = null,
+            mode: String = "classic",
         ) = MatchReport(
             matchId = "a1b2c3d4e5f60718",
             state = state,
@@ -218,6 +286,7 @@ class PvpLobbyFlowTest {
             timestamp = timestamp,
             whiteStake = whiteStake,
             blackStake = blackStake,
+            mode = mode,
             white = white,
             black = black,
         )

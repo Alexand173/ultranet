@@ -83,8 +83,8 @@ the chess page's "who plays Black" group and as its own route `/games/<listing>/
 
 | step | route | signed over | website | Android |
 | --- | --- | --- | --- | --- |
-| declare (create, White) | `POST /api/games/matches` `action=create` | `game-match/v1` | `matchDigest` | `matchPreimage` |
-| accept (join, Black) | same, `action=join` | `game-match/v1` | same digest, creator's ids read from the row | same |
+| declare (create, White) | `POST /api/games/matches` `action=create` | `game-match/v1`, or `v2` when a ruleset is named | `matchDigest` | `matchPreimage` |
+| accept (join, Black) | same, `action=join` | the same message the creator signed: `v1` for a Classic match, `v2` with its ruleset for any other | same digest, creator's ids and ruleset read from the row | same |
 | stake each | `POST /matches/{g}/{m}/stake` | `match-stake/v1` over the transfer's bytes | `match-stake.ts` | `WalletController.signMatchStake` |
 | start | `POST /matches/{g}/{m}/start` | `game-start/v1` | `startDigest` | `startPreimage` |
 | a ply | `POST /matches/{g}/{m}/move` | `game-move/v1`, ply inside | `moveDigest` | `movePreimage` |
@@ -92,6 +92,14 @@ the chess page's "who plays Black" group and as its own route `/games/<listing>/
 
 The byte layouts are pinned from both sides: `match-signing.test.ts` asserts the digests `src/games/matches.rs` and
 `src/games/event.rs` pin, so a client that reorders a field fails a test rather than a signature.
+
+A declaration that names a ruleset is a second message, not the first with a spare field: `game-match/v2` is
+`v1`'s bytes with the ruleset written length-prefixed between `black` and `nonce`. `v1` is untouched and still means
+Classic, so every signature either client already knows how to build still verifies, and a `v1` acceptance is refused
+for a match that named a ruleset rather than read as agreement to it. Both clients pin the same two digests
+(`2fb172e9…` for `classic`, `d8749af1…` for `anti`), and the phone pins the bytes themselves because a JVM test cannot
+hash. The ruleset is stored on the match (`matches.mode`, schema 30) and read from there by the transcript, the
+referee's payload version and the receipt, so nothing after the first signature can change it.
 
 One deliberate difference in wording: the phone's "Host" tab is the one that *receives* a code and its "Join" tab is
 the one that creates the match. The website labels the actions instead — "Create a match" (you are White, you get the

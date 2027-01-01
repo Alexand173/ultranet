@@ -25,8 +25,16 @@ import { bytesToHex, type LocalWalletKeyMaterial } from "@/lib/wallet-crypto";
  * and a proof out.
  */
 
-/** `match_preimage`, `matches.rs`. */
+/** `match_preimage`, `matches.rs`. A declaration that names no ruleset, which is Classic by definition. */
 export const GAME_MATCH_DOMAIN = "UltraNet/game-match/v1" as const;
+/**
+ * The same declaration with the ruleset named, `matches.rs`.
+ *
+ * A second domain rather than a flag in the first: the shorter message has no room for a field, so every signature a
+ * client has already been taught to build still verifies and still means Classic, and a v1 signature can never be read
+ * as agreeing to a ruleset it does not name.
+ */
+export const GAME_MATCH_DOMAIN_V2 = "UltraNet/game-match/v2" as const;
 /** `start_preimage`, `matches.rs`. */
 export const GAME_START_DOMAIN = "UltraNet/game-start/v1" as const;
 /** `move_preimage`, `transcript.rs`. */
@@ -48,12 +56,22 @@ export type MatchEventKind = "result" | "resign" | "draw_agreed";
 /** The player a side byte names: 0 is White, 1 is Black, exactly as the payload's `playerSide` is encoded. */
 export type MatchSide = 0 | 1;
 
+/**
+ * The rulesets a networked match may be played under.
+ *
+ * Random is absent on purpose: a Random game is played from a position the service issues to one wallet for one day,
+ * and a match carries no start — combining them would need a field the declaration does not have.
+ */
+export type MatchMode = "classic" | "anti";
+
 export interface MatchDeclarationTerms {
   readonly gameId: string;
   readonly chainId: number;
   readonly matchId: string;
   readonly white: string;
   readonly black: string;
+  /** The ruleset, when the declaration names one. Absent is the `v1` message, which is Classic. */
+  readonly mode?: MatchMode;
   readonly nonce: string;
   readonly timestamp: number;
 }
@@ -153,12 +171,15 @@ function hexToBytes(hex: string): Uint8Array {
  */
 export function buildMatchPreimage(terms: MatchDeclarationTerms): Uint8Array {
   const preimage: number[] = [];
-  pushDomain(preimage, GAME_MATCH_DOMAIN);
+  pushDomain(preimage, terms.mode === undefined ? GAME_MATCH_DOMAIN : GAME_MATCH_DOMAIN_V2);
   pushLengthPrefixed(preimage, terms.gameId);
   pushUint32LE(preimage, terms.chainId);
   pushLengthPrefixed(preimage, terms.matchId);
   pushLengthPrefixed(preimage, terms.white);
   pushLengthPrefixed(preimage, terms.black);
+  // Only the second message has a ruleset: the first is Classic by definition, and writing one there would be a
+  // second spelling of the same statement.
+  if (terms.mode !== undefined) pushLengthPrefixed(preimage, terms.mode);
   pushLengthPrefixed(preimage, terms.nonce);
   pushUint64LE(preimage, terms.timestamp);
   return new Uint8Array(preimage);

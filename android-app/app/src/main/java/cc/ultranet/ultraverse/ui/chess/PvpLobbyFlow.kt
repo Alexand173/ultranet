@@ -65,7 +65,7 @@ internal class PvpLobbyFlow(
      * name the same participants without another message. The signature covers both, which is what makes the
      * opponent real: an address this wallet does not control cannot produce the `join`.
      */
-    suspend fun create(hostAddress: String): PvpLobbyOutcome {
+    suspend fun create(hostAddress: String, mode: ChessMode = ChessMode.Classic): PvpLobbyOutcome {
         val me = address() ?: return PvpLobbyOutcome.WalletLocked
         val opponent = hostAddress.trim().lowercase()
         if (!ADDRESS.matches(opponent)) {
@@ -77,7 +77,7 @@ internal class PvpLobbyFlow(
         val code = newMatchId()
         val nonce = newNonce()
         val timestamp = nowMillis() / 1_000L
-        val proof = signOver(code, me, opponent, nonce, timestamp) ?: return PvpLobbyOutcome.WalletLocked
+        val proof = signOver(code, me, opponent, nonce, timestamp, mode) ?: return PvpLobbyOutcome.WalletLocked
         if (proof.address != me) return SIGNER_CHANGED
         return when (
             val answer = declare(
@@ -92,6 +92,7 @@ internal class PvpLobbyFlow(
                     timestamp = timestamp,
                     publicKeyHex = proof.publicKeyHex,
                     signatureHex = proof.signatureHex,
+                    mode = mode.declared,
                 ),
             )
         ) {
@@ -142,7 +143,10 @@ internal class PvpLobbyFlow(
             ?: return PvpLobbyOutcome.Refused("terms_missing", "That match predates the terms a joiner signs; start it again.")
         val timestamp = report.timestamp
             ?: return PvpLobbyOutcome.Refused("terms_missing", "That match predates the terms a joiner signs; start it again.")
-        val proof = signOver(matchId, report.white, report.black, nonce, timestamp)
+        // The ruleset is the one the creator declared: a signature that named a different one would be a different
+        // statement, so the row is read here rather than assumed.
+        val mode = ChessMode.fromWire(report.mode)
+        val proof = signOver(matchId, report.white, report.black, nonce, timestamp, mode)
             ?: return PvpLobbyOutcome.WalletLocked
         if (proof.address != me) return SIGNER_CHANGED
         return when (
@@ -158,6 +162,10 @@ internal class PvpLobbyFlow(
                     timestamp = timestamp,
                     publicKeyHex = proof.publicKeyHex,
                     signatureHex = proof.signatureHex,
+                    // The body has to name what the signature named. The service rebuilds the message from the row
+                    // and this request, so an acceptance that signed `v2` and then sent no ruleset would be a
+                    // signature over one statement attached to another — and it refuses that rather than guessing.
+                    mode = mode.declared,
                 ),
             )
         ) {
@@ -184,6 +192,7 @@ internal class PvpLobbyFlow(
         black: String,
         nonce: String,
         timestamp: Long,
+        mode: ChessMode,
     ): SignedGameMessage? = sign(
         GameEventSigner.matchPreimage(
             gameId = gameId,
@@ -193,6 +202,7 @@ internal class PvpLobbyFlow(
             black = black,
             nonce = nonce,
             timestamp = timestamp,
+            mode = mode.declared,
         ),
     )
 

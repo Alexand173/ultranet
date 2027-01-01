@@ -43,6 +43,16 @@ export const MATCH_ADDRESS_PATTERN = /^[0-9a-f]{64}$/;
 export const MATCH_ID_PATTERN = /^[a-z0-9_-]{16,64}$/;
 export const MATCH_NONCE_PATTERN = /^[0-9a-f]{16,64}$/;
 
+/** The rulesets a match may be filed under. Random is single-player only and is not one of them. */
+export type MatchMode = "classic" | "anti";
+
+/** The mode a row names, or Classic when the answer predates the field. */
+export function readMode(value: unknown): MatchMode {
+  if (value === undefined || value === null) return "classic";
+  if (value === "classic" || value === "anti") return value;
+  throw new MatchError(`The games service reported a ruleset this client does not know: ${String(value)}.`);
+}
+
 export class MatchError extends Error {
   constructor(message: string) {
     super(message);
@@ -70,6 +80,13 @@ export interface MatchDeclarationRequest {
   readonly match_id: string;
   readonly white: string;
   readonly black: string;
+  /**
+   * The ruleset this declaration names, or `undefined` for the `v1` message, which is Classic.
+   *
+   * It has to be the same value the signature covered: the service rebuilds the message from the row and the request,
+   * and a body that named a different ruleset than the bytes would be refused rather than guessed at.
+   */
+  readonly mode?: MatchMode;
   readonly nonce: string;
   readonly timestamp: number;
   readonly proof: WireProof;
@@ -113,6 +130,14 @@ export interface MatchReport {
   readonly chainId: number;
   readonly white: string;
   readonly black: string;
+  /**
+   * The ruleset the match is played under, from the row the service keeps.
+   *
+   * Read here rather than chosen locally: a joiner has to see it **before** signing, and the board, the transcript's
+   * payload and the receipt all have to agree with it. An answer from a deployment that predates modes carries no
+   * field, and that is Classic — which is exactly what such a match was.
+   */
+  readonly mode: MatchMode;
   readonly state: "pending" | "active" | "playing" | "settled";
   readonly outcome: string | null;
   /** The two stakes, by colour: `held`, `charged`, `released`, or null when that side has not staked. */
@@ -175,6 +200,7 @@ export function readMatchReport(answer: unknown): MatchReport {
     chainId: integer(answer.chain_id, "chain_id"),
     white: text(answer.white, "white"),
     black: text(answer.black, "black"),
+    mode: readMode(answer.mode),
     state,
     outcome: optionalText(answer.outcome),
     whiteStake: optionalText(stakes.white),

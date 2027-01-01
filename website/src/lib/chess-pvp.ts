@@ -1,7 +1,13 @@
 import {
+  newGame,
+  parseFen,
   parseSquare,
+  playableMoves,
   playMove,
   squareName,
+  START_FEN,
+  VARIANT_ANTI,
+  VARIANT_CLASSIC,
   PROMOTION_BISHOP,
   PROMOTION_KNIGHT,
   PROMOTION_QUEEN,
@@ -12,7 +18,7 @@ import {
   type Position,
   type Promotion,
 } from "@/lib/chess-rules";
-import type { MatchMovesReport, MatchReport } from "@/lib/matches";
+import type { MatchMode, MatchMovesReport, MatchReport } from "@/lib/matches";
 
 /**
  * What a PvP screen needs to know, as pure functions.
@@ -134,11 +140,31 @@ export function boardFromTranscript(game: ChessGame, moves: readonly string[]): 
   for (const uci of moves) {
     const move = moveFromUci(uci);
     if (move === null) return null;
+    // `playMove` answers "is this a chess move"; the ruleset also decides which of those a player may play. In
+    // Anti-Chess a quiet move that leaves a capture on the board is refused by the referee, so a board that folded it
+    // would be a position neither player had — the ply has to be one `playableMoves` offers.
+    const offered = playableMoves(current.position).some(
+      (allowed) => allowed.from === move.from && allowed.to === move.to && allowed.promotion === move.promotion,
+    );
+    if (!offered) return null;
     const next = playMove(current, move);
     if (next === null) return null;
     current = next;
   }
   return current;
+}
+
+/**
+ * The board a match is played on: the standard position under the match's own ruleset.
+ *
+ * The ruleset comes from the match row, never from a local choice: the board, the payload the referee is given and
+ * the receipt have to be about the same game. An Anti-Chess start is the standard position as the anti rules spell
+ * it — no castling rights — which is what the payload encoder insists on.
+ */
+export function boardForMode(mode: MatchMode): ChessGame {
+  const start = parseFen(START_FEN, mode === "anti" ? VARIANT_ANTI : VARIANT_CLASSIC);
+  if (start === null) throw new Error("The standard start is not a position these rules can read.");
+  return newGame(start);
 }
 
 /** Which colour the transcript says is to move, or null while it cannot be trusted. */

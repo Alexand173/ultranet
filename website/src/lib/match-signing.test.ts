@@ -75,6 +75,47 @@ describe("the declaration", () => {
   });
 });
 
+describe("a declaration that names its ruleset", () => {
+  const terms = {
+    gameId: GAME,
+    chainId: CHAIN,
+    matchId: MATCH,
+    white: WHITE,
+    black: BLACK,
+    nonce: NONCE,
+    timestamp: TIMESTAMP,
+  };
+
+  it("is the digest the service pins, in both rulesets", () => {
+    // `matches.rs::a_declaration_that_names_its_ruleset_is_pinned_for_the_clients`, and the same two literals.
+    expect(toHex(matchDigest({ ...terms, mode: "classic" }))).toBe(
+      "2fb172e9026c42f7fe632b79f9964d3f09082b825a7b42306f1eee12185b06ff",
+    );
+    expect(toHex(matchDigest({ ...terms, mode: "anti" }))).toBe(
+      "d8749af1885cbf82585081108cdff5ba0c623692665f75bf292f2711d6b7ed88",
+    );
+  });
+
+  it("carries its own domain and the ruleset between the players and the nonce", () => {
+    const preimage = buildMatchPreimage({ ...terms, mode: "anti" });
+    // 22 domain + 4+32 game + 4 chain + 4+16 match + 4+64 white + 4+64 black + 4+4 mode + 4+16 nonce + 8 timestamp.
+    expect(preimage.length).toBe(22 + 36 + 4 + 20 + 68 + 68 + 8 + 20 + 8);
+    expect(toHex(preimage.slice(0, 22))).toBe(toHex(new TextEncoder().encode("UltraNet/game-match/v2")));
+    // It sits after both players and before the nonce, as `u32le(4) || "anti"`.
+    const modeAt = 22 + 36 + 4 + 20 + 68 + 68;
+    expect(Array.from(preimage.slice(modeAt, modeAt + 8))).toEqual([4, 0, 0, 0, 0x61, 0x6e, 0x74, 0x69]);
+  });
+
+  it("cannot be produced by leaving the ruleset out", () => {
+    // The shorter message is Classic by definition, so the same fields without a mode are a different statement and
+    // can never be read as agreeing to another ruleset.
+    const declared = toHex(matchDigest({ ...terms, mode: "anti" }));
+    expect(declared).not.toBe(toHex(matchDigest(terms)));
+    // Naming Classic is also not the same bytes as saying nothing, even though both mean Classic.
+    expect(toHex(matchDigest({ ...terms, mode: "classic" }))).not.toBe(toHex(matchDigest(terms)));
+  });
+});
+
 describe("the start", () => {
   it("is the digest an independent implementation produces", () => {
     const digest = startDigest({ gameId: GAME, chainId: CHAIN, matchId: MATCH, nonce: NONCE, timestamp: TIMESTAMP });

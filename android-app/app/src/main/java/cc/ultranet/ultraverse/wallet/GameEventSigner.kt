@@ -20,6 +20,8 @@ internal object GameEventSigner {
     const val DOMAIN = "UltraNet/game-event/v1"
     const val STATE_DOMAIN = "UltraNet/game-state/v1"
     const val MATCH_DOMAIN = "UltraNet/game-match/v1"
+    /** The declaration that names the ruleset it is played under, `matches.rs`. */
+    const val MATCH_DOMAIN_V2 = "UltraNet/game-match/v2"
     const val STAKE_DOMAIN = "UltraNet/match-stake/v1"
     const val START_DOMAIN = "UltraNet/game-start/v1"
     const val MOVE_DOMAIN = "UltraNet/game-move/v1"
@@ -141,6 +143,24 @@ internal object GameEventSigner {
      * Both players sign this same shape — each with their own nonce and timestamp — and a match between two
      * wallets is only open once both have. Against a computer, one side is [NO_WALLET] and one signature is
      * enough, because nothing can sign for an address no key hashes to.
+     *
+     * **[mode] is the difference between the two domains.** Null is `UltraNet/game-match/v1`, which is Classic by
+     * definition; a ruleset is `UltraNet/game-match/v2`, which carries it after the players:
+     *
+     * ```text
+     * "UltraNet/game-match/v2"
+     *   || u32le(len) || gameId
+     *   || u32le(chainId)
+     *   || u32le(len) || matchId
+     *   || u32le(len) || white
+     *   || u32le(len) || black
+     *   || u32le(len) || mode        "classic" or "anti"
+     *   || u32le(len) || nonce
+     *   || u64le(timestamp)
+     * ```
+     *
+     * Two domains rather than one message with an optional tail, so a signature a client already knows how to build
+     * can never be read as agreeing to a ruleset it does not name.
      */
     fun matchPreimage(
         gameId: String,
@@ -150,6 +170,7 @@ internal object GameEventSigner {
         black: String,
         nonce: String,
         timestamp: Long,
+        mode: String? = null,
     ): ByteArray {
         require(GAME_ID.matches(gameId)) { "The game id must be 32 lowercase hexadecimal characters." }
         require(chainId > 0) { "The chain id must be positive." }
@@ -160,15 +181,19 @@ internal object GameEventSigner {
         require(white != black) { "The two players must be different addresses." }
         require(NONCE.matches(nonce)) { "The nonce must be 16 to 64 lowercase hexadecimal characters." }
         require(timestamp >= 0) { "The timestamp must not be negative." }
+        require(mode == null || mode == "classic" || mode == "anti") {
+            "A networked match is played under classic or anti; $mode is not a ruleset one may be declared under."
+        }
 
         val out = ByteArrayOutputStream(256)
-        out.write(MATCH_DOMAIN.toByteArray(StandardCharsets.UTF_8))
+        val domain = if (mode == null) MATCH_DOMAIN else MATCH_DOMAIN_V2
+        out.write(domain.toByteArray(StandardCharsets.UTF_8))
         out.write(u32(gameId.length))
         out.write(gameId.toByteArray(StandardCharsets.UTF_8))
         out.write(u32(chainId))
         out.write(u32(matchId.length))
         out.write(matchId.toByteArray(StandardCharsets.UTF_8))
-        for (part in listOf(white, black, nonce)) {
+        for (part in listOfNotNull(white, black, mode, nonce)) {
             out.write(u32(part.length))
             out.write(part.toByteArray(StandardCharsets.UTF_8))
         }
@@ -185,7 +210,9 @@ internal object GameEventSigner {
         black: String,
         nonce: String,
         timestamp: Long,
-    ): ByteArray = NativeDilithium.sha3_256(matchPreimage(gameId, chainId, matchId, white, black, nonce, timestamp))
+        mode: String? = null,
+    ): ByteArray =
+        NativeDilithium.sha3_256(matchPreimage(gameId, chainId, matchId, white, black, nonce, timestamp, mode))
 
     /**
      * The bytes a payer signs to stake a match: the counterpart of `matches::stake_digest`.

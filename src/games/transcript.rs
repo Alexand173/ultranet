@@ -33,12 +33,11 @@ use sha3::{Digest, Sha3_256};
 
 /// The domain separator for one ply of a PvP game.
 pub const MOVE_DOMAIN: &str = "UltraNet/game-move/v1";
-/// The rules a PvP match is played under.
+/// The ruleset a match carries unless it declares another one.
 ///
-/// **Classic, fixed.** A match row carries no variant and no start position: a PvP game is the standard position
-/// under the standard rules, and the Android board's other modes stay local. Recording a variant on the match is
-/// the change that would lift this, and it is deliberately not in C2.3. `result/v1` carries no variant byte, which
-/// is the payload's own way of saying the same thing.
+/// A match row now names its mode ([`super::matches::PvpMode`]), so this is the default rather than the only
+/// possibility: a declaration that names nothing is Classic, and its transcript is a `result/v1`, which is the
+/// payload's own way of saying the same thing.
 pub const PVP_MODE_NAME: &str = "classic";
 /// The position every PvP match starts from. Pinned against [`crate::chess::Position::start`] by a test, so the two
 /// cannot drift.
@@ -49,6 +48,10 @@ pub const MAX_MOVE_PLIES: u32 = 512;
 
 /// `result/v1`'s fixed header: version, game, chain `u32`, day `u32`, side, flags, claimed, move count `u16`.
 pub const RESULT_V1_HEADER: usize = 15;
+/// `result/v2`'s fixed header: the v1 fields plus the variant byte, which sits at offset 11.
+pub const RESULT_V2_HEADER: usize = 16;
+/// The version byte of a `result/v2` payload.
+pub const RESULT_V2: u8 = 2;
 /// The game byte Ultra Chess carries in every payload.
 pub const RESULT_GAME_CHESS: u8 = 2;
 /// The claim a transcript is put to the referee with: **none**.
@@ -72,9 +75,13 @@ pub const READING_SIDE: u8 = 0;
 /// disagree about what a transcript is called. It is *not* the hash of a finished result's payload — that payload
 /// carries the claimed result and therefore different bytes — which is why the binding compares plies and lets this
 /// be a reported name rather than a claimed one.
-pub fn transcript_digest(chain_id: u32, moves: &[String]) -> Result<[u8; 32], MoveError> {
+pub fn transcript_digest(
+    chain_id: u32,
+    mode: super::matches::PvpMode,
+    moves: &[String],
+) -> Result<[u8; 32], MoveError> {
     use sha3::Digest;
-    Ok(Sha3_256::digest(replay_payload(chain_id, moves)?).into())
+    Ok(Sha3_256::digest(replay_payload(chain_id, mode, moves)?).into())
 }
 
 /// One UCI move as the referee's three bytes: origin, destination, and a promotion code (`q`0 `r`1 `b`2 `n`3).
@@ -106,25 +113,47 @@ pub fn uci_bytes(mv: &str) -> Option<[u8; 3]> {
     ])
 }
 
-/// The `result/v1` bytes a transcript is given to the referee as.
+/// The payload bytes a transcript is given to the referee as.
 ///
 /// The service owns no native referee — judging is the shipped module's job, and this is the only way to ask it
 /// "what is this game so far": a payload that claims nothing. `claimed` is `unfinished`, so the referee's own answer
 /// is the one that counts and no claim of ours is compared with anything.
 ///
-/// `day` is written as zero. A Random game's payload carries the day because the service binds the start it issued
-/// to it; a PvP transcript starts from the standard position, and the referee does not read the field.
-pub fn replay_payload(chain_id: u32, moves: &[String]) -> Result<Vec<u8>, MoveError> {
+/// **The version follows the match's mode.** A Classic match is given `result/v1`, byte for byte as before, and every
+/// digest already stored for one keeps its meaning. Any other mode is given `result/v2` with its variant byte set,
+/// because a `v1` payload carries no variant and the referee would judge the game under the standard rules — it would
+/// accept a bonus move, and an Anti-Chess game is exactly a game where one is not allowed. The referee module reads
+/// the variant from the payload, so nothing in the module changes for this.
+///
+/// `day` is written as the transcript's own constant. A Random game's payload carries the day because the service
+/// binds the start it issued to it; a PvP transcript starts from the standard position, and the referee does not read
+/// the field.
+pub fn replay_payload(
+    chain_id: u32,
+    mode: super::matches::PvpMode,
+    moves: &[String],
+) -> Result<Vec<u8>, MoveError> {
     if moves.len() > MAX_MOVE_PLIES as usize {
         return Err(MoveError::Invalid("the transcript is longer than a game"));
     }
     let count = u16::try_from(moves.len()).map_err(|_| MoveError::Invalid("more plies than a payload can count"))?;
-    let mut bytes = Vec::with_capacity(RESULT_V1_HEADER + count as usize * 3);
-    bytes.push(1); // `result/v1`
+    let header = match mode {
+        super::matches::PvpMode::Classic => RESULT_V1_HEADER,
+        super::matches::PvpMode::Anti => RESULT_V2_HEADER,
+    };
+    let mut bytes = Vec::with_capacity(header + count as usize * 3);
+    bytes.push(match mode {
+        super::matches::PvpMode::Classic => 1, // `result/v1`
+        super::matches::PvpMode::Anti => RESULT_V2,
+    });
     bytes.push(RESULT_GAME_CHESS);
     bytes.extend_from_slice(&chain_id.to_le_bytes());
     bytes.extend_from_slice(&TRANSCRIPT_DAY.to_le_bytes()); // not read: a transcript has no day
     bytes.push(READING_SIDE);
+    // The variant byte exists only in `result/v2`, and it is what makes the referee apply the mode's rules.
+    if mode != super::matches::PvpMode::Classic {
+        bytes.push(mode.variant());
+    }
     bytes.push(0); // flags: no FEN, no agreed draw
     bytes.push(CLAIM_UNFINISHED);
     bytes.extend_from_slice(&count.to_le_bytes());
@@ -364,7 +393,8 @@ mod tests {
     /// v1 Classic means the standard position.
     #[test]
     fn the_replay_payload_is_a_result_v1_for_the_transcript() {
-        let payload = replay_payload(3, &["e2e4".to_string(), "e7e5".to_string()]).expect("built");
+        let payload = replay_payload(3, super::super::matches::PvpMode::Classic, &["e2e4".to_string(), "e7e5".to_string()])
+            .expect("built");
         assert_eq!(payload.len(), RESULT_V1_HEADER + 6);
         assert_eq!((payload[0], payload[1]), (1, RESULT_GAME_CHESS));
         assert_eq!(u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]), 3);
@@ -373,6 +403,52 @@ mod tests {
         assert_eq!(payload[12], CLAIM_UNFINISHED);
         assert_eq!(u16::from_le_bytes([payload[13], payload[14]]), 2);
         assert_eq!(&payload[15..], &[12, 28, 0, 52, 36, 0]);
+    }
+
+    /// An Anti-Chess transcript is a `result/v2` with the variant where the referee reads it, and nothing else about
+    /// the payload moves. Without the variant byte the referee would judge the game as Classic, where a bonus move is
+    /// legal — which is the one move an Anti game refuses.
+    #[test]
+    fn an_anti_transcript_is_a_result_v2_that_names_its_variant() {
+        use super::super::matches::PvpMode;
+        let moves = ["e2e4".to_string(), "e7e5".to_string()];
+        let anti = replay_payload(3, PvpMode::Anti, &moves).expect("built");
+        let classic = replay_payload(3, PvpMode::Classic, &moves).expect("built");
+        assert_eq!(anti.len(), RESULT_V2_HEADER + 6);
+        assert_eq!((anti[0], anti[1]), (RESULT_V2, RESULT_GAME_CHESS));
+        assert_eq!(anti[10], READING_SIDE);
+        assert_eq!(anti[11], PvpMode::Anti.variant(), "the variant the referee judges with");
+        assert_eq!(anti[12], 0, "no FEN flag and no agreed draw");
+        assert_eq!(anti[13], CLAIM_UNFINISHED);
+        assert_eq!(u16::from_le_bytes([anti[14], anti[15]]), 2);
+        assert_eq!(&anti[16..], &[12, 28, 0, 52, 36, 0], "the same plies, after a longer header");
+        // The classic payload is untouched by this: one byte of version and no variant.
+        assert_eq!(classic[0], 1);
+        assert_eq!(&classic[15..], &anti[16..]);
+        // And the two are different transcripts, so a digest cannot be reused across the modes.
+        assert_ne!(
+            transcript_digest(3, PvpMode::Anti, &moves).unwrap(),
+            transcript_digest(3, PvpMode::Classic, &moves).unwrap()
+        );
+    }
+
+    /// The declaration's variant and the payload's variant are one numbering, not two that happen to agree today.
+    #[test]
+    fn the_modes_variant_is_the_rules_engines_own_code() {
+        use super::super::matches::PvpMode;
+        assert_eq!(
+            super::super::roots::chess_mode_code(PvpMode::Classic.code()),
+            Some(PvpMode::Classic.variant())
+        );
+        assert_eq!(
+            super::super::roots::chess_mode_code(PvpMode::Anti.code()),
+            Some(PvpMode::Anti.variant())
+        );
+        assert_eq!(
+            crate::chess::Mode::from_name(PvpMode::Anti.code()),
+            Some(crate::chess::Mode::AntiChess),
+            "the referee knows the word the declaration stores"
+        );
     }
 
     #[test]

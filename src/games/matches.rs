@@ -24,6 +24,32 @@
 //! )
 //! ```
 //!
+//! # The second declaration, when the mode is agreed
+//!
+//! A Classic match is the message above. A match that is not Classic has to say so **before the first move**, and
+//! the statement has to be one both players signed — otherwise a player could join a game believing one ruleset and
+//! settle it under another. So a declaration that names a mode uses its own domain and carries one more field:
+//!
+//! ```text
+//! digest = SHA3-256(
+//!     "UltraNet/game-match/v2"
+//!   || u32le(len) || game_id
+//!   || u32le(chain_id)
+//!   || u32le(len) || match_id
+//!   || u32le(len) || white
+//!   || u32le(len) || black
+//!   || u32le(len) || mode          "classic" or "anti"
+//!   || u32le(len) || nonce
+//!   || u64le(timestamp)
+//! )
+//! ```
+//!
+//! Two domains, not one domain with an optional tail: the shorter message stays exactly what it was, so every
+//! signature a client has already been taught to build still verifies and still means Classic, and a v1 signature can
+//! never be read as authorising a match whose mode it does not name. The `mode` field sits between `black` and
+//! `nonce` because every other proof in this service groups the length-prefixed strings together and puts the
+//! integers last.
+//!
 //! **A match between two wallets is not active until both have signed.** The creator signs first and the row
 //! stays `pending`; the opponent signs the same match — their own nonce and timestamp, the same participants —
 //! and the row becomes `active`. This is what makes an invented opponent impossible: naming an address the
@@ -48,6 +74,12 @@ use thiserror::Error;
 
 /// The domain separator. Changing it invalidates every registration a client has been taught to build.
 pub const MATCH_DOMAIN: &str = "UltraNet/game-match/v1";
+/// The domain of a declaration that names the ruleset it is played under.
+///
+/// Its own domain rather than a flag in the first one, because the first message has no room for a field: a
+/// `v1` signature is a statement about a Classic match and nothing else, and a client that has not been taught the
+/// mode cannot accidentally authorise one.
+pub const MATCH_DOMAIN_V2: &str = "UltraNet/game-match/v2";
 /// The address that means *this side has no wallet*: a computer opponent. No key hashes to it.
 pub const NO_WALLET: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// The most hex a key or signature may be; the same ceiling `event.rs` and `verifier.rs` set.
@@ -116,7 +148,52 @@ impl MatchAction {
     }
 }
 
+/// The ruleset a PvP match is agreed to be played under.
+///
+/// It is fixed by the declaration, before the first move, and the match row keeps it: the transcript, the referee's
+/// variant and the receipt all read the mode from there rather than from a request that could disagree.
+///
+/// Random is deliberately absent. A Random game is played from a position the service issues to one wallet for one
+/// day, and a match carries no start position — combining them would need a field this declaration does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PvpMode {
+    Classic,
+    Anti,
+}
+
+impl PvpMode {
+    /// The word the row stores, the clients send, and the receipt reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            PvpMode::Classic => "classic",
+            PvpMode::Anti => "anti",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<PvpMode> {
+        match value {
+            "classic" => Some(PvpMode::Classic),
+            "anti" => Some(PvpMode::Anti),
+            _ => None,
+        }
+    }
+
+    /// The variant byte a `result/v2` payload carries for this mode, in the referee's own numbering.
+    ///
+    /// Pinned against [`super::roots::chess_mode_code`] by a test, so the declaration's idea of "anti" and the
+    /// payload's idea of "anti" can never be two different games.
+    pub fn variant(self) -> u8 {
+        match self {
+            PvpMode::Classic => 0,
+            PvpMode::Anti => 2,
+        }
+    }
+}
+
 /// The fields a registration signature covers, in the canonical order documented above.
+///
+/// `mode` is the whole difference between the two domains: `None` is the `v1` message, which is Classic by
+/// definition, and `Some` is `v2`, which names the ruleset the match is played under.
 #[derive(Clone, Debug)]
 pub struct MatchFields<'a> {
     pub game_id: &'a str,
@@ -124,6 +201,7 @@ pub struct MatchFields<'a> {
     pub match_id: &'a str,
     pub white: &'a str,
     pub black: &'a str,
+    pub mode: Option<PvpMode>,
     pub nonce: &'a str,
     pub timestamp: u64,
 }
@@ -157,7 +235,10 @@ pub enum MatchError {
 /// The bytes a participant signs, before hashing.
 pub fn match_preimage(fields: &MatchFields<'_>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(256);
-    bytes.extend_from_slice(MATCH_DOMAIN.as_bytes());
+    match fields.mode {
+        None => bytes.extend_from_slice(MATCH_DOMAIN.as_bytes()),
+        Some(_) => bytes.extend_from_slice(MATCH_DOMAIN_V2.as_bytes()),
+    }
     for part in [fields.game_id, fields.match_id] {
         // The game id and the match id are both length-prefixed, so the two cannot be re-split at the seam.
         bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
@@ -169,6 +250,13 @@ pub fn match_preimage(fields: &MatchFields<'_>) -> Vec<u8> {
     for part in [fields.white, fields.black] {
         bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
         bytes.extend_from_slice(part.as_bytes());
+    }
+    // Only the second domain has a mode: the first message is Classic by definition, and writing a mode there would
+    // be a second spelling of the same statement.
+    if let Some(mode) = fields.mode {
+        let mode = mode.code();
+        bytes.extend_from_slice(&(mode.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(mode.as_bytes());
     }
     bytes.extend_from_slice(&(fields.nonce.len() as u32).to_le_bytes());
     bytes.extend_from_slice(fields.nonce.as_bytes());
@@ -594,6 +682,7 @@ mod tests {
             match_id: MATCH,
             white: &pair.white_address,
             black,
+            mode: None,
             nonce: NONCE,
             timestamp: NOW,
         }
@@ -644,6 +733,7 @@ mod tests {
             match_id: MATCH,
             white: NO_WALLET,
             black: &pair.black_address,
+            mode: None,
             nonce: NONCE,
             timestamp: NOW,
         };
@@ -838,6 +928,54 @@ mod tests {
         );
     }
 
+    /// The declaration that names a ruleset, pinned for the clients.
+    ///
+    /// The two digests below are asserted by `website/src/lib/match-signing.test.ts` as well, so the TypeScript
+    /// builder, the Kotlin one and this function cannot drift apart: a field in the wrong place hashes nowhere and the
+    /// service answers "the event proof did not verify", which names no byte.
+    #[test]
+    fn a_declaration_that_names_its_ruleset_is_pinned_for_the_clients() {
+        let white = "1".repeat(64);
+        let black = "2".repeat(64);
+        let terms = |mode| MatchFields {
+            game_id: GAME,
+            chain_id: CHAIN,
+            match_id: "abcdef0123456789",
+            white: &white,
+            black: &black,
+            mode,
+            nonce: "abcdef0123456789",
+            timestamp: 1_800_000_000,
+        };
+        for (mode, expected) in [
+            (PvpMode::Classic, "2fb172e9026c42f7fe632b79f9964d3f09082b825a7b42306f1eee12185b06ff"),
+            (PvpMode::Anti, "d8749af1885cbf82585081108cdff5ba0c623692665f75bf292f2711d6b7ed88"),
+        ] {
+            let fields = terms(Some(mode));
+            assert_eq!(hex::encode(match_digest(&fields)), expected, "{mode:?}");
+            // The domain is the second one, and the ruleset sits between the players and the nonce.
+            let preimage = match_preimage(&fields);
+            assert!(preimage.starts_with(MATCH_DOMAIN_V2.as_bytes()), "{mode:?}");
+            let at = preimage
+                .windows(4 + mode.code().len())
+                .position(|window| window == [&(mode.code().len() as u32).to_le_bytes()[..], mode.code().as_bytes()].concat())
+                .expect("the mode is written length-prefixed");
+            assert!(at > MATCH_DOMAIN_V2.len() + 4 + 32, "after the game id");
+            assert!(at < preimage.len() - 8, "before the timestamp");
+        }
+        // And the two declarations are different statements: the shorter one is Classic by definition, so it can never
+        // be read as agreement to another ruleset.
+        let classic_digest = match_digest(&terms(None));
+        assert_ne!(classic_digest, match_digest(&terms(Some(PvpMode::Classic))));
+        assert_ne!(classic_digest, match_digest(&terms(Some(PvpMode::Anti))));
+        // A `classic` that names itself is not the same message as one that says nothing — but it is the same ruleset,
+        // and the service reads both as Classic.
+        assert_ne!(
+            match_digest(&terms(Some(PvpMode::Classic))),
+            match_digest(&terms(Some(PvpMode::Anti)))
+        );
+    }
+
     #[test]
     fn the_canonical_bytes_are_pinned_for_the_clients() {
         // Byte for byte, so the Kotlin implementation can be compared rather than trusted. Nothing here is
@@ -850,6 +988,7 @@ mod tests {
             match_id: "abcdef0123456789",
             white: &white,
             black: &black,
+            mode: None,
             nonce: "abcdef0123456789",
             timestamp: 1_800_000_000,
         };

@@ -44,6 +44,11 @@ pub struct VerdictKey {
     pub match_id: String,
     pub plies: usize,
     /// `transcript::transcript_digest` over the same plies, so two transcripts of equal length are still distinct.
+    ///
+    /// It also carries the **mode**, which is why there is no separate field for it: the digest is over the exact
+    /// payload the referee is given, and that payload's version and variant bytes are the mode. Two transcripts of the
+    /// same plies under different rules therefore have different digests, so a Classic verdict can never be served for
+    /// an Anti game — a field beside the digest could only agree with it or contradict it.
     pub digest: [u8; 32],
 }
 

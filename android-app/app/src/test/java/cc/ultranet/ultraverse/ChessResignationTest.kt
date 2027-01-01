@@ -367,6 +367,50 @@ class ChessResignationTest {
         )
     }
 
+    @Test
+    fun the_ruleset_a_declaration_names_is_its_own_domain() {
+        // The same vector `src/games/matches.rs` pins, and the same one `website/src/lib/match-signing.test.ts` pins:
+        // a second domain, and the ruleset written between the players and the nonce. A client that hashed the shorter
+        // message here would produce a digest the service answers "the event proof did not verify" to, which names no
+        // byte — so this test names every byte.
+        val preimage = GameEventSigner.matchPreimage(
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "abcdef0123456789",
+            white = "1".repeat(64),
+            black = "2".repeat(64),
+            nonce = "abcdef0123456789",
+            timestamp = 1_800_000_000L,
+            mode = "anti",
+        )
+        assertEquals(254, preimage.size)
+        assertEquals(
+            "556c7472614e65742f67616d652d6d617463682f7632" +
+                "200000003533306263393464303634353364653764363539636630633563613533343837" +
+                "03000000" +
+                "1000000061626364656630313233343536373839" +
+                "40000000" + "31".repeat(64) +
+                "40000000" + "32".repeat(64) +
+                "04000000616e7469" +
+                "1000000061626364656630313233343536373839" +
+                "00d2496b00000000",
+            GameEventSigner.toHex(preimage),
+        )
+        // A Classic declaration names nothing, so it stays the `v1` message every client already knows.
+        val classic = GameEventSigner.matchPreimage(
+            gameId = "530bc94d06453de7d659cf0c5ca53487",
+            chainId = 3,
+            matchId = "abcdef0123456789",
+            white = "1".repeat(64),
+            black = "2".repeat(64),
+            nonce = "abcdef0123456789",
+            timestamp = 1_800_000_000L,
+            mode = cc.ultranet.ultraverse.ui.chess.ChessMode.Classic.declared,
+        )
+        assertEquals(246, classic.size)
+        assertEquals("v1 domain", "556c7472614e65742f67616d652d6d617463682f7631", GameEventSigner.toHex(classic).substring(0, 44))
+    }
+
     // --- the flow ------------------------------------------------------------------------------
 
     @Test

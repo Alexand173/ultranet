@@ -469,7 +469,10 @@ export default function ChessPlay({ gameId }: ChessPlayProps) {
             selected={selected}
             moves={moves}
             lastMove={lastMove}
-            inCheck={!finished && isInCheck(game.position)}
+            // A check highlight means "your king is attacked and you must answer it", which is only true where the
+            // king is royal: in Anti-Chess an attacked king is an ordinary piece and the highlight would be a rule
+            // the game does not have.
+            inCheck={!finished && game.position.variant !== VARIANT_ANTI && isInCheck(game.position)}
             forced={!finished && forced}
             // Locked when the game is over, while the computer is thinking, and — against the computer — on its turn.
             disabled={finished || thinking || (opponent === "computer" && game.position.sideToMove !== WHITE)}

@@ -581,6 +581,11 @@ pub struct MatchRequest {
     pub match_id: String,
     pub white: String,
     pub black: String,
+    /// The ruleset the declaration names, when it names one. Absent is the `v1` declaration, which is Classic by
+    /// definition — so a client that knows nothing about modes keeps working, and a client that wants another ruleset
+    /// has to say so in the bytes it signs.
+    #[serde(default)]
+    pub mode: Option<String>,
     pub nonce: String,
     pub timestamp: u64,
     pub proof: EventProofBody,
@@ -594,6 +599,9 @@ pub struct MatchResponse {
     pub chain_id: u32,
     pub white: String,
     pub black: String,
+    /// The ruleset this match is played under: `classic` or `anti`. A joiner reads it here **before** signing, so the
+    /// ruleset cannot be a surprise after the first move.
+    pub mode: String,
     /// `pending`, `active` or `settled`.
     pub state: String,
     /// The result an event decided, once one has.
@@ -1107,6 +1115,7 @@ fn match_view(row: &super::store::MatchRow, signer: &str, stakes: MatchStakes) -
         chain_id: row.chain_id,
         white: row.white.clone(),
         black: row.black.clone(),
+        mode: row.mode.code().to_string(),
         state: row.state.code().to_string(),
         outcome: row.outcome.clone(),
         digest: hex::encode(row.digest),
@@ -2936,12 +2945,53 @@ impl GamesService {
                 "the declaration names a chain this game does not play on".into(),
             ));
         }
+        // Which message this declaration is, decided before the signature is read: `None` is the `v1` message, which
+        // is Classic by definition, and `Some` is `v2`, which carries the ruleset in the bytes the player signs.
+        let named = match request.mode.as_deref() {
+            None => None,
+            Some(name) => Some(
+                matches::PvpMode::parse(name)
+                    .ok_or_else(|| GamesError::Invalid("mode must be classic or anti".into()))?,
+            ),
+        };
+        // A joiner signs a message that has to be the *same* message: same participants, same ruleset. The match is
+        // the authority on the ruleset, and a declaration that does not name it cannot be read as a signature over a
+        // match that does — so joining an Anti-Chess match without naming its mode is refused rather than guessed.
+        let declared = match action {
+            matches::MatchAction::Create => named,
+            matches::MatchAction::Join => {
+                let row = self
+                    .store
+                    .match_row(&request.game_id, &request.match_id)
+                    .map_err(|error| GamesError::Internal(error.to_string()))?
+                    .ok_or(GamesError::UnknownMatch)?;
+                match named {
+                    Some(mode) if mode != row.mode => {
+                        return Err(GamesError::MatchMismatch(format!(
+                            "this match is played under {} and the acceptance names {}",
+                            row.mode.code(),
+                            mode.code()
+                        )))
+                    }
+                    None if row.mode != matches::PvpMode::Classic => {
+                        return Err(GamesError::MatchMismatch(format!(
+                            "this match is played under {}; the acceptance must name its mode",
+                            row.mode.code()
+                        )))
+                    }
+                    // `None` over a Classic match stays `None`: the shorter message is what such a match has always
+                    // been declared with, and re-signing it in the longer domain would be a different message.
+                    other => other,
+                }
+            }
+        };
         let fields = matches::MatchFields {
             game_id: &request.game_id,
             chain_id: request.chain_id,
             match_id: &request.match_id,
             white: &request.white,
             black: &request.black,
+            mode: declared,
             nonce: &request.nonce,
             timestamp: request.timestamp,
         };
@@ -2961,6 +3011,9 @@ impl GamesService {
                     white: request.white.clone(),
                     black: request.black.clone(),
                     creator: verified.signer.clone(),
+                    // A declaration that named no mode is Classic, which is also the column's default: the two agree
+                    // by construction, so a row can never say something the signature did not.
+                    mode: declared.unwrap_or(matches::PvpMode::Classic),
                     state: verified.state,
                     digest: verified.digest,
                     nonce: request.nonce.clone(),
@@ -3367,7 +3420,7 @@ impl GamesService {
             }
         }
         let played: Vec<String> = taken.iter().map(|ply| ply.mv.clone()).collect();
-        let digest = transcript::transcript_digest(row.chain_id, &played).map_err(|error| {
+        let digest = transcript::transcript_digest(row.chain_id, row.mode, &played).map_err(|error| {
             GamesError::Internal(format!("the transcript this match holds cannot be named: {error}"))
         })?;
         Ok(Some(hex::encode(digest)))
@@ -3431,7 +3484,7 @@ impl GamesService {
         }
         // Then the referee. The service ships no native replay: a game is judged by the module, and the only way to
         // ask it "what is this game so far" is a `result/v1` payload that claims nothing.
-        let payload = match transcript::replay_payload(row.chain_id, &answer.moves) {
+        let payload = match transcript::replay_payload(row.chain_id, row.mode, &answer.moves) {
             Ok(payload) => payload,
             Err(error) => {
                 answer.reason = Some(format!("the transcript cannot be put to the referee: {error}"));
@@ -3441,7 +3494,7 @@ impl GamesService {
         // The transcript's own name, from the one function that defines it, so a read and a settlement cannot
         // disagree. It is cheap (bytes plus a hash) and it is the cache key, so it is computed whether or not the
         // verdict is already known.
-        let digest = match transcript::transcript_digest(row.chain_id, &answer.moves) {
+        let digest = match transcript::transcript_digest(row.chain_id, row.mode, &answer.moves) {
             Ok(digest) => digest,
             Err(error) => {
                 answer.reason = Some(format!("the transcript cannot be named: {error}"));
@@ -3589,14 +3642,33 @@ impl GamesService {
         // could be carried by a request naming another, and a resignation could be attached to a position in
         // which the other side is to move.
         let identity = chess_payload_identity(&payload)?;
-        // This route carries no chess mode, so a v2 payload's variant cannot be checked against one. Accepting it
-        // would let a signed event commit to a ruleset the game was never played under, so v2 stays refused here
-        // until this path knows the mode; `submit_chess_result` is the route that names it.
-        if identity.version != CHESS_V1 {
-            return Err(GamesError::Invalid(
-                "a signed chess event carries result/v1; result/v2 must be reported where the mode is named"
-                    .into(),
-            ));
+        // The payload's ruleset must be the one this match is played under, and the request names no mode: the match
+        // row is the only authority. A Classic match is `result/v1` (which carries no variant, and therefore cannot
+        // mean anything but Classic); an Anti match is `result/v2` whose variant is Anti. Either way the other
+        // version is refused rather than judged under rules the game was never played by.
+        match registered.mode {
+            super::matches::PvpMode::Classic => {
+                if identity.version != CHESS_V1 {
+                    return Err(GamesError::Invalid(
+                        "a signed chess event carries result/v1 for a Classic match; result/v2 must be reported \
+                         where the mode is named"
+                            .into(),
+                    ));
+                }
+            }
+            super::matches::PvpMode::Anti => {
+                if identity.version != CHESS_V2 {
+                    return Err(GamesError::Invalid(
+                        "an Anti-Chess result must be result/v2, which names the variant".into(),
+                    ));
+                }
+                if identity.variant != super::matches::PvpMode::Anti.variant() {
+                    return Err(GamesError::Invalid(format!(
+                        "the payload's variant {} and this match's ruleset anti are different games",
+                        identity.variant
+                    )));
+                }
+            }
         }
         if identity.chain != request.chain_id {
             return Err(GamesError::Invalid("the payload names a different chain".into()));
@@ -3723,7 +3795,14 @@ impl GamesService {
                     detail: serde_json::json!({
                         "kind": "result",
                         "board": outcome.as_str(),
+                        // The ruleset, from the match row. A day's results root reads this field for every chess win
+                        // (`results_roots`), so a PvP result without it makes the day unclosable — the one thing a
+                        // receipt written by the event path did not carry until now.
+                        "mode": registered.mode.code(),
                         "reported_by": reporter,
+                        // The same sentence the report route writes, so a receipt says whether anything judged it no
+                        // matter which of the two routes recorded the game.
+                        "judged_by": if judged_by_approved { "approved verifier" } else { "none" },
                         "payload_sha3": hex::encode(super::verifier::sha3(&payload)),
                         "transcript_digest": transcript_digest,
                     })

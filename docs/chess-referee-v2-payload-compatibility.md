@@ -44,21 +44,40 @@ Consequences, stated plainly:
 
 * Classic and Random PvP results travel as v1 events, are judged by the same approved referee, and are verified —
   the row's `result/v2` declaration is irrelevant here too.
-* An **Anti-Chess PvP** result cannot be reported at all: Anti-Chess requires a v2 payload (v1 has no way to name the
-  ruleset), and the event route refuses v2.
+* An Anti-Chess PvP result travels as a **v2** event, and the event route now knows which ruleset it is judging
+  (below).
 
-## Open decision
+## Decided: Anti-Chess PvP is played, declared under its own domain
 
-Anti-Chess PvP is the one case that cannot be closed by a verifier approval. Either:
+**The decision is taken, and it is the second option of the two this document used to offer.** Anti-Chess PvP is
+played, and the ruleset travels in the declaration rather than in the event.
 
-1. **Anti-Chess PvP waits.** Nothing changes; the service refuses a v2 event and says why. This is the current state
-   and needs no code.
-2. **The event learns the mode.** Add a mode field to the signed event (service struct, event preimage and domain,
-   both clients, the pinned preimages in `event.rs` tests and the phone's `GameEventSigner`), which is a protocol
-   change with its own review — not a configuration toggle.
+The event route was not changed. Instead the *match* names its ruleset, because the ruleset has to be agreed **before
+the first move** and covered by both players' signatures — a field on the ending would let one player settle under
+rules the other never accepted:
 
-Until that decision is taken and recorded, chess is activated for what both clients already send: a solo win of any
-mode, and a Classic or Random PvP win.
+| layer | what was added |
+| --- | --- |
+| declaration | `UltraNet/game-match/v2`: the v1 message plus `lp(mode)` between `black` and `nonce`. `v1` is untouched and still means Classic, so every signature either client already builds still verifies |
+| match row | `matches.mode`, schema 30, `classic` or `anti`, default `classic`: every match that existed before it was Classic, because a match had no way to say anything else |
+| transcript | a Classic match is replayed as `result/v1` byte for byte; an Anti match as `result/v2` with variant 2, so the referee applies the anti rules instead of the standard ones |
+| event route | reads the mode from the match row: a Classic match takes v1 only, an Anti match v2 only with the anti variant. Neither version is judged under the other's rules |
+| receipt | `wins.detail.mode` on both routes, which is what makes a PvP win part of a closable day (`results_roots` requires it) and `judged_by` on both |
+
+Random stays solo-only: a match carries no start position, and a Random game is played from one the service issues to
+one wallet for one day.
+
+Pinned by `games::matches::a_declaration_that_names_its_ruleset_is_pinned_for_the_clients`,
+`games::tests::chess_verified::{a_v2_declaration_fixes_the_mode_and_a_v1_acceptance_cannot_join_it,
+an_anti_transcript_is_judged_by_the_anti_rules_and_the_classic_one_is_not,
+an_anti_result_is_refused_as_result_v1_and_unpaid_until_a_referee_is_approved}`, and the same two digests in
+`website/src/lib/match-signing.test.ts` and `ChessResignationTest.the_ruleset_a_declaration_names_is_its_own_domain`.
+
+**Anti-Chess PvP with no approved referee is recorded and worth nothing, permanently.** The receipt is a `wins` row
+with `verified 0`, `outcome recorded`, `reason unverified`, `reward_units 0` and `detail.judged_by "none"`; nothing
+rewrites it, the chess-wide unique index means the same game can never be reported into a second row, and an approval
+changes nothing about a result already recorded (`an_anti_result_is_refused_as_result_v1_and_unpaid_until_a_referee_is_approved`
+and `a_result_recorded_unpaid_does_not_become_payable_when_a_referee_is_approved_later`).
 
 ## Checked against both clients, not just the service
 

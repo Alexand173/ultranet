@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  boardForMode,
   boardFromTranscript,
   bothStakesHeld,
   claimFor,
@@ -23,7 +24,7 @@ import {
   CLAIM_LOSS,
   CLAIM_WIN,
 } from "@/lib/chess-pvp";
-import { newGame, PROMOTION_QUEEN, type Move } from "@/lib/chess-rules";
+import { newGame, PROMOTION_QUEEN, VARIANT_ANTI, VARIANT_CLASSIC, type Move } from "@/lib/chess-rules";
 import type { MatchMovesReport, MatchReport } from "@/lib/matches";
 
 /** Scholar's mate: the shortest game a PvP board will ever be asked to draw. */
@@ -39,6 +40,7 @@ function match(overrides: Partial<MatchReport> = {}): MatchReport {
     chainId: 3,
     white: WHITE_ADDRESS,
     black: BLACK_ADDRESS,
+    mode: "classic",
     state: "active",
     outcome: null,
     whiteStake: null,
@@ -211,5 +213,32 @@ describe("the sentence a player reads", () => {
     );
     expect(matchStateSentence(match({ state: "playing" }), "white")).toContain("in progress");
     expect(matchStateSentence(match({ state: "settled" }), "white")).toContain("result");
+  });
+});
+
+describe("the ruleset a match is played under", () => {
+  it("starts the board the way the ruleset spells it", () => {
+    expect(boardForMode("classic").start.variant).toBe(VARIANT_CLASSIC);
+    expect(boardForMode("anti").start.variant).toBe(VARIANT_ANTI);
+  });
+
+  it("refuses to fold a ply the ruleset does not offer", () => {
+    // `1.e4 d5 2.Nf3`: an ordinary Classic game, and an illegal Anti-Chess one — the e4 pawn can take the d5 pawn, and
+    // in Anti-Chess a capture that can be made must be made. The service's referee refuses the same ply, so a board
+    // that folded it would draw a position neither player ever had.
+    const plies = ["e2e4", "d7d5", "g1f3"];
+    expect(boardFromTranscript(boardForMode("classic"), plies)).not.toBeNull();
+    expect(boardFromTranscript(boardForMode("anti"), plies)).toBeNull();
+  });
+
+  it("still folds a game the ruleset allows in both", () => {
+    // `1.e4 d5 2.exd5 Qxd5`: every move after the first two is a capture, so the compulsory-capture rule has nothing
+    // to object to. The refusal above is about that one quiet ply, not about the anti rules refusing everything — and
+    // the scholar's mate, which this suite folds on a classic board, is exactly a game anti refuses: `Bc4` attacks
+    // `f7`, so `Qh5` at ply five leaves a capture on the board.
+    const capturing = ["e2e4", "d7d5", "e4d5", "d8d5"];
+    expect(boardFromTranscript(boardForMode("anti"), capturing)).not.toBeNull();
+    expect(boardFromTranscript(boardForMode("classic"), capturing)).not.toBeNull();
+    expect(boardFromTranscript(boardForMode("anti"), SCHOLARS_MATE)).toBeNull();
   });
 });

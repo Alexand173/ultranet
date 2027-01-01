@@ -115,6 +115,7 @@ internal fun PvpLobbyScreen(
                     timestamp = declaration.timestamp,
                     publicKeyHex = declaration.publicKeyHex,
                     signatureHex = declaration.signatureHex,
+                    mode = declaration.mode,
                 )
             },
             read = { gameId, matchId -> gamesApi.registeredMatch(gameId, matchId) },
@@ -149,6 +150,9 @@ internal fun PvpLobbyScreen(
     // Which side of the handshake this phone is on. The protocol has no third role.
     var hosting by remember { mutableStateOf(true) }
     var hostAddress by remember { mutableStateOf("") }
+    // The ruleset a new match is declared under. Chosen once, by the player who declares it, and then read from the
+    // row: it is signed before the first move, so nothing after that signature may change it.
+    var mode by remember { mutableStateOf(ChessMode.Classic) }
     var codeTyped by remember { mutableStateOf("") }
     var code by remember { mutableStateOf<String?>(MatchCode.normalize(resuming.orEmpty())) }
     var report by remember { mutableStateOf<UltraNetGamesApi.MatchReport?>(null) }
@@ -341,10 +345,12 @@ internal fun PvpLobbyScreen(
                     hostAddress = typed.trim()
                     guestError = null
                 },
+                mode = mode,
+                onMode = { mode = it },
                 onCreate = {
                     busy = true
                     scope.launch {
-                        sayGuest(flow.create(hostAddress))
+                        sayGuest(flow.create(hostAddress, mode))
                         busy = false
                     }
                 },
@@ -509,6 +515,8 @@ private fun JoinPane(
     error: String?,
     onAddressChange: (String) -> Unit,
     onCreate: () -> Unit,
+    mode: ChessMode = ChessMode.Classic,
+    onMode: (ChessMode) -> Unit = {},
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel("Opponent's wallet address")
@@ -525,6 +533,37 @@ private fun JoinPane(
             color = if (hostAddress.length == 64) UltraVerseColors.supported else UltraVerseColors.dim,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
+        )
+        SectionLabel("Ruleset")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (option in listOf(ChessMode.Classic, ChessMode.AntiChess)) {
+                if (option == mode) {
+                    Button(
+                        onClick = { onMode(option) },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).height(40.dp).testTag("pvp-mode-${option.wire}"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(option.label, fontSize = 12.sp) }
+                } else {
+                    OutlinedButton(
+                        onClick = { onMode(option) },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).height(40.dp).testTag("pvp-mode-${option.wire}"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(option.label, fontSize = 12.sp) }
+                }
+            }
+        }
+        Text(
+            text = if (mode == ChessMode.AntiChess) {
+                "Capture is compulsory, there is no check, and you win by losing every piece. The ruleset is signed " +
+                    "with the match, so it cannot change after the first move."
+            } else {
+                "Checkmate wins. The ruleset is signed with the match, so it cannot change after the first move."
+            },
+            color = UltraVerseColors.dim,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
         )
         Button(
             onClick = onCreate,

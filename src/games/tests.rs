@@ -901,6 +901,7 @@ async fn register_active_chess_match(
         match_id: &match_id,
         white: &white_address,
         black: &black_address,
+        mode: None,
         nonce,
         timestamp: now,
     };
@@ -912,6 +913,7 @@ async fn register_active_chess_match(
         match_id: match_id.clone(),
         white: white_address.clone(),
         black: black_address.clone(),
+        mode: None,
         nonce: nonce.to_string(),
         timestamp: now,
         proof: crate::games::service::EventProofBody {
@@ -12110,6 +12112,7 @@ mod reward_pools {
                     white: address_of(&white),
                     black: address_of(&black),
                     creator: address_of(&white),
+                    mode: crate::games::matches::PvpMode::Classic,
                     state: MatchState::Settled,
                     digest: [0x11; 32],
                     nonce: "0123456789abcdef".to_string(),
@@ -16927,6 +16930,7 @@ fn match_declaration(
         match_id,
         white: white_address,
         black: black_address,
+        mode: None,
         nonce,
         timestamp,
     };
@@ -16942,6 +16946,7 @@ fn match_declaration(
         match_id: match_id.to_string(),
         white: white_address.to_string(),
         black: black_address.to_string(),
+        mode: None,
         nonce: nonce.to_string(),
         timestamp,
         proof: crate::games::service::EventProofBody {
@@ -16963,6 +16968,91 @@ async fn declare_match(h: &Harness, match_id: &str, white: &QuantumKeyPair, blac
         .register_match(match_declaration("join", match_id, &w, &b, black, "fedcba9876543210", now))
         .await
         .expect("Black may accept it");
+}
+
+/// The same declaration, in the domain that names the ruleset — `game-match/v2`.
+fn match_declaration_in_mode(
+    action: &str,
+    mode: crate::games::matches::PvpMode,
+    match_id: &str,
+    white_address: &str,
+    black_address: &str,
+    signer: &QuantumKeyPair,
+    nonce: &str,
+    timestamp: u64,
+) -> crate::games::service::MatchRequest {
+    use crate::games::matches::{match_digest, MatchFields};
+    let fields = MatchFields {
+        game_id: crate::games::identity::CHESS_REGISTRY_ID,
+        chain_id: CHESS_CHAIN,
+        match_id,
+        white: white_address,
+        black: black_address,
+        mode: Some(mode),
+        nonce,
+        timestamp,
+    };
+    let digest = match_digest(&fields);
+    crate::games::service::MatchRequest {
+        mode: Some(mode.code().to_string()),
+        proof: crate::games::service::EventProofBody {
+            public_key: hex::encode(&signer.public_key),
+            signature: hex::encode(signer.sign(&digest)),
+        },
+        ..match_declaration(action, match_id, white_address, black_address, signer, nonce, timestamp)
+    }
+}
+
+/// A match under `mode`, declared by both players in the domain that names it.
+async fn declare_match_in_mode(
+    h: &Harness,
+    mode: crate::games::matches::PvpMode,
+    match_id: &str,
+    white: &QuantumKeyPair,
+    black: &QuantumKeyPair,
+) {
+    let (w, b) = (white.address(), black.address());
+    let now = h.service.now();
+    h.service
+        .register_match(match_declaration_in_mode(
+            "create",
+            mode,
+            match_id,
+            &w,
+            &b,
+            white,
+            "0123456789abcdef",
+            now,
+        ))
+        .await
+        .expect("White may declare the match");
+    h.service
+        .register_match(match_declaration_in_mode(
+            "join",
+            mode,
+            match_id,
+            &w,
+            &b,
+            black,
+            "fedcba9876543210",
+            now,
+        ))
+        .await
+        .expect("Black may accept it");
+}
+
+/// A `result/v1` payload restated as `result/v2`: the same plies, a longer header, and a variant byte. The referee
+/// reads the ruleset from that byte, so an Anti-Chess board can be put to it without rebuilding the move list.
+fn as_v2(payload: &[u8], variant: u8) -> Vec<u8> {
+    let mut out = vec![2u8, 2];
+    out.extend_from_slice(&payload[2..10]); // chain and day, as the v1 payload spells them
+    out.push(payload[10]); // the side
+    out.push(variant);
+    out.push(payload[11]); // flags
+    out.push(payload[12]); // claimed
+    out.extend_from_slice(&payload[13..15]); // the move count
+    out.extend_from_slice(&payload[15..]); // and the moves themselves
+    out
 }
 
 
@@ -16997,6 +17087,17 @@ async fn declare_played_match(
     payload: &[u8],
 ) {
     declare_match(h, match_id, white, black).await;
+    record_plies_of(h, match_id, white, black, payload);
+}
+
+/// The plies a payload reports, recorded against `match_id` — what a PvP result has to have been played on.
+fn record_plies_of(
+    h: &Harness,
+    match_id: &str,
+    white: &QuantumKeyPair,
+    black: &QuantumKeyPair,
+    payload: &[u8],
+) {
     let now = h.service.now();
     for (index, mv) in payload_plies(payload).into_iter().enumerate() {
         let ply = index as u32 + 1;
@@ -19790,5 +19891,499 @@ mod chess_verified {
         let unjudged = h.service.submit_chess_result(second, None).await.expect("still recorded");
         assert!(!unjudged.verified, "the same game after a revocation is a claim again, not a judgement");
         assert_eq!(unjudged.reward_units, 0);
+    }
+
+    /// The day's chess roots, recomputed from the stored rows by a **second** implementation of the documented
+    /// layout.
+    ///
+    /// Deliberately not `roots::`: a test that asks the service to check the service proves nothing. Everything here
+    /// is built from the rows and the published recipe — the domain strings, the field order, the mode codes — so a
+    /// change in either implementation shows up as two different digests instead of as both agreeing with each other.
+    fn recompute_chess_day(rows: &[crate::games::store::WinRecord], date: &str) -> ([u8; 32], [u8; 32]) {
+        use sha3::{Digest, Sha3_256};
+        let sha3 = |parts: &[&[u8]]| -> [u8; 32] {
+            let mut hasher = Sha3_256::new();
+            for part in parts {
+                hasher.update(part);
+            }
+            hasher.finalize().into()
+        };
+        let mut records: Vec<([u8; 32], [u8; 32], u8, u16)> = rows
+            .iter()
+            .map(|win| {
+                let address: [u8; 32] = hex::decode(&win.address)
+                    .expect("a stored address is hex")
+                    .try_into()
+                    .expect("a stored address is 32 bytes");
+                let game_id_hash = sha3(&[b"UltraChess/game-id/v1", win.item.as_bytes()]);
+                let detail: serde_json::Value = serde_json::from_str(&win.detail).expect("a stored detail is json");
+                let mode = match detail["mode"].as_str().expect("every chess win names its mode") {
+                    "classic" => 0u8,
+                    "random" => 1,
+                    "anti" => 2,
+                    other => panic!("unknown mode {other}"),
+                };
+                (address, game_id_hash, mode, u16::try_from(win.moves).expect("plies fit a u16"))
+            })
+            .collect();
+        records.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut body = Vec::with_capacity(records.len() * 67);
+        for (address, game_id_hash, mode, plies) in &records {
+            body.extend_from_slice(address);
+            body.extend_from_slice(game_id_hash);
+            body.push(*mode);
+            body.extend_from_slice(&plies.to_le_bytes());
+        }
+        let results_root = sha3(&[
+            b"UltraChess/results/v1",
+            &(records.len() as u32).to_le_bytes(),
+            &body,
+        ]);
+        let day_root = sha3(&[b"UltraChess/day-root/v1", date.as_bytes(), &results_root]);
+        (results_root, day_root)
+    }
+
+    /// A declaration names the ruleset before the first move, and only a signature over that declaration agrees to
+    /// it. A v1 acceptance carries no ruleset, so it is refused for an Anti match and still accepted for a Classic
+    /// one — which is what keeps every client that predates modes working.
+    #[tokio::test]
+    async fn a_v2_declaration_fixes_the_mode_and_a_v1_acceptance_cannot_join_it() {
+        use crate::games::matches::PvpMode;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let (w, b) = (white.address(), black.address());
+        let now = h.service.now();
+        let created = h
+            .service
+            .register_match(match_declaration_in_mode(
+                "create",
+                PvpMode::Anti,
+                "match-00000000anti3",
+                &w,
+                &b,
+                &white,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("an anti match is declarable");
+        assert_eq!(created.mode, "anti", "the answer names the ruleset before the opponent signs");
+        assert_eq!(created.state, "pending");
+
+        match h
+            .service
+            .register_match(match_declaration(
+                "join",
+                "match-00000000anti3",
+                &w,
+                &b,
+                &black,
+                "fedcba9876543210",
+                now,
+            ))
+            .await
+        {
+            Err(GamesError::MatchMismatch(reason)) => assert!(reason.contains("anti"), "{reason}"),
+            other => panic!("a v1 acceptance of an anti match must be refused, got {other:?}"),
+        }
+
+        let joined = h
+            .service
+            .register_match(match_declaration_in_mode(
+                "join",
+                PvpMode::Anti,
+                "match-00000000anti3",
+                &w,
+                &b,
+                &black,
+                "fedcba9876543210",
+                now,
+            ))
+            .await
+            .expect("the other player accepts the same message");
+        assert_eq!((joined.mode.as_str(), joined.state.as_str()), ("anti", "active"));
+
+        // The v1 declaration is unchanged in meaning: a client that has never heard of modes still declares Classic.
+        let classic = h
+            .service
+            .register_match(match_declaration(
+                "create",
+                "match-00000000clas2",
+                &w,
+                &b,
+                &white,
+                "0123456789abcdef",
+                now,
+            ))
+            .await
+            .expect("a v1 declaration still works");
+        assert_eq!(classic.mode, "classic");
+
+        // And a ruleset this service does not play is refused where it is named, before any signature is read.
+        let mut unknown = match_declaration_in_mode(
+            "create",
+            PvpMode::Classic,
+            "match-00000000anti4",
+            &w,
+            &b,
+            &white,
+            "0123456789abcdef",
+            now,
+        );
+        unknown.mode = Some("blitz".into());
+        match h.service.register_match(unknown).await {
+            Err(GamesError::Invalid(reason)) => assert!(reason.contains("classic or anti"), "{reason}"),
+            other => panic!("an unknown mode must be refused, got {other:?}"),
+        }
+    }
+
+    /// The ruleset reaches the referee. `1.e4 d5 2.Nf3` is an ordinary Classic game and an illegal Anti-Chess one:
+    /// the e4 pawn can take the d5 pawn, and in Anti-Chess a capture that can be made must be made.
+    #[tokio::test]
+    async fn an_anti_transcript_is_judged_by_the_anti_rules_and_the_classic_one_is_not() {
+        use crate::games::identity::CHESS_REGISTRY_ID;
+        use crate::games::matches::PvpMode;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        let board = chess_payload_for(0, &[(12, 28, 0), (51, 35, 0), (6, 21, 0)]);
+
+        declare_match(&h, "match-00000000clas", &white, &black).await;
+        record_plies_of(&h, "match-00000000clas", &white, &black, &board);
+        let classic = h
+            .service
+            .match_moves(CHESS_REGISTRY_ID, "match-00000000clas")
+            .expect("the transcript is readable");
+        assert!(
+            classic.verified,
+            "Classic allows the quiet move: {:?}",
+            classic.reason
+        );
+        assert_eq!(classic.plies, 3);
+
+        declare_match_in_mode(&h, PvpMode::Anti, "match-00000000anti2", &white, &black).await;
+        record_plies_of(&h, "match-00000000anti2", &white, &black, &board);
+        let anti = h
+            .service
+            .match_moves(CHESS_REGISTRY_ID, "match-00000000anti2")
+            .expect("the transcript is readable");
+        assert!(
+            !anti.verified,
+            "Anti-Chess refuses a ply that leaves a capture on the board, and the same ply is legal Classic"
+        );
+        assert!(
+            anti.transcript_digest.is_none(),
+            "an unverified transcript is not named: {anti:?}"
+        );
+        // The rows are the same plies, so the difference is the mode and nothing else.
+        assert_eq!(anti.moves, classic.moves);
+    }
+
+    /// An Anti-Chess game from the standard start, played to a decided position.
+    ///
+    /// Anti-Chess is losing chess: the king is not royal and the side that loses its last piece **wins**
+    /// (`anti_chess_is_decided_by_the_pieces_left`). A checkmate is therefore not a result, and a real anti game has to
+    /// be played to a position where one side has nothing left. The line is generated from the compiled rules — every
+    /// ply the engine's first legal move, which is already narrowed to a capture whenever one exists — so it is the
+    /// same fixture on every run and it cannot drift from the referee the way a hand-written line would. It ends with
+    /// Black having taken everything White had, so the player who won is Black.
+    fn anti_game_black_wins() -> Vec<(u8, u8, u8)> {
+        use crate::chess::{Kind, Mode, Outcome, Position, Side};
+        let mut position = Position::start();
+        let mut moves = Vec::new();
+        loop {
+            match position.outcome(Mode::AntiChess) {
+                Outcome::Ongoing => {}
+                Outcome::Win(Side::Black) => break,
+                other => panic!("the fixture must be a win for Black, got {other:?} after {moves:?}"),
+            }
+            let legal = position.legal_moves(Mode::AntiChess);
+            let mv = legal[0];
+            let promotion = match mv.promotion {
+                None => 0u8,
+                Some(Kind::Queen) => 0,
+                Some(Kind::Rook) => 1,
+                Some(Kind::Bishop) => 2,
+                Some(Kind::Knight) => 3,
+                Some(other) => panic!("a pawn cannot promote to {other:?}"),
+            };
+            moves.push((mv.from, mv.to, promotion));
+            position = position.apply(mv);
+            assert!(moves.len() < 200, "an anti game does not reach a decision");
+        }
+        moves
+    }
+
+    /// An Anti match is settled by `result/v2` and by nothing else, and until a referee is approved the result is
+    /// recorded and worth nothing — the same two rules the report route already applies, on the event route.
+    #[tokio::test]
+    async fn an_anti_result_is_refused_as_result_v1_and_unpaid_until_a_referee_is_approved() {
+        use crate::games::event::EventKind;
+        use crate::games::matches::PvpMode;
+        let h = harness(Options::default());
+        let (white, black) = two_keys();
+        // A real game: Anti-Chess is decided by the pieces left, so this line is played until White has nothing.
+        let board = finished_board(1, 1, &anti_game_black_wins());
+        declare_match_in_mode(&h, PvpMode::Anti, "match-00000000anti5", &white, &black).await;
+        record_plies_of(&h, "match-00000000anti5", &white, &black, &board);
+
+        let v1 = signed_event(
+            EventKind::Result,
+            1,
+            "match-00000000anti5",
+            &board,
+            &white,
+            &black,
+            "0123456789abcdef",
+            h.service.now(),
+        );
+        match h.service.submit_signed_event(v1).await {
+            Err(GamesError::Invalid(reason)) => {
+                assert!(reason.contains("result/v2"), "{reason}");
+            }
+            other => panic!("an Anti match cannot be settled by a v1 payload, got {other:?}"),
+        }
+
+        // A v2 payload that names Classic is a different game, and says so.
+        let wrong = signed_event(
+            EventKind::Result,
+            1,
+            "match-00000000anti5",
+            &as_v2(&board, PvpMode::Classic.variant()),
+            &white,
+            &black,
+            "0123456789abcdef",
+            h.service.now(),
+        );
+        match h.service.submit_signed_event(wrong).await {
+            Err(GamesError::Invalid(reason)) => assert!(reason.contains("different games"), "{reason}"),
+            other => panic!("a payload naming another ruleset must be refused, got {other:?}"),
+        }
+
+        // The v2 payload with the anti variant is judged, recorded — and unpaid, because nothing is approved.
+        let request = signed_event(
+            EventKind::Result,
+            1,
+            "match-00000000anti5",
+            &as_v2(&board, PvpMode::Anti.variant()),
+            &white,
+            &black,
+            "fedcba9876543210",
+            h.service.now(),
+        );
+        let response = h.service.submit_signed_event(request).await.expect("the anti game, reported");
+        assert_eq!(response.outcome, "black_wins");
+        assert!(!response.verified, "no approved referee judged this game");
+        assert_eq!(response.reward_units, 0);
+        let wins = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+        assert_eq!(wins.len(), 1);
+        assert!(
+            wins[0].detail.contains("\"mode\":\"anti\""),
+            "the receipt names the ruleset: {}",
+            wins[0].detail
+        );
+        assert!(
+            wins[0].detail.contains("\"judged_by\":\"none\""),
+            "and says nobody judged it: {}",
+            wins[0].detail
+        );
+
+        // Approve the referee, fund the pool, and play a second anti game: that one is judged and paid.
+        fund(&h).await;
+        approve_chess_referee(&h, CHESS_CHAIN);
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true));
+        declare_match_in_mode(&h, PvpMode::Anti, "match-00000000anti6", &white, &black).await;
+        record_plies_of(&h, "match-00000000anti6", &white, &black, &board);
+        let judged = signed_event(
+            EventKind::Result,
+            1,
+            "match-00000000anti6",
+            &as_v2(&board, PvpMode::Anti.variant()),
+            &white,
+            &black,
+            "0123456789abcdef",
+            h.service.now(),
+        );
+        let paid = h.service.submit_signed_event(judged).await.expect("the second anti game");
+        assert!(paid.verified, "an approved referee judged this one");
+        assert_eq!(paid.reward_units, 100);
+
+        // And the first game is still worth nothing: its row was written when nobody had judged it.
+        let rows = h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = rows
+            .iter()
+            .find(|win| win.item == "match-00000000anti5")
+            .expect("the unpaid anti result is still there");
+        assert!(!first.verified && first.reward_units == 0, "approval does not reach back to a recorded row");
+    }
+
+    /// "Recorded, unpaid" is a row, and an approval cannot turn it into a payout: the row is written with the verdict
+    /// it had at the time, and the chess-wide unique index means the same game can never be reported into a second,
+    /// paid row.
+    #[tokio::test]
+    async fn a_result_recorded_unpaid_does_not_become_payable_when_a_referee_is_approved_later() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        assert_eq!(standing(&h, GAME_CHESS), (false, false, false), "nothing is approved yet");
+
+        let mut first = h.chess(A, GAME_ID_1);
+        first.payload = Some(hex::encode(mate_payload()));
+        let record = h.service.submit_chess_result(first, None).await.expect("the game is recorded");
+        assert!(!record.verified);
+        assert_eq!(record.outcome, Some("recorded"));
+        assert_eq!(record.reward_units, 0);
+        assert_eq!(record.reason, Some("unverified"), "the reason is the absence of a judgement");
+        assert_eq!(h.service.wallet(A).unwrap().credited_units, 0);
+        assert!(
+            h.service.store().wins_for_day(GAME_CHESS, DAY).unwrap()[0]
+                .detail
+                .contains("\"judged_by\":\"none\""),
+            "the stored detail says who judged it: nobody"
+        );
+
+        approve_chess_referee(&h, CHESS_CHAIN);
+        assert_eq!(standing(&h, GAME_CHESS), (true, true, true));
+
+        // The same game, reported again: a duplicate. The row cannot become a different row, and it stays unpaid.
+        let mut again = h.chess(A, GAME_ID_1);
+        again.payload = Some(hex::encode(mate_payload()));
+        let replay = h.service.submit_chess_result(again, None).await.expect("a replay is answered");
+        assert!(replay.duplicate, "the game already has its row");
+        assert_eq!(replay.outcome, Some("recorded"));
+        assert_eq!(replay.reward_units, 0);
+        assert_eq!(h.service.wallet(A).unwrap().credited_units, 0, "the approval moved no money");
+
+        // The row the player can read back is still the unjudged one: the replay did not rewrite it.
+        let recent = h.service.wallet(A).unwrap().recent;
+        let first_row = recent
+            .iter()
+            .find(|win| win.item == GAME_ID_1)
+            .expect("the game is in the wallet's history");
+        assert_eq!(first_row.outcome, "recorded");
+        assert_eq!(first_row.reward_units, 0);
+        assert_eq!(first_row.reason, Some("unverified"));
+        assert!(
+            !first_row.verified,
+            "a receipt written while nobody had judged it does not become verified later: {first_row:?}"
+        );
+
+        // A game played after the approval is a judgement, and is paid — from the pool, so the legacy balance is not
+        // where the money appears; the wallet's own history is.
+        let mut next = h.chess(A, GAME_ID_2);
+        next.payload = Some(hex::encode(mate_payload()));
+        let paid = h.service.submit_chess_result(next, None).await.expect("a new game");
+        assert!(paid.verified);
+        assert_eq!(paid.outcome, Some("rewarded"));
+        assert_eq!(paid.reward_units, 100);
+        let after = h.service.wallet(A).unwrap().recent;
+        let judged = after
+            .iter()
+            .find(|win| win.item == GAME_ID_2)
+            .expect("the new game is in the history");
+        assert!(judged.verified && judged.reward_units == 100);
+        // And the old row is still what it was, beside the new one.
+        let unchanged = after
+            .iter()
+            .find(|win| win.item == GAME_ID_1)
+            .expect("the first game is still there");
+        assert_eq!(
+            (unchanged.outcome, unchanged.reward_units, unchanged.verified),
+            ("recorded", 0, false),
+            "an approval pays the next result, never the last one"
+        );
+    }
+
+    /// A day that contains a win against a machine, a PvP result and a PvP resignation closes and anchors — and its
+    /// root is the one a second implementation computes from the stored rows, not merely whatever the service wrote.
+    ///
+    /// The resignation is in the day on purpose: it settles a match, pays nobody and writes no `wins` row, so it must
+    /// contribute nothing to the root. Without it in the test, "a resignation is not a result" would be an assumption
+    /// the suite never checked.
+    #[tokio::test]
+    async fn a_day_with_a_solo_win_a_pvp_result_and_a_resignation_closes_on_a_recomputed_root() {
+        use crate::games::event::EventKind;
+        let h = harness(Options {
+            anchor_games: vec![GAME_CHESS.to_string()],
+            ..Options::default()
+        });
+
+        let mut solo = h.chess(A, GAME_ID_1);
+        solo.payload = Some(hex::encode(mate_payload()));
+        h.service.submit_chess_result(solo, None).await.expect("a win against a machine");
+
+        let (white, black) = two_keys();
+        let board = scholar_mate_board();
+        declare_played_match(&h, "match-00000000day1", &white, &black, &board).await;
+        let result = signed_event(
+            EventKind::Result,
+            0,
+            "match-00000000day1",
+            &board,
+            &white,
+            &black,
+            "0123456789abcdef",
+            h.service.now(),
+        );
+        h.service.submit_signed_event(result).await.expect("the played game, reported");
+
+        let (resigner, other) = two_keys();
+        declare_match(&h, "match-00000000res9", &resigner, &other).await;
+        let resign = signed_event(
+            EventKind::Resign,
+            1,
+            "match-00000000res9",
+            &unfinished_board(1),
+            &resigner,
+            &other,
+            "fedcba9876543210",
+            h.service.now(),
+        );
+        h.service.submit_signed_event(resign).await.expect("the resignation settles the match");
+        assert_eq!(
+            rows(
+                &h,
+                "SELECT COUNT(*) FROM wins WHERE match_id = ?1",
+                &[&"match-00000000res9"]
+            ),
+            0,
+            "a resignation settles a match and writes no win"
+        );
+
+        h.next_day();
+        h.service.run_daily().await.expect("the day closes and anchors");
+
+        let stored = h.service.store().wins_for_day(GAME_CHESS, DAY).expect("the day's wins");
+        assert_eq!(stored.len(), 2, "two results, not three finishes");
+        let day = h
+            .service
+            .store()
+            .day_row(DAY, GAME_CHESS)
+            .expect("the day is readable")
+            .expect("the day has a row");
+        let (results_root, day_root) = recompute_chess_day(&stored, DAY);
+        assert_eq!(
+            day.results_root.as_deref(),
+            Some(&results_root[..]),
+            "the stored results root is the recomputed one"
+        );
+        assert_eq!(
+            day.day_root.as_deref(),
+            Some(&day_root[..]),
+            "and the day root is over it"
+        );
+
+        let calls = h.anchorer.calls.lock().unwrap().clone();
+        let anchored = calls
+            .iter()
+            .find(|(chain, _)| *chain == crate::games::rules::TEST_CHESS_CHAIN_ID)
+            .expect("the day was anchored on chess's own chain");
+        assert_eq!(
+            anchored.1, day_root,
+            "the anchor carries the root this test computed, not the one the service computed"
+        );
+
+        // Arrival order is not part of the recipe: the same rows reversed are the same two roots.
+        let reversed: Vec<_> = stored.iter().rev().cloned().collect();
+        assert_eq!(recompute_chess_day(&reversed, DAY), (results_root, day_root));
     }
 }

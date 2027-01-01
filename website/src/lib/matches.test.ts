@@ -197,3 +197,30 @@ describe("a start", () => {
     expect(body).not.toHaveProperty("match_id");
   });
 });
+
+describe("the ruleset a match names", () => {
+  const report = (extra: Record<string, unknown>) => ({
+    game: "chess",
+    match_id: "abcdef0123456789",
+    chain_id: 3,
+    white: "1".repeat(64),
+    black: "2".repeat(64),
+    state: "pending",
+    ...extra,
+  });
+
+  it("is read from the service, not chosen here", () => {
+    expect(readMatchReport(report({ mode: "anti" })).mode).toBe("anti");
+    expect(readMatchReport(report({ mode: "classic" })).mode).toBe("classic");
+  });
+
+  it("is Classic for an answer that predates the field", () => {
+    // A deployment older than the mode column describes a match that could only have been Classic, so that is what
+    // the reader answers — the alternative would be refusing to show a match that exists.
+    expect(readMatchReport(report({})).mode).toBe("classic");
+  });
+
+  it("refuses a ruleset this client does not play", () => {
+    expect(() => readMatchReport(report({ mode: "blitz" }))).toThrow(MatchError);
+  });
+});

@@ -8,6 +8,7 @@ import ChessBoard from "@/components/games/play/ChessBoard";
 import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import { estimateTransactionFee, fetchAccount } from "@/lib/api";
 import {
+  boardForMode,
   boardFromTranscript,
   bothStakesHeld,
   colourOfPlayer,
@@ -29,11 +30,9 @@ import {
   type MatchColour,
 } from "@/lib/chess-pvp";
 import { CHESS_CHAIN_ID, resultPayloadHex } from "@/lib/chess-result";
-import { promotionName, promotionOptions } from "@/lib/chess-ui";
+import { MODE_RULES, promotionName, promotionOptions } from "@/lib/chess-ui";
 import {
   isInCheck,
-  legalMovesFrom,
-  newGame,
   playableMoves,
   squareName,
   type Move,
@@ -66,6 +65,7 @@ import {
   submitSignedEvent,
   wireProof,
   type MatchIdentity,
+  type MatchMode,
   type MatchMovesReport,
   type MatchReport,
 } from "@/lib/matches";
@@ -111,6 +111,13 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
   const { sessionState, walletAddress, localProvider } = useWalletSession();
 
   const [pane, setPane] = useState<"create" | "join">("create");
+  /**
+   * The ruleset a new match is created under.
+   *
+   * It is chosen once, here, and then read from the row: the declaration signs it, so it cannot be changed after the
+   * first signature — and a joiner reads it from the service rather than from a control of their own.
+   */
+  const [modeChoice, setModeChoice] = useState<MatchMode>("classic");
   const [opponentInput, setOpponentInput] = useState("");
   const [codeInput, setCodeInput] = useState("");
 
@@ -146,16 +153,18 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
   /** The board the verified transcript describes, or null while there is nothing to draw. */
   const game = useMemo(() => {
     if (moves === null || !moves.verified) return null;
-    return boardFromTranscript(newGame(), moves.moves);
-  }, [moves]);
+    return boardFromTranscript(boardForMode(match?.mode ?? modeChoice), moves.moves);
+  }, [moves, match?.mode, modeChoice]);
 
   const position = game?.position ?? null;
   const finished = isFinished(moves);
   const myTurn =
     position !== null && myColour !== null && !finished && position.sideToMove === sideOf(myColour);
 
+  // `playableMoves`, not `legalMoves`: in Anti-Chess a capture that exists must be taken, and a board that offered
+  // the quiet moves too would be offering moves the referee refuses.
   const boardMoves: readonly Move[] = useMemo(
-    () => (position === null || selected === null ? [] : legalMovesFrom(position, selected)),
+    () => (position === null || selected === null ? [] : playableMoves(position).filter((move) => move.from === selected)),
     [position, selected],
   );
   const lastMove = useMemo<Move | null>(() => {
@@ -242,12 +251,16 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
       const matchId = newMatchId();
       const nonce = freshNonce();
       const timestamp = now();
+      // A Classic match keeps the `v1` declaration it has always been created with, so a client that knows nothing
+      // about rulesets can still join it. Any other ruleset is named in the bytes both players sign.
+      const mode = modeChoice === "classic" ? undefined : modeChoice;
       const terms = {
         gameId: CHESS_MATCH_GAME_ID,
         chainId: CHESS_MATCH_CHAIN_ID,
         matchId,
         white: walletAddress.toLowerCase(),
         black: address,
+        mode,
         nonce,
         timestamp,
       };
@@ -259,6 +272,7 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
         match_id: matchId,
         white: terms.white,
         black: terms.black,
+        ...(mode === undefined ? {} : { mode }),
         nonce,
         timestamp,
         proof: wireProof(proof),
@@ -271,7 +285,7 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
     } finally {
       setBusy(null);
     }
-  }, [signer, match, opponentInput, walletAddress, now]);
+  }, [signer, match, opponentInput, walletAddress, now, modeChoice]);
 
   const joinMatch = useCallback(async () => {
     if (!signer || match !== null || !isMatchCode(codeInput)) {
@@ -300,12 +314,16 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
       // The declaration names both wallets, so the creator is read from the row rather than typed here.
       const nonce = freshNonce();
       const timestamp = now();
+      // The ruleset comes from the row: an Anti-Chess match can only be accepted by a signature that names it, and a
+      // Classic one is accepted either way — a client that knows no rulesets still signs the message it always did.
+      const mode = read.mode === "classic" ? undefined : read.mode;
       const terms = {
         gameId: CHESS_MATCH_GAME_ID,
         chainId: CHESS_MATCH_CHAIN_ID,
         matchId,
         white: read.white,
         black: read.black,
+        mode,
         nonce,
         timestamp,
       };
@@ -317,6 +335,7 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
         match_id: matchId,
         white: terms.white,
         black: terms.black,
+        ...(mode === undefined ? {} : { mode }),
         nonce,
         timestamp,
         proof: wireProof(proof),
@@ -475,6 +494,9 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
           day: Math.floor(Date.now() / 86_400_000),
           playerSide: sideOf(myColour),
           claimed,
+          // The ruleset the board was played under: the encoder refuses a variant the game's own start disagrees with,
+          // and the service refuses a payload whose version does not match the match it settles.
+          variant: MODE_RULES[match.mode].variant,
         });
         const commitment = stateCommitment(
           CHESS_MATCH_GAME_ID,
@@ -534,7 +556,9 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
     (square: number) => {
       if (position === null || !myTurn || busy !== null) return;
       if (selected !== null) {
-        const candidates = legalMovesFrom(position, selected).filter((candidate) => candidate.to === square);
+        const candidates = playableMoves(position).filter(
+          (candidate) => candidate.from === selected && candidate.to === square,
+        );
         if (candidates.length > 1) {
           setPromotion({ from: selected, to: square });
           return;
@@ -624,7 +648,7 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
               selected={selected}
               moves={boardMoves}
               lastMove={lastMove}
-              inCheck={!finished && isInCheck(position)}
+              inCheck={!finished && (match?.mode ?? modeChoice) === "classic" && isInCheck(position)}
               disabled={!myTurn || busy !== null || finished}
               onSquare={onSquare}
             />
@@ -636,7 +660,7 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
                 Promote {squareName(promotion.from)}–{squareName(promotion.to)} to
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
-                {promotionOptions("classic").map((code) => (
+                {promotionOptions(match?.mode ?? modeChoice).map((code) => (
                   <button
                     key={code}
                     type="button"
@@ -708,6 +732,36 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
                         className="mt-2 min-h-11 w-full border border-platinum/20 bg-ink-black/60 px-3 font-mono text-[11px] text-platinum placeholder:text-platinum-muted/60 focus:border-cyan-glow focus:outline-none focus:ring-1 focus:ring-cyan-glow"
                       />
                     </label>
+                    <div>
+                      <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-platinum-muted">
+                        Ruleset
+                      </span>
+                      <div role="radiogroup" aria-label="Ruleset" className="mt-2 grid grid-cols-2 gap-2">
+                        {(["classic", "anti"] as const).map((option) => (
+                          <button
+                            key={option}
+                            role="radio"
+                            type="button"
+                            aria-checked={modeChoice === option}
+                            onClick={() => setModeChoice(option)}
+                            className={[
+                              "min-h-11 border px-3 text-left font-mono text-[10px] uppercase tracking-[0.12em] transition-colors focus:outline-none focus:ring-2 focus:ring-cyan-glow",
+                              modeChoice === option
+                                ? "border-cyan-glow/60 bg-cyan-glow/10 text-cyan-glow"
+                                : "border-platinum/20 text-platinum-muted hover:border-platinum/40 hover:text-platinum",
+                            ].join(" ")}
+                          >
+                            {MODE_RULES[option].name}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="mt-2 text-xs leading-5 text-platinum-muted">
+                        {MODE_RULES[modeChoice].seal}. {MODE_RULES[modeChoice].win}
+                      </p>
+                      <p className="mt-1 text-xs leading-5 text-platinum-muted">
+                        The ruleset is signed before the first move, so it is part of the match, not a setting.
+                      </p>
+                    </div>
                     <p className="text-xs leading-5 text-platinum-muted">
                       You are White. The match is created the moment you sign, and the code it returns is what the
                       other wallet needs — 100 base units each, held until the game is decided.
@@ -795,6 +849,15 @@ export default function ChessPvp({ gameId, onLeave }: ChessPvpProps) {
                 </div>
                 {opponentAddress !== null ? (
                   <p className="mt-3 font-mono text-[10px] text-platinum-muted">
+                    Ruleset {MODE_RULES[match.mode].name}
+                  </p>
+                ) : (
+                  <p className="mt-3 font-mono text-[10px] text-platinum-muted">
+                    Ruleset {MODE_RULES[match.mode].name}
+                  </p>
+                )}
+                {opponentAddress !== null ? (
+                  <p className="mt-1 font-mono text-[10px] text-platinum-muted">
                     Opponent {shortAddress(opponentAddress)}
                     {myColour !== null ? ` · you are ${myColour === "white" ? "White" : "Black"}` : ""}
                   </p>
