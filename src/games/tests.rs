@@ -19525,6 +19525,123 @@ mod chess_verified {
         assert_eq!(receipt.reward_units, 100, "one win pays the documented amount");
     }
 
+    /// The classic payload both clients write, byte for byte, as the service reads it.
+    ///
+    /// The literal is the payload inside the pinned `fools-mate/white-is-mated` vector — the bytes the shipped referee
+    /// was fed when its verdict was recorded. The website asserts that its own encoder frames to that vector
+    /// (`chess-result.test.ts`), and the Android suite pins the same encoder against a literal of its own; what is
+    /// tested here is the third side: that this service reads *those bytes* and replays the game they describe.
+    ///
+    /// The game is a loss for White, so the report is refused — and the refusal is the evidence. "The referee reads the
+    /// final position as a loss" can only be said after four plies were replayed from the payload, which is a stronger
+    /// statement about the layout than an acceptance would have been, because it names which side the board decided for.
+    #[tokio::test]
+    async fn the_classic_payload_both_clients_write_is_replayed_by_the_service() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        approve_shipped_referee(&h, CHESS_CHAIN, 0x27);
+
+        // f3 e5 g4 Qh4#: chain 3, day 20000, White, no start, unclaimed, four plies.
+        const FOOLS_MATE: &str = "010203000000204e000000000004000d15003424000e1e003b1f00";
+        let mut request = h.chess(A, GAME_ID_1);
+        request.payload = Some(FOOLS_MATE.to_string());
+        match h.service.submit_chess_result(request, None).await {
+            Err(GamesError::AnswerRefused(message)) => assert!(
+                message.contains("not a win for the player"),
+                "the refusal is about the board, which means the payload was read: {message}"
+            ),
+            other => panic!("expected the referee to read the board and refuse it, got {other:?}"),
+        }
+        // Nothing half-recorded: a refused report leaves no win for the day.
+        assert!(
+            h.service.store().wins_for_day("chess", DAY).unwrap().is_empty(),
+            "a refused report writes nothing"
+        );
+    }
+
+    /// The `result/v2` payload both clients write is read at v2's offsets, not at v1's.
+    ///
+    /// The literal is the anti game the website and the Android suite both pin
+    /// (`chess-result.test.ts`, `ChessResignationTest.the_same_anti_game_is_the_same_bytes_on_both_clients`). Two
+    /// reports of it, and the two refusals prove the parser read the version *and* the ruleset byte:
+    ///
+    /// * reported as `classic`, it is refused because the payload names variant 2 — a parser that read v2 at v1's
+    ///   offsets would have seen a flag byte of 2 and no variant at all;
+    /// * reported as `anti`, it gets past every version check to the referee, which finds three plies unfinished.
+    #[tokio::test]
+    async fn the_v2_payload_both_clients_write_is_read_at_v2s_offsets() {
+        let h = harness(Options::default());
+        const ANTI: &str = "020203000000204e00000002000103000c1c003323001c2300";
+
+        let mut as_classic = h.chess(A, GAME_ID_1);
+        as_classic.mode = "classic".into();
+        as_classic.payload = Some(ANTI.to_string());
+        match h.service.submit_chess_result(as_classic, None).await {
+            Err(GamesError::Invalid(message)) => assert!(
+                message.contains("variant 2") && message.contains("classic"),
+                "the variant byte is read where v2 puts it: {message}"
+            ),
+            other => panic!("expected the variant to be read and refused, got {other:?}"),
+        }
+
+        let mut as_anti = h.chess(A, GAME_ID_2);
+        as_anti.mode = "anti".into();
+        as_anti.payload = Some(ANTI.to_string());
+        match h.service.submit_chess_result(as_anti, None).await {
+            // The variant matched, so the anti ruleset judged it — and three plies are not a result.
+            Err(GamesError::AnswerRefused(message)) => assert!(
+                message.contains("unfinished"),
+                "the referee ran and found no result: {message}"
+            ),
+            other => panic!("expected the anti board to be undecided, got {other:?}"),
+        }
+        assert!(h.service.store().wins_for_day("chess", DAY).unwrap().is_empty());
+    }
+
+    /// A `result/v2` win is judged and paid exactly like v1's, for the mode that needs it.
+    ///
+    /// Random is the one mode whose v2 payload carries a start as well as a variant, so it exercises both additions at
+    /// once — the byte at 11 and the FEN after the header. If the clients wrote v2 at v1's offsets this report would be
+    /// a different game, and if the service read it that way the start would not be the issued one.
+    #[tokio::test]
+    async fn a_v2_win_is_judged_and_paid_like_a_v1_win() {
+        let h = harness(Options::default());
+        fund(&h).await;
+        approve_shipped_referee(&h, CHESS_CHAIN, 0x28);
+        h.service
+            .store()
+            .record_chess_start(A, &h.service.today(), STANDARD, h.service.now())
+            .expect("the fixture files today's start");
+
+        // The scholar's mate under the Random ruleset: variant 1, the issued start, seven plies.
+        const RANDOM: u8 = 1;
+        let moves = [
+            (0x0cu8, 0x1cu8, 0u8),
+            (0x34, 0x24, 0),
+            (0x05, 0x1a, 0),
+            (0x39, 0x2a, 0),
+            (0x03, 0x27, 0),
+            (0x3e, 0x2d, 0),
+            (0x27, 0x35, 0),
+        ];
+        let payload = chess_v2_payload_for(RANDOM, &moves, Some(STANDARD));
+        assert_eq!(payload[0], 2, "the payload is v2");
+        assert_eq!(payload[11], RANDOM, "and names its ruleset where v2 puts it");
+
+        let mut request = h.chess(A, GAME_ID_1);
+        request.mode = "random".into();
+        request.payload = Some(hex::encode(&payload));
+        let receipt = h
+            .service
+            .submit_chess_result(request, None)
+            .await
+            .expect("a judged v2 win is recorded");
+
+        assert!(receipt.verified, "the approved referee judged the v2 payload");
+        assert_eq!(receipt.outcome, Some("rewarded"));
+        assert_eq!(receipt.reward_units, 100);
+    }
+
     #[tokio::test]
     async fn the_same_win_without_an_approval_is_recorded_and_worth_nothing() {
         let h = harness(Options::default());

@@ -5,6 +5,7 @@ import {
   frameResultPayload,
   ResultPayloadError,
   resultPayloadHex,
+  RESULT_PAYLOAD_VERSION,
   RESULT_FLAG_DRAW_AGREED,
   RESULT_FLAG_FEN_START,
   RESULT_HEADER_BYTES,
@@ -13,6 +14,7 @@ import {
   toHex,
   type ResultPayloadOptions,
 } from "@/lib/chess-result";
+import { MODE_RULES, PLAY_MODES, type PlayMode } from "@/lib/chess-ui";
 import {
   judgeFrame,
   newGame,
@@ -293,5 +295,72 @@ describe("the result/v2 payload", () => {
     expect(() => buildResultPayload({ game: foolsMate(), ...CLASSIC, variant: VARIANT_ANTI })).toThrow(
       ResultPayloadError,
     );
+  });
+});
+
+/**
+ * What each of the two screens actually puts on the wire, per mode.
+ *
+ * The suites above prove the encoder against the referee's own vectors. This one proves the *decision* about which
+ * version to build, because that decision lives a layer up: `ChessPlay` passes `MODE_RULES[gameMode].variant`, so that
+ * table is the only place a mode's version is chosen, and `ChessPvp` passes no variant at all because a signed event
+ * carries no mode and the service refuses `result/v2` there by name.
+ *
+ * The classic literal is shared on purpose: the Android suite pins the same 30 bytes
+ * (`ChessResignationTest.the_classic_game_is_the_bytes_the_web_suite_and_the_referee_pin`) and the service replays them
+ * (`games::tests::chess_verified::the_classic_payload_both_clients_write_is_replayed_by_the_service`). Two clients
+ * agreeing with each other proves nothing; both agreeing with the referee is the claim worth pinning.
+ */
+describe("what each screen sends", () => {
+  const randomStart = (): Position => {
+    const start = parseFen("1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1", VARIANT_RANDOM);
+    if (start === null) throw new Error("the Random fixture must parse");
+    return start;
+  };
+
+  it("sends the classic bytes the phone and the service also pin", () => {
+    const payload = buildResultPayload({ game: foolsMate(), ...CLASSIC });
+    expect(toHex(payload)).toBe("010203000000204e000000000004000d15003424000e1e003b1f00");
+  });
+
+  it("builds the version MODE_RULES asks for, for every mode the page offers", () => {
+    const fixtures: Record<PlayMode, ChessGame> = {
+      classic: foolsMate(),
+      random: play(randomStart(), [move("e2", "e4")]),
+      anti: play(antiStart(), [move("e2", "e4")]),
+    };
+    // Classic is the version `result/v1` was written for; the other two name a ruleset v1 cannot carry.
+    expect(RESULT_PAYLOAD_VERSION).toBe(1);
+    for (const mode of PLAY_MODES) {
+      const variant = MODE_RULES[mode].variant;
+      const payload = buildResultPayload({
+        game: fixtures[mode],
+        chainId: 3,
+        day: 20_000,
+        playerSide: WHITE,
+        claimed: "unfinished",
+        variant,
+      });
+      expect(payload[0], mode).toBe(variant === undefined ? 1 : 2);
+      if (variant === undefined) {
+        expect(mode).toBe("classic");
+      } else {
+        // Where v2 puts it — at 11, which v1 uses for flags.
+        expect(payload[11], mode).toBe(variant);
+      }
+    }
+  });
+
+  it("files a PvP ending on v1, which is the only version the event route reads", () => {
+    // The shape `ChessPvp.fileEvent` builds: no `variant`, so a v1 payload. The alternative is discovering the
+    // service's refusal after a whole game has been played.
+    const hex = resultPayloadHex({
+      game: foolsMate(),
+      chainId: 3,
+      day: 20_000,
+      playerSide: WHITE,
+      claimed: "win",
+    });
+    expect(hex.slice(0, 2)).toBe("01");
   });
 });

@@ -145,15 +145,6 @@ impl Kind {
         })
     }
 
-    fn from_promotion_code(code: u8) -> Option<Kind> {
-        Some(match code {
-            0 => Kind::Queen,
-            1 => Kind::Rook,
-            2 => Kind::Bishop,
-            3 => Kind::Knight,
-            _ => return None,
-        })
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1327,70 +1318,6 @@ fn finish(
     })
 }
 
-/// Builds the payload an adapter module is handed — the exact bytes [`verify_canonical`] reads back — after the
-/// checks that need the text replay. It does not replay the game: legality is decided in one place, in
-/// [`verify_canonical`], so the host and the module cannot drift apart.
-pub fn payload_for(replay: &Replay, expected: &Expected) -> Result<Vec<u8>, RefereeError> {
-    if replay.v != FORMAT_VERSION {
-        return Err(RefereeError::UnknownFormat { found: replay.v });
-    }
-    if replay.rules != RULES_V1 {
-        return Err(RefereeError::UnknownRules {
-            found: replay.rules.clone(),
-        });
-    }
-    let mode =
-        Mode::from_name(&replay.mode).ok_or(RefereeError::EnvelopeMismatch { field: "mode" })?;
-    if mode != expected.mode {
-        return Err(RefereeError::EnvelopeMismatch { field: "mode" });
-    }
-    if replay.chain_id != expected.chain_id {
-        return Err(RefereeError::EnvelopeMismatch {
-            field: "chain_id",
-        });
-    }
-    let player = parse_player(&replay.player)?;
-    if player != parse_player(expected.player)? {
-        return Err(RefereeError::EnvelopeMismatch { field: "player" });
-    }
-    if replay.moves.len() > MAX_PLIES {
-        return Err(RefereeError::TooManyPlies {
-            found: replay.moves.len(),
-            limit: MAX_PLIES,
-        });
-    }
-    if replay.start.fen.len() > MAX_REPLAY_BYTES {
-        return Err(RefereeError::TooLarge {
-            bytes: replay.start.fen.len(),
-            limit: MAX_REPLAY_BYTES,
-        });
-    }
-
-    let start = Position::from_fen(&replay.start.fen)?;
-    let start_fen = start.to_fen();
-    let mut moves: Vec<Move> = Vec::with_capacity(replay.moves.len());
-    for (index, text) in replay.moves.iter().enumerate() {
-        moves.push(parse_uci(text).map_err(|_| RefereeError::IllegalMove {
-            ply: index + 1,
-            mv: text.clone(),
-        })?);
-    }
-    let envelope = canonical_envelope(replay.chain_id, mode, &player, &start_fen, &moves);
-    if envelope.len() > MAX_REPLAY_BYTES {
-        return Err(RefereeError::TooLarge {
-            bytes: envelope.len(),
-            limit: MAX_REPLAY_BYTES,
-        });
-    }
-    let claimed = Outcome::from_claimed(&replay.claimed.result);
-    Ok(adapter_payload(
-        replay.chain_id,
-        claimed,
-        replay.claimed.plies,
-        &envelope,
-    ))
-}
-
 /// Replays the game and returns what the referee found. A returned value means every move was legal and the game
 /// reached a decision; a refusal means the evidence is not usable, not that the player lost.
 pub fn verify(replay: &Replay, expected: &Expected) -> Result<VerifiedGame, RefereeError> {
@@ -1456,191 +1383,21 @@ pub fn verify(replay: &Replay, expected: &Expected) -> Result<VerifiedGame, Refe
     )
 }
 
-// --- the adapter payload -----------------------------------------------------------------------------------
-
-/// The payload version carried by the bytes an adapter module receives.
-pub const PAYLOAD_VERSION: u8 = 1;
-/// `u8 version ‖ u32le expected_chain ‖ u8 claimed_result ‖ u16le claimed_plies ‖ u32le envelope_len`.
-pub const PAYLOAD_HEADER_BYTES: usize = 12;
-
-/// Builds the exact bytes an adapter module is given as its payload. The host and the module share this function, so
-/// the two cannot disagree about the layout.
-pub fn adapter_payload(
-    chain_id: u32,
-    claimed_result: Option<Outcome>,
-    claimed_plies: u32,
-    envelope: &[u8],
-) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(PAYLOAD_HEADER_BYTES + envelope.len());
-    payload.push(PAYLOAD_VERSION);
-    payload.extend_from_slice(&chain_id.to_le_bytes());
-    payload.push(claimed_result.map(Outcome::code).unwrap_or(0));
-    payload.extend_from_slice(&(claimed_plies.min(u16::MAX as u32) as u16).to_le_bytes());
-    payload.extend_from_slice(&(envelope.len() as u32).to_le_bytes());
-    payload.extend_from_slice(envelope);
-    payload
-}
-
-/// A cursor over bytes that refuses to read past the end.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, at: 0 }
-    }
-
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(count)?;
-        let slice = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(slice)
-    }
-
-    fn byte(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let bytes = self.take(2)?;
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let bytes = self.take(4)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn done(&self) -> bool {
-        self.at == self.bytes.len()
-    }
-}
-
-fn truncated() -> RefereeError {
-    RefereeError::BadEnvelope {
-        reason: "the payload ends before it says it does",
-    }
-}
-
-/// Verifies the canonical payload — the same bytes an adapter module receives — so the host and the module run one set
-/// of rules over one set of bytes. `player` is the address the caller has already established; the payload's own
-/// address must match it, and its chain must match the chain the payload names as expected.
-pub fn verify_canonical(payload: &[u8], player: &[u8; 32]) -> Result<VerifiedGame, RefereeError> {
-    let limit = MAX_REPLAY_BYTES + PAYLOAD_HEADER_BYTES;
-    if payload.len() > limit {
-        return Err(RefereeError::TooLarge {
-            bytes: payload.len(),
-            limit,
-        });
-    }
-
-    let mut header = Reader::new(payload);
-    let version = header.byte().ok_or_else(truncated)?;
-    if version != PAYLOAD_VERSION {
-        return Err(RefereeError::BadEnvelope {
-            reason: "unknown payload version",
-        });
-    }
-    let expected_chain = header.u32().ok_or_else(truncated)?;
-    let claimed_code = header.byte().ok_or_else(truncated)?;
-    let claimed_result = match claimed_code {
-        0 => None,
-        code => Some(Outcome::from_code(code).ok_or(RefereeError::BadEnvelope {
-            reason: "the claimed result is not one of the four",
-        })?),
-    };
-    let claimed_plies = u32::from(header.u16().ok_or_else(truncated)?);
-    let envelope_len = header.u32().ok_or_else(truncated)? as usize;
-    let envelope = header.take(envelope_len).ok_or_else(truncated)?;
-    if !header.done() {
-        return Err(RefereeError::BadEnvelope {
-            reason: "the payload carries bytes after the envelope",
-        });
-    }
-
-    let mut body = Reader::new(envelope);
-    let tag = body.take(RULES_V1.len()).ok_or_else(truncated)?;
-    if tag != RULES_V1.as_bytes() {
-        return Err(RefereeError::UnknownRules {
-            found: String::from_utf8_lossy(tag).into_owned(),
-        });
-    }
-    let format = body.byte().ok_or_else(truncated)?;
-    if format != FORMAT_VERSION {
-        return Err(RefereeError::UnknownFormat { found: format });
-    }
-    let chain_id = body.u32().ok_or_else(truncated)?;
-    if chain_id != expected_chain {
-        return Err(RefereeError::EnvelopeMismatch { field: "chain_id" });
-    }
-    let mode = Mode::from_code(body.byte().ok_or_else(truncated)?).ok_or(RefereeError::BadEnvelope {
-        reason: "the mode code is not one of the three",
-    })?;
-    let envelope_player = body.take(32).ok_or_else(truncated)?;
-    if envelope_player != player {
-        return Err(RefereeError::EnvelopeMismatch { field: "player" });
-    }
-    let fen_len = body.u16().ok_or_else(truncated)? as usize;
-    let fen = body.take(fen_len).ok_or_else(truncated)?;
-    let fen = std::str::from_utf8(fen).map_err(|_| RefereeError::BadFen {
-        reason: "the starting position is not text",
-    })?;
-    let count = body.u16().ok_or_else(truncated)? as usize;
-    if count > MAX_PLIES {
-        return Err(RefereeError::TooManyPlies {
-            found: count,
-            limit: MAX_PLIES,
-        });
-    }
-    let mut moves: Vec<Move> = Vec::with_capacity(count);
-    for _ in 0..count {
-        let from = body.byte().ok_or_else(truncated)?;
-        let to = body.byte().ok_or_else(truncated)?;
-        let promotion = match body.byte().ok_or_else(truncated)? {
-            255 => None,
-            code => Some(Kind::from_promotion_code(code).ok_or(RefereeError::BadEnvelope {
-                reason: "the promotion code is not one of the four",
-            })?),
-        };
-        if from as usize >= SQUARES || to as usize >= SQUARES {
-            return Err(RefereeError::IllegalMove {
-                ply: moves.len() + 1,
-                mv: format!("{from:02x}{to:02x}"),
-            });
-        }
-        moves.push(Move {
-            from,
-            to,
-            promotion,
-        });
-    }
-    if !body.done() {
-        return Err(RefereeError::BadEnvelope {
-            reason: "the envelope carries bytes after the moves",
-        });
-    }
-
-    let start = Position::from_fen(fen)?;
-    let start_fen = start.to_fen();
-    let mut position = start;
-    let mut played: Vec<Move> = Vec::with_capacity(moves.len());
-    for (index, mv) in moves.iter().enumerate() {
-        position = play_one(&position, *mv, mode, index + 1)?;
-        played.push(*mv);
-    }
-    finish(
-        &start_fen,
-        chain_id,
-        mode,
-        player,
-        &played,
-        position,
-        claimed_result,
-        claimed_plies,
-    )
-}
+// --- why the native referee surface is not here ------------------------------------------
+//
+// `src/chess` owns the *rules*: `Position`, `Move`, `Mode`, `finish`, and the FEN reader that `chess_start` uses to
+// validate an issued start. That is the part the service runs.
+//
+// It used to also carry a second referee: `adapter_payload` wrote the frame a module is handed, and
+// `verify_canonical` read that frame back and replayed the game itself. Neither was ever called — the service judges a
+// chess result with the embedded wasm module (`games::adapters::CHESS_REFEREE`, through `GamesService::board_record`),
+// and the browser and the phone carry their own ports of the same rules. A native referee that nothing calls is worse
+// than no referee: it reads as a second judge, it accepted a different frame from the one the runner builds
+// (`games::runner::split_input`), and its `PAYLOAD_VERSION` was mistaken for the `result/v1`/`result/v2` version that
+// it never was. The frame version the runtime uses is `games::adapter::ABI_VERSION`, and it is one number in one place.
+//
+// So the surface is gone rather than gated behind `cfg(test)`: a test-only copy would keep the same trap, one build
+// flag quieter. What remains here is what a caller can reach, and nothing in this file decides a reported result.
 
 #[cfg(test)]
 mod tests;

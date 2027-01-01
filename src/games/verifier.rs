@@ -30,6 +30,9 @@
 use super::adapter::OUTPUT_BYTES;
 use super::identity;
 use super::store::{GamesStore, StoreError};
+// Only the submission-proof helper below uses the key type, and that helper is a test. The live gate verifies through
+// `catalog::verify_admin_signature`, which owns its own import of it.
+#[cfg(test)]
 use crate::QuantumKeyPair;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
@@ -524,6 +527,15 @@ pub fn signed_fields<'a>(
 /// Returns the signing address. Any failure is the same `BadProof`: the caller learns that the proof did not
 /// hold, not which field was wrong — a checker that answers "the fuel was different" is an oracle for
 /// reconstructing a captured proof field by field.
+///
+/// **This is a test helper, not the gate.** A submission that arrives over HTTP is authorised by
+/// `GamesService::authorize_digest`, which checks the same three things in the order a request needs them
+/// (`catalog::check_timestamp`, `catalog::check_nonce`, `catalog::verify_admin_signature`) and then asks the ledger
+/// whether the signing address owns the chain. This function was public and looked like the authority while no
+/// handler called it, which is how a second, un-consulted gate starts life: someone reads it, assumes it runs, and
+/// the check that actually holds is the one nobody documented. The tests below use it because it answers one
+/// question without a service; nothing that serves a request may.
+#[cfg(test)]
 pub fn verify_submission_proof(
     fields: &SignedSubmission<'_>,
     public_key_hex: &str,

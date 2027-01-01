@@ -88,9 +88,10 @@ pub(super) fn json_config() -> web::JsonConfig {
 /// The room a verifier submission body needs beyond its vector bytes.
 ///
 /// Counted rather than guessed: 64 vectors of a 64-character name, two 64-character hashes, 76 characters of
-/// expected-output hex and their JSON keys is about 23 KB; the public key and signature are bounded at 16 384
-/// hex characters each by `verifier::verify_submission_proof`, which is 32 KB; every other field — ids,
-/// schemas, numbers, the nonce and punctuation — is under 1 KB. That is roughly 56 KB, and 64 KiB leaves
+/// expected-output hex and their JSON keys is about 23 KB; the public key and signature are bounded at
+/// `catalog::MAX_HEX_CHARS` (16 384) characters each by the decoder that actually reads them, `catalog::decode`
+/// inside `catalog::verify_admin_signature`, which is 32 KB; every other field — ids, schemas, numbers, the nonce
+/// and punctuation — is under 1 KB. That is roughly 56 KB, and 64 KiB leaves
 /// headroom. `the_largest_submission_the_limit_accepts_fits_and_is_accepted` measures the real body instead
 /// of trusting this arithmetic.
 const VERIFIER_SUBMIT_OVERHEAD_BYTES: usize = 64 * 1024;

@@ -273,6 +273,57 @@ class ChessResignationTest {
     }
 
     @Test
+    fun the_classic_game_is_the_bytes_the_web_suite_and_the_referee_pin() {
+        // 1. f3 e5 2. g4 Qh4# — chain 3, day 20000, White, unclaimed, Classic.
+        //
+        // This literal is the payload inside the pinned `fools-mate/white-is-mated` vector, which is the frame the
+        // shipped referee was fed when its verdict was recorded. Three things assert the same 30 bytes:
+        // `chess-result.test.ts` from the web encoder, this test from the phone's, and
+        // `games::tests::chess_verified::the_classic_payload_both_clients_write_is_replayed_by_the_service`, which
+        // posts exactly this hex and gets the board read back as a loss for White. Two clients agreeing with each
+        // other would prove nothing; both agreeing with the referee is the claim worth pinning.
+        // Board coordinates, which is what the screen hands over: rank 0 is drawn at the top, so f2 is 53 and e7 is
+        // 12. The encoder converts to the payload's a1 = 0 before writing, which is why the literal below carries
+        // 0d15 for f2-f3 rather than 352d.
+        val moves = listOf(
+            Move(from = 53, to = 45), // f2-f3
+            Move(from = 12, to = 28), // e7-e5
+            Move(from = 54, to = 38), // g2-g4
+            Move(from = 3, to = 39), // d8-h4#
+        )
+        val payload = ChessPayload.encode(
+            3,
+            20_000,
+            Side.White,
+            null,
+            moves,
+            claimed = ChessPayload.CLAIM_NONE,
+        )
+        assertEquals("010203000000204e000000000004000d15003424000e1e003b1f00", GameEventSigner.toHex(payload))
+    }
+
+    @Test
+    fun every_mode_names_its_ruleset_where_its_version_puts_it() {
+        // The mapping the board reports with, asserted as bytes instead of as a comment: Classic stays on result/v1,
+        // and the two rulesets v1 cannot describe name themselves at the offset v2 gives them. The web's play screen
+        // reads the same decision out of `MODE_RULES`, so a mode added on one client cannot quietly pick a version on
+        // its own.
+        val quiet = listOf(Move(from = 13, to = 21))
+        val randomFen = "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1"
+
+        val classic = ChessPayload.forWin(ChessMode.Classic, 3, 20_000, null, quiet)
+        assertEquals(ChessPayload.VERSION_V1.toByte(), classic[0])
+
+        val random = ChessPayload.forWin(ChessMode.Random, 3, 20_000, randomFen, quiet)
+        assertEquals(ChessPayload.VERSION_V2.toByte(), random[0])
+        assertEquals(ChessPayload.VARIANT_RANDOM.toByte(), random[11])
+
+        val anti = ChessPayload.forWin(ChessMode.AntiChess, 3, 20_000, null, quiet)
+        assertEquals(ChessPayload.VERSION_V2.toByte(), anti[0])
+        assertEquals(ChessPayload.VARIANT_ANTI.toByte(), anti[11])
+    }
+
+    @Test
     fun an_anti_resignation_cannot_travel_as_result_v1() {
         // The flow is where the quiet bug was: the snapshot had no ruleset, so an anti resignation was written as v1
         // and would have been judged by standard rules. It now carries the mode, and the payload says so.
