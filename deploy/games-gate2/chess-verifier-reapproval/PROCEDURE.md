@@ -52,9 +52,14 @@ The package generator already refuses anything but the runtime id (`p3_2_package
 cd /home/valerian/UltraNet_Linux
 python3 scripts/chess-verifier-check.py --expect-hash 3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c
 python3 scripts/p32-chess-package.py --check              # the committed package is the generator's output
-python3 scripts/p32-chess-package.py --write              # regenerate for the artefact in this checkout
-python3 scripts/p32-chess-package.py --digest <nonce> $(date +%s)
+python3 scripts/p32-chess-package.py                      # no flag: rewrite body + manifest for this artefact
+python3 scripts/p32-chess-package.py --digest <nonce> <timestamp>
 ```
+
+The timestamp is the **service's** clock, not this workstation's — the node runs behind, and the 300-second proof
+window is measured there. Read it from the `Date` header of `api.ultranetwork.cc`; the prepared pair (nonce,
+timestamp, digest) and the exact commands are in [`OWNER-SIGN-REQUEST.md`](./OWNER-SIGN-REQUEST.md). A pair is good
+for five minutes: past that, regenerate rather than sign a stale one.
 
 The digest printed in the last line is the only thing the owner signs. **The nonce and timestamp used here are the
 ones that must go into the body** — `p32-chess-submit.py` refuses when they disagree with the signed digest, which is
