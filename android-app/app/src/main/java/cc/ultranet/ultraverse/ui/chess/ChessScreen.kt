@@ -1,6 +1,7 @@
 package cc.ultranet.ultraverse.ui.chess
 
 import cc.ultranet.ultraverse.ui.games.PlayGates
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,14 +34,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -655,9 +654,6 @@ internal fun ChessBoard(
     Column(modifier = Modifier.fillMaxWidth()) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val squareSize = (maxWidth - rail) / 8
-            val density = LocalDensity.current
-            val glyphSize = with(density) { (squareSize.toPx() * 0.66f).toSp() }
-            val glyphLineHeight = with(density) { (squareSize.toPx() * 0.8f).toSp() }
             Row {
                 Column(modifier = Modifier.width(rail).height(squareSize * 8)) {
                     for (rank in 0 until 8) {
@@ -757,41 +753,36 @@ internal fun ChessBoard(
                                         )
                                     }
                                     val piece = position.pieceAt(square)
-                                    if (piece != ' ') {
-                                        val white = piece.isUpperCase()
-                                        Text(
-                                            text = glyph(piece),
-                                            color = if (white) UltraVerseColors.boardPieceWhite
-                                            else UltraVerseColors.boardPieceBlack,
-                                            fontSize = glyphSize,
-                                            fontFamily = FontFamily.Serif,
-                                            lineHeight = glyphLineHeight,
-                                            style = TextStyle(
-                                                shadow = Shadow(
-                                                    color = if (white) UltraVerseColors.boardPieceWhiteEdge
-                                                    else UltraVerseColors.boardPieceBlackEdge,
-                                                    offset = Offset(0.8f, 0.8f),
-                                                    blurRadius = 2f,
-                                                ),
-                                            ),
-                                        )
-                                    }
                                     if (square in destinations && piece == ' ') {
                                         Box(
                                             Modifier
-                                                .size(squareSize * 0.24f)
+                                                .size(squareSize * DESTINATION_DISC)
                                                 .background(UltraVerseColors.cyan, CircleShape),
                                         )
                                     }
                                     if (square in destinations && piece != ' ') {
                                         // A capture is violet, gold only when the ruleset compels it:
-                                        // "you may take" and "you must take" are different games.
+                                        // "you may take" and "you must take" are different games. The ring sits under
+                                        // the piece, as it does on the website: it reads around the silhouette rather
+                                        // than across the face of the piece it is offering.
                                         val ring =
                                             if (forcedCapture) UltraVerseColors.gold else UltraVerseColors.violet
                                         Box(
                                             Modifier
-                                                .size(squareSize * 0.86f)
+                                                .size(squareSize * CAPTURE_RING)
                                                 .border(3.dp, ring.copy(alpha = 0.9f), CircleShape),
+                                        )
+                                    }
+                                    // The piece is painted last, so every mark sits behind its silhouette — the order
+                                    // the website paints in, and the only way a capture ring and the last-move tape
+                                    // look the same on both clients. Its content description is null on purpose: the
+                                    // square already names the piece, and a second label would read it twice.
+                                    pieceArt(piece)?.let { art ->
+                                        Image(
+                                            painter = painterResource(art),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(PIECE_INSET),
                                         )
                                     }
                                 }
@@ -968,18 +959,4 @@ private fun ChessPosition.occupantSide(square: Int): Side? = when {
     else -> Side.Black
 }
 
-private fun glyph(piece: Char): String = when (piece) {
-    'K' -> "♔"
-    'Q' -> "♕"
-    'R' -> "♖"
-    'B' -> "♗"
-    'N' -> "♘"
-    'P' -> "♙"
-    'k' -> "♚"
-    'q' -> "♛"
-    'r' -> "♜"
-    'b' -> "♝"
-    'n' -> "♞"
-    'p' -> "♟"
-    else -> ""
-}
+
