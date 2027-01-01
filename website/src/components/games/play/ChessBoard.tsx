@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useMemo, useRef, useState } from "react";
+import Piece from "@/components/games/play/ChessPieces";
 import { targetKinds, type TargetKind } from "@/lib/chess-ui";
 import {
   BISHOP,
@@ -47,22 +48,6 @@ import {
  * | check | frame plus a wash under the king | amber — the rules speaking |
  * | a compelled capture | hatch, dashed frame, struck cross | amber |
  */
-
-/**
- * One silhouette per piece, drawn solid.
- *
- * A hollow outline glyph reads as an empty square at phone size, and the board has to answer "whose piece is this"
- * before anything else. So both sides share this set and the side is carried by fill and contour: bone body with an
- * ink edge, ink body with a bone edge. Two solid inks, never one outline and one solid.
- */
-const PIECE_GLYPHS: Readonly<Record<number, string>> = {
-  [PAWN]: "♟",
-  [KNIGHT]: "♞",
-  [BISHOP]: "♝",
-  [ROOK]: "♜",
-  [QUEEN]: "♛",
-  [KING]: "♚",
-};
 
 const PIECE_NAMES: Readonly<Record<number, string>> = {
   [PAWN]: "pawn",
@@ -302,20 +287,7 @@ function SquareButton({
         />
       ) : null}
       {hazard ? <HazardMark /> : isTarget ? <TargetMark capture={target === "capture"} /> : null}
-      {pieceByte !== 0 ? (
-        <span
-          aria-hidden="true"
-          className={[
-            "relative select-none leading-none",
-            "text-[clamp(1.85rem,5.3vw,3.3rem)]",
-            colour === WHITE
-              ? "text-piece-white [-webkit-text-stroke:1.6px_var(--color-piece-white-edge)]"
-              : "text-piece-black [-webkit-text-stroke:1.4px_var(--color-piece-black-edge)]",
-          ].join(" ")}
-        >
-          {PIECE_GLYPHS[kindOf(pieceByte)]}
-        </span>
-      ) : null}
+      {pieceByte !== 0 && colour !== null ? <Piece kind={kindOf(pieceByte)} colour={colour} /> : null}
     </button>
   );
 }
