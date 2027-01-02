@@ -8,8 +8,9 @@ import { gamesPost, isRecord } from "@/lib/games-transport";
  *
  * `POST /api/games/chess/results` takes the `result/v1` payload — not the ABI frame — together with the address
  * that played it, and replays it through the shipped referee before it records anything. A payload the board does
- * not support is refused, which is the point: the receipt says `verified: false` because no approved verifier
- * judges chess, but a claim the referee contradicts never becomes a receipt at all.
+ * not support is refused, which is the point: a claim the referee contradicts never becomes a receipt at all.
+ * Whether a receipt comes back `verified` is the service's own answer — an approval that names the referee which
+ * replayed it — and this file neither assumes one nor upgrades it.
  *
  * What this file does not do: decide the result. It sends what `chess-rules.ts` already decided and reads the
  * service's answer back without improving it. `verified`, `outcome` and `reason` are the service's words, and the
@@ -98,7 +99,7 @@ export interface ChessResultRequest {
 export interface ChessResultReport {
   readonly game: string;
   readonly win: boolean;
-  /** Whether an approved verifier proved the win. Chess reports say `false`, and the page says so too. */
+  /** Whether an approved verifier proved the win: `false` is a recorded claim, `true` a judged result. */
   readonly verified: boolean;
   /** `rewarded`, `recorded`, or `null` when the submission was not a win. */
   readonly outcome: string | null;
@@ -109,6 +110,15 @@ export interface ChessResultReport {
   readonly balanceUnits: number;
   /** SHA3-256 of the payload that was sent, so the receipt can be matched to the bytes and not to a summary. */
   readonly payloadSha3: string;
+  /**
+   * When this answer was read, in milliseconds since the epoch.
+   *
+   * The service's reply carries no timestamp — `WinResponse` has no such field, only the stored row's `created_at`
+   * — so the honest label a player can be shown is "reported at", on this device's clock. A claim filed before an
+   * approval and a judged win filed after it were otherwise indistinguishable, which is exactly how a paid game
+   * came to be read as a broken one.
+   */
+  readonly reportedAt: number;
 }
 
 /** Why a report could not be sent, or an answer could not be read. */
@@ -178,7 +188,11 @@ export async function reportChessResult(
  * can honestly display, so it is an error rather than a default. `success: false` is already turned into a
  * `GamesApiError` by the transport, and is refused here too so the reader cannot be used as a half-parser.
  */
-export function readChessResultReport(answer: unknown, payloadHex: string): ChessResultReport {
+export function readChessResultReport(
+  answer: unknown,
+  payloadHex: string,
+  now: () => number = Date.now,
+): ChessResultReport {
   if (!isRecord(answer)) throw new ChessReportError("The games service returned a body this client cannot read.");
   if (answer.success === false) throw new ChessReportError("The games service refused the reported result.");
   if (typeof answer.win !== "boolean") throw new ChessReportError("The service's answer does not say whether this was a win.");
@@ -197,6 +211,7 @@ export function readChessResultReport(answer: unknown, payloadHex: string): Ches
     duplicate: answer.duplicate === true,
     balanceUnits: readInteger(answer.balance_units),
     payloadSha3: toHex(sha3_256(hexToBytes(payloadHex))),
+    reportedAt: now(),
   };
 }
 

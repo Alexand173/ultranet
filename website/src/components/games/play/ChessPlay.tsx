@@ -782,6 +782,18 @@ function Strip({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
+/**
+ * The moment this page read the service's answer, in the reader's own zone.
+ *
+ * The reply carries no timestamp of its own, so this is a device clock and the label says "Reported" rather than
+ * presenting it as something the service stamped.
+ */
+function formatReportedAt(epochMs: number): string {
+  const when = new Date(epochMs);
+  if (Number.isNaN(when.getTime())) return "—";
+  return when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
 function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-baseline justify-between gap-3">
@@ -949,6 +961,9 @@ function ReportPanel({
     return (
       <div data-testid="chess-report" data-verified={String(report.verified)} data-outcome={report.outcome ?? ""}>
         <dl className="space-y-1.5 font-mono text-[11px]">
+          {/* First, because it is the fact the panel never showed: a claim filed before an approval and a judged win
+              filed after it read identically without it, and one was mistaken for a broken payout. */}
+          <Row label="Reported" value={formatReportedAt(report.reportedAt)} />
           <Row label="Verified" value={report.verified ? "yes" : "no"} />
           <Row label="Outcome" value={report.outcome ?? "—"} />
           <Row label="Reward" value={`${report.rewardUnits} units`} />
@@ -960,8 +975,8 @@ function ReportPanel({
         ) : null}
         <p className="mt-2 text-xs leading-5 text-platinum-muted">
           {report.verified
-            ? "The service verified this result."
-            : "The service filed this as a claim: no approved verifier judges chess yet, so it is not verified."}
+            ? "An approved verifier replayed this game and judged it a win."
+            : "No approved verifier judged this result when it was filed. A verifier approved afterwards does not re-judge a receipt that already exists."}
         </p>
         {payloadHex !== null ? (
           <details className="mt-3">

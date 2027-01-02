@@ -52,13 +52,25 @@ describe("reading the service's answer", () => {
     const report = readChessResultReport(answer(), PAYLOAD);
     expect(report.game).toBe("chess");
     expect(report.win).toBe(true);
-    // Chess has no approved verifier: a receipt that claimed otherwise would be the one lie this page could tell.
+    // The fixture says false, and the reader passes that through unchanged: upgrading it here would be the one lie
+    // this page could tell about money.
     expect(report.verified).toBe(false);
     expect(report.outcome).toBe("recorded");
     expect(report.rewardUnits).toBe(0);
     expect(report.duplicate).toBe(false);
     expect(report.reason).toBeNull();
     expect(report.message).toBeNull();
+  });
+
+  it("stamps the receipt with when it was read, because the reply carries no time of its own", () => {
+    // `WinResponse` has no timestamp field, so a panel that wanted to show "when" had nothing to show — and a claim
+    // filed before an approval looked the same as a win filed after it.
+    const pinned = 1_800_000_000_000;
+    expect(readChessResultReport(answer(), PAYLOAD, () => pinned).reportedAt).toBe(pinned);
+    // The default is the device clock, and it is always a number a panel can format rather than a missing field.
+    const live = readChessResultReport(answer(), PAYLOAD).reportedAt;
+    expect(Number.isFinite(live)).toBe(true);
+    expect(Math.abs(live - Date.now())).toBeLessThan(60_000);
   });
 
   it("carries the digest of the bytes that were sent, so a receipt matches a payload", () => {
