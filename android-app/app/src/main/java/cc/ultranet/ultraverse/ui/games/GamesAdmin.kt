@@ -45,8 +45,40 @@ internal data class AdminRoles(
     val pool: PoolSnapshot? = null,
     /** Set when a read failed, so the screen says why rather than showing an empty catalog as "no games". */
     val problem: String? = null,
+    /**
+     * Why the catalog could not be read, or null when it was.
+     *
+     * Beside [games] rather than folded into [problem], because it decides what the screen may assert: an unread
+     * catalog says nothing about whether a listing exists, so "your catalog holds no Chess listing" is only true
+     * when this is null.
+     */
+    val catalogProblem: String? = null,
+    /** The catalog was refused because this phone has no session: the owner view of it is not public. */
+    val catalogNeedsSignIn: Boolean = false,
+    /** Why the pool could not be read, or null when it was. `/pools/{id}` needs no session, so it usually was. */
+    val poolProblem: String? = null,
     val loading: Boolean = false,
 )
+
+/**
+ * A read's failure message, or null when it answered.
+ *
+ * The three reads behind this screen fail for different reasons — a missing session, an unreachable node, a timeout —
+ * and each has to be reportable on its own, so none of them is allowed to be swallowed by the one before it.
+ */
+private fun GamesResult<*>.messageOrNull(): String? = when (this) {
+    is GamesResult.Ok -> null
+    is GamesResult.Refused -> message
+    is GamesResult.Unavailable -> message
+}
+
+/**
+ * The service's own word for a refusal, or null when it was not one.
+ *
+ * `auth_required` is the code this screen turns on: it is the service saying it does not know who is asking, which is
+ * not the same as saying there is nothing to find.
+ */
+private fun GamesResult<*>.refusalCode(): String? = (this as? GamesResult.Refused)?.code
 
 /**
  * The two proofs the owner's actions need, and the wallet's own reason when it declined to make one — as an
@@ -103,6 +135,14 @@ internal class GamesAdmin(
     private val signer: AdminSigner,
     private val gamesApi: AdminGamesApi,
     private val appChainApi: AppChainGateway,
+    /**
+     * The wallet's key, for the one signature a read needs: the session that opens the owner view.
+     *
+     * A closure rather than a value because the wallet can be locked or replaced while this object lives — the key is
+     * asked for at the moment a session is wanted, and null means this phone cannot make one. It is the same
+     * [GamesSigner] the reward paths sign in with, so a phone that can submit a win can also list what it owns.
+     */
+    private val wallet: () -> GamesSigner? = { null },
 ) {
     var roles by mutableStateOf(AdminRoles())
         private set
@@ -114,37 +154,75 @@ internal class GamesAdmin(
     /**
      * Read the three things the screen needs: the games on chains this wallet owns, the chain's current owner, and
      * the pool. The owner read goes to the node, the games to the service, and neither is inferred from the other.
+     *
+     * **Three reads, three answers.** They are independent facts and the service treats them so — `/catalog` is the
+     * only one of them behind a session. Reading them in sequence and returning at the first failure is what reduced a
+     * single `401` to three separate absences: no listing, no owner, no pool, none of them ever asked for.
+     *
+     * [address] is the wallet's own, and it is what a session is filed against. Without it the catalog read is
+     * anonymous, which the service refuses — the other two reads do not care.
      */
-    suspend fun load(chainId: Int, poolGameId: String) {
-        roles = roles.copy(loading = true, problem = null)
-        val games = when (val answer = gamesApi.ownedCatalog()) {
-            is GamesResult.Ok -> answer.value
-            is GamesResult.Refused -> {
-                roles = roles.copy(loading = false, problem = answer.message)
-                return
-            }
-            is GamesResult.Unavailable -> {
-                roles = roles.copy(loading = false, problem = answer.message)
-                return
-            }
-        }
+    suspend fun load(chainId: Int, poolGameId: String, address: String? = null) {
+        roles = roles.copy(
+            loading = true,
+            problem = null,
+            catalogProblem = null,
+            catalogNeedsSignIn = false,
+            poolProblem = null,
+        )
+
+        // A session before the catalog: the owner view is behind one, and asking without it is what makes a listing
+        // look absent. A wallet that cannot sign is not an error here — the read simply goes out anonymous and the
+        // screen says why.
+        val sessionRefused = address?.let { owner ->
+            wallet()?.let { key -> !gamesApi.ensureSession(owner, key.publicKeyHex, key.signDigest) }
+        } ?: false
+
+        // The owner view of the catalog is behind a session. `auth_required` means the service does not know who is
+        // asking; it says nothing about whether a listing exists.
+        val catalogAnswer = gamesApi.ownedCatalog()
+        val games = (catalogAnswer as? GamesResult.Ok)?.value.orEmpty()
+        val catalogProblem = catalogAnswer.messageOrNull()
+        val catalogCode = catalogAnswer.refusalCode()
+        val catalogNeedsSignIn = catalogCode == "auth_required" || catalogCode == "forbidden"
+
         // The ledger is the authority on ownership, so a failure to read it is a problem, not a zero. The node read
         // throws rather than answering a result: it is the same client the AppChain screen uses.
         val ledger = runCatching { appChainApi.appChainLedger() }.getOrNull()
         val owner = ledger?.chains?.firstOrNull { it.id == chainId }?.owner
-        val pool = when (val answer = gamesApi.pool(poolGameId)) {
-            is GamesResult.Ok -> answer.value
-            else -> null
-        }
+
+        // The pool is public, so it is read whether or not the catalog was: a session this phone does not have
+        // cannot make a funded total unknowable.
+        val poolAnswer = gamesApi.pool(poolGameId)
+        val pool = (poolAnswer as? GamesResult.Ok)?.value
+        val poolProblem = poolAnswer.messageOrNull()
+
         roles = AdminRoles(
             chainOwner = owner,
             games = games,
             pool = pool,
-            problem = when {
-                ledger == null -> "The chain's owner could not be read from the node. Reload to try again."
-                owner == null -> "AppChain #$chainId is not registered on the ledger, so nobody may sign for its games."
-                else -> null
-            },
+            problem = listOfNotNull(
+                // One sentence, at the wallet's level rather than the listing's: what failed is the session, and the
+                // note under the button says what that means for the listing.
+                when {
+                    catalogNeedsSignIn && sessionRefused ->
+                        "This wallet has no session with the games service: signing in was refused, so the games it " +
+                            "owns could not be listed."
+                    catalogNeedsSignIn ->
+                        "This wallet has no session with the games service, so the games it owns could not be listed."
+                    catalogProblem != null -> "The catalog could not be read: $catalogProblem"
+                    else -> null
+                },
+                when {
+                    ledger == null -> "The chain's owner could not be read from the node. Reload to try again."
+                    owner == null -> "AppChain #$chainId is not registered on the ledger, so nobody may sign for its games."
+                    else -> null
+                },
+                poolProblem?.let { "The pool could not be read: $it" },
+            ).takeIf { it.isNotEmpty() }?.joinToString(" "),
+            catalogProblem = catalogProblem,
+            catalogNeedsSignIn = catalogNeedsSignIn,
+            poolProblem = poolProblem,
             loading = false,
         )
     }
@@ -158,7 +236,18 @@ internal class GamesAdmin(
      */
     suspend fun link(): AdminOutcome {
         val chess = roles.games.firstOrNull { it.gameId == CHESS_LISTING_ID }
-            ?: return AdminOutcome.Unsigned("Your catalog holds no Chess listing, so there is nothing to link.")
+            ?: return AdminOutcome.Unsigned(
+                when {
+                    // An unread catalog is not an empty one, and that difference is the whole message.
+                    roles.catalogNeedsSignIn ->
+                        "The owner view of the catalog is behind a session, so the listing was never read. Sign in " +
+                            "and reload before signing."
+                    roles.catalogProblem != null ->
+                        "The catalog could not be read, so this app cannot tell whether the listing exists. Reload " +
+                            "before signing."
+                    else -> "Your catalog holds no Chess listing, so there is nothing to link."
+                },
+            )
         val registrant = chess.createdBy
             ?: return AdminOutcome.Unsigned(
                 "The catalog did not say who registered this listing. Reload before signing: an unknown registrant " +
@@ -180,13 +269,20 @@ internal class GamesAdmin(
 
         return when (val answer = gamesApi.linkGameIdentity(proof)) {
             is GamesResult.Ok -> {
-                if (!answer.value) {
-                    AdminOutcome.Refused("The service accepted the proof but reported no link was created.")
-                } else {
-                    linkedGame = chess.gameId
+                // Either answer makes this pair one game: `false` is the service saying the identical link is already
+                // there ("say so and write nothing, rather than failing a replayed request"), which is the answer the
+                // request asked for. Only a *different* pair is refused, and that arrives as a refusal.
+                linkedGame = chess.gameId
+                if (answer.value) {
                     AdminOutcome.Done(
                         "Linked ${shortId(chess.gameId)} to its runtime ${shortId(CHESS_RUNTIME_ID)}. The pool is " +
                             "now judged under the runtime, so a deposit can be recorded.",
+                    )
+                } else {
+                    AdminOutcome.Done(
+                        "The service reports this pair is already linked: ${shortId(chess.gameId)} is judged under " +
+                            "its runtime ${shortId(CHESS_RUNTIME_ID)}. Nothing was written, and a deposit can be " +
+                            "recorded.",
                     )
                 }
             }

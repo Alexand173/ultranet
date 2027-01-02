@@ -199,6 +199,64 @@ class GamesAdminScreenTest {
         compose.onNodeWithText("The service refused it", substring = true).assertDoesNotExist()
     }
 
+    /**
+     * The state this screen was photographed in: a phone with no session.
+     *
+     * The catalog was never read, so nothing about it may be asserted — and the pool, which needs no session, is
+     * shown from its own read instead of being reported as unreadable.
+     */
+    @Test
+    fun aCatalogBehindASessionSaysSignInRatherThanNoListing() {
+        render(
+            AdminRoles(
+                chainOwner = "aa".repeat(32),
+                games = emptyList(),
+                pool = pool,
+                catalogProblem = "sign in with your wallet first",
+                catalogNeedsSignIn = true,
+                problem = "Sign in with your wallet: the owner view of the catalog is behind a session.",
+            ),
+        )
+
+        compose.onNodeWithText("cannot tell whether the listing exists", substring = true).assertExists()
+        compose.onNodeWithText("Your catalog holds no Chess listing", substring = true).assertDoesNotExist()
+        // Unread, not unknown: a read that did not happen blames no listing.
+        compose.onNodeWithText("Registrant unread", substring = true).assertExists()
+        // The pool answered, so its numbers are on screen rather than a "could not be read".
+        compose.onNodeWithTag("admin-pool-funded").assertExists()
+    }
+
+    @Test
+    fun aFailedCatalogReadIsNotReportedAsNoListing() {
+        render(
+            AdminRoles(
+                chainOwner = "aa".repeat(32),
+                catalogProblem = "The games service is unavailable.",
+                problem = "The catalog could not be read: The games service is unavailable.",
+            ),
+        )
+
+        compose.onNodeWithText("cannot tell whether the listing exists", substring = true).assertExists()
+        compose.onNodeWithText("Your catalog holds no Chess listing", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Registrant unread", substring = true).assertExists()
+    }
+
+    @Test
+    fun aPoolThatCouldNotBeReadCarriesTheServicesReason() {
+        render(
+            AdminRoles(
+                chainOwner = "aa".repeat(32),
+                games = listOf(chess),
+                pool = null,
+                poolProblem = "The games service did not answer (timed out).",
+            ),
+        )
+
+        compose.onNodeWithTag("admin-pool-note").assertExists()
+        compose.onNodeWithText("Nothing here is a zero balance", substring = true).assertExists()
+        compose.onNodeWithText("did not answer", substring = true).assertExists()
+    }
+
     @Test
     fun anUnsignedOutcomeSaysNoKeyWasUsed() {
         render(

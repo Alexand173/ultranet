@@ -51,13 +51,21 @@ export interface BuiltinGame {
     readonly abiVersion: number;
     readonly inputSchema: string;
     readonly outputSchema: string;
+    /**
+     * The SHA3-256 of the module this build ships, where the package is fixed rather than the owner's.
+     *
+     * Seeded into the form so an operator files the module that is actually running instead of a hash read off
+     * some other build. It is an input the signature covers, not a value the service takes on trust.
+     */
+    readonly moduleHash?: string;
   };
   /**
-   * Whether a verifier approval is filed under `registryGameId` by this site's portal.
+   * Whether a verifier approval for this game is filed under `registryGameId` by this site's portal.
    *
-   * Grid's is: its producer looks the approval up by that id. Chess's is not, and this stays `false` until that is
-   * decided on purpose — a listing whose page this site plays is not the same claim as an approval it files, and
-   * `verifierTargetGameId` answering chess's registry id would file one nobody reads.
+   * Both built-in games are now: the runtime looks each one's approval up by that id (`approved_verifier_for`
+   * answers `GRID_REGISTRY_ID` and `CHESS_REGISTRY_ID`), so a submission filed anywhere else — the catalog
+   * listing, most of all — would exist and authorise nothing. The decision is only about **where a submission is
+   * filed**: it grants nothing, and approval stays an operator's separate act.
    */
   readonly verifierMapped: boolean;
 }
@@ -86,16 +94,20 @@ export const BUILTIN_GAMES: readonly BuiltinGame[] = [
     chainId: 3,
     catalogGameId: "3ad5f0381149fa50cf608fa87c4e5b48",
     playable: true,
+    // The version 2 referee this build runs: `result/v2` in, `judgement/v1` out, and the module hash the phone
+    // submits as well (`android-app/app/src/main/assets/games/chess-referee-v2.json`). The two clients file the
+    // same package under the same id, so whichever one the owner signs from, the registry ends up agreeing.
     verifierDefaults: {
       fuel: 5_000_000,
       memoryPages: 16,
       maxInputBytes: 4_096,
       maxRunMs: 2_000,
       abiVersion: 1,
-      inputSchema: "result/v1",
+      inputSchema: "result/v2",
       outputSchema: "judgement/v1",
+      moduleHash: "3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c",
     },
-    verifierMapped: false,
+    verifierMapped: true,
   },
 ];
 
@@ -127,6 +139,7 @@ export function runtimePath(gameId: string): string | null {
 
 /** The catalog fields this decision needs. `CatalogGameRecord` satisfies it. */
 export interface VerifierTargetGame {
+  readonly gameId?: string | null;
   readonly name?: string | null;
   readonly adapterRef?: string | null;
   readonly chainId?: number | null;
@@ -141,10 +154,16 @@ export interface VerifierTargetGame {
  */
 export function verifierTargetGameId(game: VerifierTargetGame | null | undefined): string | null {
   if (!game) return null;
+  // By id first, because a catalog id is an identity and a name is not: this catalog holds both spellings of
+  // chess's — `UltraChess` for the listing and `Ultra Chess` for its runtime — and matching on the label alone
+  // left a listing that is played here unmapped, so its verifier would have been filed under the listing.
+  const byId = game.gameId
+    ? BUILTIN_GAMES.find((entry) => entry.catalogGameId === game.gameId && entry.verifierMapped)
+    : undefined;
   const byRef = game.adapterRef
     ? BUILTIN_GAMES.find((entry) => entry.internal === game.adapterRef && entry.verifierMapped)
     : undefined;
-  const match = byRef ?? BUILTIN_GAMES.find((entry) => entry.label === game.name && entry.verifierMapped);
+  const match = byId ?? byRef ?? BUILTIN_GAMES.find((entry) => entry.label === game.name && entry.verifierMapped);
   if (!match) return null;
   return match.chainId === game.chainId ? match.registryGameId : null;
 }
@@ -152,4 +171,63 @@ export function verifierTargetGameId(game: VerifierTargetGame | null | undefined
 /** Whether `id` is the shape a verifier's `game_id` must have: 32 lowercase hex characters. */
 export function isRegistryGameId(id: string): boolean {
   return /^[0-9a-f]{32}$/.test(id);
+}
+
+/** One game's line in `GET /api/games/status`. The three fields that decide whether it pays. */
+export interface StatusRow {
+  readonly game?: string | null;
+  readonly chain_id?: number | null;
+  readonly pays?: boolean | null;
+  /** For the native engine this is `true` and means "the proof is compiled in" — there is nothing to approve. */
+  readonly verifier_approved?: boolean | null;
+  readonly verifier_matches_runtime?: boolean | null;
+}
+
+/**
+ * What this site may claim about a built-in game's prizes.
+ *
+ * Prizes are a **payout** fact, and the registry answers a different question: whether a module was approved. A game
+ * judged by the engine compiled into the service has no module to approve, so a strip that read only
+ * `GET /api/games/verifiers/{id}` announced "Prizes not enabled yet" for a pool that was paying — which is exactly
+ * what happened to UltraGrid, whose pool had already paid 30 base units under a `submitted`, never-approved adapter
+ * row it does not use.
+ *
+ * `GET /api/games/status` answers the question directly, per game and chain, and the registry row is then used only
+ * to name the module when there is one to name.
+ */
+export type PrizeState =
+  /** The service did not answer, so nothing is claimed either way. */
+  | { readonly kind: "unknown" }
+  /** The deployment's own switch for this game is off. */
+  | { readonly kind: "off" }
+  /** It pays, but the proof behind a result is missing or is not the one this build produces. */
+  | { readonly kind: "held"; readonly because: "no_approval" | "module_mismatch" }
+  /** It pays, and the proof behind a result is this build's own. */
+  | { readonly kind: "on"; readonly module: string | null };
+
+/** The status line for `game` on `chainId`, or null when the answer does not carry one. */
+export function statusRowFor(payload: unknown, game: string, chainId: number): StatusRow | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const games = (payload as { games?: unknown }).games;
+  if (!Array.isArray(games)) return null;
+  for (const row of games) {
+    if (typeof row !== "object" || row === null) continue;
+    const candidate = row as StatusRow;
+    if (candidate.game === game && candidate.chain_id === chainId) return candidate;
+  }
+  return null;
+}
+
+/**
+ * The prize state from the service's own line, with the approved module when the registry holds one.
+ *
+ * A missing `pays` is `unknown`, never `off`: an unreadable status is not a refusal, and a page that shows a design
+ * decision's absence as "disabled" is the mistake this exists to prevent.
+ */
+export function prizeState(row: StatusRow | null, approvedModule: string | null): PrizeState {
+  if (!row || typeof row.pays !== "boolean") return { kind: "unknown" };
+  if (!row.pays) return { kind: "off" };
+  if (row.verifier_approved !== true) return { kind: "held", because: "no_approval" };
+  if (row.verifier_matches_runtime !== true) return { kind: "held", because: "module_mismatch" };
+  return { kind: "on", module: approvedModule };
 }

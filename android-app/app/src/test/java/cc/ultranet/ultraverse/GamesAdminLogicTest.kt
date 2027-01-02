@@ -13,6 +13,7 @@ import cc.ultranet.ultraverse.data.PoolSnapshot
 import cc.ultranet.ultraverse.ui.games.AdminOutcome
 import cc.ultranet.ultraverse.ui.games.AdminSigner
 import cc.ultranet.ultraverse.ui.games.GamesAdmin
+import cc.ultranet.ultraverse.ui.games.GamesSigner
 import cc.ultranet.ultraverse.wallet.GameIdentityProof
 import cc.ultranet.ultraverse.wallet.GameIdentityRequest
 import cc.ultranet.ultraverse.wallet.PoolFundingProof
@@ -20,6 +21,7 @@ import cc.ultranet.ultraverse.wallet.PoolFundingRequest
 import cc.ultranet.ultraverse.wallet.SignedAppChainTransaction
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -211,6 +213,155 @@ class GamesAdminLogicTest {
         assertEquals(0, signer.poolCalls)
     }
 
+    /**
+     * The screen the owner sees on a phone that has not signed in.
+     *
+     * `/catalog` is the owner view and the owner view is behind a session; the pool and the chain's owner are not.
+     * One `401` used to cancel all three reads, so a healthy 300,000-unit pool appeared as "could not be read" and a
+     * listing nobody had looked for appeared as absent. Three reads, three answers.
+     */
+    @Test
+    fun aCatalogBehindASessionDoesNotCancelTheOwnerAndThePool() = runBlocking {
+        val admin = admin(
+            api = FakeGamesApi(
+                catalog = GamesResult.Refused("auth_required", "sign in with your wallet first"),
+                poolAnswer = GamesResult.Ok(funded),
+            ),
+        )
+
+        assertTrue(admin.roles.catalogNeedsSignIn)
+        assertEquals("sign in with your wallet first", admin.roles.catalogProblem)
+        assertEquals(owner, admin.roles.chainOwner)
+        assertEquals(300_000L, admin.roles.pool?.funded)
+    }
+
+    /** An unread catalog is not an empty one, so the refusal may not claim the listing is missing. */
+    @Test
+    fun anUnreadCatalogNeverReadsAsAnEmptyOne() = runBlocking {
+        val signer = FakeSigner().apply { identity = identityProof() }
+        val admin = admin(
+            signer,
+            FakeGamesApi(catalog = GamesResult.Refused("auth_required", "sign in with your wallet first")),
+        )
+
+        val message = (admin.link() as AdminOutcome.Unsigned).message
+
+        assertTrue(message.contains("behind a session"))
+        assertFalse(message.contains("holds no Chess listing"))
+        assertEquals("no key was used", 0, signer.identityCalls)
+    }
+
+    /** The one case that may claim absence: the read happened, and it answered with games, none of them chess. */
+    @Test
+    fun aCatalogReadThatHeldNoChessRowIsTheOnlyOneThatSaysSo() = runBlocking {
+        val admin = admin(
+            api = FakeGamesApi(
+                catalog = GamesResult.Ok(
+                    listOf(chess.copy(gameId = "b32ac38661adf4ef7ed5c39213a03af1", name = "UltraGrid")),
+                ),
+            ),
+        )
+
+        assertFalse(admin.roles.catalogNeedsSignIn)
+        assertEquals(null, admin.roles.catalogProblem)
+        assertTrue((admin.link() as AdminOutcome.Unsigned).message.contains("holds no Chess listing"))
+    }
+
+    /** A pool that really could not be read says why, and leaves the two reads that did answer intact. */
+    @Test
+    fun aFailedPoolReadIsReportedWithoutBlankingWhatWasRead() = runBlocking {
+        val admin = admin(
+            api = FakeGamesApi(
+                catalog = GamesResult.Ok(listOf(chess)),
+                poolAnswer = GamesResult.Unavailable("The games service did not answer (timed out)."),
+            ),
+        )
+
+        assertEquals(null, admin.roles.pool)
+        assertEquals("The games service did not answer (timed out).", admin.roles.poolProblem)
+        assertEquals(owner, admin.roles.chainOwner)
+        assertEquals(1, admin.roles.games.size)
+        assertTrue(admin.roles.problem!!.contains("The pool could not be read"))
+    }
+
+    /**
+     * An identical pair is an idempotent answer, not a failure.
+     *
+     * The service returns `false` for a link it already holds — "say so and write nothing, rather than failing a
+     * replayed request" — and the deposit is unlocked by it exactly as by a fresh link. Reading that `false` as a
+     * refusal is what made a phone that had already linked chess report that it had not.
+     */
+    @Test
+    fun anAlreadyLinkedPairIsReportedAsLinkedNotRefused() = runBlocking {
+        val signer = FakeSigner().apply { identity = identityProof() }
+        val api = FakeGamesApi(catalog = GamesResult.Ok(listOf(chess)), linkAnswer = GamesResult.Ok(false))
+        val admin = admin(signer, api)
+
+        val outcome = admin.link()
+
+        assertTrue(outcome is AdminOutcome.Done)
+        assertTrue((outcome as AdminOutcome.Done).note.contains("already linked"))
+        assertEquals(GamesAdmin.CHESS_LISTING_ID, admin.linkedGame)
+    }
+
+    /**
+     * The owner view is behind a session, so a session is made before it is read — with the wallet's own key, which is
+     * the one the reward paths already sign in with.
+     */
+    @Test
+    fun aSessionIsMadeBeforeTheOwnerViewIsRead() = runBlocking {
+        val api = FakeGamesApi(catalog = GamesResult.Ok(listOf(chess)))
+        val admin = GamesAdmin(
+            FakeSigner(),
+            api,
+            FakeGateway(listOf(chain())),
+            wallet = { GamesSigner("cd") { null } },
+        )
+
+        admin.load(3, GamesAdmin.CHESS_RUNTIME_ID, owner)
+
+        assertEquals(listOf("session", "catalog", "pool"), api.order)
+        assertEquals(owner, api.sessionAddress)
+        assertEquals(GamesAdmin.CHESS_LISTING_ID, admin.roles.games.single().gameId)
+    }
+
+    /** A refused signature is named as a refused signature, and it never becomes a claim about the listing. */
+    @Test
+    fun aRefusedSessionIsReportedAsARefusedSession() = runBlocking {
+        val api = FakeGamesApi(
+            catalog = GamesResult.Refused("auth_required", "sign in with your wallet first"),
+            sessionMade = false,
+        )
+        val admin = GamesAdmin(
+            FakeSigner(),
+            api,
+            FakeGateway(listOf(chain())),
+            wallet = { GamesSigner("cd") { null } },
+        )
+
+        admin.load(3, GamesAdmin.CHESS_RUNTIME_ID, owner)
+
+        assertTrue(admin.roles.catalogNeedsSignIn)
+        assertTrue(admin.roles.problem!!.contains("signing in was refused"))
+        // The reads that need no session still answered: a wallet that cannot sign is not a phone in the dark.
+        assertEquals(owner, admin.roles.chainOwner)
+        assertTrue(admin.roles.pool != null)
+    }
+
+    /** No wallet key means no session is attempted at all — and the two public reads are made anyway. */
+    @Test
+    fun aPhoneWithNoWalletKeyAsksForNoSessionButStillReadsThePool() = runBlocking {
+        val api = FakeGamesApi(catalog = GamesResult.Refused("auth_required", "sign in with your wallet first"))
+        val admin = GamesAdmin(FakeSigner(), api, FakeGateway(listOf(chain())))
+
+        admin.load(3, GamesAdmin.CHESS_RUNTIME_ID)
+
+        assertEquals(0, api.sessionCalls)
+        assertEquals(listOf("catalog", "pool"), api.order)
+        assertEquals(owner, admin.roles.chainOwner)
+        assertTrue(admin.roles.catalogNeedsSignIn)
+    }
+
     private fun chain() = AppChainLedgerChain(
         id = 3,
         name = "Games",
@@ -275,12 +426,35 @@ class GamesAdminLogicTest {
         private val poolAnswer: GamesResult<PoolSnapshot> = GamesResult.Ok(POOL),
         private val claimAnswer: GamesResult<PoolSnapshot> = GamesResult.Ok(POOL),
         private val linkAnswer: GamesResult<Boolean> = GamesResult.Ok(true),
+        /** Whether a session could be made; false is a locked wallet or a refused challenge. */
+        private val sessionMade: Boolean = true,
     ) : AdminGamesApi {
         var claimedGameId: String? = null
+        var sessionCalls = 0
+        var sessionAddress: String? = null
+        /** The calls in the order they were made, so "the session comes first" is a fact and not a hope. */
+        val order = mutableListOf<String>()
 
-        override suspend fun pool(gameId: String): GamesResult<PoolSnapshot> = poolAnswer
+        override suspend fun pool(gameId: String): GamesResult<PoolSnapshot> {
+            order += "pool"
+            return poolAnswer
+        }
 
-        override suspend fun ownedCatalog(): GamesResult<List<OwnedGame>> = catalog
+        override suspend fun ownedCatalog(): GamesResult<List<OwnedGame>> {
+            order += "catalog"
+            return catalog
+        }
+
+        override suspend fun ensureSession(
+            address: String,
+            publicKeyHex: String,
+            signDigest: suspend (ByteArray) -> ByteArray?,
+        ): Boolean {
+            order += "session"
+            sessionCalls++
+            sessionAddress = address
+            return sessionMade
+        }
 
         override suspend fun claimPoolFunding(
             gameId: String,

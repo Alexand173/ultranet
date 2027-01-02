@@ -127,6 +127,14 @@ internal fun UltraVerseApp(
             ControllerAdminSigner(controller),
             gamesApi,
             ConfiguredAppChainGateway(context.applicationContext),
+            // The one signature a read needs: the games session that opens the owner view of the catalog. Read
+            // through the controller at call time, so a wallet unlocked or replaced after this object was built is
+            // the one that signs.
+            wallet = {
+                controller.state.storedWallet?.let { held ->
+                    GamesSigner(held.publicKeyHex) { digest -> controller.signDigest(digest) }
+                }
+            },
         )
     }
     // What became of the last chess win, shown under the result. Cleared whenever the screen is left.

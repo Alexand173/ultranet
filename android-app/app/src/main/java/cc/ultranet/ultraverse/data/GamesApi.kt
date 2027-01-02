@@ -224,6 +224,20 @@ internal interface AdminGamesApi {
     suspend fun claimPoolFunding(gameId: String, proof: PoolFundingProof): GamesResult<PoolSnapshot>
 
     suspend fun linkGameIdentity(proof: GameIdentityProof): GamesResult<Boolean>
+
+    /**
+     * Make sure the next request carries a session, signing in when there is none.
+     *
+     * The owner view of the catalog is behind a session and a session is a signature, so whatever reads the catalog
+     * has to be able to make one — otherwise the read earns a `401` that reads like an empty catalog. The same rule
+     * the reward paths apply: an existing session is used as it is, and a token that has expired is never sent.
+     * `false` means no session could be made: a locked wallet, a refused challenge, a failed verify.
+     */
+    suspend fun ensureSession(
+        address: String,
+        publicKeyHex: String,
+        signDigest: suspend (ByteArray) -> ByteArray?,
+    ): Boolean
 }
 
 /**
@@ -662,6 +676,22 @@ internal class UltraNetGamesApi(
      */
     override suspend fun ownedCatalog(): GamesResult<List<OwnedGame>> =
         call("GET", "/catalog", null, ::parseOwnedCatalog)
+
+    /**
+     * Make sure the next request carries a session, signing in when there is none.
+     *
+     * `signIn` adopts the token it earns, so the call this exists for — the catalog read — goes out with it. An
+     * existing session short-circuits: a fresh challenge on every visit would ask the wallet for a signature that
+     * proves nothing new.
+     */
+    override suspend fun ensureSession(
+        address: String,
+        publicKeyHex: String,
+        signDigest: suspend (ByteArray) -> ByteArray?,
+    ): Boolean {
+        if (session.current() != null) return true
+        return signIn(this, address, publicKeyHex, signDigest) is GamesResult.Ok
+    }
 
     /**
      * Submit a referee for the registry, signed by the chain's owner.

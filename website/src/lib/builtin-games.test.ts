@@ -5,7 +5,9 @@ import {
   builtinGameForCatalogId,
   builtinGameForRegistryId,
   isRegistryGameId,
+  prizeState,
   runtimePath,
+  statusRowFor,
   verifierTargetGameId,
 } from "@/lib/builtin-games";
 
@@ -50,26 +52,37 @@ describe("verifierTargetGameId", () => {
     ).toBeNull();
   });
 
-  it("resolves UltraChess by its runtime registry identity, without filing an approval for it", () => {
-    // The service reads chess's approvals by `530bc94d…` (`approved_verifier_for("chess")`), and the owner files
-    // them under that id with `p32-chess-submit.py`. This site's portal files Grid's alone: a chess submission
-    // through Step 8 would write a row nothing reads, so it answers `null` instead of a plausible id.
-    expect(builtinGameForRegistryId("530bc94d06453de7d659cf0c5ca53487")?.internal).toBe("chess");
+  it("files UltraChess under the runtime id its approvals are read by, and never under its listing", () => {
+    // The service reads chess's approvals by `530bc94d…` (`approved_verifier_for("chess")`). The owner may now file
+    // that package from either client — the phone or this portal — so both must name the same id. A row filed
+    // under the catalog listing exists and authorises nothing, which is exactly what happened to this game once.
+    const RUNTIME = "530bc94d06453de7d659cf0c5ca53487";
+    const LISTING = "3ad5f0381149fa50cf608fa87c4e5b48";
+    expect(builtinGameForRegistryId(RUNTIME)?.internal).toBe("chess");
+    expect(verifierTargetGameId({ gameId: LISTING, name: "UltraChess", chainId: 3 })).toBe(RUNTIME);
     expect(
-      verifierTargetGameId({
-        name: "UltraChess",
-        adapterRef: null,
-        chainId: 3,
-      }),
-    ).toBeNull();
-    expect(
-      verifierTargetGameId({
-        name: "UltraChess",
-        adapterRef: "chess",
-        chainId: 3,
-      }),
-    ).toBeNull();
+      verifierTargetGameId({ gameId: LISTING, name: "UltraChess", adapterRef: "chess", chainId: 3 }),
+    ).toBe(RUNTIME);
+    expect(verifierTargetGameId({ gameId: LISTING, adapterRef: "chess", chainId: 3 })).not.toBe(LISTING);
+    // A name on its own is not an identity — the two spellings prove it — so a row carrying only a name refuses
+    // rather than guessing which game the operator meant.
+    expect(verifierTargetGameId({ name: "UltraChess", chainId: 3 })).toBeNull();
     expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid", "chess"]);
+  });
+
+  /**
+   * The catalog holds two spellings of this game's name, so the mapping resolves by id before it reads a label.
+   *
+   * `platform_games` carries `UltraChess` for the listing and `Ultra Chess` for its runtime. Matching on the label
+   * left the listing a player reaches unmapped, which is how a submission ends up filed under the listing — the
+   * row that exists and authorises nothing.
+   */
+  it("maps the chess listing by its catalog id, whichever spelling of the name the row carries", () => {
+    const RUNTIME = "530bc94d06453de7d659cf0c5ca53487";
+    const LISTING = "3ad5f0381149fa50cf608fa87c4e5b48";
+    expect(verifierTargetGameId({ gameId: LISTING, name: "UltraChess", chainId: 3 })).toBe(RUNTIME);
+    expect(verifierTargetGameId({ gameId: LISTING, name: "Ultra Chess", chainId: 3 })).toBe(RUNTIME);
+    expect(verifierTargetGameId({ gameId: LISTING, name: "UltraChess", chainId: 1 })).toBeNull();
   });
 
   it("keeps the chess listing and the chess verifier identity apart", () => {
@@ -88,13 +101,22 @@ describe("verifierTargetGameId", () => {
         chainId: 1,
       }),
     ).toBeNull();
-    // Chess is a built-in *page* this site plays, but not a verifier the portal files: those are two different
-    // claims, and the second one is still Grid's alone.
+    // Both built-in games are filed by the portal, because both runtimes look their approvals up by a derived id.
     expect(BUILTIN_GAMES.map((entry) => entry.internal)).toEqual(["grid", "chess"]);
-    expect(BUILTIN_GAMES.filter((entry) => entry.verifierMapped).map((entry) => entry.internal)).toEqual(["grid"]);
+    expect(BUILTIN_GAMES.filter((entry) => entry.verifierMapped).map((entry) => entry.internal)).toEqual([
+      "grid",
+      "chess",
+    ]);
   });
 
-  it("ships the declaration the chess package was proved against", () => {
+  /**
+   * The version 2 package both clients file, pinned against the phone's copy of it.
+   *
+   * `android-app/app/src/main/assets/games/chess-referee-v2.json` carries the declaration the phone submits:
+   * `input_schema result/v2`, `version 2`, `module_hash 3ab9b9de…`. If these two drifted apart, an owner signing
+   * from one client would file a package the other never proved — and the service would accept either.
+   */
+  it("ships the version 2 chess package both clients file", () => {
     const chess = BUILTIN_GAMES.find((entry) => entry.internal === "chess");
     expect(chess?.verifierDefaults).toEqual({
       fuel: 5_000_000,
@@ -102,8 +124,9 @@ describe("verifierTargetGameId", () => {
       maxInputBytes: 4_096,
       maxRunMs: 2_000,
       abiVersion: 1,
-      inputSchema: "result/v1",
+      inputSchema: "result/v2",
       outputSchema: "judgement/v1",
+      moduleHash: "3ab9b9de5c50a80386bfa74272bc87186b5a6709c062ce9a087d35732a4ec44c",
     });
   });
 
@@ -182,5 +205,80 @@ describe("the listing this site plays", () => {
     expect(grid?.registryGameId).toBe("7a358592d71c98b2d4682f4fda79ebbe");
     expect(grid?.catalogGameId).toBe(CATALOG_ID);
     expect(runtimePath(CATALOG_ID)).toBe(`/games/${CATALOG_ID}/play`);
+  });
+});
+
+/**
+ * Prizes are a payout fact, and the registry answers a different question.
+ *
+ * The two rows below are the production answers of 2027-01-02, verbatim. UltraGrid was paying out of its own pool
+ * (`funded 500000`, `paid 30`) while `GET /api/games/verifiers/7a358592…` held only a `submitted`, never-approved
+ * adapter row the service does not use — and the strip under the title read that as "Prizes not enabled yet".
+ */
+describe("prizeState", () => {
+  const GRID = {
+    game: "grid",
+    chain_id: 1,
+    pays: true,
+    verifier_approved: true,
+    verifier_matches_runtime: true,
+  };
+  const CHESS = {
+    game: "chess",
+    chain_id: 3,
+    pays: true,
+    verifier_approved: false,
+    verifier_matches_runtime: false,
+  };
+
+  it("reads UltraGrid as paying although no module was approved for it", () => {
+    // `verifier_approved` is true for the native engine: the proof is compiled into the service, so there is
+    // nothing to approve and no module to name.
+    expect(prizeState(GRID, null)).toEqual({ kind: "on", module: null });
+  });
+
+  it("reads UltraChess as held until an approved verifier names this build's engine", () => {
+    expect(prizeState(CHESS, null)).toEqual({ kind: "held", because: "no_approval" });
+  });
+
+  it("says held, not off, when the approved module is not the one this build runs", () => {
+    expect(prizeState({ ...CHESS, verifier_approved: true }, null)).toEqual({
+      kind: "held",
+      because: "module_mismatch",
+    });
+  });
+
+  it("names the module only when the registry holds an approved one", () => {
+    expect(prizeState(GRID, "3ab9b9de5c50a803")).toEqual({ kind: "on", module: "3ab9b9de5c50a803" });
+  });
+
+  it("says off only when the service itself says the game is not paying", () => {
+    expect(prizeState({ ...GRID, pays: false }, null)).toEqual({ kind: "off" });
+  });
+
+  it("claims nothing when the service did not answer or the row carries no pays", () => {
+    expect(prizeState(null, null)).toEqual({ kind: "unknown" });
+    expect(prizeState({ game: "grid", chain_id: 1 }, null)).toEqual({ kind: "unknown" });
+  });
+});
+
+describe("statusRowFor", () => {
+  it("takes the row for this game on this chain, and never borrows another chain's answer", () => {
+    const payload = {
+      success: true,
+      games: [
+        { game: "grid", chain_id: 1, pays: true },
+        { game: "chess", chain_id: 3, pays: true },
+      ],
+    };
+    expect(statusRowFor(payload, "grid", 1)?.pays).toBe(true);
+    expect(statusRowFor(payload, "chess", 3)?.pays).toBe(true);
+    expect(statusRowFor(payload, "grid", 3)).toBeNull();
+  });
+
+  it("answers null for anything it cannot read, so the caller claims nothing", () => {
+    expect(statusRowFor(null, "grid", 1)).toBeNull();
+    expect(statusRowFor({}, "grid", 1)).toBeNull();
+    expect(statusRowFor({ games: "nope" }, "grid", 1)).toBeNull();
   });
 });

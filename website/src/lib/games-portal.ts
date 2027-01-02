@@ -418,8 +418,17 @@ export async function submitVerifier(body: unknown, signal?: AbortSignal): Promi
   if (!verifier) throw new GamesApiError("The submission was accepted but the reply cannot be read.", 502, "unreadable_response");
   return verifier;
 }
-export async function linkChessIdentity(body: unknown, signal?: AbortSignal) {
-  return gamesPost("/api/games/identities", body, { signal });
+/**
+ * Make the one identity link this service makes: Ultra Chess's listing to its built-in runtime.
+ *
+ * The service answers `created`: `true` for a link it just wrote, and `false` for the identical pair it already
+ * holds — "say so and write nothing, rather than failing a replayed request". Both answers mean the listing now
+ * answers as its runtime, so this returns that fact instead of the envelope, and a caller cannot read the
+ * idempotent answer as a refusal. (The Android administration screen made exactly that mistake once.)
+ */
+export async function linkChessIdentity(body: unknown, signal?: AbortSignal): Promise<boolean> {
+  const payload = await gamesPost("/api/games/identities", body, { signal });
+  return isRecord(payload) && payload.created === true;
 }
 /**
  * The portal's query string after `updates`, keeping every key it did not touch.

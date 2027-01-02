@@ -100,6 +100,9 @@ function VerifierSubmitStep() {
     setMemoryPages(String(shipped.memoryPages));
     setMaxInputBytes(String(shipped.maxInputBytes));
     setMaxRunMs(String(shipped.maxRunMs));
+    // The built-in packages are the ones this build ships, so their module hash is known here. A field left empty
+    // would be filled from whichever build the operator happened to read it off.
+    if (shipped.moduleHash) setModuleHash(shipped.moduleHash);
   }, [shipped]);
 
   const limits = useMemo(

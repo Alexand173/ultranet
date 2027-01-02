@@ -7,7 +7,14 @@ import { useWalletSession } from "@/components/wallet/WalletSessionProvider";
 import ChessPlay from "@/components/games/play/ChessPlay";
 import DayCompletePanel from "@/components/games/play/DayCompletePanel";
 import GridBoard from "@/components/games/play/GridBoard";
-import { builtinGameForCatalogId, runtimePath } from "@/lib/builtin-games";
+import { fetchAccount } from "@/lib/api";
+import {
+  builtinGameForCatalogId,
+  prizeState,
+  runtimePath,
+  statusRowFor,
+  type PrizeState,
+} from "@/lib/builtin-games";
 import { providerSigner } from "@/lib/games-admin-signing";
 import { fetchVerifierVersions, latestVerifier } from "@/lib/games-portal";
 import {
@@ -79,6 +86,56 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
   const [verifier, setVerifier] = useState<
     { status: string; moduleHash: string } | null | undefined
   >(undefined);
+
+  /**
+   * Whether this game is paying, from the service's own status line.
+   *
+   * A registry approval answers a different question, and for a game judged by the engine compiled into the service
+   * there is no module to approve. Deciding the strip from the registry alone made UltraGrid read "Prizes not enabled
+   * yet" while its pool was paying out of the same record.
+   */
+  const [prize, setPrize] = useState<PrizeState | undefined>(undefined);
+
+  /**
+   * Whether this wallet exists on the chain: a balance or a nonce, which is the rule the service applies before it
+   * pays (`rules.rs::completion_gate`). Null while unknown — the warning must not appear on a guess.
+   */
+  const [onChain, setOnChain] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (!builtin) return;
+    let live = true;
+    gamesGet("/api/games/status")
+      .then((payload) => {
+        if (!live) return;
+        const row = statusRowFor(payload, builtin.internal, builtin.chainId);
+        setPrize(prizeState(row, verifier?.status === "approved" ? verifier.moduleHash : null));
+      })
+      .catch(() => {
+        if (live) setPrize(prizeState(null, null));
+      });
+    return () => {
+      live = false;
+    };
+  }, [builtin, verifier]);
+
+  useEffect(() => {
+    if (!walletAddress) {
+      setOnChain(null);
+      return;
+    }
+    let live = true;
+    fetchAccount(walletAddress)
+      .then((account) => {
+        if (live) setOnChain(account.balanceBaseUnits > 0 || account.nonce > 0);
+      })
+      .catch(() => {
+        if (live) setOnChain(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [walletAddress]);
 
   /** The live session, minted with the site's existing challenge when this page does not already hold one. */
   const ensureSession = useCallback(async (): Promise<GamesSession> => {
@@ -260,33 +317,40 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
       </details>
 
       <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 border border-platinum/10 px-5 py-3 font-mono text-[11px]">
-        {verifier === undefined ? (
-          <span className="text-platinum-muted">Reading verifier status…</span>
-        ) : verifier === null ? (
-          // An unreadable status is not an approval: a player is told prizes are not on, not which read failed.
+        {prize === undefined ? (
+          <span className="text-platinum-muted">Reading payout status…</span>
+        ) : prize.kind === "unknown" ? (
+          // Unreadable is not a refusal: nothing is claimed about prizes either way, and the player is told which.
+          <span className="flex items-center gap-2 text-platinum-muted">
+            <ShieldAlert className="h-3.5 w-3.5 text-amber-300/70" aria-hidden="true" />
+            Payout status could not be read
+          </span>
+        ) : prize.kind === "off" ? (
           <span className="flex items-center gap-2 text-platinum-muted">
             <ShieldAlert className="h-3.5 w-3.5 text-amber-300/70" aria-hidden="true" />
             Prizes not enabled yet
           </span>
-        ) : verifier.status === "approved" ? (
+        ) : prize.kind === "held" ? (
           <>
             <span className="flex items-center gap-2 text-platinum/80">
-              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow" aria-hidden="true" />
-              Prizes enabled
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+              Prizes held
             </span>
-            <span className="break-all text-platinum-muted">
-              module {verifier.moduleHash.slice(0, 16)}…
+            <span className="text-platinum-muted">
+              {prize.because === "module_mismatch"
+                ? "the approved verifier is not the engine this build runs"
+                : "no approved verifier for this game's results yet"}
             </span>
           </>
         ) : (
           <>
             <span className="flex items-center gap-2 text-platinum/80">
-              <ShieldAlert className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-              Prizes not enabled yet
+              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow" aria-hidden="true" />
+              Prizes enabled
             </span>
-            <span className="flex items-center gap-2 text-platinum/80">
-              <ShieldCheck className="h-3.5 w-3.5 text-cyan-glow/70" aria-hidden="true" />
-              Results judged by the UltraNet engine
+            {/* A game judged by this build has no module to name; one judged by an approved adapter names it. */}
+            <span className="break-all text-platinum-muted">
+              {prize.module ? `module ${prize.module.slice(0, 16)}…` : "judged by the engine in this build"}
             </span>
           </>
         )}
@@ -294,6 +358,19 @@ function GridBoardPlay({ gameId }: { gameId: string }) {
             that, and this comment used to claim an engine opponent the Grid page has never had. */}
         <span className="text-platinum-muted">No entry fee</span>
       </div>
+
+      {/* Rewards go to addresses that exist on the chain — a balance or a nonce, asked of the node before the pool is
+          touched. A wallet with neither finishes ten boards and is paid nothing, and the day's own row says only that
+          afterwards. Said before the first move, and only when the prize switch is on and the answer is a fact. */}
+      {prize?.kind === "on" && walletAddress && onChain === false ? (
+        <p
+          role="status"
+          className="mt-3 border border-amber-300/40 bg-amber-300/[0.06] px-4 py-3 text-sm leading-6 text-platinum/80"
+        >
+          This wallet has no balance or history on the chain yet. Rewards go to addresses that exist on the chain, so a
+          finished day will be recorded and not paid until this wallet receives funds or sends a transaction.
+        </p>
+      ) : null}
 
       <section aria-labelledby="play-board" className="mt-6 border border-platinum/10 bg-ink-black p-5">
         <h2 id="play-board" className="font-mono text-[10px] uppercase tracking-[0.18em] text-platinum-muted">
@@ -485,8 +562,13 @@ function VerdictPanel({ verdict, onNext }: { verdict: GridVerdict; onNext: (() =
         </p>
         <p className="mt-2 text-sm leading-6 text-platinum/80">
           The service connected the route in {verdict.moves ?? "?"} moves, against a par of {verdict.par ?? "?"}
-          {verdict.limit === null ? "" : ` and a limit of ${verdict.limit}`}. No ULTRA was paid: this deployment keeps
-          the game free.
+          {verdict.limit === null ? "" : ` and a limit of ${verdict.limit}`}.{" "}
+          {/* The service sends the reason and its own sentence for every answer (`reason`, `message`). A fixed line
+              here said "this deployment keeps the game free", which was wrong for two different causes at once: a
+              level never pays on its own, and a refused day has a reason of its own. */}
+          {verdict.outcome === "rewarded"
+            ? "Its reward was reserved from this game's own pool."
+            : verdict.message ?? "This answer is recorded and paid nothing."}
         </p>
         {onNext ? (
           <button

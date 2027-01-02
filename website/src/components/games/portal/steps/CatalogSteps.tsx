@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Circle, CircleDot } from "lucide-react";
+import { Circle, CircleDot, Link2 } from "lucide-react";
 import { usePortal } from "@/components/games/portal/portal-context";
 import {
   Button,
@@ -26,6 +26,7 @@ import {
   type TokenModel,
 } from "@/lib/games-admin";
 import {
+  buildChessIdentityBody,
   buildConfigureDeploymentBody,
   buildPublishGameBody,
   buildRegisterGameBody,
@@ -33,7 +34,14 @@ import {
   proofTimestampProblem,
 } from "@/lib/games-admin-signing";
 import { useSubmit } from "@/components/games/portal/use-submit";
-import { configureDeployment, registerGame, setPublished, updateGame } from "@/lib/games-portal";
+import {
+  configureDeployment,
+  linkChessIdentity,
+  registerGame,
+  setPublished,
+  updateGame,
+} from "@/lib/games-portal";
+import { LINK_STATE_UNREADABLE, gameRoles } from "@/lib/games-roles";
 import type { PortalStepId } from "@/lib/games-portal.types";
 
 /**
@@ -96,6 +104,43 @@ function GameStep() {
 
   const nameIssue = nameProblem(name);
   const descriptionIssue = descriptionProblem(description);
+
+  // The link keeps its own state: sharing one with "Save changes" would show a registration sentence beside a
+  // signature it did not come from.
+  const linkSubmit = useSubmit();
+
+  /**
+   * The two roles, each from the source that owns it — and the reason the link is or is not offered.
+   *
+   * The pool is not among these inputs on purpose: a funded runtime reads the same whether or not the listing is
+   * linked, so it cannot answer this question.
+   */
+  const roles = gameRoles({
+    walletAddress: portal.walletAddress,
+    unlocked: portal.signer !== null,
+    sessionLive: portal.phase === "live",
+    sessionError: portal.sessionError,
+    chainId: portal.chain?.id ?? null,
+    chainOwner: portal.chain?.owner ?? null,
+    chainOwnerIsAddress: portal.chain?.ownerKind === "address",
+    chainProblem: portal.chainsError,
+    registrant: portal.game?.createdBy || null,
+    catalogProblem: portal.catalogError,
+    needsSession: portal.catalogUnauthenticated,
+  });
+
+  const link = () =>
+    linkSubmit.run(async () => {
+      if (!portal.signer) throw new Error("Unlock the browser wallet to sign the link.");
+      const body = await buildChessIdentityBody(portal.signer);
+      const created = await linkChessIdentity(body);
+      // `created: false` is the service saying the identical pair is already there, not a refusal.
+      linkSubmit.setDone(
+        created
+          ? "The service made the link. The chess listing now answers as its runtime."
+          : "The service reports this pair is already linked. Nothing was written, and the listing already answers as its runtime.",
+      );
+    });
 
   if (!portal.chain) {
     return (
@@ -177,6 +222,69 @@ function GameStep() {
           </p>
         </Panel>
       )}
+
+      {/* The same two facts the phone's administration screen shows, from the same two sources: the ledger's owner
+          of the chain and the catalog's registrant of the listing. Neither is derived from the other, and a failed
+          read is shown as a failed read rather than as an ownerless chain. */}
+      <Panel title="Chain roles" eyebrow="Two addresses, two sources">
+        <KeyValue
+          items={[
+            {
+              label: "Chain owner (ledger)",
+              value: (
+                <span className="font-mono">{roles.chainOwner ? shortAddress(roles.chainOwner) : "not read"}</span>
+              ),
+              copy: roles.chainOwner ?? undefined,
+            },
+            {
+              label: "Registered by (catalog)",
+              value: (
+                <span className="font-mono">
+                  {roles.registrant ? shortAddress(roles.registrant) : "not reported"}
+                </span>
+              ),
+              copy: roles.registrant ?? undefined,
+            },
+            {
+              label: "This wallet",
+              value: <span className="font-mono">{roles.wallet ? shortAddress(roles.wallet) : "—"}</span>,
+            },
+          ]}
+        />
+        <p className="mt-4 text-sm leading-6 text-platinum/70">{roles.note}</p>
+      </Panel>
+
+      <Panel
+        title="Identity link"
+        eyebrow="Ultra Chess only"
+        actions={
+          <Button variant="primary" disabled={!roles.mayLink} busy={linkSubmit.busy} onClick={() => void link()}>
+            <Link2 className="h-3.5 w-3.5" aria-hidden="true" /> Link the chess listing
+          </Button>
+        }
+      >
+        <p className="max-w-prose text-sm leading-6 text-platinum/70">
+          A listing&apos;s pool is judged under its runtime, so the link has to exist before a deposit means
+          anything. One signature covers both roles, and the service checks it against the ledger&apos;s owner of
+          the chain and the catalog&apos;s registrant of the listing.
+        </p>
+        {roles.linkProblem ? (
+          <p role="status" className="mt-3 text-sm leading-6 text-platinum/85">
+            {roles.linkProblem}
+          </p>
+        ) : null}
+        <p className="mt-3 font-mono text-[10px] leading-5 text-platinum-muted">{LINK_STATE_UNREADABLE}</p>
+        {linkSubmit.done ? (
+          <p role="status" className="mt-3 border border-cyan-glow/40 bg-cyan-glow/[0.06] px-3 py-2 text-sm leading-6 text-platinum/85">
+            {linkSubmit.done}
+          </p>
+        ) : null}
+        {linkSubmit.error ? (
+          <p role="alert" className="mt-3 border border-amber-300/40 bg-amber-300/[0.08] px-3 py-2 text-sm leading-6 text-platinum/85">
+            {linkSubmit.error.message} ({linkSubmit.error.code})
+          </p>
+        ) : null}
+      </Panel>
 
       <Panel
         title={portal.game ? "Edit the listing" : "Register the game"}
@@ -623,4 +731,9 @@ function PublishStep() {
       </Callout>
     </div>
   );
+}
+
+/** An address shortened for a row, with the whole value still offered by the copy button beside it. */
+function shortAddress(address: string): string {
+  return address.length > 20 ? `${address.slice(0, 10)}…${address.slice(-8)}` : address;
 }

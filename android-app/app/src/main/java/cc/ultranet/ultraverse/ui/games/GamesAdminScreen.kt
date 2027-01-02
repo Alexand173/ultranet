@@ -79,7 +79,11 @@ internal fun GamesAdminScreen(
     var txHash by remember { mutableStateOf("") }
     var confirming by remember { mutableStateOf<AdminAction?>(null) }
 
-    LaunchedEffect(admin, chainId) { admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID) }
+    // The address is a key of its own: a session can only be made once the phone has a wallet, so an address that
+    // arrives after the first composition reads the catalog again instead of leaving the screen on its first 401.
+    LaunchedEffect(admin, chainId, walletAddress) {
+        admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID, walletAddress)
+    }
 
     val run: (suspend () -> AdminOutcome) -> Unit = { work ->
         scope.launch {
@@ -88,7 +92,7 @@ internal fun GamesAdminScreen(
             busy = false
             // Both actions change what the next read returns: a link changes what the pool is judged under, and a
             // claim changes the numbers. Nothing is incremented locally.
-            admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID)
+            admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID, walletAddress)
         }
     }
 
@@ -105,7 +109,7 @@ internal fun GamesAdminScreen(
             outcome = null
         },
         onBack = onBack,
-        onReload = { scope.launch { admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID) } },
+        onReload = { scope.launch { admin.load(chainId, GamesAdmin.CHESS_RUNTIME_ID, walletAddress) } },
         onLink = { confirming = AdminAction.Link },
         onClaim = { confirming = AdminAction.Claim },
         onOpenVerifier = onOpenVerifier,
@@ -224,7 +228,19 @@ internal fun GamesAdminBody(
                     icon = Icons.Outlined.Link,
                     modifier = Modifier.testTag("admin-link"),
                 )
+                // Three different stories end with no chess row on screen, and only one of them is about the catalog
+                // holding nothing. A 401 is the service not knowing who is asking; a failed read is a read that did
+                // not happen. Neither is evidence that the listing is absent, so neither may say so.
+                //
+                // The sentence about the session itself lives in one place — the message at the foot, which is the one
+                // with an action beside it. Here the note says only what that means for this listing.
                 val linkNote = when {
+                    chess == null && !walletUnlocked ->
+                        "Unlock the wallet: the session that reads the catalog is signed with its key."
+                    chess == null && roles.catalogNeedsSignIn ->
+                        "Signing in is what reads the catalog, so this app cannot tell whether the listing exists."
+                    chess == null && roles.catalogProblem != null ->
+                        "The catalog could not be read, so this app cannot tell whether the listing exists."
                     chess == null -> "Your catalog holds no Chess listing, so there is nothing to link."
                     linked -> "The service confirmed the link. A deposit can be recorded now."
                     !walletUnlocked -> "Unlock the wallet: the link is signed with its key."
@@ -270,7 +286,14 @@ internal fun GamesAdminBody(
                 if (!linked) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Link the listing first: a claim filed before the link is judged under the listing.",
+                        // "Link the listing first" is an instruction only when the listing is known to be unlinked.
+                        // An unread listing is not an unlinked one, so it is told to reload instead.
+                        text = if (chess == null && roles.catalogProblem != null) {
+                            "The listing could not be read, so this app cannot tell whether the link exists. " +
+                                "Reload before signing."
+                        } else {
+                            "Link the listing first: a claim filed before the link is judged under the listing."
+                        },
                         color = UltraVerseColors.dim,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -312,9 +335,21 @@ internal fun GamesAdminBody(
                 OutcomeBlock(outcome)
             } else if (roles.problem != null) {
                 Spacer(Modifier.height(12.dp))
-                ToolInlineMessage(text = roles.problem, isError = true, title = "The owner's view is incomplete")
+                // A wallet with no session is not a broken owner view: nothing was refused and nothing was misread.
+                // Only a read that actually failed earns the error tone.
+                ToolInlineMessage(
+                    text = roles.problem,
+                    isError = !roles.catalogNeedsSignIn,
+                    title = if (roles.catalogNeedsSignIn) "Not signed in" else "The owner's view is incomplete",
+                )
                 TextButton(onClick = onReload) {
-                    Text("Reload", color = UltraVerseColors.cyan, fontSize = 12.sp)
+                    // Both branches re-read everything; this one also retries the session, which is the only thing
+                    // standing between the wallet and its own catalog.
+                    Text(
+                        text = if (roles.catalogNeedsSignIn) "Try signing in again" else "Reload",
+                        color = UltraVerseColors.cyan,
+                        fontSize = 12.sp,
+                    )
                 }
             }
 
@@ -354,8 +389,17 @@ private fun RolesCard(roles: AdminRoles, chessRegisteredBy: String?) {
             )
             Spacer(Modifier.width(8.dp))
             ToolStatusPill(
-                text = if (chessRegisteredBy != null) "Registrant read" else "Registrant unknown",
-                tone = if (chessRegisteredBy != null) ToolStatusTone.POSITIVE else ToolStatusTone.NEGATIVE,
+                text = when {
+                    chessRegisteredBy != null -> "Registrant read"
+                    // A catalog nobody could read names no registrant. "Unknown" would blame the listing for it.
+                    roles.catalogProblem != null -> "Registrant unread"
+                    else -> "Registrant unknown"
+                },
+                tone = when {
+                    chessRegisteredBy != null -> ToolStatusTone.POSITIVE
+                    roles.catalogProblem != null -> ToolStatusTone.NEUTRAL
+                    else -> ToolStatusTone.NEGATIVE
+                },
             )
         }
     }
@@ -379,6 +423,18 @@ private fun PoolCard(roles: AdminRoles) {
                 color = UltraVerseColors.muted,
                 fontSize = 13.sp,
             )
+            // The service's own reason, when it gave one: a refusal and a dropped connection both leave the total
+            // unknown, and an operator has to be able to tell which.
+            if (roles.poolProblem != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = roles.poolProblem,
+                    color = UltraVerseColors.dim,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.testTag("admin-pool-note"),
+                )
+            }
             return@Column
         }
         ToolFact(label = "Funded", value = pool.funded.toString(), modifier = Modifier.testTag("admin-pool-funded"))
