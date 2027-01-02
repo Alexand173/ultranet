@@ -2000,6 +2000,54 @@ async fn today_cannot_be_closed() {
     ));
 }
 
+/// The status reports what a game **pays**, not what the deployment was configured to allow.
+///
+/// The two can disagree, and in production they did: the environment still carried the pre-approval
+/// `GAMES_GRID_REWARD_UNITS=10` and `GAMES_GRID_REWARDED_PER_ADDRESS_PER_DAY=3` after the owner had approved a
+/// policy paying 30 units once a day. The ledger follows the policy (`pools::reserve_in`), so a status page
+/// reporting the configured number told a player a third of what a completed Grid day was worth.
+#[tokio::test]
+async fn the_status_reports_the_approved_policy_rather_than_the_configured_ceiling() {
+    use crate::games::catalog::AuditRecord;
+    let h = harness(Options::default());
+    // The built-in games are catalogued in code, not registered by a caller; a policy can only name a game the
+    // catalog knows.
+    h.service.ensure_builtin_games().unwrap();
+    let owner = "ee".repeat(32);
+    let record = |n: u8| AuditRecord { actor: &owner, action: "x", chain_owner: &owner, detail: "{}", digest: [n; 32] };
+
+    // Nothing approved yet: the configured terms are the only thing there is to report.
+    let before = h.service.status().unwrap();
+    let grid = before.games.iter().find(|g| g.game == "grid").unwrap();
+    assert_eq!(
+        (grid.reward_units, grid.rewarded_per_address_per_day),
+        (h.service.policy().grid.reward_units, h.service.policy().grid.rewarded_per_address_per_day),
+        "with no approved policy the deployment's own ceiling stands"
+    );
+
+    // Now approve terms that differ from that ceiling on purpose, and read the status again.
+    let terms = crate::games::pools::PolicyTerms { reward_units: 25, eligible_outcomes: "win".into(), per_player_per_day: 2, per_game_per_day: 20, effective_from: 0 };
+    let now = h.service.now();
+    h.service.store().policy_propose(crate::games::identity::GRID_REGISTRY_ID, &terms, &owner, now, &record(1)).unwrap();
+    // Decided on the same tick it is read: a policy is active from the later of its own effective time and the
+    // decision's, so a decision stamped after the read would not yet bind.
+    h.service.store().policy_decide(crate::games::identity::GRID_REGISTRY_ID, 1, true, &owner, "ok", now, &record(2)).unwrap();
+
+    let after = h.service.status().unwrap();
+    let grid = after.games.iter().find(|g| g.game == "grid").unwrap();
+    assert_eq!(
+        (grid.reward_units, grid.rewarded_per_address_per_day),
+        (25, 2),
+        "the approved policy is what pays, so it is what the status reports"
+    );
+    let chess = after.games.iter().find(|g| g.game == "chess").unwrap();
+    assert_eq!(
+        (chess.reward_units, chess.rewarded_per_address_per_day),
+        (h.service.policy().chess.reward_units, h.service.policy().chess.rewarded_per_address_per_day),
+        "a game with no approved policy of its own is unchanged"
+    );
+}
+
 #[tokio::test]
 async fn the_public_status_shows_the_rules_and_nothing_secret() {
     let h = harness(Options::default());
@@ -2788,6 +2836,49 @@ mod http {
         assert_eq!(body["games"][0]["game"], "grid");
         assert_eq!(body["games"][0]["verified"], true);
         assert_eq!(body["games"][1]["verified"], false);
+    }
+
+    /// A status that cannot read the policy which prices a game answers **503**, not 400.
+    ///
+    /// A failed read of `game_reward_policies` is nothing the caller did, and `invalid_request` says it is. The
+    /// table is renamed away for the second half of the test, so the failure is exactly that read: `state()` reads
+    /// `service_state` and `verifier_standing` reads the registry, both untouched, and the route has no other query
+    /// behind it.
+    #[actix_web::test]
+    async fn a_status_that_cannot_read_the_policy_answers_503_and_a_bad_request_is_still_400() {
+        let h = harness(Options::default());
+        let app = app!(h);
+        // Answerable while the table is there, so the second half is about the read and not about the fixture.
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::get().uri("/api/games/status").to_request()).await,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+
+        // Take the policy table away through the store's own connection, which is the one the route reads.
+        h.service
+            .store()
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE game_reward_policies RENAME TO game_reward_policies_gone")
+            .expect("the fixture removes the policy table");
+
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::get().uri("/api/games/status").to_request()).await,
+        )
+        .await;
+        assert_eq!(status, 503, "the caller did nothing wrong: {body}");
+        assert_eq!(body["success"], false);
+        assert_eq!(body["code"], "service_unavailable");
+
+        // And the new mapping is not a catch-all: a request that really is malformed is still a 400. This route
+        // refuses the id before it reads anything, so the missing table cannot influence it.
+        let (status, body) = json_of(
+            call_service(&app, TestRequest::get().uri("/api/games/payouts/abc").to_request()).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_request");
     }
 
     /// The stake route, through the router a client actually talks to: a held stake answers `held`, creates no
@@ -10977,7 +11068,8 @@ mod reward_pools {
         let h = harness(Options::default());
         let (white, black) = two_keys();
         let match_id = register_active_chess_match(&h, &white, &black).await;
-        let (w, b) = (address_of(&white), address_of(&black));
+        // Only white's address is used: the transfer below pays a stranger, which is the point of the test.
+        let w = address_of(&white);
         let stranger = address_of(&QuantumKeyPair::generate());
         let now = h.service.now();
         let envelope = transfer_envelope(&w, &stranger, 100, 10);

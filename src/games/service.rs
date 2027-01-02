@@ -226,6 +226,11 @@ pub enum GamesError {
     TranscriptMismatch(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// A read this answer cannot be given without failed for a reason that is not the caller's. Distinct from
+    /// `Internal`: a 500 reports a fault, and this reports "ask again shortly" — it is what the status says when
+    /// it cannot read the policy that prices a game.
+    #[error("the reward policy could not be read; try again shortly")]
+    ServiceUnavailable,
 }
 
 impl GamesError {
@@ -278,6 +283,7 @@ impl GamesError {
             GamesError::MoveRefused => "move_refused",
             GamesError::TranscriptMismatch(_) => "transcript_mismatch",
             GamesError::Internal(_) => "internal_error",
+            GamesError::ServiceUnavailable => "service_unavailable",
         }
     }
 
@@ -327,7 +333,8 @@ impl GamesError {
             | GamesError::PayoutsPaused
             | GamesError::ChainUnavailable
             | GamesError::AnchoringDisabled
-            | GamesError::ReconciliationRequired(_) => 503,
+            | GamesError::ReconciliationRequired(_)
+            | GamesError::ServiceUnavailable => 503,
             GamesError::Internal(_) => 500,
         }
     }
@@ -843,7 +850,11 @@ pub struct GamePolicyView {
     pub game: &'static str,
     pub chain_id: u32,
     pub pays: bool,
+    /// What one rewarded result for this game pays now: the amount in its approved pool policy, or — for a game
+    /// that has no approved policy — the configured ceiling. Never the configured number when a policy disagrees
+    /// with it, because the policy is what `pools::reserve_in` spends.
     pub reward_units: u64,
+    /// Rewarded results one address may collect per game per UTC day, from the same source.
     pub rewarded_per_address_per_day: u32,
     /// Whether this service **can** prove a result for this game. A capability, never a claim about a receipt: the
     /// native engine's proof is in this binary and needs no approval, while an adapter's depends on the registry.
@@ -1241,7 +1252,7 @@ fn chess_payload_moves(payload: &[u8], version: u8) -> Result<Vec<[u8; 3]>, Game
     }
     let end = cursor
         .checked_add(count * 3)
-        .ok_or_else(|| GamesError::Invalid("the payload's move count is not a length".into()))?;
+        .ok_or_else(|| GamesError::Invalid("the payload's move count does not have a length".into()))?;
     if end != payload.len() {
         return Err(GamesError::Invalid(
             "the payload's move count does not match the bytes it carries".into(),
@@ -1736,7 +1747,8 @@ impl GamesService {
                 // `adapter_ref` holds the judge's identity — `hex(module_hash)` — not the registry row's id,
                 // because that is the exact string `pools::reserve_in` compares before it promises money. An
                 // approval and a reservation that read the same column differently would let a game publish
-                // while every reward it promises is refused as `NotVerified`.
+                // while every reward it promises is refused as `NotVerified`. The two are separated by
+                // `verifier-list` and by the row's own `module_hash`.
                 let approved_identity = hex::encode(verifier.module_hash);
                 let linked = game.adapter_ref.as_deref() == Some(approved_identity.as_str())
                     && game.adapter_version == verifier.version;
@@ -4348,15 +4360,20 @@ impl GamesService {
     /// because it could not read the registry would be the one lie this field must never tell.
     pub fn status(&self) -> Result<StatusResponse, GamesError> {
         let state = self.store.state()?;
+        let now = self.now();
         let mut games = Vec::with_capacity(2);
-        for policy in [&self.policy.grid, &self.policy.chess] {
+        for (policy, registry_id) in [
+            (&self.policy.grid, super::identity::GRID_REGISTRY_ID),
+            (&self.policy.chess, super::identity::CHESS_REGISTRY_ID),
+        ] {
             let (verifier_approved, verifier_matches_runtime) = self.verifier_standing(policy)?;
+            let (reward_units, rewarded_per_address_per_day) = self.paid_terms(policy, registry_id, now)?;
             games.push(GamePolicyView {
                 game: policy.game,
                 chain_id: policy.chain_id,
                 pays: policy.pays,
-                reward_units: policy.reward_units,
-                rewarded_per_address_per_day: policy.rewarded_per_address_per_day,
+                reward_units,
+                rewarded_per_address_per_day,
                 verified: self.can_prove(policy)?,
                 verifier_approved,
                 verifier_matches_runtime,
@@ -4368,6 +4385,34 @@ impl GamesService {
             date: self.today(),
             withdraw_min_units: self.policy.withdraw_min_units,
             games,
+        })
+    }
+
+    /// What this game **pays**, as opposed to what the deployment was configured to allow.
+    ///
+    /// A pool-paid game's amount and daily limit belong to its approved reward policy, decided by its owner in
+    /// `game_reward_policies`; `GAMES_*_REWARD_UNITS` and `..._PER_ADDRESS_PER_DAY` are the ceilings that policy
+    /// may not exceed, and they are the fallback for a game that has no approved policy at all. The money follows
+    /// the policy — `pools::reserve_in` prices a reservation from that row — so a status page reporting the
+    /// configured number would contradict the payout: on 2027-01-02 production still carried the pre-approval
+    /// `GAMES_GRID_REWARD_UNITS=10` and `..._PER_ADDRESS_PER_DAY=3` while the approved policy paid 30, once a day.
+    fn paid_terms(
+        &self,
+        policy: &super::rules::GamePolicy,
+        registry_id: &str,
+        now: u64,
+    ) -> Result<(u64, u32), GamesError> {
+        let active = self.store.policy_active(registry_id, now).map_err(|error| {
+            // The detail belongs in the operator's log; the caller is told to retry, not handed a 400 that blames
+            // a request which was well formed.
+            tracing::error!("Failed to read active reward policy: {error}");
+            GamesError::ServiceUnavailable
+        })?;
+        Ok(match active {
+            // `policy_active` already means "approved and effective"; the status repeats the check because a
+            // proposed row must never be presented as a payment.
+            Some(row) if row.status == "approved" => (row.reward_units, row.per_player_per_day),
+            _ => (policy.reward_units, policy.rewarded_per_address_per_day),
         })
     }
 

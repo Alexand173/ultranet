@@ -1902,6 +1902,8 @@ mod tests {
             (GamesError::PlayerLimit, 429, "player_daily_limit"),
             (GamesError::NotFound("x".into()), 404, "not_found"),
             (GamesError::VerifierNotApproved("x".into()), 409, "verifier_not_approved"),
+            // A read the answer depends on failing is the service's problem, not the caller's: 503, not 400.
+            (GamesError::ServiceUnavailable, 503, "service_unavailable"),
         ];
         for (error, status, code) in cases {
             assert_eq!(error.status(), status);

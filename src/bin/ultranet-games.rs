@@ -626,6 +626,11 @@ fn check_config() -> Result<(), String> {
             g.chain_id
         )
     };
+    // The numbers below are the deployment's ceilings, not what a game pays: a pool-paid game pays the amount and
+    // the daily limit in its approved reward policy (`game_reward_policies`), and `GET /api/games/status` reports
+    // those. Printing them as if they were the payout is how this banner said "10 units per win, 3 per address per
+    // day" for a Grid day the ledger was paying 30 units for, once.
+    println!("Configured ceilings per game (what pays is each game's approved pool policy):");
     println!("UltraGrid:         {}", game(&config.policy.grid));
     println!("Ultra Chess:       {}", game(&config.policy.chess));
     println!(
